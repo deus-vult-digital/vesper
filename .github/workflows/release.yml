@@ -1,0 +1,270 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify manifest, version & metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release metadata and verify versions
+        id: meta
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"][:7]
+
+          manifest = json.load(open("manifest.json", encoding="utf-8"))
+          assert manifest["schemaVersion"] == 1
+          assert not manifest["id"].startswith("omarchy.")
+          for ep in manifest["entryPoints"].values():
+              assert not ep.startswith("/") and ".." not in ep
+              assert os.path.isfile(ep), f"missing entry point: {ep}"
+
+          json.load(open("i18n/en.json", encoding="utf-8"))
+          json.load(open("web/manifest.webmanifest", encoding="utf-8"))
+
+          with open("daemon/Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          manifest_ver = manifest["version"]
+
+          pkgbuild_text = open("packaging/PKGBUILD", encoding="utf-8").read()
+          m_pkgver = re.search(r"^pkgver=([^\s]+)$", pkgbuild_text, re.MULTILINE)
+          assert m_pkgver, "Could not find pkgver in packaging/PKGBUILD"
+          pkgver = m_pkgver.group(1)
+
+          if ref.startswith("refs/tags/v"):
+              version = ref_name
+              expected = ref_name[1:]
+              expected_base = expected.split("-", 1)[0]
+              is_prerelease = "true" if "-" in expected else "false"
+              assert manifest_ver == expected, (
+                  f"manifest.json version ({manifest_ver}) != tag ({expected})"
+              )
+              assert cargo_ver == expected, (
+                  f"daemon/Cargo.toml version ({cargo_ver}) != tag ({expected})"
+              )
+              assert pkgver == expected_base, (
+                  f"packaging/PKGBUILD pkgver ({pkgver}) != tag base ({expected_base})"
+              )
+          else:
+              version = f"v{manifest_ver}-dev.{sha}"
+              is_prerelease = "true"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+          print(f"Release version: {version} (prerelease={is_prerelease})")
+          PY
+
+      - name: Verify no symlinks in repository
+        run: |
+          LINKS=$(find . -name .git -prune -o -type l -print)
+          if [ -n "$LINKS" ]; then
+            echo "Symlinks are not allowed in Omarchy plugin repos:"
+            echo "$LINKS"
+            exit 1
+          fi
+
+      - name: Check shell scripts and PWA JS syntax
+        run: |
+          bash -n packaging/install.sh packaging/vesper-console
+          node --check web/app.js
+          node --check web/sw.js
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+          key: release-${{ matrix.target }}
+
+      - name: Run Rust test suite (release)
+        run: cargo test --release --locked --manifest-path daemon/Cargo.toml
+
+      - name: Build release binaries
+        run: cargo build --release --locked --manifest-path daemon/Cargo.toml --bins
+
+      - name: Package release tarball and checksum
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="vesper-${VERSION}-${TARGET}"
+          STAGE_DIR="stage/${PKG_NAME}"
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/packaging" "${STAGE_DIR}/web" dist
+
+          for bin in vesperd vesperctl vesper-pam-check; do
+            install -m 0755 "daemon/target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
+            strip "${STAGE_DIR}/bin/${bin}"
+          done
+
+          install -m 0755 packaging/install.sh "${STAGE_DIR}/packaging/install.sh"
+          install -m 0755 packaging/vesper-console "${STAGE_DIR}/packaging/vesper-console"
+          install -m 0644 packaging/vesper.desktop "${STAGE_DIR}/packaging/vesper.desktop"
+          install -m 0644 packaging/vesperd.service "${STAGE_DIR}/packaging/vesperd.service"
+          install -m 0644 packaging/vesperd.env.example "${STAGE_DIR}/packaging/vesperd.env.example"
+          install -m 0644 packaging/pam-vesper.conf "${STAGE_DIR}/packaging/pam-vesper.conf"
+          install -m 0644 web/icon.svg "${STAGE_DIR}/web/icon.svg"
+          install -m 0644 README.md CHANGELOG.md LICENSE "${STAGE_DIR}/"
+
+          # Smoke-test staged binaries and scripts natively
+          "${STAGE_DIR}/bin/vesperd" --help >/dev/null
+          "${STAGE_DIR}/bin/vesperctl" --help >/dev/null
+          "${STAGE_DIR}/bin/vesper-pam-check" --help >/dev/null
+          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/vesper-console"
+
+          ARCHIVE="${PKG_NAME}.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${ARCHIVE}" -C stage "${PKG_NAME}"
+
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            sha256sum -c "${ARCHIVE}.sha256"
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ needs.verify.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import textwrap
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+
+          pattern = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          body_parts = []
+          if match and match.group(1).strip():
+              body_parts.append(match.group(1).strip())
+          else:
+              body_parts.append(f"Release {tag} of Vesper.")
+
+          install_notes = textwrap.dedent(
+              f"""\
+              ### Pre-built Linux Tarballs
+
+              Download the tarball matching your architecture (`x86_64` or `aarch64`), verify its checksum, and install:
+
+              ```bash
+              sha256sum -c SHA256SUMS --ignore-missing
+              tar -xzf vesper-{tag}-x86_64-unknown-linux-gnu.tar.gz
+              cd vesper-{tag}-x86_64-unknown-linux-gnu
+              sudo ./packaging/install.sh
+              vesperctl setup claim-owner --enable-tailscale
+              ```
+
+              On Omarchy, install or update the shell plugin with:
+
+              ```bash
+              omarchy plugin add https://github.com/deus-vult-digital/vesper --enable
+              ```"""
+          )
+          body_parts.append(install_notes)
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write("\n\n".join(body_parts) + "\n")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS --clobber
+          else
+            ARGS=(
+              release create "$TAG"
+              dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS
+              --title "Vesper $TAG"
+              --notes-file release-notes.md
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

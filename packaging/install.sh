@@ -3,15 +3,18 @@ set -euo pipefail
 
 # Distro-agnostic systemd Linux installer / uninstaller for Vesper.
 #
-# Build first as your normal user:
-#   cargo build --release --locked --manifest-path daemon/Cargo.toml
+# From a pre-built release tarball:
+#   sudo ./packaging/install.sh
 #
-# Then install as root (defaults to PREFIX=/usr/local):
-#   ./packaging/install.sh
-#   PREFIX=/usr ./packaging/install.sh
+# Or from a source checkout (build first as your normal user):
+#   cargo build --release --locked --manifest-path daemon/Cargo.toml
+#   sudo ./packaging/install.sh
+#
+# Custom prefix (defaults to PREFIX=/usr/local):
+#   PREFIX=/usr sudo ./packaging/install.sh
 #
 # Uninstall:
-#   ./packaging/install.sh --uninstall
+#   sudo ./packaging/install.sh --uninstall
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${PREFIX:-/usr/local}"
@@ -60,11 +63,16 @@ if [[ "$ACTION" == "uninstall" ]]; then
   exit 0
 fi
 
-TARGET="$ROOT/daemon/target/release"
+if [[ -x "$ROOT/bin/vesperd" ]]; then
+  TARGET="$ROOT/bin"
+else
+  TARGET="$ROOT/daemon/target/release"
+fi
+
 for bin in vesperd vesperctl vesper-pam-check; do
   if [[ ! -x "$TARGET/$bin" ]]; then
     echo "Missing release binary: $TARGET/$bin" >&2
-    echo "Build first as a normal user:" >&2
+    echo "Use a pre-built release tarball, or build first as a normal user:" >&2
     echo "  cargo build --release --locked --manifest-path daemon/Cargo.toml" >&2
     exit 1
   fi

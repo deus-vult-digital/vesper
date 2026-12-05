@@ -1,0 +1,97 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Vesper
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **If this is a security vulnerability, please do not open a public issue** — report it privately via [GitHub Security Advisories](https://github.com/deus-vult-digital/vesper/security/advisories/new) instead (see `SECURITY.md`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Vesper is affected?
+      options:
+        - vesperd (system daemon)
+        - vesperctl (CLI)
+        - vesper-pam-check (PAM login gate)
+        - Guardian Console PWA (web/)
+        - Omarchy shell plugin (QML)
+        - Packaging / installer / release tarball
+        - Multi-machine Tailnet sync
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Vesper version
+      description: e.g., `v0.4.0` or commit SHA (`vesperctl ping`)
+      placeholder: "v0.4.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      options:
+        - Pre-built Linux release tarball
+        - Arch Linux / Omarchy PKGBUILD
+        - Built from source (cargo)
+        - Omarchy shell plugin only
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Linux distro, architecture, desktop/Omarchy version, and Tailscale/nftables versions if relevant.
+      placeholder: |
+        - OS / Distro:
+        - Architecture: x86_64 / aarch64
+        - Desktop / Omarchy version:
+        - Tailscale version (if applicable):
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & diagnostics (redacted)
+      description: Paste relevant output from `vesperctl doctor --json` or `journalctl -u vesperd --no-pager -n 50`. **Redact any personal usernames, emails, private hostnames, or Tailnet domains.**
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I have confirmed this is not a security vulnerability (security issues belong in Security Advisories).
+          required: true
+        - label: I have removed personal identifiers, secrets, and private Tailnet hostnames from any logs or screenshots.
+          required: true

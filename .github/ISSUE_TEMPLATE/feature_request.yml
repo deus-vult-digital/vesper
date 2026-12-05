@@ -1,0 +1,50 @@
+name: Feature request
+description: Suggest a new feature or enhancement for Vesper
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Vesper does this request apply to?
+      options:
+        - vesperd (system daemon)
+        - vesperctl (CLI)
+        - vesper-pam-check (PAM login gate)
+        - Guardian Console PWA (web/)
+        - Omarchy shell plugin (QML)
+        - Packaging / distro support
+        - Multi-machine Tailnet sync
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve or what household workflow is missing?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI/UI flow, or configuration you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Links, mockups (using fictional household data only), or related issues.

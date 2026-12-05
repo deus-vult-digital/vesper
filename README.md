@@ -29,7 +29,19 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
 ## Quick Install
 
-### Any systemd Linux (Fedora, Ubuntu, Debian, Bazzite, etc.)
+### Pre-built Linux Tarball (`x86_64` / `aarch64`, no Rust required)
+
+Download the matching tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu
+sudo ./packaging/install.sh
+vesperctl setup claim-owner --enable-tailscale
+```
+
+### Build from Source (any systemd Linux: Fedora, Ubuntu, Debian, Bazzite, etc.)
 
 ```bash
 cargo build --release --locked --manifest-path daemon/Cargo.toml
@@ -82,7 +94,7 @@ Run the full Rust + Omarchy manifest + QML offscreen test + `qmllint` gate:
 ./tests/check.sh
 ```
 
-See [docs/SETUP.md](docs/SETUP.md) for full installation, Tailscale Serve, PAM login gates, and multi-machine Tailnet sync.
+See [docs/SETUP.md](docs/SETUP.md) for full installation, Tailscale Serve, PAM login gates, and multi-machine Tailnet sync. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) for responsible vulnerability disclosure.
 
 ## License
 

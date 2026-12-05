@@ -2,7 +2,21 @@
 
 ## 1. Install the Privileged Daemon & CLI
 
-### Option A: Any systemd Linux distro (Fedora, Ubuntu, Debian, Bazzite, etc.)
+### Option A: Pre-built Linux Release Tarball (`x86_64` / `aarch64`)
+
+Requires `systemd` and `curl` (no Rust toolchain needed). Download the tarball for your architecture and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu
+sudo ./packaging/install.sh
+vesperctl ping
+```
+
+*(Replace `x86_64-unknown-linux-gnu` with `aarch64-unknown-linux-gnu` on 64-bit ARM Linux.)*
+
+### Option B: Build from Source (Fedora, Ubuntu, Debian, Bazzite, etc.)
 
 Requires Rust (`cargo`), `systemd`, and `curl`. Build as your normal user, then install system-wide as root:
 
@@ -18,7 +32,7 @@ To uninstall later (preserves `/etc/vesper` and `/var/lib/vesper`):
 sudo ./packaging/install.sh --uninstall
 ```
 
-### Option B: Arch Linux / Omarchy (`PKGBUILD`)
+### Option C: Arch Linux / Omarchy (`PKGBUILD`)
 
 ```bash
 cd packaging
