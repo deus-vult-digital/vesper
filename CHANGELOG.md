@@ -2,6 +2,18 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.1] — 2026-12-05
+
+### Added
+- **Pre-built Linux Release Tarballs & Checksums**:
+  - Added `.github/workflows/release.yml` to verify version alignment, run release tests natively on `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, package stripped binaries + systemd/desktop assets into tarballs, generate per-archive `.sha256` files and consolidated `SHA256SUMS`, and publish GitHub Releases on `v*` tags.
+- **Contributor, Security & Community Templates**:
+  - Added `CONTRIBUTING.md`, `SECURITY.md` (with GitHub Private Vulnerability Reporting and threat model), GitHub Issue Forms (`.github/ISSUE_TEMPLATE/`), and `.github/pull_request_template.md`.
+
+### Changed
+- Updated `packaging/install.sh` to auto-detect pre-built `bin/` binaries from extracted release tarballs alongside `daemon/target/release` source builds.
+- Updated `README.md`, `docs/SETUP.md`, and `docs/RELEASE.md` with pre-built tarball download, `SHA256SUMS` verification, and release workflow instructions.
+
 ## [0.4.0] — 2026-12-04
 
 ### Changed
