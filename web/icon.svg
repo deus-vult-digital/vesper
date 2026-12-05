@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d181e"/>
+      <stop offset="55%" stop-color="#110e12"/>
+      <stop offset="100%" stop-color="#09080a"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="20%" r="65%">
+      <stop offset="0%" stop-color="#ff5a1f" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#ff1f4b" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#09080a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffb020"/>
+      <stop offset="48%" stop-color="#ff5a1f"/>
+      <stop offset="100%" stop-color="#ff1f4b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ff5a1f" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="shieldFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#221c22"/>
+      <stop offset="100%" stop-color="#0f0c10"/>
+    </linearGradient>
+    <linearGradient id="crestLight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fffaf4"/>
+      <stop offset="100%" stop-color="#dad0c7"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="128" height="128" rx="28" fill="url(#tileBg)"/>
+  <rect width="128" height="128" rx="28" fill="url(#ambientGlow)"/>
+  <rect x="2" y="2" width="124" height="124" rx="26" fill="none" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- Geometric Guardian Shield -->
+  <path d="M64 17 L101 30 V62 C101 84.5 85.5 101.5 64 110 C42.5 101.5 27 84.5 27 62 V30 Z"
+        fill="url(#shieldFill)" stroke="url(#ember)" stroke-width="5.5" stroke-linejoin="round"/>
+
+  <!-- Inner bevel hairline -->
+  <path d="M64 24.5 L94.5 35 V61.5 C94.5 80 81.5 94.5 64 102 C46.5 94.5 33.5 80 33.5 61.5 V35 Z"
+        fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.5"/>
+
+  <!-- Protective Guardian arch + nested child arch + hearth core -->
+  <path d="M41 61 L64 38 L87 61" fill="none" stroke="url(#crestLight)" stroke-width="7.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M47 75 L64 58 L81 75" fill="none" stroke="url(#ember)" stroke-width="6.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="64,71 72.5,80.5 64,90 55.5,80.5" fill="url(#ember)"/>
+</svg>

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Distro-agnostic systemd Linux installer / uninstaller for Vesper.
+#
+# Build first as your normal user:
+#   cargo build --release --locked --manifest-path daemon/Cargo.toml
+#
+# Then install as root (defaults to PREFIX=/usr/local):
+#   ./packaging/install.sh
+#   PREFIX=/usr ./packaging/install.sh
+#
+# Uninstall:
+#   ./packaging/install.sh --uninstall
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PREFIX="${PREFIX:-/usr/local}"
+BIN_DIR="$PREFIX/bin"
+SHARE_DIR="$PREFIX/share"
+SYSTEMD_DIR="/etc/systemd/system"
+ACTION="install"
+
+for arg in "$@"; do
+  case "$arg" in
+    --uninstall) ACTION="uninstall" ;;
+    --prefix=*) PREFIX="${arg#--prefix=}"; BIN_DIR="$PREFIX/bin"; SHARE_DIR="$PREFIX/share" ;;
+    -h|--help)
+      echo "Usage: $0 [--prefix=/usr/local] [--uninstall]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Vesper installer must run as root (build first as a normal user with cargo)." >&2
+  exit 1
+fi
+
+if [[ "$ACTION" == "uninstall" ]]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now vesperd.service 2>/dev/null || true
+  fi
+  rm -f \
+    "$BIN_DIR/vesperd" \
+    "$BIN_DIR/vesperctl" \
+    "$BIN_DIR/vesper-pam-check" \
+    "$BIN_DIR/vesper-console" \
+    "$SHARE_DIR/applications/vesper.desktop" \
+    "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg" \
+    "$SYSTEMD_DIR/vesperd.service"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+  fi
+  echo "Uninstalled Vesper binaries and service."
+  echo "Preserved /etc/vesper and /var/lib/vesper (remove manually if desired)."
+  exit 0
+fi
+
+TARGET="$ROOT/daemon/target/release"
+for bin in vesperd vesperctl vesper-pam-check; do
+  if [[ ! -x "$TARGET/$bin" ]]; then
+    echo "Missing release binary: $TARGET/$bin" >&2
+    echo "Build first as a normal user:" >&2
+    echo "  cargo build --release --locked --manifest-path daemon/Cargo.toml" >&2
+    exit 1
+  fi
+done
+
+install -Dm755 "$TARGET/vesperd" "$BIN_DIR/vesperd"
+install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
+install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
+install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
+install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
+install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
+
+sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
+  "$ROOT/packaging/vesperd.service" > "$SYSTEMD_DIR/vesperd.service"
+chmod 0644 "$SYSTEMD_DIR/vesperd.service"
+
+if [[ ! -f /etc/vesper/vesperd.env ]]; then
+  install -Dm600 "$ROOT/packaging/vesperd.env.example" /etc/vesper/vesperd.env
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload
+  systemctl enable --now vesperd.service
+fi
+
+echo "Vesper installed to $PREFIX and vesperd.service started."
+echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' from your guardian account."

@@ -1,0 +1,26 @@
+[Unit]
+Description=Vesper Parental Control & Screen-Time Daemon
+After=systemd-logind.service tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/vesper/vesperd.env
+RuntimeDirectory=vesper
+RuntimeDirectoryMode=0755
+StateDirectory=vesper
+StateDirectoryMode=0700
+ExecStart=/usr/bin/vesperd --socket /run/vesper/ctl.sock --web-socket /run/vesper/web.sock --db /var/lib/vesper/state.db $VESPERD_EXTRA_ARGS
+Restart=on-failure
+RestartSec=3
+
+# Hardening (keeps root access needed for loginctl, /proc inspection, kill, nftables, and 0600 sockets)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vesper /run/vesper -/run/tailscale -/etc/chromium/policies/managed -/etc/brave/policies/managed -/etc/firefox/policies
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

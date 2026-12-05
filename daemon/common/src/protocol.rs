@@ -1,0 +1,782 @@
+use chrono::{DateTime, NaiveTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Stable error codes returned over the Unix socket JSON protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    Forbidden,
+    NotFound,
+    Conflict,
+    RateLimited,
+    PinNotConfigured,
+    InvalidPin,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockReason {
+    DailyLimitReached,
+    OutsideAllowedHours,
+    ManualLock,
+    Disabled,
+}
+
+impl LockReason {
+    pub fn user_message(&self, next_allowed: Option<&str>) -> String {
+        match self {
+            LockReason::DailyLimitReached => match next_allowed {
+                Some(next) => format!("Daily screen time limit reached. Next allowed at {next}."),
+                None => "Daily screen time limit reached.".to_string(),
+            },
+            LockReason::OutsideAllowedHours => match next_allowed {
+                Some(next) => format!("Screen time is paused for downtime until {next}."),
+                None => "Screen time is paused for downtime.".to_string(),
+            },
+            LockReason::ManualLock => "Account is locked by a parent.".to_string(),
+            LockReason::Disabled => "Account access is currently disabled.".to_string(),
+        }
+    }
+}
+
+/// Time window in local wall-clock time, e.g. 07:00 to 20:00.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeWindow {
+    pub start: NaiveTime,
+    pub end: NaiveTime,
+}
+
+impl TimeWindow {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (start_s, end_s) = spec
+            .split_once('-')
+            .ok_or_else(|| format!("expected HH:MM-HH:MM, got '{spec}'"))?;
+        let start = NaiveTime::parse_from_str(start_s.trim(), "%H:%M")
+            .map_err(|e| format!("invalid start time '{start_s}': {e}"))?;
+        let end = NaiveTime::parse_from_str(end_s.trim(), "%H:%M")
+            .map_err(|e| format!("invalid end time '{end_s}': {e}"))?;
+        if start == end {
+            return Err("window start and end cannot be equal".to_string());
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn format_range(&self) -> String {
+        format!(
+            "{}-{}",
+            self.start.format("%H:%M"),
+            self.end.format("%H:%M")
+        )
+    }
+
+    /// Returns true if `now` falls within `[start, end)`.
+    /// Supports both daytime windows (07:00-20:00) and wrap-around windows (22:00-02:00).
+    pub fn contains(&self, now: NaiveTime) -> bool {
+        if self.start < self.end {
+            now >= self.start && now < self.end
+        } else {
+            now >= self.start || now < self.end
+        }
+    }
+}
+
+/// Schedule rule for a subset of weekdays (`day_mask` bit 0 = Mon .. bit 6 = Sun).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaySchedule {
+    pub day_mask: u8,
+    /// Daily active budget in minutes. `None` means unlimited budget (windows still apply).
+    pub daily_limit_mins: Option<u32>,
+    /// Allowed local-time windows. Empty means all day is allowed.
+    pub allowed_windows: Vec<TimeWindow>,
+}
+
+pub const WEEKDAY_MASK: u8 = 0b001_1111; // Mon..Fri
+pub const WEEKEND_MASK: u8 = 0b110_0000; // Sat..Sun
+pub const ALL_DAYS_MASK: u8 = 0b111_1111;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRecord {
+    pub uid: u32,
+    pub username: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub manual_lock_until: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    ScreenTime,
+    DowntimeBypass,
+    AppTime,
+    AppUnlock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub child_uid: u32,
+    pub kind: GrantKind,
+    pub target: Option<String>,
+    pub delta_mins: u32,
+    pub expires_at: DateTime<Utc>,
+    pub granted_by: String,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    MoreTime,
+    UnlockApp,
+    DowntimeBypass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRequest {
+    pub id: String,
+    pub child_uid: u32,
+    pub username: String,
+    pub kind: RequestKind,
+    pub target: Option<String>,
+    pub requested_mins: u32,
+    pub note: Option<String>,
+    pub status: RequestStatus,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageDay {
+    pub date: String,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+    pub bonus_mins: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub child: ChildRecord,
+    pub days: Vec<UsageDay>,
+    pub total_active_secs: u64,
+    pub total_idle_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditSeverity {
+    Info,
+    Warn,
+    Severe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    pub severity: AuditSeverity,
+    pub actor: String,
+    pub action: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningLevel {
+    None,
+    FifteenMin,
+    FiveMin,
+    OneMin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessDecision {
+    pub allowed: bool,
+    pub active_secs_today: u64,
+    pub daily_limit_secs: Option<u64>,
+    pub bonus_secs_today: u64,
+    pub remaining_secs: Option<u64>,
+    pub lock_reason: Option<LockReason>,
+    pub next_allowed: Option<String>,
+    pub warning_level: WarningLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMatchType {
+    Binary,
+    Flatpak,
+    SteamAppId,
+    DesktopId,
+    Category,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAction {
+    Allow,
+    Block,
+    Limit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRole {
+    #[default]
+    Standalone,
+    Hub,
+    Spoke,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub role: SyncRole,
+    pub version: String,
+    pub last_seen: DateTime<Utc>,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSyncUsage {
+    pub username: String,
+    pub date: String,
+    pub active_secs: u64,
+    pub idle_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildPolicyBundle {
+    pub username: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub manual_lock_until: Option<DateTime<Utc>>,
+    pub schedules: Vec<DaySchedule>,
+    pub app_rules: Vec<AppRule>,
+    pub web_policy: WebFilterPolicy,
+    pub active_grants: Vec<Grant>,
+    /// Active seconds used today across all *other* devices in the family Tailnet.
+    pub other_devices_active_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHeartbeatRequest {
+    pub device_id: String,
+    pub device_name: String,
+    pub version: String,
+    pub usage_today: Vec<ChildSyncUsage>,
+    #[serde(default)]
+    pub pending_requests: Vec<TimeRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncHeartbeatResponse {
+    pub hub_time: DateTime<Utc>,
+    pub parent_pin_hash: Option<String>,
+    pub children: Vec<ChildPolicyBundle>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebFilterPolicy {
+    pub enabled: bool,
+    /// Filtered DNS server IPv4/IPv6 (e.g. 1.1.1.3 or local AdGuard Home IP).
+    pub dns_server: Option<String>,
+    /// Enforce per-UID nftables DNS redirect + reject DoT (853) and disable browser DoH.
+    #[serde(default = "default_true_flag")]
+    pub block_doh_dot: bool,
+    /// Opt-in system browser policies (SafeSearch, Incognito, URLBlocklist).
+    #[serde(default)]
+    pub apply_browser_policies: bool,
+    #[serde(default = "default_true_flag")]
+    pub force_safe_search: bool,
+    #[serde(default = "default_true_flag")]
+    pub disable_incognito: bool,
+    #[serde(default)]
+    pub disable_devtools: bool,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    pub id: String,
+    pub child_uid: u32,
+    pub label: String,
+    pub match_type: AppMatchType,
+    pub match_value: String,
+    pub action: AppAction,
+    pub daily_limit_mins: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsageDay {
+    pub date: String,
+    pub app_key: String,
+    pub app_label: String,
+    pub category: Option<String>,
+    pub active_secs: u64,
+    pub blocked_attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub label: String,
+    pub match_type: AppMatchType,
+    pub match_value: String,
+    pub source: String,
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppDecision {
+    pub allowed: bool,
+    pub remaining_secs: Option<u64>,
+    pub warning_level: WarningLevel,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildStatus {
+    pub child: ChildRecord,
+    pub online: bool,
+    pub session_locked: bool,
+    pub idle: bool,
+    pub access: AccessDecision,
+    pub active_grants: Vec<Grant>,
+    pub pending_requests: usize,
+    #[serde(default)]
+    pub app_usage_today: Vec<AppUsageDay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateAccount {
+    pub username: String,
+    pub uid: u32,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleInfo {
+    pub installed: bool,
+    pub running: bool,
+    pub dns_name: Option<String>,
+    pub login_name: Option<String>,
+    pub serve_active: bool,
+    pub serve_url: Option<String>,
+    pub serve_port: Option<u16>,
+    pub web_socket: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmarchyTheme {
+    pub name: String,
+    pub mode: String,
+    pub bg: String,
+    pub panel: String,
+    pub panel2: String,
+    pub surface: String,
+    pub fg: String,
+    pub mute: String,
+    pub dim: String,
+    pub o1: String,
+    pub o2: String,
+    pub o3: String,
+    pub on_accent: String,
+    pub ok: String,
+    pub warn: String,
+    pub danger: String,
+    pub plan: String,
+}
+
+impl OmarchyTheme {
+    pub fn spritehawk_default() -> Self {
+        Self {
+            name: "default".to_string(),
+            mode: "dark".to_string(),
+            bg: "#09080a".to_string(),
+            panel: "#131113".to_string(),
+            panel2: "#1a171a".to_string(),
+            surface: "#161317".to_string(),
+            fg: "#f5f0ea".to_string(),
+            mute: "#aaa29b".to_string(),
+            dim: "#7c746d".to_string(),
+            o1: "#ffb020".to_string(),
+            o2: "#ff5a1f".to_string(),
+            o3: "#ff1f4b".to_string(),
+            on_accent: "#1b0a05".to_string(),
+            ok: "#3ee07a".to_string(),
+            warn: "#ffb020".to_string(),
+            danger: "#ff5c6c".to_string(),
+            plan: "#8a7dff".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRecord {
+    pub username: String,
+    pub uid: u32,
+    pub display_name: String,
+    pub tailscale_login: Option<String>,
+    pub claimed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStatus {
+    pub owner: Option<OwnerRecord>,
+    pub current_user: Option<String>,
+    pub pin_configured: bool,
+    pub child_count: usize,
+    pub tailscale: TailscaleInfo,
+    pub candidate_accounts: Vec<CandidateAccount>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginDecision {
+    pub managed: bool,
+    pub allowed: bool,
+    pub message: Option<String>,
+    pub reason: Option<LockReason>,
+}
+
+/// Client -> Daemon request enum (newline-delimited JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    /// Health check (allowed for all local users).
+    Ping,
+
+    /// Query own status (child) or specific/all children (admin).
+    GetStatus { username: Option<String> },
+
+    /// PAM login check (root only).
+    CheckLogin { username: String },
+
+    /// Subscribe to real-time event stream (scoped to caller's UID unless admin).
+    SubscribeEvents,
+
+    /// Child submits a request for extra time or downtime bypass.
+    SubmitRequest {
+        kind: RequestKind,
+        target: Option<String>,
+        requested_mins: u32,
+        note: Option<String>,
+    },
+
+    /// Child-side overlay (or admin testing locally) submits parent PIN for a narrow local time grant.
+    VerifyPinUnlock {
+        pin: String,
+        grant_mins: u32,
+        #[serde(default)]
+        username: Option<String>,
+    },
+
+    // --- Admin-only operations ---
+    AddChild {
+        username: String,
+        uid: Option<u32>,
+        display_name: Option<String>,
+    },
+    RemoveChild {
+        username: String,
+    },
+    ListChildren,
+    SetSchedule {
+        username: String,
+        schedules: Vec<DaySchedule>,
+    },
+    GetSchedule {
+        username: String,
+    },
+    GrantTime {
+        username: String,
+        kind: GrantKind,
+        minutes: u32,
+        target: Option<String>,
+        reason: Option<String>,
+    },
+    LockChild {
+        username: String,
+        /// Duration in minutes; `None` locks until manually unlocked.
+        minutes: Option<u32>,
+    },
+    UnlockChild {
+        username: String,
+    },
+    ListRequests {
+        include_resolved: bool,
+    },
+    ResolveRequest {
+        request_id: String,
+        approve: bool,
+        override_mins: Option<u32>,
+    },
+    SetParentPin {
+        pin: String,
+    },
+    GetReport {
+        username: String,
+        days: u32,
+    },
+    GetAudit {
+        limit: u32,
+    },
+    AddAppRule {
+        username: String,
+        label: String,
+        match_type: AppMatchType,
+        match_value: String,
+        action: AppAction,
+        daily_limit_mins: Option<u32>,
+    },
+    RemoveAppRule {
+        rule_id: String,
+    },
+    ListAppRules {
+        username: String,
+    },
+    GetAppUsage {
+        username: String,
+        days: u32,
+    },
+    DiscoverApps,
+    GetWebPolicy {
+        username: String,
+    },
+    SetWebPolicy {
+        username: String,
+        policy: WebFilterPolicy,
+    },
+    SyncStatus,
+    GetSetupStatus,
+    ConfigureTailscale {
+        https_port: u16,
+        disable: bool,
+    },
+    ClaimOwner {
+        display_name: Option<String>,
+        tailscale_login: Option<String>,
+        pin: Option<String>,
+        enable_tailscale: bool,
+        https_port: u16,
+    },
+}
+
+/// Daemon -> Client response enum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Ok { data: ResponseData },
+    Error { code: ErrorCode, message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum ResponseData {
+    Pong {
+        version: String,
+        uptime_secs: u64,
+    },
+    Status {
+        managed: bool,
+        #[serde(default)]
+        is_admin: bool,
+        #[serde(default)]
+        caller_is_child: bool,
+        children: Vec<ChildStatus>,
+    },
+    Login(LoginDecision),
+    Subscribed,
+    Child(ChildRecord),
+    Children {
+        children: Vec<ChildRecord>,
+    },
+    Removed {
+        username: String,
+    },
+    Schedules {
+        username: String,
+        schedules: Vec<DaySchedule>,
+    },
+    Grant(Grant),
+    Request(TimeRequest),
+    Requests {
+        requests: Vec<TimeRequest>,
+    },
+    PinUpdated,
+    PinUnlocked {
+        grant: Grant,
+    },
+    Report(UsageReport),
+    Audit {
+        entries: Vec<AuditEntry>,
+    },
+    AppRule(AppRule),
+    AppRules {
+        username: String,
+        rules: Vec<AppRule>,
+    },
+    AppRuleRemoved {
+        rule_id: String,
+    },
+    AppUsage {
+        username: String,
+        days: Vec<AppUsageDay>,
+    },
+    InstalledApps {
+        apps: Vec<InstalledApp>,
+    },
+    WebPolicy {
+        username: String,
+        policy: WebFilterPolicy,
+    },
+    SyncStatus {
+        role: SyncRole,
+        device_id: String,
+        device_name: String,
+        hub_url: Option<String>,
+        devices: Vec<DeviceRecord>,
+    },
+    SetupStatus(Box<SetupStatus>),
+}
+
+/// Daemon -> Subscribed clients real-time event frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    StatusChanged {
+        child_uid: u32,
+        username: String,
+        access: AccessDecision,
+    },
+    Warning {
+        child_uid: u32,
+        username: String,
+        level: WarningLevel,
+        remaining_secs: u64,
+        message: String,
+    },
+    LockOverlay {
+        child_uid: u32,
+        username: String,
+        reason: LockReason,
+        grace_secs: u64,
+        message: String,
+    },
+    RequestCreated {
+        request: TimeRequest,
+    },
+    RequestResolved {
+        request: TimeRequest,
+    },
+    SecurityAlert {
+        child_uid: Option<u32>,
+        severity: AuditSeverity,
+        action: String,
+        message: String,
+    },
+    AppWarning {
+        child_uid: u32,
+        username: String,
+        app_key: String,
+        app_label: String,
+        level: WarningLevel,
+        remaining_secs: u64,
+        message: String,
+    },
+    AppBlocked {
+        child_uid: u32,
+        username: String,
+        app_key: String,
+        app_label: String,
+        reason: String,
+        message: String,
+    },
+    ThemeChanged {
+        theme: Box<OmarchyTheme>,
+    },
+}
+
+impl Response {
+    pub fn ok(data: ResponseData) -> Self {
+        Self::Ok { data }
+    }
+
+    pub fn err(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_variants_roundtrip_without_tag_collisions() {
+        let now = Utc::now();
+        let grant = Grant {
+            id: "g1".to_string(),
+            child_uid: 1001,
+            kind: GrantKind::DowntimeBypass,
+            target: None,
+            delta_mins: 30,
+            expires_at: now,
+            granted_by: "parent".to_string(),
+            reason: Some("homework".to_string()),
+            created_at: now,
+        };
+        let req = TimeRequest {
+            id: "r1".to_string(),
+            child_uid: 1001,
+            username: "leo".to_string(),
+            kind: RequestKind::MoreTime,
+            target: None,
+            requested_mins: 15,
+            note: Some("almost done".to_string()),
+            status: RequestStatus::Pending,
+            created_at: now,
+            resolved_at: None,
+            resolved_by: None,
+        };
+
+        let samples = vec![
+            Response::ok(ResponseData::Grant(grant.clone())),
+            Response::ok(ResponseData::Request(req.clone())),
+            Response::ok(ResponseData::PinUnlocked { grant }),
+            Response::ok(ResponseData::PinUpdated),
+            Response::err(ErrorCode::Forbidden, "denied"),
+        ];
+
+        for sample in samples {
+            let json = serde_json::to_string(&sample).expect("serialize");
+            let parsed: Response = serde_json::from_str(&json).expect("deserialize");
+            let json2 = serde_json::to_string(&parsed).expect("re-serialize");
+            assert_eq!(json, json2);
+        }
+    }
+}

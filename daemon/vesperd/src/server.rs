@@ -1,0 +1,178 @@
+use vesper_common::MAX_WIRE_LINE_BYTES;
+use vesper_common::auth::PeerIdentity;
+use vesper_common::protocol::{ErrorCode, Event, Request, Response};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{debug, info, warn};
+
+use crate::state::DaemonState;
+
+pub async fn bind_ctl_socket(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+    }
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    // Socket is connectible by local users; every operation is authorized via SO_PEERCRED.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
+    info!(socket = %path.display(), "listening on control Unix socket");
+    Ok(listener)
+}
+
+pub async fn serve_ctl(listener: UnixListener, state: Arc<DaemonState>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    handle_connection(stream, state).await;
+                });
+            }
+            Err(e) => {
+                warn!("ctl socket accept error: {e}");
+            }
+        }
+    }
+}
+
+async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
+    let cred = match stream.peer_cred() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("failed to read SO_PEERCRED: {e}");
+            return;
+        }
+    };
+    let peer = PeerIdentity::from_peer_cred(cred.uid(), cred.gid(), cred.pid());
+    debug!(
+        uid = peer.uid,
+        user = %peer.username,
+        admin = peer.is_admin,
+        "accepted control connection"
+    );
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut buf = Vec::new();
+
+    match read_bounded_line(&mut reader, &mut buf, MAX_WIRE_LINE_BYTES).await {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(msg) => {
+            let _ = write_json_line(&mut write_half, &Response::err(ErrorCode::BadRequest, msg))
+                .await;
+            return;
+        }
+    }
+
+    let req: Request = match serde_json::from_slice(&buf) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &Response::err(ErrorCode::BadRequest, format!("invalid JSON request: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let is_subscribe = matches!(req, Request::SubscribeEvents);
+    let resp = state.handle_request(&peer, req);
+    if write_json_line(&mut write_half, &resp).await.is_err() {
+        return;
+    }
+
+    if is_subscribe {
+        let mut rx = state.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if !event_visible_to(&event, &peer) {
+                        continue;
+                    }
+                    if write_json_line(&mut write_half, &event).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    debug!(uid = peer.uid, skipped, "event subscriber lagged");
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
+fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
+    if peer.is_admin {
+        return true;
+    }
+    match event {
+        Event::StatusChanged { child_uid, .. }
+        | Event::Warning { child_uid, .. }
+        | Event::LockOverlay { child_uid, .. }
+        | Event::AppWarning { child_uid, .. }
+        | Event::AppBlocked { child_uid, .. } => *child_uid == peer.uid,
+        Event::RequestCreated { request } | Event::RequestResolved { request } => {
+            request.child_uid == peer.uid
+        }
+        Event::SecurityAlert { .. } => false,
+        Event::ThemeChanged { .. } => true,
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("read error: {e}"))?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                return Err(format!("request exceeds {max_bytes} byte limit"));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let len = available.len();
+        if total + len > max_bytes {
+            return Err(format!("request exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(available);
+        total += len;
+        reader.consume(len);
+    }
+}
+
+async fn write_json_line<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}

@@ -1,0 +1,388 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell.Wayland
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui as Ui
+import "lib/Model.js" as Model
+
+// Fullscreen Time's Up / Downtime / Parent PIN Unlock overlay for
+// dev.deusvult.vesper.
+Item {
+  id: root
+
+  property var shell: null
+  property var manifest: null
+  property bool opened: false
+
+  readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
+  readonly property var famService: {
+    if (!root.shell) return null
+    var map = root.shell.services
+    if (typeof root.shell.serviceFor === "function") return root.shell.serviceFor(root.pluginId)
+    return map ? (map[root.pluginId] || null) : null
+  }
+  readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
+
+  property string mode: "status"
+  property string reason: ""
+  property string appKey: ""
+  property string appLabel: ""
+  property string targetUser: ""
+  property string message: ""
+  property bool enforced: false
+  property int graceRemaining: 0
+  property int selectedMinutes: 30
+  property bool showPinForm: false
+  property string feedbackText: ""
+  property bool feedbackOk: false
+  property bool waitingApproval: false
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  function open(payloadJson) {
+    var payload = Model.parseOverlayPayload(payloadJson)
+    mode = payload.mode
+    reason = payload.reason
+    appKey = payload.appKey
+    appLabel = payload.appLabel
+    targetUser = payload.targetUser !== "" ? payload.targetUser : (famState.username || "")
+    message = payload.message
+    enforced = payload.enforced
+    graceRemaining = payload.graceSecs
+    showPinForm = (payload.mode === "pin")
+    feedbackText = ""
+    feedbackOk = false
+    waitingApproval = false
+    pinInput.text = ""
+    noteInput.text = ""
+    opened = true
+
+    if (graceRemaining > 0) graceTimer.restart()
+    else graceTimer.stop()
+
+    Qt.callLater(function() {
+      if (root.showPinForm) pinInput.forceActiveFocus()
+      else overlayRoot.forceActiveFocus()
+    })
+  }
+
+  function close() {
+    opened = false
+    graceTimer.stop()
+    pinInput.text = ""
+    noteInput.text = ""
+    waitingApproval = false
+  }
+
+  function dismiss() {
+    if (enforced && famState.managed && !famState.allowed) return
+    close()
+    if (root.shell && typeof root.shell.hide === "function") {
+      root.shell.hide(root.pluginId)
+    }
+  }
+
+  function submitRequest() {
+    if (!famService) {
+      feedbackOk = false
+      feedbackText = strings.t("status.offline")
+      return
+    }
+    var kind = mode === "app_blocked"
+      ? "unlock-app"
+      : ((reason === "outside_allowed_hours" || famState.lockReason === "outside_allowed_hours")
+        ? "downtime-bypass" : "more-time")
+    var target = mode === "app_blocked" ? appKey : ""
+    if (famService.submitTimeRequest(selectedMinutes, kind, noteInput.text, target)) {
+      waitingApproval = true
+      feedbackOk = true
+      feedbackText = strings.t("request.sent")
+    }
+  }
+
+  function submitPin() {
+    var candidate = pinInput.text
+    pinInput.text = ""
+    if (!Model.validatePinInput(candidate)) {
+      feedbackOk = false
+      feedbackText = strings.t("pin.invalid")
+      return
+    }
+    if (!famService) {
+      feedbackOk = false
+      feedbackText = strings.t("status.offline")
+      return
+    }
+    famService.submitPinUnlock(candidate, selectedMinutes, targetUser)
+  }
+
+  Connections {
+    target: root.famService
+    ignoreUnknownSignals: true
+    function onRequestSent(ok, msg) {
+      root.feedbackOk = ok
+      root.feedbackText = ok ? strings.t("request.sent") : Model.sanitizePlainText(msg, 140)
+      if (!ok) root.waitingApproval = false
+    }
+    function onPinUnlockFinished(ok, msg) {
+      root.feedbackOk = ok
+      root.feedbackText = Model.sanitizePlainText(msg, 140)
+      if (ok) root.close()
+    }
+  }
+
+  Timer {
+    id: graceTimer
+    interval: 1000
+    repeat: true
+    onTriggered: {
+      if (root.graceRemaining > 0) root.graceRemaining -= 1
+      else graceTimer.stop()
+    }
+  }
+
+  Ui.OverlayWindow {
+    id: overlayWindow
+    shown: root.opened
+    shownLayer: WlrLayer.Overlay
+    shownKeyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.namespace: "dev-deusvult-vesper"
+
+    Item {
+      id: overlayRoot
+      anchors.fill: parent
+      focus: root.opened
+
+      Keys.onEscapePressed: root.dismiss()
+
+      // Fullscreen scrim; clicking outside dismisses only when not hard-enforced.
+      Rectangle {
+        anchors.fill: parent
+        color: Commons.Color.menu.scrim
+        opacity: root.opened ? 1 : 0
+        Behavior on opacity {
+          NumberAnimation {
+            duration: Style.duration(180)
+            easing.type: Easing.OutCubic
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          onClicked: root.dismiss()
+        }
+      }
+
+      // Centered themed dialog card; blocks backdrop click-through.
+      Rectangle {
+        id: card
+        anchors.centerIn: parent
+        width: Math.min(Style.space(420), parent.width - Style.gapsOut * 2)
+        implicitHeight: cardColumn.implicitHeight + Style.spacing.panelPadding * 2
+        height: Math.min(implicitHeight, parent.height - Style.gapsOut * 2)
+        radius: Style.cornerRadius
+        color: Commons.Color.menu.background
+        border.color: Commons.Color.menu.border
+        border.width: Math.max(1, Style.space(1))
+        scale: root.opened ? 1 : 0.96
+        opacity: root.opened ? 1 : 0
+
+        Behavior on scale {
+          NumberAnimation {
+            duration: Style.duration(180)
+            easing.type: Easing.Bezier
+            easing.bezierCurve: Style.easeOut
+          }
+        }
+        Behavior on opacity {
+          NumberAnimation {
+            duration: Style.duration(180)
+            easing.type: Easing.OutCubic
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          onClicked: {}
+        }
+
+        Column {
+          id: cardColumn
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.spacing.panelPadding
+          spacing: Style.space(14)
+
+          // Header
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: {
+                if (root.showPinForm && !root.enforced) return strings.t("pin.section")
+                if (root.mode === "app_blocked") {
+                  return strings.t("lock.appBlocked").arg(root.appLabel !== "" ? root.appLabel : strings.t("app.title"))
+                }
+                if (root.reason === "outside_allowed_hours") return strings.t("lock.downtime")
+                if (root.reason === "manual_lock") return strings.t("lock.manual")
+                if (root.reason === "disabled") return strings.t("lock.disabled")
+                return strings.t("lock.dailyLimit")
+              }
+              wrapMode: Text.WordWrap
+              color: Commons.Color.menu.text
+              font.family: Style.font.menuFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+
+            Text {
+              visible: root.message !== "" || root.graceRemaining > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.graceRemaining > 0
+                ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
+                : root.message
+              wrapMode: Text.WordWrap
+              color: Commons.Color.menu.text
+              opacity: 0.75
+              font.family: Style.font.menuFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          // Duration selector (+15m / +30m / +1h)
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Repeater {
+              model: [15, 30, 60]
+              delegate: Ui.Button {
+                required property int modelData
+                width: (parent.width - Style.space(16)) / 3
+                text: modelData === 60 ? "+1h" : ("+" + modelData + "m")
+                bordered: true
+                focusable: true
+                selected: root.selectedMinutes === modelData
+                foreground: Commons.Color.menu.text
+                fontFamily: Style.font.menuFamily
+                onClicked: root.selectedMinutes = modelData
+              }
+            }
+          }
+
+          // Kid request section
+          Column {
+            visible: !root.showPinForm
+            width: parent.width
+            spacing: Style.space(8)
+
+            Ui.TextField {
+              id: noteInput
+              width: parent.width
+              placeholderText: strings.t("request.notePlaceholder")
+              maximumLength: Model.MAX_NOTE_LEN
+              foreground: Commons.Color.menu.text
+              font.family: Style.font.menuFamily
+              onAccepted: root.submitRequest()
+            }
+
+            Ui.Button {
+              width: parent.width
+              text: strings.t("request.send")
+              bordered: true
+              active: true
+              focusable: true
+              enabled: !root.waitingApproval && (!root.famService || !root.famService.actionBusy)
+              foreground: Commons.Color.menu.text
+              fontFamily: Style.font.menuFamily
+              onClicked: root.submitRequest()
+            }
+          }
+
+          // Parent PIN section (submitted via stdin, never argv)
+          Column {
+            visible: root.showPinForm
+            width: parent.width
+            spacing: Style.space(8)
+
+            Ui.TextField {
+              id: pinInput
+              width: parent.width
+              password: true
+              maximumLength: 32
+              placeholderText: strings.t("pin.placeholder")
+              foreground: Commons.Color.menu.text
+              font.family: Style.font.menuFamily
+              onAccepted: root.submitPin()
+            }
+
+            Ui.Button {
+              width: parent.width
+              text: strings.t("pin.submit")
+              bordered: true
+              active: true
+              focusable: true
+              enabled: !root.famService || !root.famService.actionBusy
+              foreground: Commons.Color.menu.text
+              fontFamily: Style.font.menuFamily
+              onClicked: root.submitPin()
+            }
+          }
+
+          // Feedback line
+          Text {
+            visible: root.feedbackText !== ""
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.feedbackText
+            wrapMode: Text.WordWrap
+            color: root.feedbackOk ? Commons.Color.accent : Commons.Color.menu.text
+            opacity: root.feedbackOk ? 1 : 0.85
+            font.family: Style.font.menuFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          // Bottom toggle & dismiss bar
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Ui.Button {
+              width: (!root.enforced || root.famState.allowed) ? (parent.width - Style.space(8)) / 2 : parent.width
+              text: root.showPinForm ? strings.t("request.section") : strings.t("pin.open")
+              bordered: true
+              focusable: true
+              foreground: Commons.Color.menu.text
+              fontFamily: Style.font.menuFamily
+              onClicked: {
+                root.showPinForm = !root.showPinForm
+                root.feedbackText = ""
+                if (root.showPinForm) Qt.callLater(function() { pinInput.forceActiveFocus() })
+              }
+            }
+
+            Ui.Button {
+              visible: !root.enforced || root.famState.allowed
+              width: (parent.width - Style.space(8)) / 2
+              text: strings.t("action.close")
+              bordered: true
+              focusable: true
+              foreground: Commons.Color.menu.text
+              fontFamily: Style.font.menuFamily
+              onClicked: root.dismiss()
+            }
+          }
+        }
+      }
+    }
+  }
+}

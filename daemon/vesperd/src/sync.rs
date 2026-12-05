@@ -1,0 +1,433 @@
+use chrono::{Local, Utc};
+use vesper_common::protocol::{
+    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, SyncHeartbeatRequest,
+    SyncHeartbeatResponse, SyncRole,
+};
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tracing::{debug, info, warn};
+
+use crate::state::DaemonState;
+
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    pub role: SyncRole,
+    pub device_id: String,
+    pub device_name: String,
+    pub hub_url: Option<String>,
+    pub sync_token: Option<String>,
+    pub interval_secs: u64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        let host = hostname();
+        Self {
+            role: SyncRole::Standalone,
+            device_id: host.clone(),
+            device_name: host,
+            hub_url: None,
+            sync_token: None,
+            interval_secs: 30,
+        }
+    }
+}
+
+pub fn load_sync_token(path: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read sync token {}: {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.len() < 16 {
+        return Err("sync token must be at least 16 characters".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Constant-time string comparison for Bearer sync tokens.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn hostname() -> String {
+    fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "omarchy-host".to_string())
+}
+
+/// Processes a spoke's heartbeat on the Hub: stores spoke device metadata,
+/// merges spoke usage and pending requests, and returns the authoritative policy bundle.
+pub fn handle_hub_heartbeat(
+    state: &DaemonState,
+    req: SyncHeartbeatRequest,
+) -> Result<SyncHeartbeatResponse, String> {
+    if req.device_id.trim().is_empty() || req.device_id.len() > 96 {
+        return Err("invalid device_id".to_string());
+    }
+    let now = Utc::now();
+    let today = Local::now().date_naive();
+    let today_s = today.format("%Y-%m-%d").to_string();
+
+    let (parent_pin_hash, bundles, newly_imported_requests) = {
+        let store = state.lock_store();
+
+        store
+            .upsert_sync_device(
+                req.device_id.trim(),
+                req.device_name.trim(),
+                SyncRole::Spoke,
+                req.version.trim(),
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+
+        // Record remote device's reported usage for today.
+        for u in &req.usage_today {
+            if u.date == today_s {
+                let _ = store.upsert_remote_usage(
+                    &u.username,
+                    req.device_id.trim(),
+                    &u.date,
+                    u.active_secs,
+                    u.idle_secs,
+                );
+            }
+        }
+
+        // Idempotently import pending requests created on the spoke.
+        let mut imported = Vec::new();
+        for pending in &req.pending_requests {
+            if let Ok(Some(child)) = store.get_child_by_username(&pending.username)
+                && store.upsert_synced_request(child.uid, pending).unwrap_or(false)
+            {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &pending.username,
+                    "request_synced",
+                    &format!(
+                        "synced request {} (+{}m) from {}",
+                        pending.id, pending.requested_mins, req.device_name
+                    ),
+                );
+                imported.push(pending.clone());
+            }
+        }
+
+        let children = store.list_children().map_err(|e| e.to_string())?;
+        let mut bundles = Vec::with_capacity(children.len());
+        for child in children {
+            let schedules = store.get_schedules(child.uid).unwrap_or_default();
+            let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
+            let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
+            let active_grants = store.active_grants(child.uid, now).unwrap_or_default();
+
+            // Other-devices usage for THIS spoke = Hub's own local usage + all OTHER spokes' usage.
+            let hub_local = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+            let other_spokes = store
+                .other_devices_active_secs(&child.username, req.device_id.trim(), today)
+                .unwrap_or(0);
+            let other_devices_active_secs = hub_local.saturating_add(other_spokes);
+
+            bundles.push(ChildPolicyBundle {
+                username: child.username,
+                display_name: child.display_name,
+                enabled: child.enabled,
+                manual_lock_until: child.manual_lock_until,
+                schedules,
+                app_rules,
+                web_policy,
+                active_grants,
+                other_devices_active_secs,
+            });
+        }
+
+        let pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
+        (pin_hash, bundles, imported)
+    };
+
+    for r in newly_imported_requests {
+        state.emit_event(Event::RequestCreated { request: r });
+    }
+
+    Ok(SyncHeartbeatResponse {
+        hub_time: now,
+        parent_pin_hash,
+        children: bundles,
+    })
+}
+
+/// Applies the Hub's authoritative policy bundle locally on a Spoke node.
+pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> Result<(), String> {
+    let today = Local::now().date_naive();
+    let today_s = today.format("%Y-%m-%d").to_string();
+
+    {
+        let store = state.lock_store();
+        if let Some(ref hash) = resp.parent_pin_hash {
+            let _ = store.set_setting("parent_pin_hash", hash);
+        }
+
+        for bundle in &resp.children {
+            let Some(local_child) = store
+                .get_child_by_username(&bundle.username)
+                .ok()
+                .flatten()
+            else {
+                // Only sync children whose Linux accounts are enrolled on this spoke.
+                continue;
+            };
+
+            let _ = store.apply_synced_child_fields(
+                local_child.uid,
+                &bundle.display_name,
+                bundle.enabled,
+                bundle.manual_lock_until,
+                &bundle.app_rules,
+                &bundle.active_grants,
+            );
+            if !bundle.schedules.is_empty() {
+                let _ = store.set_schedules(local_child.uid, &bundle.schedules);
+            }
+            let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
+            let _ = store.upsert_remote_usage(
+                &bundle.username,
+                "hub-pool",
+                &today_s,
+                bundle.other_devices_active_secs,
+                0,
+            );
+        }
+    }
+
+    state.sync_web_policies();
+    Ok(())
+}
+
+/// Builds a spoke heartbeat payload from local SQLite state.
+pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
+    let today = Local::now().date_naive();
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let store = state.lock_store();
+
+    let children = store.list_children().unwrap_or_default();
+    let mut usage_today = Vec::with_capacity(children.len());
+    for child in children {
+        let active_secs = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+        usage_today.push(ChildSyncUsage {
+            username: child.username,
+            date: today_s.clone(),
+            active_secs,
+            idle_secs: 0,
+        });
+    }
+    let pending_requests = store.list_requests(false).unwrap_or_default();
+
+    SyncHeartbeatRequest {
+        device_id: state.sync.device_id.clone(),
+        device_name: state.sync.device_name.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        usage_today,
+        pending_requests,
+    }
+}
+
+/// Spawns the periodic spoke -> hub Tailscale sync task when `role == SyncRole::Spoke`.
+pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
+    if state.sync.role != SyncRole::Spoke {
+        return;
+    }
+    let Some(hub_url) = state.sync.hub_url.clone() else {
+        warn!("sync-role is spoke but --sync-hub-url is not set; sync disabled");
+        return;
+    };
+    let interval_secs = state.sync.interval_secs.max(10);
+    info!(hub = %hub_url, interval_secs, "starting spoke sync loop");
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        loop {
+            ticker.tick().await;
+            let payload = build_spoke_heartbeat(&state);
+            match post_heartbeat(&hub_url, state.sync.sync_token.as_deref(), &payload).await {
+                Ok(resp) => {
+                    if let Err(e) = apply_spoke_bundle(&state, resp) {
+                        warn!("failed to apply hub sync bundle: {e}");
+                    } else {
+                        debug!("applied hub sync bundle");
+                    }
+                }
+                Err(e) => {
+                    warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
+                }
+            }
+        }
+    });
+}
+
+async fn post_heartbeat(
+    hub_url: &str,
+    token: Option<&str>,
+    payload: &SyncHeartbeatRequest,
+) -> Result<SyncHeartbeatResponse, String> {
+    let endpoint = format!("{}/api/sync/heartbeat", hub_url.trim_end_matches('/'));
+    let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+
+    // Pass Bearer token via curl's stdin config (`-K -`) or temp header so it never leaks in argv/`ps`.
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "10",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+    ]);
+    let token_tmp = if let Some(tok) = token {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "vesper-sync-{}.cfg",
+            std::process::id()
+        ));
+        let cfg_line = format!("header = \"Authorization: Bearer {tok}\"\n");
+        fs::write(&tmp_path, cfg_line).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        cmd.arg("-K").arg(&tmp_path);
+        Some(tmp_path)
+    } else {
+        None
+    };
+
+    cmd.arg("--").arg(&endpoint);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body_bytes).await;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+
+    if let Some(tmp) = token_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid hub heartbeat response JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vesper_common::auth::PeerIdentity;
+    use vesper_common::db::Store;
+    use vesper_common::protocol::{ALL_DAYS_MASK, DaySchedule, Request, Response, ResponseData};
+
+    #[test]
+    fn hub_and_spoke_pool_screen_time_without_double_counting() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 15, 30);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-pc".to_string(),
+            device_name: "Living Room".to_string(),
+            hub_url: None,
+            sync_token: Some("super-secret-sync-token-1234".to_string()),
+            interval_secs: 30,
+        };
+
+        let spoke_store = Store::open_in_memory().unwrap();
+        let mut spoke = DaemonState::new(spoke_store, 15, 30);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "laptop-1".to_string(),
+            device_name: "Kid Laptop".to_string(),
+            hub_url: Some("https://hub.example.ts.net:8443".to_string()),
+            sync_token: Some("super-secret-sync-token-1234".to_string()),
+            interval_secs: 30,
+        };
+
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        // Enroll child on both hub & spoke (60m daily limit)
+        for node in [&hub, &spoke] {
+            node.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(2001),
+                    display_name: Some("Alex".to_string()),
+                },
+            );
+            node.handle_request(
+                &admin,
+                Request::SetSchedule {
+                    username: "alex".to_string(),
+                    schedules: vec![DaySchedule {
+                        day_mask: ALL_DAYS_MASK,
+                        daily_limit_mins: Some(60),
+                        allowed_windows: vec![],
+                    }],
+                },
+            );
+        }
+
+        // Hub used 20m locally; spoke used 25m locally -> pooled total should be 45m (15m remaining)!
+        let today = Local::now().date_naive();
+        hub.lock_store().record_usage(2001, today, 20 * 60, 0).unwrap();
+        spoke
+            .lock_store()
+            .record_usage(2001, today, 25 * 60, 0)
+            .unwrap();
+
+        let hb = build_spoke_heartbeat(&spoke);
+        let resp = handle_hub_heartbeat(&hub, hb).expect("hub heartbeat");
+        apply_spoke_bundle(&spoke, resp).expect("apply spoke bundle");
+
+        // Both Hub and Spoke now see 45m active today -> 15m remaining!
+        for node in [&hub, &spoke] {
+            match node.handle_request(
+                &admin,
+                Request::GetStatus {
+                    username: Some("alex".to_string()),
+                },
+            ) {
+                Response::Ok {
+                    data: ResponseData::Status { children, .. },
+                } => {
+                    assert_eq!(children[0].access.active_secs_today, 45 * 60);
+                    assert_eq!(children[0].access.remaining_secs, Some(15 * 60));
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+}

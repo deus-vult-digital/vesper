@@ -1,0 +1,298 @@
+use vesper_common::auth::username_is_admin;
+use vesper_common::protocol::{CandidateAccount, TailscaleInfo};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+
+/// Inspects local Tailscale status and `tailscale serve` state without ever failing hard.
+pub fn probe_tailscale(web_socket: &Path) -> TailscaleInfo {
+    let mut info = TailscaleInfo {
+        installed: false,
+        running: false,
+        dns_name: None,
+        login_name: None,
+        serve_active: false,
+        serve_url: None,
+        serve_port: None,
+        web_socket: web_socket.display().to_string(),
+    };
+
+    let Ok(status_out) = Command::new("tailscale").args(["status", "--json"]).output() else {
+        return info;
+    };
+    info.installed = true;
+
+    if status_out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&status_out.stdout)
+    {
+        parse_tailscale_status_json(&val, &mut info);
+    }
+
+    if let Ok(serve_out) = Command::new("tailscale")
+        .args(["serve", "status", "--json"])
+        .output()
+        && serve_out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&serve_out.stdout)
+    {
+        parse_tailscale_serve_json(&val, web_socket, &mut info);
+    }
+
+    info
+}
+
+/// Runs `tailscale serve --bg --https=<port> unix:<web_socket>` (or disables it) as root.
+pub fn configure_tailscale_serve(
+    web_socket: &Path,
+    https_port: u16,
+    disable: bool,
+    dry_run: bool,
+) -> Result<TailscaleInfo, String> {
+    if https_port != 443 && https_port < 1024 {
+        return Err("https_port must be 443 or >= 1024".to_string());
+    }
+
+    if dry_run {
+        return Ok(probe_tailscale(web_socket));
+    }
+
+    let output = if disable {
+        Command::new("tailscale")
+            .args(["serve", &format!("--https={https_port}"), "off"])
+            .output()
+            .map_err(|e| format!("failed to run tailscale serve off: {e}"))?
+    } else {
+        let target = format!("unix:{}", web_socket.display());
+        Command::new("tailscale")
+            .args(["serve", "--bg", &format!("--https={https_port}"), &target])
+            .output()
+            .map_err(|e| format!("failed to run tailscale serve: {e}"))?
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("tailscale serve command failed: {detail}"));
+    }
+
+    Ok(probe_tailscale(web_socket))
+}
+
+/// Parses `/etc/passwd` to suggest non-admin, unenrolled regular Linux accounts for 1-click enrollment.
+pub fn discover_candidate_accounts(enrolled_usernames: &HashSet<String>) -> Vec<CandidateAccount> {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    parse_passwd_candidates(&passwd, enrolled_usernames, |user| {
+        username_is_admin(user).unwrap_or(false)
+    })
+}
+
+fn parse_tailscale_status_json(val: &Value, info: &mut TailscaleInfo) {
+    let backend = val
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    info.running = backend.eq_ignore_ascii_case("Running");
+
+    if let Some(self_obj) = val.get("Self") {
+        if let Some(dns) = self_obj.get("DNSName").and_then(Value::as_str) {
+            let trimmed = dns.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                info.dns_name = Some(trimmed.to_string());
+            }
+        }
+        if let Some(uid_val) = self_obj.get("UserID") {
+            let uid_key = match uid_val {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(key) = uid_key
+                && let Some(login) = val
+                    .get("User")
+                    .and_then(|u| u.get(&key))
+                    .and_then(|entry| entry.get("LoginName"))
+                    .and_then(Value::as_str)
+            {
+                let trimmed = login.trim();
+                if !trimmed.is_empty() {
+                    info.login_name = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn parse_tailscale_serve_json(val: &Value, web_socket: &Path, info: &mut TailscaleInfo) {
+    let expected_proxy = format!("unix:{}", web_socket.display());
+    let Some(web_map) = val.get("Web").and_then(Value::as_object) else {
+        return;
+    };
+
+    for (host_port, entry) in web_map {
+        let Some(handlers) = entry.get("Handlers").and_then(Value::as_object) else {
+            continue;
+        };
+        let matches = handlers.values().any(|h| {
+            h.get("Proxy")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p == expected_proxy)
+        });
+        if matches {
+            let (host, port) = match host_port.rsplit_once(':') {
+                Some((h, p)) => (h.trim_end_matches('.'), p.parse::<u16>().ok()),
+                None => (host_port.trim_end_matches('.'), Some(443)),
+            };
+            info.serve_active = true;
+            info.serve_port = port;
+            info.serve_url = Some(match port {
+                Some(443) | None => format!("https://{host}"),
+                Some(p) => format!("https://{host}:{p}"),
+            });
+            return;
+        }
+    }
+}
+
+fn parse_passwd_candidates<F>(
+    passwd: &str,
+    enrolled_usernames: &HashSet<String>,
+    is_admin_fn: F,
+) -> Vec<CandidateAccount>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut out = Vec::new();
+    for line in passwd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let username = parts[0].trim();
+        let Ok(uid) = parts[2].trim().parse::<u32>() else {
+            continue;
+        };
+        let gecos = parts[4].trim();
+        let shell = parts[6].trim();
+
+        if !(1000..65534).contains(&uid) {
+            continue;
+        }
+        if shell.is_empty()
+            || shell.ends_with("/nologin")
+            || shell.ends_with("/false")
+            || shell.ends_with("/sync")
+            || shell.ends_with("/halt")
+            || shell.ends_with("/shutdown")
+        {
+            continue;
+        }
+        if enrolled_usernames.contains(username) || is_admin_fn(username) {
+            continue;
+        }
+
+        let display_name = gecos
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| title_case(username));
+
+        out.push(CandidateAccount {
+            username: username.to_string(),
+            uid,
+            display_name,
+        });
+    }
+    out.sort_by(|a, b| a.username.cmp(&b.username));
+    out
+}
+
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_tailscale_status_and_serve_json() {
+        let status_json = json!({
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "family-box.example.ts.net.",
+                "Online": true,
+                "UserID": 123456
+            },
+            "User": {
+                "123456": {
+                    "LoginName": "parent@example.com"
+                }
+            }
+        });
+        let serve_json = json!({
+            "TCP": { "8443": { "HTTPS": true } },
+            "Web": {
+                "family-box.example.ts.net:8443": {
+                    "Handlers": {
+                        "/": { "Proxy": "unix:/run/vesper/web.sock" }
+                    }
+                }
+            }
+        });
+
+        let mut info = TailscaleInfo {
+            installed: true,
+            running: false,
+            dns_name: None,
+            login_name: None,
+            serve_active: false,
+            serve_url: None,
+            serve_port: None,
+            web_socket: "/run/vesper/web.sock".to_string(),
+        };
+        parse_tailscale_status_json(&status_json, &mut info);
+        parse_tailscale_serve_json(&serve_json, Path::new("/run/vesper/web.sock"), &mut info);
+
+        assert!(info.running);
+        assert_eq!(info.dns_name.as_deref(), Some("family-box.example.ts.net"));
+        assert_eq!(info.login_name.as_deref(), Some("parent@example.com"));
+        assert!(info.serve_active);
+        assert_eq!(info.serve_port, Some(8443));
+        assert_eq!(
+            info.serve_url.as_deref(),
+            Some("https://family-box.example.ts.net:8443")
+        );
+    }
+
+    #[test]
+    fn filters_passwd_candidates_excluding_admins_system_and_enrolled() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+nobody:x:65534:65534:Kernel Overflow User:/:/usr/bin/nologin
+parent:x:1000:1000:Parent User,,,:/home/parent:/bin/bash
+alex:x:1001:1001:Alex Kid,,,:/home/alex:/bin/bash
+sam:x:1002:1002::/home/sam:/usr/bin/zsh
+svc:x:1003:1003:Service:/var/lib/svc:/usr/bin/nologin
+";
+        let enrolled: HashSet<String> = ["alex".to_string()].into_iter().collect();
+        let candidates = parse_passwd_candidates(passwd, &enrolled, |u| u == "parent");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].username, "sam");
+        assert_eq!(candidates[0].display_name, "Sam");
+        assert_eq!(candidates[0].uid, 1002);
+    }
+}

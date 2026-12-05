@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launches the Vesper Guardian Console as a native desktop web app window
+# (omarchy-launch-webapp on Omarchy, xdg-open on other Linux desktops).
+# Automatically enables Tailscale Serve (:8443) via vesperd if needed.
+
+notify_err() {
+  local msg="$1"
+  echo "vesper-console: $msg" >&2
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Vesper" -u normal -- "Vesper" "$msg" || true
+  fi
+}
+
+extract_url() {
+  python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    p = d.get("data", {}).get("payload", {})
+    ts = p.get("tailscale", {})
+    url = str(ts.get("serve_url") or "").strip()
+    running = bool(ts.get("running"))
+    installed = bool(ts.get("installed"))
+    if url.startswith("https://"):
+        print("URL:" + url)
+    elif installed and running:
+        print("NEEDS_SERVE")
+    elif not installed:
+        print("ERR:Install Tailscale to use the Guardian Console.")
+    else:
+        print("ERR:Start and sign into Tailscale, then open Vesper again.")
+except Exception:
+    print("ERR:Could not read setup status from vesperd.")
+'
+}
+
+status_json="$(vesperctl --json setup status 2>/dev/null || true)"
+if [[ -z "$status_json" ]]; then
+  notify_err "vesperd is not reachable or requires a guardian (wheel/sudo/vesper-admin) account."
+  exit 1
+fi
+
+probe="$(printf '%s' "$status_json" | extract_url)"
+if [[ "$probe" == "NEEDS_SERVE" ]]; then
+  setup_json="$(vesperctl --json setup tailscale --https-port 8443 2>/dev/null || true)"
+  probe="$(printf '%s' "$setup_json" | extract_url)"
+fi
+
+if [[ "$probe" != URL:https://* ]]; then
+  notify_err "${probe#ERR:}"
+  exit 1
+fi
+
+url="${probe#URL:}"
+if command -v omarchy-launch-webapp >/dev/null 2>&1; then
+  exec omarchy-launch-webapp "$url"
+elif command -v xdg-open >/dev/null 2>&1; then
+  exec xdg-open "$url"
+else
+  echo "$url"
+fi

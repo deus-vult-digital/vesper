@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Vesper
+GenericName=Guardian Console
+Comment=Self-hosted Linux parental controls, screen-time budgets, per-app limits, and DNS filtering
+Exec=vesper-console
+Icon=vesper
+Terminal=false
+Categories=System;Settings;
+Keywords=parental;family;screen-time;kids;tailscale;guardian;vesper;
+StartupNotify=false

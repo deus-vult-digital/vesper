@@ -1,0 +1,514 @@
+use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc, Weekday};
+use std::time::Duration;
+
+use crate::protocol::{
+    AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppRule, ChildRecord, DaySchedule,
+    Grant, GrantKind, LockReason, TimeWindow, WarningLevel, WEEKDAY_MASK, WEEKEND_MASK,
+};
+
+/// Default schedules assigned when a child is enrolled:
+/// Weekdays: 2h/day (07:00-20:00), Weekends: 4h/day (07:00-21:00).
+pub fn default_schedules() -> Vec<DaySchedule> {
+    vec![
+        DaySchedule {
+            day_mask: WEEKDAY_MASK,
+            daily_limit_mins: Some(120),
+            allowed_windows: vec![TimeWindow {
+                start: NaiveTime::from_hms_opt(7, 0, 0).expect("valid time"),
+                end: NaiveTime::from_hms_opt(20, 0, 0).expect("valid time"),
+            }],
+        },
+        DaySchedule {
+            day_mask: WEEKEND_MASK,
+            daily_limit_mins: Some(240),
+            allowed_windows: vec![TimeWindow {
+                start: NaiveTime::from_hms_opt(7, 0, 0).expect("valid time"),
+                end: NaiveTime::from_hms_opt(21, 0, 0).expect("valid time"),
+            }],
+        },
+    ]
+}
+
+pub fn weekday_bit(weekday: Weekday) -> u8 {
+    match weekday {
+        Weekday::Mon => 1 << 0,
+        Weekday::Tue => 1 << 1,
+        Weekday::Wed => 1 << 2,
+        Weekday::Thu => 1 << 3,
+        Weekday::Fri => 1 << 4,
+        Weekday::Sat => 1 << 5,
+        Weekday::Sun => 1 << 6,
+    }
+}
+
+/// Selects the schedule matching `weekday`. If multiple match, the more specific mask wins.
+pub fn schedule_for_weekday(
+    schedules: &[DaySchedule],
+    weekday: Weekday,
+) -> Option<&DaySchedule> {
+    let bit = weekday_bit(weekday);
+    schedules
+        .iter()
+        .filter(|s| (s.day_mask & bit) != 0)
+        .min_by_key(|s| s.day_mask.count_ones())
+}
+
+/// Computes the safe tick delta in seconds, clamping sleep/suspend jumps.
+///
+/// If the machine sleeps overnight, wall-clock time jumps by hours while the user
+/// wasn't actively using the PC. Comparing monotonic elapsed time and clamping to
+/// `max_tick_secs` ensures suspend/resume never burns a child's budget.
+pub fn clamp_tick_delta(monotonic_elapsed: Duration, max_tick_secs: u64) -> u64 {
+    let secs = monotonic_elapsed.as_secs();
+    if secs > max_tick_secs {
+        0
+    } else {
+        secs
+    }
+}
+
+/// Determines warning level from remaining seconds (if any limit is approaching).
+pub fn warning_level_for(remaining_secs: Option<u64>) -> WarningLevel {
+    match remaining_secs {
+        None => WarningLevel::None,
+        Some(0) => WarningLevel::None,
+        Some(s) if s <= 60 => WarningLevel::OneMin,
+        Some(s) if s <= 5 * 60 => WarningLevel::FiveMin,
+        Some(s) if s <= 15 * 60 => WarningLevel::FifteenMin,
+        Some(_) => WarningLevel::None,
+    }
+}
+
+/// Seconds until the end of the currently active allowed window, if any.
+fn secs_until_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for w in windows {
+        if w.contains(now) {
+            let secs = if w.start < w.end {
+                (w.end - now).num_seconds().max(0) as u64
+            } else if now >= w.start {
+                let to_midnight = (NaiveTime::from_hms_opt(23, 59, 59).unwrap() - now)
+                    .num_seconds()
+                    .max(0) as u64
+                    + 1;
+                let after_midnight =
+                    (w.end - NaiveTime::from_hms_opt(0, 0, 0).unwrap()).num_seconds().max(0) as u64;
+                to_midnight + after_midnight
+            } else {
+                (w.end - now).num_seconds().max(0) as u64
+            };
+            best = Some(match best {
+                Some(prev) => prev.max(secs),
+                None => secs,
+            });
+        }
+    }
+    best
+}
+
+/// Finds a human-friendly next-allowed time label ("07:00" or "Tomorrow 07:00").
+fn next_allowed_label<Tz: TimeZone>(
+    now_local: &DateTime<Tz>,
+    schedules: &[DaySchedule],
+) -> Option<String> {
+    let current_time = now_local.time();
+    if let Some(today_sched) = schedule_for_weekday(schedules, now_local.weekday())
+        && let Some(next_today) = today_sched
+            .allowed_windows
+            .iter()
+            .filter(|w| w.start > current_time)
+            .min_by_key(|w| w.start)
+    {
+        return Some(next_today.start.format("%H:%M").to_string());
+    }
+
+    // Look ahead up to 7 days for the next opening window.
+    let mut weekday = now_local.weekday().succ();
+    for day_offset in 1..=7 {
+        if let Some(sched) = schedule_for_weekday(schedules, weekday) {
+            if let Some(first) = sched.allowed_windows.iter().min_by_key(|w| w.start) {
+                let time_str = first.start.format("%H:%M");
+                if day_offset == 1 {
+                    return Some(format!("tomorrow {time_str}"));
+                }
+                return Some(format!("{weekday} {time_str}"));
+            }
+            if sched.allowed_windows.is_empty() {
+                if day_offset == 1 {
+                    return Some("tomorrow 00:00".to_string());
+                }
+                return Some(format!("{weekday} 00:00"));
+            }
+        }
+        weekday = weekday.succ();
+    }
+    None
+}
+
+/// Evaluates whether a child account is currently allowed to use the computer.
+pub fn evaluate_access<Tz: TimeZone>(
+    child: &ChildRecord,
+    schedules: &[DaySchedule],
+    active_secs_today: u64,
+    active_grants: &[Grant],
+    now_local: DateTime<Tz>,
+) -> AccessDecision {
+    let now_utc: DateTime<Utc> = now_local.to_utc();
+    let local_time = now_local.time();
+
+    // Bonus screen time accumulated from grants valid today/now.
+    let bonus_secs_today: u64 = active_grants
+        .iter()
+        .filter(|g| g.kind == GrantKind::ScreenTime && g.expires_at > now_utc)
+        .map(|g| u64::from(g.delta_mins) * 60)
+        .sum();
+
+    // Active downtime bypass grant extends access outside scheduled windows.
+    let downtime_bypass_until = active_grants
+        .iter()
+        .filter(|g| g.kind == GrantKind::DowntimeBypass && g.expires_at > now_utc)
+        .map(|g| g.expires_at)
+        .max();
+
+    let today_sched = schedule_for_weekday(schedules, now_local.weekday());
+    let daily_limit_secs = today_sched
+        .and_then(|s| s.daily_limit_mins)
+        .map(|m| u64::from(m) * 60);
+
+    // 1. Account explicitly disabled.
+    if !child.enabled {
+        return AccessDecision {
+            allowed: false,
+            active_secs_today,
+            daily_limit_secs,
+            bonus_secs_today,
+            remaining_secs: Some(0),
+            lock_reason: Some(LockReason::Disabled),
+            next_allowed: None,
+            warning_level: WarningLevel::None,
+        };
+    }
+
+    // 2. Manual parent lock active.
+    if let Some(lock_until) = child.manual_lock_until
+        && lock_until > now_utc
+    {
+        return AccessDecision {
+            allowed: false,
+            active_secs_today,
+            daily_limit_secs,
+            bonus_secs_today,
+            remaining_secs: Some(0),
+            lock_reason: Some(LockReason::ManualLock),
+            next_allowed: Some(lock_until.with_timezone(&Local).format("%H:%M").to_string()),
+            warning_level: WarningLevel::None,
+        };
+    }
+
+    // 3. Allowed hours / downtime check (unless bypassed by an active grant).
+    let window_remaining = if let Some(sched) = today_sched {
+        if sched.allowed_windows.is_empty() {
+            None
+        } else if let Some(secs) = secs_until_window_end(local_time, &sched.allowed_windows) {
+            Some(secs)
+        } else if let Some(bypass_until) = downtime_bypass_until {
+            let bypass_secs = (bypass_until - now_utc).num_seconds().max(0) as u64;
+            Some(bypass_secs)
+        } else {
+            return AccessDecision {
+                allowed: false,
+                active_secs_today,
+                daily_limit_secs,
+                bonus_secs_today,
+                remaining_secs: Some(0),
+                lock_reason: Some(LockReason::OutsideAllowedHours),
+                next_allowed: next_allowed_label(&now_local, schedules),
+                warning_level: WarningLevel::None,
+            };
+        }
+    } else {
+        None
+    };
+
+    // 4. Daily budget check (base limit + bonus grants).
+    let budget_remaining = daily_limit_secs.map(|base| {
+        let total_budget = base.saturating_add(bonus_secs_today);
+        total_budget.saturating_sub(active_secs_today)
+    });
+
+    if budget_remaining == Some(0) {
+        return AccessDecision {
+            allowed: false,
+            active_secs_today,
+            daily_limit_secs,
+            bonus_secs_today,
+            remaining_secs: Some(0),
+            lock_reason: Some(LockReason::DailyLimitReached),
+            next_allowed: next_allowed_label(&now_local, schedules),
+            warning_level: WarningLevel::None,
+        };
+    }
+
+    // Effective remaining time is the tighter of daily budget and upcoming bedtime cutoff.
+    let remaining_secs = match (budget_remaining, window_remaining) {
+        (Some(b), Some(w)) => Some(b.min(w)),
+        (Some(b), None) => Some(b),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    };
+
+    AccessDecision {
+        allowed: true,
+        active_secs_today,
+        daily_limit_secs,
+        bonus_secs_today,
+        remaining_secs,
+        lock_reason: None,
+        next_allowed: None,
+        warning_level: warning_level_for(remaining_secs),
+    }
+}
+
+/// Evaluates a matched per-app rule against today's usage and active app grants.
+pub fn evaluate_app_rule(
+    rule: &AppRule,
+    app_key: &str,
+    used_secs_today: u64,
+    active_grants: &[Grant],
+    now_utc: DateTime<Utc>,
+) -> AppDecision {
+    let matches_target = |g: &Grant| -> bool {
+        match g.target.as_deref() {
+            Some(t) => t.eq_ignore_ascii_case(app_key) || t == rule.id || t.eq_ignore_ascii_case(&rule.match_value),
+            None => false,
+        }
+    };
+
+    let unlocked_until = active_grants
+        .iter()
+        .filter(|g| g.kind == GrantKind::AppUnlock && g.expires_at > now_utc && matches_target(g))
+        .map(|g| g.expires_at)
+        .max();
+
+    let bonus_app_secs: u64 = active_grants
+        .iter()
+        .filter(|g| g.kind == GrantKind::AppTime && g.expires_at > now_utc && matches_target(g))
+        .map(|g| u64::from(g.delta_mins) * 60)
+        .sum();
+
+    match rule.action {
+        AppAction::Allow => AppDecision {
+            allowed: true,
+            remaining_secs: None,
+            warning_level: WarningLevel::None,
+            reason: None,
+        },
+        AppAction::Block => {
+            if let Some(until) = unlocked_until {
+                let rem = (until - now_utc).num_seconds().max(0) as u64;
+                AppDecision {
+                    allowed: true,
+                    remaining_secs: Some(rem),
+                    warning_level: warning_level_for(Some(rem)),
+                    reason: None,
+                }
+            } else {
+                AppDecision {
+                    allowed: false,
+                    remaining_secs: Some(0),
+                    warning_level: WarningLevel::None,
+                    reason: Some(format!("{} is blocked by parent policy.", rule.label)),
+                }
+            }
+        }
+        AppAction::Limit => {
+            let base_secs = u64::from(rule.daily_limit_mins.unwrap_or(0)) * 60;
+            let unlock_secs = unlocked_until
+                .map(|u| (u - now_utc).num_seconds().max(0) as u64)
+                .unwrap_or(0);
+            let total_budget = base_secs.saturating_add(bonus_app_secs);
+            let budget_rem = total_budget.saturating_sub(used_secs_today);
+            let effective_rem = budget_rem.max(unlock_secs);
+            if effective_rem == 0 {
+                AppDecision {
+                    allowed: false,
+                    remaining_secs: Some(0),
+                    warning_level: WarningLevel::None,
+                    reason: Some(format!("Daily limit reached for {}.", rule.label)),
+                }
+            } else {
+                AppDecision {
+                    allowed: true,
+                    remaining_secs: Some(effective_rem),
+                    warning_level: warning_level_for(Some(effective_rem)),
+                    reason: None,
+                }
+            }
+        }
+    }
+}
+
+/// Validates a list of schedules before saving them to SQLite.
+pub fn validate_schedules(schedules: &[DaySchedule]) -> Result<(), String> {
+    if schedules.is_empty() {
+        return Err("at least one schedule entry is required".to_string());
+    }
+    for s in schedules {
+        if s.day_mask == 0 || (s.day_mask & !ALL_DAYS_MASK) != 0 {
+            return Err(format!("invalid day_mask: {}", s.day_mask));
+        }
+        if let Some(mins) = s.daily_limit_mins
+            && mins > 24 * 60
+        {
+            return Err(format!("daily_limit_mins {mins} exceeds 1440"));
+        }
+        for w in &s.allowed_windows {
+            if w.start == w.end {
+                return Err("window start and end cannot be equal".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    fn sample_child() -> ChildRecord {
+        ChildRecord {
+            uid: 1001,
+            username: "leo".to_string(),
+            display_name: "Leo".to_string(),
+            enabled: true,
+            manual_lock_until: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn dt(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<FixedOffset> {
+        let tz = FixedOffset::west_opt(7 * 3600).unwrap();
+        tz.with_ymd_and_hms(year, month, day, hour, min, 0).unwrap()
+    }
+
+    #[test]
+    fn weekday_budget_and_warnings() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        // Thursday 2026-12-03 15:00 (weekday: 120m limit, 07:00-20:00)
+        let now = dt(2026, 12, 3, 15, 0);
+
+        let d = evaluate_access(&child, &scheds, 60 * 60, &[], now);
+        assert!(d.allowed);
+        assert_eq!(d.remaining_secs, Some(60 * 60));
+        assert_eq!(d.warning_level, WarningLevel::None);
+
+        // 10 minutes left -> FifteenMin warning
+        let d = evaluate_access(&child, &scheds, 110 * 60, &[], now);
+        assert!(d.allowed);
+        assert_eq!(d.remaining_secs, Some(10 * 60));
+        assert_eq!(d.warning_level, WarningLevel::FifteenMin);
+
+        // 4 minutes left -> FiveMin warning
+        let d = evaluate_access(&child, &scheds, 116 * 60, &[], now);
+        assert_eq!(d.warning_level, WarningLevel::FiveMin);
+
+        // 45 seconds left -> OneMin warning
+        let d = evaluate_access(&child, &scheds, 120 * 60 - 45, &[], now);
+        assert_eq!(d.warning_level, WarningLevel::OneMin);
+
+        // Exhausted -> blocked
+        let d = evaluate_access(&child, &scheds, 120 * 60, &[], now);
+        assert!(!d.allowed);
+        assert_eq!(d.lock_reason, Some(LockReason::DailyLimitReached));
+    }
+
+    #[test]
+    fn bedtime_cutoff_and_bypass_grant() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        // Thursday 20:05 (past 20:00 bedtime)
+        let now = dt(2026, 12, 3, 20, 5);
+
+        let d = evaluate_access(&child, &scheds, 30 * 60, &[], now);
+        assert!(!d.allowed);
+        assert_eq!(d.lock_reason, Some(LockReason::OutsideAllowedHours));
+        assert_eq!(d.next_allowed.as_deref(), Some("tomorrow 07:00"));
+
+        // Granting 30m downtime bypass unlocks it!
+        let now_utc: DateTime<Utc> = now.into();
+        let grant = Grant {
+            id: "g1".to_string(),
+            child_uid: 1001,
+            kind: GrantKind::DowntimeBypass,
+            target: None,
+            delta_mins: 30,
+            expires_at: now_utc + chrono::Duration::minutes(30),
+            granted_by: "parent".to_string(),
+            reason: Some("Finish homework".to_string()),
+            created_at: now_utc,
+        };
+        let d = evaluate_access(&child, &scheds, 30 * 60, &[grant], now);
+        assert!(d.allowed);
+        assert_eq!(d.remaining_secs, Some(30 * 60));
+    }
+
+    #[test]
+    fn bonus_screen_time_extends_daily_budget() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        let now = dt(2026, 12, 3, 16, 0);
+        let now_utc: DateTime<Utc> = now.into();
+
+        let grant = Grant {
+            id: "g2".to_string(),
+            child_uid: 1001,
+            kind: GrantKind::ScreenTime,
+            target: None,
+            delta_mins: 30,
+            expires_at: now_utc + chrono::Duration::hours(6),
+            granted_by: "parent".to_string(),
+            reason: None,
+            created_at: now_utc,
+        };
+
+        // Used full 120m base, but +30m bonus leaves 30m!
+        let d = evaluate_access(&child, &scheds, 120 * 60, &[grant], now);
+        assert!(d.allowed);
+        assert_eq!(d.bonus_secs_today, 30 * 60);
+        assert_eq!(d.remaining_secs, Some(30 * 60));
+    }
+
+    #[test]
+    fn bedtime_tighter_than_daily_budget() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        // Thursday 19:50: 10m before bedtime, 110m of daily budget still unused
+        let now = dt(2026, 12, 3, 19, 50);
+        let d = evaluate_access(&child, &scheds, 10 * 60, &[], now);
+        assert!(d.allowed);
+        assert_eq!(d.remaining_secs, Some(10 * 60));
+        assert_eq!(d.warning_level, WarningLevel::FifteenMin);
+    }
+
+    #[test]
+    fn weekend_gets_weekend_schedule() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        // Saturday 2026-12-05 20:30 (weekend: 240m limit, 07:00-21:00)
+        let now = dt(2026, 12, 5, 20, 30);
+        let d = evaluate_access(&child, &scheds, 180 * 60, &[], now);
+        assert!(d.allowed);
+        // 60m budget left, 30m until 21:00 bedtime -> 30m remaining
+        assert_eq!(d.remaining_secs, Some(30 * 60));
+    }
+
+    #[test]
+    fn sleep_gap_clamping_ignores_suspend() {
+        assert_eq!(clamp_tick_delta(Duration::from_secs(5), 30), 5);
+        assert_eq!(clamp_tick_delta(Duration::from_secs(30), 30), 30);
+        // Suspended for 8 hours -> clamped to 0 so budget is not burned.
+        assert_eq!(clamp_tick_delta(Duration::from_secs(8 * 3600), 30), 0);
+    }
+}

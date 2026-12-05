@@ -1,0 +1,18 @@
+# Build outputs
+/daemon/target/
+**/target/
+/packaging/pkg/
+/packaging/src/
+*.pkg.tar.*
+
+# Local databases & runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sock
+
+# Editor & OS files
+.DS_Store
+*.swp
+*~
+.env

@@ -1,0 +1,188 @@
+import QtQuick
+import QtTest
+import "../lib/Model.js" as Model
+
+TestCase {
+  name: "VesperModelTests"
+
+  function test_sanitizePlainText_strips_markup_and_controls() {
+    var dirty = "<b>Hi</b> <img src=\"https://example.invalid/t\">\n\tWorld"
+    var clean = Model.sanitizePlainText(dirty, 120)
+    compare(clean.indexOf("<"), -1)
+    compare(clean.indexOf(">"), -1)
+    compare(clean.indexOf("\n"), -1)
+    verify(clean.indexOf("Hi") !== -1)
+    verify(clean.indexOf("World") !== -1)
+
+    var clipped = Model.sanitizePlainText("abcdefghij", 6)
+    compare(clipped.length, 6)
+  }
+
+  function test_command_and_socket_validation() {
+    verify(Model.isValidCommand("vesperctl"))
+    verify(Model.isValidCommand("/usr/bin/vesperctl"))
+    verify(!Model.isValidCommand("vesperctl; rm -rf /"))
+    verify(!Model.isValidCommand("vesperctl $(id)"))
+    verify(!Model.isValidCommand(""))
+
+    verify(Model.isValidSocketPath("/run/vesper/ctl.sock"))
+    verify(!Model.isValidSocketPath("relative.sock"))
+    verify(!Model.isValidSocketPath("/run/../etc/passwd"))
+  }
+
+  function test_parseStatusResponse_managed_child() {
+    var payload = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: true,
+          children: [
+            {
+              child: { username: "alex", display_name: "<b>Alex</b>" },
+              online: true,
+              session_locked: false,
+              idle: false,
+              pending_requests: 2,
+              access: {
+                allowed: true,
+                active_secs_today: 3600,
+                daily_limit_secs: 7200,
+                bonus_secs_today: 1800,
+                remaining_secs: 270,
+                warning_level: "five_min",
+                lock_reason: null,
+                next_allowed: null
+              }
+            }
+          ]
+        }
+      }
+    })
+    var st = Model.parseStatusResponse(payload)
+    verify(st.daemonReachable)
+    verify(st.managed)
+    verify(st.allowed)
+    compare(st.displayName, "bAlex/b")
+    compare(st.pendingRequests, 2)
+    compare(st.warningLevel, "five_min")
+    verify(Model.isUrgentState(st))
+    compare(Model.formatDurationCompact(st.remainingSecs), "5m")
+    fuzzyCompare(Model.progressFraction(st.activeSecsToday, st.dailyLimitSecs, st.bonusSecsToday), 0.4, 0.001)
+  }
+
+  function test_parseOverlayPayload_defensive() {
+    var bad = Model.parseOverlayPayload("{invalid")
+    compare(bad.mode, "status")
+    compare(bad.enforced, false)
+
+    var good = Model.parseOverlayPayload(JSON.stringify({
+      mode: "lock",
+      reason: "outside_allowed_hours",
+      message: "<i>Downtime</i> until 07:00",
+      graceSecs: 9999,
+      enforced: true
+    }))
+    compare(good.mode, "lock")
+    compare(good.reason, "outside_allowed_hours")
+    compare(good.message, "iDowntime/i until 07:00")
+    compare(good.graceSecs, 300)
+    compare(good.enforced, true)
+  }
+
+  function test_pin_and_event_parsing() {
+    verify(Model.validatePinInput("482910"))
+    verify(!Model.validatePinInput("12"))
+    verify(!Model.validatePinInput("12 34"))
+
+    var evt = Model.parseEventLine(JSON.stringify({
+      event: "lock_overlay",
+      child_uid: 1001,
+      username: "alex",
+      reason: "daily_limit_reached",
+      grace_secs: 15,
+      message: "Daily limit reached."
+    }))
+    verify(evt !== null)
+    compare(evt.event, "lock_overlay")
+    compare(evt.graceSecs, 15)
+
+    var appEvt = Model.parseEventLine(JSON.stringify({
+      event: "app_blocked",
+      child_uid: 1001,
+      username: "alex",
+      app_key: "steam:1091500",
+      app_label: "<b>Space Adventure</b>",
+      reason: "Daily limit reached",
+      message: "Daily limit reached for Space Adventure."
+    }))
+    verify(appEvt !== null)
+    compare(appEvt.event, "app_blocked")
+    compare(appEvt.appKey, "steam:1091500")
+    compare(appEvt.appLabel, "bSpace Adventure/b")
+
+    var appOverlay = Model.parseOverlayPayload(JSON.stringify({
+      mode: "app_blocked",
+      appKey: "steam:1091500",
+      appLabel: "Space Adventure",
+      message: "Limit reached",
+      enforced: false
+    }))
+    compare(appOverlay.mode, "app_blocked")
+    compare(appOverlay.appKey, "steam:1091500")
+
+    var barCfg = {
+      layout: {
+        right: [
+          { id: "omarchy.tray" },
+          { id: "dev.deusvult.vesper", socketPath: "/run/user/1000/vesper/ctl.sock", command: "/usr/bin/vesperctl" }
+        ]
+      }
+    }
+    var extracted = Model.extractBarSettings(barCfg, "dev.deusvult.vesper")
+    compare(extracted.socketPath, "/run/user/1000/vesper/ctl.sock")
+    compare(extracted.command, "/usr/bin/vesperctl")
+  }
+
+  function test_setup_response_and_url_validation() {
+    verify(Model.isSafeHttpsUrl("https://family-host.example.ts.net:8443"))
+    verify(!Model.isSafeHttpsUrl("http://insecure.example"))
+    verify(!Model.isSafeHttpsUrl("javascript:alert(1)"))
+    verify(!Model.isSafeHttpsUrl("https://host.ts.net/a b"))
+
+    var raw = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "setup_status",
+        payload: {
+          owner: {
+            username: "guardian",
+            uid: 1000,
+            display_name: "Primary Guardian",
+            tailscale_login: "guardian@example.com"
+          },
+          pin_configured: true,
+          child_count: 2,
+          tailscale: {
+            installed: true,
+            running: true,
+            dns_name: "family-host.example.ts.net",
+            serve_active: true,
+            serve_port: 8443,
+            serve_url: "https://family-host.example.ts.net:8443"
+          }
+        }
+      }
+    })
+    var st = Model.parseSetupResponse(raw)
+    verify(st.loaded)
+    verify(st.ownerClaimed)
+    compare(st.ownerUsername, "guardian")
+    compare(st.ownerDisplayName, "Primary Guardian")
+    verify(st.pinConfigured)
+    compare(st.childCount, 2)
+    verify(st.serveActive)
+    compare(st.servePort, 8443)
+    compare(st.serveUrl, "https://family-host.example.ts.net:8443")
+  }
+}

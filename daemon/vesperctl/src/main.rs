@@ -1,0 +1,1201 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
+use vesper_common::auth::username_is_admin;
+use vesper_common::protocol::{
+    AppAction, AppMatchType, DaySchedule, GrantKind, Request, RequestKind, Response, ResponseData,
+    TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
+};
+use serde_json::json;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+#[derive(Debug, Parser)]
+#[command(name = "vesperctl", about = "Manage Vesper screen-time, app limits, DNS filtering, and household rules")]
+struct Cli {
+    /// Control socket path.
+    #[arg(long, global = true, default_value = DEFAULT_CTL_SOCKET)]
+    socket: PathBuf,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Ping vesperd and print version + uptime.
+    Ping,
+
+    /// Show current screen-time and lock status.
+    Status {
+        /// Optional child username (omit for all children or self).
+        #[arg(long)]
+        user: Option<String>,
+    },
+
+    /// Stream real-time events as newline-delimited JSON.
+    Watch,
+
+    /// Enroll, list, or remove child Linux accounts.
+    Kid {
+        #[command(subcommand)]
+        action: KidAction,
+    },
+
+    /// Configure weekday/weekend limits and allowed time windows.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+
+    /// Grant extra screen time or temporary downtime bypass.
+    Grant {
+        username: String,
+        minutes: u32,
+        #[arg(long, value_enum, default_value_t = CliGrantKind::ScreenTime)]
+        kind: CliGrantKind,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Manually lock a child's account immediately.
+    Lock {
+        username: String,
+        /// Optional lock duration in minutes (omit for indefinite lock until unlock).
+        #[arg(long)]
+        minutes: Option<u32>,
+    },
+
+    /// Clear a manual lock on a child's account.
+    Unlock { username: String },
+
+    /// List, submit, approve, or deny "Ask for more time" requests.
+    Requests {
+        #[command(subcommand)]
+        action: RequestAction,
+    },
+
+    /// Manage or verify the Parent PIN (read from stdin, never argv).
+    Pin {
+        #[command(subcommand)]
+        action: PinAction,
+    },
+
+    /// Show multi-day screen time report for a child.
+    Report {
+        username: String,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+
+    /// Show recent audit log entries.
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
+
+    /// Configure per-app, Flatpak, Steam, or category block/limit rules.
+    App {
+        #[command(subcommand)]
+        action: AppCliAction,
+    },
+
+    /// Configure per-UID DNS filtering and managed browser policies.
+    Web {
+        #[command(subcommand)]
+        action: WebCliAction,
+    },
+
+    /// Show multi-machine Tailnet sync role and connected spoke devices.
+    Sync {
+        #[command(subcommand)]
+        action: SyncCliAction,
+    },
+
+    /// Configure or inspect Tailscale Serve for the Parent PWA.
+    Tailscale {
+        #[command(subcommand)]
+        action: TailscaleAction,
+    },
+
+    /// Inspect guided setup readiness or run 1-click Tailscale setup via vesperd.
+    Setup {
+        #[command(subcommand)]
+        action: SetupCliAction,
+    },
+
+    /// Run health, isolation, and Tailscale readiness checks.
+    Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum SetupCliAction {
+    /// Inspect owner status, Tailscale Serve readiness, Parent PIN, and candidate child accounts.
+    Status,
+    /// Configure or disable Tailscale Serve via vesperd (no sudo/pkexec needed for wheel/sudo admins).
+    Tailscale {
+        #[arg(long, default_value_t = 8443)]
+        https_port: u16,
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Claim this admin account as the household Owner / Primary Guardian (and optionally enable Tailscale Serve).
+    ClaimOwner {
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        tailscale_login: Option<String>,
+        #[arg(long)]
+        enable_tailscale: bool,
+        #[arg(long, default_value_t = 8443)]
+        https_port: u16,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebCliAction {
+    /// Show the current web & DNS filter policy for a child.
+    Show { username: String },
+    /// Configure per-UID DNS redirection, DoT/DoH blocking, and optional browser policies.
+    Set {
+        username: String,
+        /// Filtered DNS server IPv4/IPv6 (e.g. 1.1.1.3 or local AdGuard Home IP).
+        #[arg(long)]
+        dns: Option<String>,
+        /// Disable web filtering for this child.
+        #[arg(long)]
+        disable: bool,
+        /// Allow DoT/DoH (by default DoT/DoH bypass is blocked when enabled).
+        #[arg(long)]
+        allow_doh_dot: bool,
+        /// Opt into system-wide managed Chromium/Brave/Firefox browser policies.
+        #[arg(long)]
+        browser_policies: bool,
+        /// Disable SafeSearch in managed browser policies.
+        #[arg(long)]
+        no_safe_search: bool,
+        /// Allow Incognito/Private browsing in managed browser policies.
+        #[arg(long)]
+        allow_incognito: bool,
+        /// Disable browser DevTools in managed browser policies.
+        #[arg(long)]
+        disable_devtools: bool,
+        /// Blocked domain(s), e.g. --block tiktok.com (repeatable).
+        #[arg(long = "block")]
+        blocked_domains: Vec<String>,
+        /// Allowed domain exception(s) (repeatable).
+        #[arg(long = "allow")]
+        allowed_domains: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SyncCliAction {
+    /// Print sync role, device identity, and connected machines.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum TailscaleAction {
+    /// Expose vesperd's root-only Guardian Console Unix socket exclusively on your Tailnet over HTTPS.
+    Setup {
+        #[arg(long, default_value_t = 8443)]
+        https_port: u16,
+        #[arg(long, default_value = DEFAULT_WEB_SOCKET)]
+        web_socket: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show current `tailscale serve status`.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum AppCliAction {
+    /// Block an app/game (accepts steam:<id>, flatpak:<id>, desktop:<id>, category:<name>, or binary).
+    Block {
+        username: String,
+        target: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Set a daily time limit in minutes for an app/game/category.
+    Limit {
+        username: String,
+        target: String,
+        minutes: u32,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Explicitly allow an app/game (overrides broader category limits).
+    Allow {
+        username: String,
+        target: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List configured app rules for a child.
+    List { username: String },
+    /// Remove an app rule by ID.
+    Remove { rule_id: String },
+    /// Show per-app usage and blocked attempts.
+    Usage {
+        username: String,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+    /// Discover installed Steam games, Flatpak apps, and desktop apps on this machine.
+    Discover,
+}
+
+#[derive(Debug, Subcommand)]
+enum KidAction {
+    Add {
+        username: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Explicit UID override (for offline testing).
+        #[arg(long)]
+        uid: Option<u32>,
+    },
+    Remove {
+        username: String,
+    },
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    Show {
+        username: String,
+    },
+    Set {
+        username: String,
+        /// Weekday daily limit in minutes (omit for unlimited).
+        #[arg(long)]
+        weekday: Option<u32>,
+        /// Weekend daily limit in minutes (defaults to weekday value if omitted).
+        #[arg(long)]
+        weekend: Option<u32>,
+        /// Allowed time window(s) for weekdays, e.g. 07:00-20:00 (repeatable).
+        #[arg(long = "window")]
+        weekday_windows: Vec<String>,
+        /// Allowed time window(s) for weekends (defaults to weekday windows if omitted).
+        #[arg(long = "weekend-window")]
+        weekend_windows: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliGrantKind {
+    ScreenTime,
+    DowntimeBypass,
+    AppTime,
+    AppUnlock,
+}
+
+impl From<CliGrantKind> for GrantKind {
+    fn from(v: CliGrantKind) -> Self {
+        match v {
+            CliGrantKind::ScreenTime => GrantKind::ScreenTime,
+            CliGrantKind::DowntimeBypass => GrantKind::DowntimeBypass,
+            CliGrantKind::AppTime => GrantKind::AppTime,
+            CliGrantKind::AppUnlock => GrantKind::AppUnlock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRequestKind {
+    MoreTime,
+    DowntimeBypass,
+    UnlockApp,
+}
+
+impl From<CliRequestKind> for RequestKind {
+    fn from(v: CliRequestKind) -> Self {
+        match v {
+            CliRequestKind::MoreTime => RequestKind::MoreTime,
+            CliRequestKind::DowntimeBypass => RequestKind::DowntimeBypass,
+            CliRequestKind::UnlockApp => RequestKind::UnlockApp,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RequestAction {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Submit {
+        minutes: u32,
+        #[arg(long, value_enum, default_value_t = CliRequestKind::MoreTime)]
+        kind: CliRequestKind,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Approve {
+        request_id: String,
+        #[arg(long)]
+        minutes: Option<u32>,
+    },
+    Deny {
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PinAction {
+    /// Set or rotate the Parent PIN (reads one line from stdin).
+    Set,
+    /// Unlock a child session with the Parent PIN (reads one line from stdin).
+    Unlock {
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        /// Optional child username (for admins unlocking a specific child locally).
+        #[arg(long)]
+        user: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let exit_code = match run(cli).await {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("vesperctl: {msg}");
+            1
+        }
+    };
+    std::process::exit(exit_code);
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    if matches!(cli.command, Commands::Doctor) {
+        return run_doctor(&cli.socket, cli.json).await;
+    }
+
+    if let Commands::Tailscale { action } = cli.command {
+        return run_tailscale(action, cli.json);
+    }
+
+    if matches!(cli.command, Commands::Watch) {
+        return run_watch(&cli.socket).await;
+    }
+
+    let req = match cli.command {
+        Commands::Ping => Request::Ping,
+        Commands::Status { user } => Request::GetStatus { username: user },
+        Commands::Kid { action } => match action {
+            KidAction::Add {
+                username,
+                display_name,
+                uid,
+            } => Request::AddChild {
+                username,
+                uid,
+                display_name,
+            },
+            KidAction::Remove { username } => Request::RemoveChild { username },
+            KidAction::List => Request::ListChildren,
+        },
+        Commands::Schedule { action } => match action {
+            ScheduleAction::Show { username } => Request::GetSchedule { username },
+            ScheduleAction::Set {
+                username,
+                weekday,
+                weekend,
+                weekday_windows,
+                weekend_windows,
+            } => {
+                let wd_wins = parse_windows(&weekday_windows)?;
+                let we_wins = if weekend_windows.is_empty() {
+                    wd_wins.clone()
+                } else {
+                    parse_windows(&weekend_windows)?
+                };
+                let schedules = vec![
+                    DaySchedule {
+                        day_mask: WEEKDAY_MASK,
+                        daily_limit_mins: weekday,
+                        allowed_windows: wd_wins,
+                    },
+                    DaySchedule {
+                        day_mask: WEEKEND_MASK,
+                        daily_limit_mins: weekend.or(weekday),
+                        allowed_windows: we_wins,
+                    },
+                ];
+                Request::SetSchedule {
+                    username,
+                    schedules,
+                }
+            }
+        },
+        Commands::Grant {
+            username,
+            minutes,
+            kind,
+            target,
+            reason,
+        } => Request::GrantTime {
+            username,
+            kind: kind.into(),
+            minutes,
+            target,
+            reason,
+        },
+        Commands::Lock { username, minutes } => Request::LockChild { username, minutes },
+        Commands::Unlock { username } => Request::UnlockChild { username },
+        Commands::Requests { action } => match action {
+            RequestAction::List { all } => Request::ListRequests {
+                include_resolved: all,
+            },
+            RequestAction::Submit {
+                minutes,
+                kind,
+                target,
+                note,
+            } => Request::SubmitRequest {
+                kind: kind.into(),
+                target,
+                requested_mins: minutes,
+                note,
+            },
+            RequestAction::Approve {
+                request_id,
+                minutes,
+            } => Request::ResolveRequest {
+                request_id,
+                approve: true,
+                override_mins: minutes,
+            },
+            RequestAction::Deny { request_id } => Request::ResolveRequest {
+                request_id,
+                approve: false,
+                override_mins: None,
+            },
+        },
+        Commands::Pin { action } => match action {
+            PinAction::Set => {
+                let pin = read_pin_from_stdin("Enter new Parent PIN: ")?;
+                Request::SetParentPin { pin }
+            }
+            PinAction::Unlock { minutes, user } => {
+                let pin = read_pin_from_stdin("Enter Parent PIN: ")?;
+                Request::VerifyPinUnlock {
+                    pin,
+                    grant_mins: minutes,
+                    username: user,
+                }
+            }
+        },
+        Commands::Report { username, days } => Request::GetReport { username, days },
+        Commands::Audit { limit } => Request::GetAudit { limit },
+        Commands::App { action } => match action {
+            AppCliAction::Block {
+                username,
+                target,
+                label,
+            } => {
+                let (mt, mv, default_label) = parse_app_target(&target);
+                Request::AddAppRule {
+                    username,
+                    label: label.unwrap_or(default_label),
+                    match_type: mt,
+                    match_value: mv,
+                    action: AppAction::Block,
+                    daily_limit_mins: None,
+                }
+            }
+            AppCliAction::Limit {
+                username,
+                target,
+                minutes,
+                label,
+            } => {
+                let (mt, mv, default_label) = parse_app_target(&target);
+                Request::AddAppRule {
+                    username,
+                    label: label.unwrap_or(default_label),
+                    match_type: mt,
+                    match_value: mv,
+                    action: AppAction::Limit,
+                    daily_limit_mins: Some(minutes),
+                }
+            }
+            AppCliAction::Allow {
+                username,
+                target,
+                label,
+            } => {
+                let (mt, mv, default_label) = parse_app_target(&target);
+                Request::AddAppRule {
+                    username,
+                    label: label.unwrap_or(default_label),
+                    match_type: mt,
+                    match_value: mv,
+                    action: AppAction::Allow,
+                    daily_limit_mins: None,
+                }
+            }
+            AppCliAction::List { username } => Request::ListAppRules { username },
+            AppCliAction::Remove { rule_id } => Request::RemoveAppRule { rule_id },
+            AppCliAction::Usage { username, days } => Request::GetAppUsage { username, days },
+            AppCliAction::Discover => Request::DiscoverApps,
+        },
+        Commands::Web { action } => match action {
+            WebCliAction::Show { username } => Request::GetWebPolicy { username },
+            WebCliAction::Set {
+                username,
+                dns,
+                disable,
+                allow_doh_dot,
+                browser_policies,
+                no_safe_search,
+                allow_incognito,
+                disable_devtools,
+                blocked_domains,
+                allowed_domains,
+            } => Request::SetWebPolicy {
+                username,
+                policy: WebFilterPolicy {
+                    enabled: !disable,
+                    dns_server: dns,
+                    block_doh_dot: !allow_doh_dot,
+                    apply_browser_policies: browser_policies,
+                    force_safe_search: !no_safe_search,
+                    disable_incognito: !allow_incognito,
+                    disable_devtools,
+                    blocked_domains,
+                    allowed_domains,
+                },
+            },
+        },
+        Commands::Sync { action } => match action {
+            SyncCliAction::Status => Request::SyncStatus,
+        },
+        Commands::Setup { action } => match action {
+            SetupCliAction::Status => Request::GetSetupStatus,
+            SetupCliAction::Tailscale {
+                https_port,
+                disable,
+            } => Request::ConfigureTailscale {
+                https_port,
+                disable,
+            },
+            SetupCliAction::ClaimOwner {
+                display_name,
+                tailscale_login,
+                enable_tailscale,
+                https_port,
+            } => Request::ClaimOwner {
+                display_name,
+                tailscale_login,
+                pin: None,
+                enable_tailscale,
+                https_port,
+            },
+        },
+        Commands::Doctor | Commands::Watch | Commands::Tailscale { .. } => unreachable!(),
+    };
+
+    let resp = send_request(&cli.socket, &req).await?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+        return match resp {
+            Response::Ok { .. } => Ok(()),
+            Response::Error { message, .. } => Err(message),
+        };
+    }
+
+    match resp {
+        Response::Ok { data } => {
+            print_human(&data);
+            Ok(())
+        }
+        Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
+    }
+}
+
+fn parse_app_target(target: &str) -> (AppMatchType, String, String) {
+    if let Some(rest) = target.strip_prefix("steam:") {
+        (
+            AppMatchType::SteamAppId,
+            rest.trim().to_string(),
+            format!("Steam ({})", rest.trim()),
+        )
+    } else if let Some(rest) = target.strip_prefix("flatpak:") {
+        let short = rest.trim().rsplit('.').next().unwrap_or(rest.trim());
+        (
+            AppMatchType::Flatpak,
+            rest.trim().to_string(),
+            short.to_string(),
+        )
+    } else if let Some(rest) = target.strip_prefix("desktop:") {
+        let clean = rest.trim().trim_end_matches(".desktop");
+        (
+            AppMatchType::DesktopId,
+            clean.to_string(),
+            clean.to_string(),
+        )
+    } else if let Some(rest) = target.strip_prefix("category:") {
+        (
+            AppMatchType::Category,
+            rest.trim().to_string(),
+            format!("Category: {}", rest.trim()),
+        )
+    } else {
+        let clean = target.strip_prefix("bin:").unwrap_or(target).trim();
+        (AppMatchType::Binary, clean.to_string(), clean.to_string())
+    }
+}
+
+fn parse_windows(specs: &[String]) -> Result<Vec<TimeWindow>, String> {
+    specs.iter().map(|s| TimeWindow::parse(s)).collect()
+}
+
+fn read_pin_from_stdin(prompt: &str) -> Result<String, String> {
+    if std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+    }
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading PIN from stdin: {e}"))?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("empty PIN provided on stdin".to_string());
+    }
+    Ok(trimmed)
+}
+
+async fn send_request(socket: &Path, req: &Request) -> Result<Response, String> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
+    let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("write error: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush error: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .await
+        .map_err(|e| format!("read error: {e}"))?;
+    if resp_line.is_empty() {
+        return Err("daemon closed connection without responding".to_string());
+    }
+    serde_json::from_str(&resp_line).map_err(|e| format!("invalid response JSON: {e}"))
+}
+
+async fn run_watch(socket: &Path) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .map_err(|e| format!("failed to connect to {}: {e}", socket.display()))?;
+    let mut line =
+        serde_json::to_string(&Request::SubscribeEvents).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("write error: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush error: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_line(&mut buf)
+            .await
+            .map_err(|e| format!("stream read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        print!("{buf}");
+        let _ = io::stdout().flush();
+    }
+    Ok(())
+}
+
+fn run_tailscale(action: TailscaleAction, as_json: bool) -> Result<(), String> {
+    match action {
+        TailscaleAction::Setup {
+            https_port,
+            web_socket,
+            dry_run,
+        } => {
+            let target = format!("unix:{}", web_socket.display());
+            let args = vec![
+                "serve".to_string(),
+                "--bg".to_string(),
+                format!("--https={https_port}"),
+                target.clone(),
+            ];
+            if dry_run {
+                let cmd_str = format!("tailscale {}", args.join(" "));
+                if as_json {
+                    println!("{}", json!({ "dry_run": true, "command": cmd_str }));
+                } else {
+                    println!("Dry run: {cmd_str}");
+                }
+                return Ok(());
+            }
+            let output = Command::new("tailscale")
+                .args(&args)
+                .output()
+                .map_err(|e| format!("failed to run tailscale serve: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "tailscale serve failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "https_port": https_port,
+                        "target": target,
+                        "stdout": String::from_utf8_lossy(&output.stdout).trim()
+                    })
+                );
+            } else {
+                println!("Tailscale Serve configured on HTTPS port {https_port} -> {target}");
+                let out = String::from_utf8_lossy(&output.stdout);
+                if !out.trim().is_empty() {
+                    println!("{}", out.trim());
+                }
+            }
+            Ok(())
+        }
+        TailscaleAction::Status => {
+            let mut cmd = Command::new("tailscale");
+            cmd.args(["serve", "status"]);
+            if as_json {
+                cmd.arg("--json");
+            }
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to run tailscale serve status: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "tailscale serve status failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            Ok(())
+        }
+    }
+}
+
+async fn run_doctor(socket: &Path, as_json: bool) -> Result<(), String> {
+    let mut checks = Vec::new();
+
+    // 1. Daemon reachability
+    let daemon_ok = matches!(
+        send_request(socket, &Request::Ping).await,
+        Ok(Response::Ok {
+            data: ResponseData::Pong { .. }
+        })
+    );
+    checks.push(json!({
+        "name": "vesperd_socket",
+        "ok": daemon_ok,
+        "detail": if daemon_ok {
+            format!("reachable at {}", socket.display())
+        } else {
+            format!("not reachable at {}", socket.display())
+        }
+    }));
+
+    // 2. Child non-wheel isolation check (when daemon is reachable)
+    if let Ok(Response::Ok {
+        data: ResponseData::Children { children },
+    }) = send_request(socket, &Request::ListChildren).await
+    {
+        for child in children {
+            let is_admin = username_is_admin(&child.username).unwrap_or(false);
+            checks.push(json!({
+                "name": format!("child_isolation:{}", child.username),
+                "ok": !is_admin,
+                "detail": if is_admin {
+                    format!("WARNING: {} is in wheel/sudo/vesper-admin!", child.username)
+                } else {
+                    format!("{} is isolated (non-admin)", child.username)
+                }
+            }));
+        }
+    }
+
+    // 3. NTP / clock sync check
+    let ntp_ok = Command::new("timedatectl")
+        .args(["show", "-p", "NTPSynchronized", "--value"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+        .unwrap_or(false);
+    checks.push(json!({
+        "name": "ntp_sync",
+        "ok": ntp_ok,
+        "detail": if ntp_ok { "system clock synchronized via NTP" } else { "NTP sync not confirmed" }
+    }));
+
+    // 4. Tailscale availability
+    let ts_ok = Command::new("tailscale")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    checks.push(json!({
+        "name": "tailscale_cli",
+        "ok": ts_ok,
+        "detail": if ts_ok { "tailscale installed (ready for tailscale serve)" } else { "tailscale binary not found" }
+    }));
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "checks": checks }))
+                .map_err(|e| e.to_string())?
+        );
+    } else {
+        for c in &checks {
+            let mark = if c["ok"].as_bool().unwrap_or(false) {
+                "OK  "
+            } else {
+                "WARN"
+            };
+            println!(
+                "[{mark}] {:26} {}",
+                c["name"].as_str().unwrap_or(""),
+                c["detail"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn fmt_secs(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn print_human(data: &ResponseData) {
+    match data {
+        ResponseData::Pong {
+            version,
+            uptime_secs,
+        } => println!("vesperd {version} (uptime {uptime_secs}s)"),
+        ResponseData::Status {
+            managed, children, ..
+        } => {
+            if !managed || children.is_empty() {
+                println!("No managed child accounts.");
+                return;
+            }
+            for st in children {
+                let state = if !st.access.allowed {
+                    format!(
+                        "BLOCKED ({:?})",
+                        st.access
+                            .lock_reason
+                            .as_ref()
+                            .map(|r| format!("{r:?}"))
+                            .unwrap_or_default()
+                    )
+                } else if !st.online {
+                    "offline".to_string()
+                } else if st.session_locked {
+                    "locked".to_string()
+                } else if st.idle {
+                    "idle".to_string()
+                } else {
+                    "active".to_string()
+                };
+                let rem = st
+                    .access
+                    .remaining_secs
+                    .map(fmt_secs)
+                    .unwrap_or_else(|| "unlimited".to_string());
+                println!(
+                    "{} ({}) | {} | used {} | remaining {} | pending requests: {}",
+                    st.child.display_name,
+                    st.child.username,
+                    state,
+                    fmt_secs(st.access.active_secs_today),
+                    rem,
+                    st.pending_requests
+                );
+            }
+        }
+        ResponseData::Child(c) => {
+            println!("{} (username={}, uid={})", c.display_name, c.username, c.uid);
+        }
+        ResponseData::Children { children } => {
+            if children.is_empty() {
+                println!("No enrolled children.");
+            }
+            for c in children {
+                println!("{} (username={}, uid={})", c.display_name, c.username, c.uid);
+            }
+        }
+        ResponseData::Removed { username } => println!("Removed child '{username}'."),
+        ResponseData::Schedules {
+            username,
+            schedules,
+        } => {
+            println!("Schedules for {username}:");
+            for s in schedules {
+                let limit = s
+                    .daily_limit_mins
+                    .map(|m| format!("{m}m"))
+                    .unwrap_or_else(|| "unlimited".to_string());
+                let wins = if s.allowed_windows.is_empty() {
+                    "all day".to_string()
+                } else {
+                    s.allowed_windows
+                        .iter()
+                        .map(|w| w.format_range())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!("  mask=0b{:07b} | limit={} | windows={}", s.day_mask, limit, wins);
+            }
+        }
+        ResponseData::Grant(g) => {
+            println!(
+                "Granted {:?} +{}m (id={}, expires={})",
+                g.kind,
+                g.delta_mins,
+                g.id,
+                g.expires_at.to_rfc3339()
+            );
+        }
+        ResponseData::Request(r) => {
+            println!(
+                "Request {} | {} | {:?} +{}m | {:?}",
+                r.id, r.username, r.kind, r.requested_mins, r.status
+            );
+        }
+        ResponseData::Requests { requests } => {
+            if requests.is_empty() {
+                println!("No requests.");
+            }
+            for r in requests {
+                println!(
+                    "{} | {} | {:?} +{}m | {:?} | {}",
+                    r.id,
+                    r.username,
+                    r.kind,
+                    r.requested_mins,
+                    r.status,
+                    r.note.as_deref().unwrap_or("")
+                );
+            }
+        }
+        ResponseData::PinUpdated => println!("Parent PIN updated."),
+        ResponseData::PinUnlocked { grant } => {
+            println!("Session unlocked (+{}m granted).", grant.delta_mins);
+        }
+        ResponseData::Report(rep) => {
+            println!(
+                "Report for {} ({}) — total active: {}",
+                rep.child.display_name,
+                rep.child.username,
+                fmt_secs(rep.total_active_secs)
+            );
+            for d in &rep.days {
+                println!(
+                    "  {} | active {:>7} | idle {:>7} | bonus +{}m",
+                    d.date,
+                    fmt_secs(d.active_secs),
+                    fmt_secs(d.idle_secs),
+                    d.bonus_mins
+                );
+            }
+        }
+        ResponseData::Audit { entries } => {
+            for e in entries {
+                println!(
+                    "[{}] {:?} {} {} — {}",
+                    e.timestamp.to_rfc3339(),
+                    e.severity,
+                    e.actor,
+                    e.action,
+                    e.details
+                );
+            }
+        }
+        ResponseData::Login(d) => {
+            println!(
+                "managed={} allowed={} message={}",
+                d.managed,
+                d.allowed,
+                d.message.as_deref().unwrap_or("ok")
+            );
+        }
+        ResponseData::Subscribed => println!("Subscribed."),
+        ResponseData::AppRule(r) => {
+            let lim = r
+                .daily_limit_mins
+                .map(|m| format!(" ({m}m/day)"))
+                .unwrap_or_default();
+            println!(
+                "Rule {} | {} | {:?} {:?}:{}{}",
+                r.id, r.label, r.action, r.match_type, r.match_value, lim
+            );
+        }
+        ResponseData::AppRules { username, rules } => {
+            println!("App rules for {username}:");
+            if rules.is_empty() {
+                println!("  (none)");
+            }
+            for r in rules {
+                let lim = r
+                    .daily_limit_mins
+                    .map(|m| format!(" | limit {}m/day", m))
+                    .unwrap_or_default();
+                println!(
+                    "  {} | {} | {:?} | {:?}:{}{}",
+                    r.id, r.label, r.action, r.match_type, r.match_value, lim
+                );
+            }
+        }
+        ResponseData::AppRuleRemoved { rule_id } => println!("Removed app rule '{rule_id}'."),
+        ResponseData::AppUsage { username, days } => {
+            println!("App usage for {username}:");
+            if days.is_empty() {
+                println!("  (no recorded app usage)");
+            }
+            for d in days {
+                println!(
+                    "  {} | {:24} | active {:>7} | blocked {}",
+                    d.date,
+                    d.app_label,
+                    fmt_secs(d.active_secs),
+                    d.blocked_attempts
+                );
+            }
+        }
+        ResponseData::InstalledApps { apps } => {
+            println!("Discovered {} installed apps/games:", apps.len());
+            for a in apps {
+                println!(
+                    "  [{:<7}] {:32} | {:?}:{}",
+                    a.source, a.label, a.match_type, a.match_value
+                );
+            }
+        }
+        ResponseData::WebPolicy { username, policy } => {
+            println!(
+                "Web filter for {username}: {}",
+                if policy.enabled { "ENABLED" } else { "disabled" }
+            );
+            println!(
+                "  DNS server:       {}",
+                policy.dns_server.as_deref().unwrap_or("(default)")
+            );
+            println!("  Block DoH/DoT:    {}", policy.block_doh_dot);
+            println!(
+                "  Browser policies: {} (safe_search={}, no_incognito={}, no_devtools={})",
+                policy.apply_browser_policies,
+                policy.force_safe_search,
+                policy.disable_incognito,
+                policy.disable_devtools
+            );
+            if !policy.blocked_domains.is_empty() {
+                println!("  Blocked domains:  {}", policy.blocked_domains.join(", "));
+            }
+            if !policy.allowed_domains.is_empty() {
+                println!("  Allowed domains:  {}", policy.allowed_domains.join(", "));
+            }
+        }
+        ResponseData::SyncStatus {
+            role,
+            device_id,
+            device_name,
+            hub_url,
+            devices,
+        } => {
+            println!("Sync role:   {:?}", role);
+            println!("Device:      {} (id={})", device_name, device_id);
+            if let Some(hub) = hub_url {
+                println!("Hub URL:     {hub}");
+            }
+            if devices.is_empty() {
+                println!("Peers:       (none)");
+            } else {
+                println!("Peers:");
+                for d in devices {
+                    let st = if d.online { "online" } else { "offline" };
+                    println!(
+                        "  {} ({}) | {} | v{} | last seen {}",
+                        d.device_name,
+                        d.device_id,
+                        st,
+                        d.version,
+                        d.last_seen.to_rfc3339()
+                    );
+                }
+            }
+        }
+        ResponseData::SetupStatus(s) => {
+            if let Some(o) = &s.owner {
+                println!(
+                    "Owner:          {} (@{}, tailscale={})",
+                    o.display_name,
+                    o.username,
+                    o.tailscale_login.as_deref().unwrap_or("none")
+                );
+            } else {
+                println!("Owner:          UNCLAIMED (run `vesperctl setup claim-owner --enable-tailscale`)");
+            }
+            println!("Parent PIN:     {}", if s.pin_configured { "configured" } else { "NOT SET" });
+            println!("Enrolled kids:  {}", s.child_count);
+            println!(
+                "Tailscale:      installed={} running={} serve_active={}",
+                s.tailscale.installed, s.tailscale.running, s.tailscale.serve_active
+            );
+            if let Some(url) = &s.tailscale.serve_url {
+                println!("Parent PWA URL: {url}");
+            }
+            if !s.candidate_accounts.is_empty() {
+                println!("Candidate Linux accounts:");
+                for c in &s.candidate_accounts {
+                    println!("  {} ({}, uid={})", c.username, c.display_name, c.uid);
+                }
+            }
+        }
+    }
+}

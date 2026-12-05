@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#09080a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Vesper</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+  <div class="shell">
+    <aside class="nav" aria-label="Navigation">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 128 128" aria-hidden="true">
+          <defs>
+            <linearGradient id="vesperEmber" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" style="stop-color: var(--o1)"/>
+              <stop offset="48%" style="stop-color: var(--o2)"/>
+              <stop offset="100%" style="stop-color: var(--o3)"/>
+            </linearGradient>
+          </defs>
+          <rect width="128" height="128" rx="28" style="fill: var(--panel)"/>
+          <rect x="2.5" y="2.5" width="123" height="123" rx="25.5" fill="none" style="stroke: var(--line2)" stroke-width="2.5"/>
+          <path d="M64 17 L101 30 V62 C101 84.5 85.5 101.5 64 110 C42.5 101.5 27 84.5 27 62 V30 Z"
+                style="fill: var(--bg)" stroke="url(#vesperEmber)" stroke-width="6" stroke-linejoin="round"/>
+          <path d="M41 61 L64 38 L87 61" fill="none" style="stroke: var(--fg)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M47 75 L64 58 L81 75" fill="none" stroke="url(#vesperEmber)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <polygon points="64,71 72.5,80.5 64,90 55.5,80.5" fill="url(#vesperEmber)"/>
+        </svg>
+        <div class="brand-copy">
+          <div class="brand-title">Vesper</div>
+          <div class="brand-sub mono" id="actorLabel">Guardian</div>
+        </div>
+      </div>
+
+      <div class="nav-items">
+        <button class="nav-btn active" data-tab="overview" type="button">
+          <span class="nav-inner">
+            <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 2.5 16.5 5v4.8c0 4.1-2.8 6.8-6.5 7.7-3.7-.9-6.5-3.6-6.5-7.7V5L10 2.5Z"/>
+            </svg>
+            <span class="nav-label">Overview</span>
+          </span>
+          <kbd class="kbd">1</kbd>
+        </button>
+
+        <button class="nav-btn" data-tab="requests" type="button">
+          <span class="nav-inner">
+            <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.25"/>
+              <path d="M10 6v4.2l2.8 1.8"/>
+            </svg>
+            <span class="nav-label">Requests</span>
+          </span>
+          <span class="nav-right">
+            <span class="badge hidden" id="reqBadge">0</span>
+            <kbd class="kbd">2</kbd>
+          </span>
+        </button>
+
+        <button class="nav-btn" data-tab="rules" type="button">
+          <span class="nav-inner">
+            <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h12M4 10h12M4 14h12"/>
+              <circle cx="7" cy="6" r="1.4" fill="currentColor"/>
+              <circle cx="13" cy="10" r="1.4" fill="currentColor"/>
+              <circle cx="9" cy="14" r="1.4" fill="currentColor"/>
+            </svg>
+            <span class="nav-label">Rules</span>
+          </span>
+          <kbd class="kbd">3</kbd>
+        </button>
+
+        <button class="nav-btn" data-tab="activity" type="button">
+          <span class="nav-inner">
+            <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 15.5V10M8 15.5V6.5M12 15.5V9M16 15.5V4.5"/>
+            </svg>
+            <span class="nav-label">Activity</span>
+          </span>
+          <kbd class="kbd">4</kbd>
+        </button>
+
+        <button class="nav-btn" data-tab="settings" type="button">
+          <span class="nav-inner">
+            <svg class="nav-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="2.7"/>
+              <path d="M10 3.2v1.6M10 15.2v1.6M3.2 10h1.6M15.2 10h1.6M5.2 5.2l1.1 1.1M13.7 13.7l1.1 1.1M14.8 5.2l-1.1 1.1M6.3 13.7l-1.1 1.1"/>
+            </svg>
+            <span class="nav-label">Setup</span>
+          </span>
+          <span class="nav-right">
+            <span class="setup-dot hidden" id="setupDot" title="Setup steps remaining"></span>
+            <kbd class="kbd">5</kbd>
+          </span>
+        </button>
+      </div>
+
+      <div class="live-pill">
+        <span class="dot" id="sseDot"></span>
+        <span class="caps" id="sseLabel">Connecting</span>
+        <span class="caps theme-tag" id="themeTag"></span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="eyebrow-mini caps">
+            <b>Vesper</b>
+            <span class="sep">/</span>
+            <span id="topSub">Guardian Console</span>
+          </div>
+          <h1 id="pageTitle">Family Overview</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="pill warn mobile-live" id="mobileLivePill"><i id="mobileSseDot"></i><span id="mobileSseLabel">Syncing</span></span>
+          <button class="btn" id="refreshBtn" type="button">Refresh <kbd class="kbd">R</kbd></button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" aria-hidden="true"></div>
+
+      <section id="tab-overview" class="tab-panel active"></section>
+      <section id="tab-requests" class="tab-panel"></section>
+      <section id="tab-rules" class="tab-panel"></section>
+      <section id="tab-activity" class="tab-panel"></section>
+      <section id="tab-settings" class="tab-panel"></section>
+    </main>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

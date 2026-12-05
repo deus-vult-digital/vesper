@@ -1,0 +1,1721 @@
+use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
+use vesper_common::auth::{
+    PeerIdentity, authorize, hash_pin, uid_for_username, verify_pin,
+};
+use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
+use vesper_common::policy::{clamp_tick_delta, evaluate_access, evaluate_app_rule};
+use vesper_common::protocol::{
+    AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus, ErrorCode, Event, GrantKind,
+    LoginDecision, OmarchyTheme, OwnerRecord, Request, RequestKind, Response, ResponseData,
+    SetupStatus, WarningLevel,
+};
+use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+
+use crate::apps::{ProcessProvider, RunningApp, discover_installed_apps, find_matching_rule};
+use crate::notify::{NotificationConfig, validate_notification_config};
+use crate::sessions::{SessionInfo, SessionProvider};
+use crate::setup::{configure_tailscale_serve, discover_candidate_accounts, probe_tailscale};
+use crate::sync::SyncConfig;
+use crate::theme::load_active_omarchy_theme;
+use crate::webfilter::{apply_web_policies, validate_web_policy};
+
+const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
+const SETTING_NOTIFICATIONS: &str = "notification_config";
+const SETTING_OWNER_RECORD: &str = "owner_record";
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionSnapshot {
+    pub online: bool,
+    pub locked: bool,
+    pub idle: bool,
+}
+
+pub struct DaemonState {
+    store: Mutex<Store>,
+    started_at: Instant,
+    events: broadcast::Sender<Event>,
+    sessions: Mutex<HashMap<u32, SessionSnapshot>>,
+    grace_deadlines: Mutex<HashMap<u32, Instant>>,
+    last_warnings: Mutex<HashMap<u32, WarningLevel>>,
+    last_app_warnings: Mutex<HashMap<(u32, String), WarningLevel>>,
+    term_sent_at: Mutex<HashMap<u32, Instant>>,
+    pub grace_secs: u64,
+    pub app_kill_grace_secs: u64,
+    pub max_tick_secs: u64,
+    pub dry_run: bool,
+    pub sync: SyncConfig,
+    pub web_socket_path: PathBuf,
+    theme: Mutex<OmarchyTheme>,
+}
+
+impl DaemonState {
+    pub fn new(store: Store, grace_secs: u64, max_tick_secs: u64) -> Self {
+        let (events, _) = broadcast::channel(256);
+        let initial_theme = load_active_omarchy_theme(None);
+        Self {
+            store: Mutex::new(store),
+            started_at: Instant::now(),
+            events,
+            sessions: Mutex::new(HashMap::new()),
+            grace_deadlines: Mutex::new(HashMap::new()),
+            last_warnings: Mutex::new(HashMap::new()),
+            last_app_warnings: Mutex::new(HashMap::new()),
+            term_sent_at: Mutex::new(HashMap::new()),
+            grace_secs,
+            app_kill_grace_secs: 5,
+            max_tick_secs,
+            dry_run: true,
+            sync: SyncConfig::default(),
+            web_socket_path: PathBuf::from(DEFAULT_WEB_SOCKET),
+            theme: Mutex::new(initial_theme),
+        }
+    }
+
+    pub fn get_theme(&self) -> OmarchyTheme {
+        self.theme.lock().expect("theme lock").clone()
+    }
+
+    /// Re-reads the active Omarchy theme and broadcasts `Event::ThemeChanged` when it changes.
+    pub fn refresh_theme_if_changed(&self) -> bool {
+        let owner_user = self.get_owner().map(|o| o.username);
+        let next = load_active_omarchy_theme(owner_user.as_deref());
+        let mut guard = self.theme.lock().expect("theme lock");
+        if *guard != next {
+            info!(theme = %next.name, mode = %next.mode, accent = %next.o2, "Omarchy theme changed");
+            *guard = next.clone();
+            drop(guard);
+            self.emit(Event::ThemeChanged {
+                theme: Box::new(next),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_owner(&self) -> Option<OwnerRecord> {
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_OWNER_RECORD)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    pub fn build_setup_status(&self) -> SetupStatus {
+        self.build_setup_status_for(None)
+    }
+
+    pub fn build_setup_status_for(&self, current_user: Option<&str>) -> SetupStatus {
+        let (owner, pin_configured, enrolled_usernames) = {
+            let store = self.store.lock().expect("store lock");
+            let owner: Option<OwnerRecord> = store
+                .get_setting(SETTING_OWNER_RECORD)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let pin = store
+                .get_setting(SETTING_PARENT_PIN_HASH)
+                .ok()
+                .flatten()
+                .is_some_and(|v| !v.trim().is_empty());
+            let names: HashSet<String> = store
+                .list_children()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.username)
+                .collect();
+            (owner, pin, names)
+        };
+        let tailscale = probe_tailscale(&self.web_socket_path);
+        let candidate_accounts = discover_candidate_accounts(&enrolled_usernames);
+        SetupStatus {
+            owner,
+            current_user: current_user.map(ToOwned::to_owned),
+            pin_configured,
+            child_count: enrolled_usernames.len(),
+            tailscale,
+            candidate_accounts,
+            dry_run: self.dry_run,
+        }
+    }
+
+    pub fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().expect("store lock")
+    }
+
+    pub fn emit_event(&self, event: Event) {
+        self.emit(event);
+    }
+
+    pub fn sync_web_policies(&self) {
+        let policies = {
+            let store = self.store.lock().expect("store lock");
+            store.list_all_web_policies().unwrap_or_default()
+        };
+        apply_web_policies(&policies, self.dry_run);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    pub fn get_notification_config(&self) -> NotificationConfig {
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_NOTIFICATIONS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_notification_config(
+        &self,
+        cfg: &NotificationConfig,
+        actor: &str,
+    ) -> Result<(), String> {
+        validate_notification_config(cfg)?;
+        let raw = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        let store = self.store.lock().expect("store lock");
+        store
+            .set_setting(SETTING_NOTIFICATIONS, &raw)
+            .map_err(|e| e.to_string())?;
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            actor,
+            "notifications_updated",
+            if cfg.webhook_url.trim().is_empty() {
+                "cleared outbound webhook URL"
+            } else {
+                "updated outbound notification webhook URL"
+            },
+        );
+        Ok(())
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Processes a single authenticated IPC request and returns a structured Response.
+    pub fn handle_request(&self, peer: &PeerIdentity, req: Request) -> Response {
+        if let Err(msg) = authorize(peer, &req) {
+            warn!(
+                uid = peer.uid,
+                user = %peer.username,
+                "denied unauthorized IPC request: {msg}"
+            );
+            return Response::err(ErrorCode::Forbidden, msg);
+        }
+
+        match req {
+            Request::Ping => Response::ok(ResponseData::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                uptime_secs: self.started_at.elapsed().as_secs(),
+            }),
+
+            Request::SubscribeEvents => Response::ok(ResponseData::Subscribed),
+
+            Request::GetStatus { username } => self.handle_get_status(peer, username),
+
+            Request::CheckLogin { username } => self.handle_check_login(&username),
+
+            Request::SubmitRequest {
+                kind,
+                target,
+                requested_mins,
+                note,
+            } => self.handle_submit_request(peer, kind, target, requested_mins, note),
+
+            Request::VerifyPinUnlock {
+                pin,
+                grant_mins,
+                username,
+            } => self.handle_verify_pin_unlock(peer, &pin, grant_mins, username.as_deref()),
+
+            Request::AddChild {
+                username,
+                uid,
+                display_name,
+            } => self.handle_add_child(peer, &username, uid, display_name),
+
+            Request::RemoveChild { username } => self.handle_remove_child(peer, &username),
+
+            Request::ListChildren => {
+                let store = self.store.lock().expect("store lock");
+                match store.list_children() {
+                    Ok(children) => Response::ok(ResponseData::Children { children }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::SetSchedule {
+                username,
+                schedules,
+            } => self.handle_set_schedule(peer, &username, &schedules),
+
+            Request::GetSchedule { username } => {
+                let store = self.store.lock().expect("store lock");
+                let child = match require_child(&store, &username) {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                };
+                match store.get_schedules(child.uid) {
+                    Ok(schedules) => Response::ok(ResponseData::Schedules {
+                        username: child.username,
+                        schedules,
+                    }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::GrantTime {
+                username,
+                kind,
+                minutes,
+                target,
+                reason,
+            } => self.handle_grant_time(peer, &username, kind, minutes, target, reason),
+
+            Request::LockChild { username, minutes } => {
+                self.handle_lock_child(peer, &username, minutes)
+            }
+
+            Request::UnlockChild { username } => self.handle_unlock_child(peer, &username),
+
+            Request::ListRequests { include_resolved } => {
+                let store = self.store.lock().expect("store lock");
+                match store.list_requests(include_resolved) {
+                    Ok(requests) => Response::ok(ResponseData::Requests { requests }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::ResolveRequest {
+                request_id,
+                approve,
+                override_mins,
+            } => self.handle_resolve_request(peer, &request_id, approve, override_mins),
+
+            Request::SetParentPin { pin } => self.handle_set_pin(peer, &pin),
+
+            Request::GetReport { username, days } => {
+                let store = self.store.lock().expect("store lock");
+                let child = match require_child(&store, &username) {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                };
+                match store.usage_report(&child, days) {
+                    Ok(report) => Response::ok(ResponseData::Report(report)),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::GetAudit { limit } => {
+                let store = self.store.lock().expect("store lock");
+                match store.recent_audit(limit) {
+                    Ok(entries) => Response::ok(ResponseData::Audit { entries }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::AddAppRule {
+                username,
+                label,
+                match_type,
+                match_value,
+                action,
+                daily_limit_mins,
+            } => self.handle_add_app_rule(
+                peer,
+                &username,
+                &label,
+                match_type,
+                &match_value,
+                action,
+                daily_limit_mins,
+            ),
+
+            Request::RemoveAppRule { rule_id } => {
+                let store = self.store.lock().expect("store lock");
+                match store.remove_app_rule(&rule_id) {
+                    Ok(()) => {
+                        let _ = store.append_audit(
+                            AuditSeverity::Info,
+                            &peer.username,
+                            "app_rule_removed",
+                            &format!("removed app rule {rule_id}"),
+                        );
+                        Response::ok(ResponseData::AppRuleRemoved { rule_id })
+                    }
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::ListAppRules { username } => {
+                let store = self.store.lock().expect("store lock");
+                let child = match require_child(&store, &username) {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                };
+                match store.list_app_rules(child.uid) {
+                    Ok(rules) => Response::ok(ResponseData::AppRules {
+                        username: child.username,
+                        rules,
+                    }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::GetAppUsage { username, days } => {
+                let store = self.store.lock().expect("store lock");
+                let child = match require_child(&store, &username) {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                };
+                match store.app_usage_since(child.uid, days) {
+                    Ok(usage) => Response::ok(ResponseData::AppUsage {
+                        username: child.username,
+                        days: usage,
+                    }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::DiscoverApps => Response::ok(ResponseData::InstalledApps {
+                apps: discover_installed_apps(),
+            }),
+
+            Request::GetWebPolicy { username } => {
+                let store = self.store.lock().expect("store lock");
+                let child = match require_child(&store, &username) {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                };
+                match store.get_web_policy(child.uid) {
+                    Ok(policy) => Response::ok(ResponseData::WebPolicy {
+                        username: child.username,
+                        policy,
+                    }),
+                    Err(e) => db_err(e),
+                }
+            }
+
+            Request::SetWebPolicy { username, policy } => {
+                if let Err(msg) = validate_web_policy(&policy) {
+                    return Response::err(ErrorCode::BadRequest, msg);
+                }
+                let child_username = {
+                    let store = self.store.lock().expect("store lock");
+                    let child = match require_child(&store, &username) {
+                        Ok(c) => c,
+                        Err(resp) => return *resp,
+                    };
+                    if let Err(e) = store.set_web_policy(child.uid, &policy) {
+                        return db_err(e);
+                    }
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "web_policy_updated",
+                        &format!(
+                            "enabled={} dns={} for {}",
+                            policy.enabled,
+                            policy.dns_server.as_deref().unwrap_or("none"),
+                            child.username
+                        ),
+                    );
+                    child.username
+                };
+                self.sync_web_policies();
+                Response::ok(ResponseData::WebPolicy {
+                    username: child_username,
+                    policy,
+                })
+            }
+
+            Request::SyncStatus => {
+                let store = self.store.lock().expect("store lock");
+                let devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
+                Response::ok(ResponseData::SyncStatus {
+                    role: self.sync.role,
+                    device_id: self.sync.device_id.clone(),
+                    device_name: self.sync.device_name.clone(),
+                    hub_url: self.sync.hub_url.clone(),
+                    devices,
+                })
+            }
+
+            Request::GetSetupStatus => Response::ok(ResponseData::SetupStatus(Box::new(
+                self.build_setup_status_for(Some(&peer.username)),
+            ))),
+
+            Request::ConfigureTailscale {
+                https_port,
+                disable,
+            } => {
+                match configure_tailscale_serve(
+                    &self.web_socket_path,
+                    https_port,
+                    disable,
+                    self.dry_run,
+                ) {
+                    Ok(_) => {
+                        {
+                            let store = self.store.lock().expect("store lock");
+                            let _ = store.append_audit(
+                                AuditSeverity::Info,
+                                &peer.username,
+                                if disable {
+                                    "tailscale_serve_disabled"
+                                } else {
+                                    "tailscale_serve_configured"
+                                },
+                                &format!(
+                                    "{} Tailscale Serve on HTTPS port {https_port}",
+                                    if disable { "disabled" } else { "enabled" }
+                                ),
+                            );
+                        }
+                        Response::ok(ResponseData::SetupStatus(Box::new(
+                            self.build_setup_status_for(Some(&peer.username)),
+                        )))
+                    }
+                    Err(e) => Response::err(ErrorCode::BadRequest, e),
+                }
+            }
+
+            Request::ClaimOwner {
+                display_name,
+                tailscale_login,
+                pin,
+                enable_tailscale,
+                https_port,
+            } => self.handle_claim_owner(
+                peer,
+                display_name,
+                tailscale_login,
+                pin,
+                enable_tailscale,
+                https_port,
+            ),
+        }
+    }
+
+    fn build_child_status(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        now_local: DateTime<Local>,
+    ) -> Result<ChildStatus, DbError> {
+        let schedules = store.get_schedules(child.uid)?;
+        let today = now_local.date_naive();
+        let local_active_secs = store.active_secs_on_date(child.uid, today)?;
+        let remote_active_secs = store
+            .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+            .unwrap_or(0);
+        let active_secs = local_active_secs.saturating_add(remote_active_secs);
+        let now_utc: DateTime<Utc> = now_local.into();
+        let active_grants = store.active_grants(child.uid, now_utc)?;
+        let pending_requests = store.pending_request_count(child.uid)?;
+        let app_usage_today = store.app_usage_on_date(child.uid, today)?;
+        let access = evaluate_access(child, &schedules, active_secs, &active_grants, now_local);
+
+        let snap = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(&child.uid)
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(ChildStatus {
+            child: child.clone(),
+            online: snap.online,
+            session_locked: snap.locked,
+            idle: snap.idle,
+            access,
+            active_grants,
+            pending_requests,
+            app_usage_today,
+        })
+    }
+
+    fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
+        let store = self.store.lock().expect("store lock");
+        let now_local = Local::now();
+
+        if !peer.is_admin {
+            return match store.get_child_by_uid(peer.uid) {
+                Ok(Some(child)) => match self.build_child_status(&store, &child, now_local) {
+                    Ok(status) => Response::ok(ResponseData::Status {
+                        managed: true,
+                        is_admin: false,
+                        caller_is_child: true,
+                        children: vec![status],
+                    }),
+                    Err(e) => db_err(e),
+                },
+                Ok(None) => Response::ok(ResponseData::Status {
+                    managed: false,
+                    is_admin: false,
+                    caller_is_child: false,
+                    children: Vec::new(),
+                }),
+                Err(e) => db_err(e),
+            };
+        }
+
+        let caller_is_child = store
+            .get_child_by_uid(peer.uid)
+            .ok()
+            .flatten()
+            .is_some();
+
+        let target_children = match username {
+            Some(ref u) => match require_child(&store, u) {
+                Ok(c) => vec![c],
+                Err(resp) => return *resp,
+            },
+            None => match store.list_children() {
+                Ok(list) => list,
+                Err(e) => return db_err(e),
+            },
+        };
+
+        let mut statuses = Vec::with_capacity(target_children.len());
+        for child in &target_children {
+            match self.build_child_status(&store, child, now_local) {
+                Ok(s) => statuses.push(s),
+                Err(e) => return db_err(e),
+            }
+        }
+        Response::ok(ResponseData::Status {
+            managed: !statuses.is_empty(),
+            is_admin: true,
+            caller_is_child,
+            children: statuses,
+        })
+    }
+
+    fn handle_check_login(&self, username: &str) -> Response {
+        // Never block root under any circumstance.
+        if username == "root" {
+            return Response::ok(ResponseData::Login(LoginDecision {
+                managed: false,
+                allowed: true,
+                message: None,
+                reason: None,
+            }));
+        }
+        let store = self.store.lock().expect("store lock");
+        let child = match store.get_child_by_username(username) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Response::ok(ResponseData::Login(LoginDecision {
+                    managed: false,
+                    allowed: true,
+                    message: None,
+                    reason: None,
+                }));
+            }
+            Err(e) => return db_err(e),
+        };
+
+        let now_local = Local::now();
+        let status = match self.build_child_status(&store, &child, now_local) {
+            Ok(s) => s,
+            Err(e) => return db_err(e),
+        };
+
+        let message = status
+            .access
+            .lock_reason
+            .as_ref()
+            .map(|r| r.user_message(status.access.next_allowed.as_deref()));
+
+        if !status.access.allowed {
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                username,
+                "login_denied",
+                message.as_deref().unwrap_or("blocked"),
+            );
+        }
+
+        Response::ok(ResponseData::Login(LoginDecision {
+            managed: true,
+            allowed: status.access.allowed,
+            message,
+            reason: status.access.lock_reason,
+        }))
+    }
+
+    fn handle_submit_request(
+        &self,
+        peer: &PeerIdentity,
+        kind: RequestKind,
+        target: Option<String>,
+        requested_mins: u32,
+        note: Option<String>,
+    ) -> Response {
+        if requested_mins == 0 || requested_mins > MAX_GRANT_MINUTES {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("requested_mins must be between 1 and {MAX_GRANT_MINUTES}"),
+            );
+        }
+        if let Some(ref n) = note
+            && n.len() > MAX_TEXT_LEN
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("note exceeds {MAX_TEXT_LEN} bytes"),
+            );
+        }
+        if let Some(ref t) = target
+            && t.len() > MAX_TEXT_LEN
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("target exceeds {MAX_TEXT_LEN} bytes"),
+            );
+        }
+
+        let store = self.store.lock().expect("store lock");
+        let req = match store.create_request(peer.uid, kind, target, requested_mins, note) {
+            Ok(r) => r,
+            Err(e) => return db_err(e),
+        };
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "request_created",
+            &format!("{:?} +{}m (id={})", req.kind, req.requested_mins, req.id),
+        );
+        self.emit(Event::RequestCreated {
+            request: req.clone(),
+        });
+        Response::ok(ResponseData::Request(req))
+    }
+
+    fn handle_verify_pin_unlock(
+        &self,
+        peer: &PeerIdentity,
+        pin: &str,
+        grant_mins: u32,
+        target_username: Option<&str>,
+    ) -> Response {
+        if grant_mins == 0 || grant_mins > MAX_GRANT_MINUTES {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("grant_mins must be between 1 and {MAX_GRANT_MINUTES}"),
+            );
+        }
+
+        let now = Utc::now();
+        let store = self.store.lock().expect("store lock");
+        let child = if let Some(uname) = target_username.filter(|s| !s.trim().is_empty()) {
+            match require_child(&store, uname.trim()) {
+                Ok(c) => c,
+                Err(resp) => return *resp,
+            }
+        } else {
+            match store.get_child_by_uid(peer.uid) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Response::err(
+                        ErrorCode::NotFound,
+                        "caller is not an enrolled child account",
+                    );
+                }
+                Err(e) => return db_err(e),
+            }
+        };
+
+        // Enforce rate-limit cooldown before running Argon2id.
+        match store.pin_cooldown_remaining_secs(child.uid, now) {
+            Ok(rem) if rem > 0 => {
+                return Response::err(
+                    ErrorCode::RateLimited,
+                    format!("Too many failed PIN attempts. Try again in {rem}s."),
+                );
+            }
+            Err(e) => return db_err(e),
+            Ok(_) => {}
+        }
+
+        let Some(stored_hash) = (match store.get_setting(SETTING_PARENT_PIN_HASH) {
+            Ok(v) => v,
+            Err(e) => return db_err(e),
+        }) else {
+            return Response::err(
+                ErrorCode::PinNotConfigured,
+                "Parent PIN has not been configured yet.",
+            );
+        };
+
+        if !verify_pin(pin, &stored_hash) {
+            let outcome = match store.record_pin_failure(child.uid, now) {
+                Ok(o) => o,
+                Err(e) => return db_err(e),
+            };
+            let severity = if outcome.escalated_severe {
+                AuditSeverity::Severe
+            } else {
+                AuditSeverity::Warn
+            };
+            let msg = format!(
+                "Failed parent PIN attempt for {} ({} recent failures)",
+                child.username, outcome.recent_failures
+            );
+            let _ = store.append_audit(severity, &child.username, "pin_unlock_failed", &msg);
+
+            if outcome.escalated_severe {
+                self.emit(Event::SecurityAlert {
+                    child_uid: Some(child.uid),
+                    severity: AuditSeverity::Severe,
+                    action: "pin_unlock_failed".to_string(),
+                    message: msg,
+                });
+            }
+            return Response::err(ErrorCode::InvalidPin, "Incorrect parent PIN.");
+        }
+
+        let _ = store.clear_pin_failures(child.uid);
+
+        // Clear any manual lock and grant both extra screen time + downtime bypass for `grant_mins`.
+        let _ = store.set_manual_lock(child.uid, None);
+        let expires_at = now + ChronoDuration::minutes(i64::from(grant_mins));
+        let end_of_day_expires = end_of_local_day_utc(Local::now());
+        let _ = store.add_grant(NewGrant {
+            child_uid: child.uid,
+            kind: GrantKind::DowntimeBypass,
+            delta_mins: grant_mins,
+            target: None,
+            granted_by: "local-pin",
+            reason: Some("Parent local PIN unlock".to_string()),
+            expires_at,
+        });
+        let grant = match store.add_grant(NewGrant {
+            child_uid: child.uid,
+            kind: GrantKind::ScreenTime,
+            delta_mins: grant_mins,
+            target: None,
+            granted_by: "local-pin",
+            reason: Some("Parent local PIN unlock".to_string()),
+            expires_at: end_of_day_expires.max(expires_at),
+        }) {
+            Ok(g) => g,
+            Err(e) => return db_err(e),
+        };
+
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &child.username,
+            "pin_unlock_granted",
+            &format!("+{grant_mins}m granted via local Parent PIN"),
+        );
+
+        self.grace_deadlines
+            .lock()
+            .expect("grace lock")
+            .remove(&child.uid);
+
+        if let Ok(status) = self.build_child_status(&store, &child, Local::now()) {
+            self.emit(Event::StatusChanged {
+                child_uid: child.uid,
+                username: child.username.clone(),
+                access: status.access,
+            });
+        }
+
+        Response::ok(ResponseData::PinUnlocked { grant })
+    }
+
+    fn handle_claim_owner(
+        &self,
+        peer: &PeerIdentity,
+        display_name: Option<String>,
+        tailscale_login: Option<String>,
+        pin: Option<String>,
+        enable_tailscale: bool,
+        https_port: u16,
+    ) -> Response {
+        let existing = self.get_owner();
+        let caller_ts = peer.username.strip_prefix("tailscale:").map(str::trim);
+        if let Some(ref cur) = existing {
+            let is_same_local = !peer.username.starts_with("tailscale:")
+                && (peer.uid == 0 || cur.username.eq_ignore_ascii_case(&peer.username));
+            let is_same_ts = caller_ts.is_some_and(|t| {
+                cur.tailscale_login
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case(t))
+            });
+            if !is_same_local && !is_same_ts {
+                return Response::err(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "household owner is already claimed by '{}' ({})",
+                        cur.display_name, cur.username
+                    ),
+                );
+            }
+        }
+
+        if let Some(ref raw_pin) = pin
+            && let Err(e) = hash_pin(raw_pin)
+        {
+            return Response::err(ErrorCode::BadRequest, e);
+        }
+
+        if enable_tailscale
+            && let Err(e) = configure_tailscale_serve(
+                &self.web_socket_path,
+                https_port,
+                false,
+                self.dry_run,
+            )
+        {
+            return Response::err(ErrorCode::BadRequest, e);
+        }
+
+        let ts_probe = probe_tailscale(&self.web_socket_path);
+        let resolved_ts_login = tailscale_login
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| caller_ts.map(ToOwned::to_owned))
+            .or_else(|| existing.as_ref().and_then(|o| o.tailscale_login.clone()))
+            .or(ts_probe.login_name);
+
+        let (owner_username, owner_uid) = if !peer.username.starts_with("tailscale:") {
+            (peer.username.clone(), peer.uid)
+        } else if let Some(ref cur) = existing {
+            (cur.username.clone(), cur.uid)
+        } else {
+            let fallback_name = resolved_ts_login
+                .as_deref()
+                .and_then(|s| s.split('@').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("guardian")
+                .to_string();
+            (fallback_name, peer.uid)
+        };
+
+        let resolved_display = display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().map(|o| o.display_name.clone()))
+            .unwrap_or_else(|| {
+                let mut chars = owner_username.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => "Guardian".to_string(),
+                }
+            });
+
+        let owner = OwnerRecord {
+            username: owner_username.clone(),
+            uid: owner_uid,
+            display_name: resolved_display,
+            tailscale_login: resolved_ts_login,
+            claimed_at: existing
+                .as_ref()
+                .map(|o| o.claimed_at)
+                .unwrap_or_else(Utc::now),
+        };
+
+        let raw_owner = match serde_json::to_string(&owner) {
+            Ok(s) => s,
+            Err(e) => return Response::err(ErrorCode::Internal, e.to_string()),
+        };
+
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_OWNER_RECORD, &raw_owner) {
+                return db_err(e);
+            }
+            if let Some(ref raw_pin) = pin
+                && let Ok(hashed) = hash_pin(raw_pin)
+                && let Err(e) = store.set_setting(SETTING_PARENT_PIN_HASH, &hashed)
+            {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "owner_claimed",
+                &format!(
+                    "primary guardian '{}' (@{}, tailscale={})",
+                    owner.display_name,
+                    owner.username,
+                    owner.tailscale_login.as_deref().unwrap_or("none")
+                ),
+            );
+        }
+
+        Response::ok(ResponseData::SetupStatus(Box::new(
+            self.build_setup_status_for(Some(&peer.username)),
+        )))
+    }
+
+    fn handle_add_child(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        explicit_uid: Option<u32>,
+        display_name: Option<String>,
+    ) -> Response {
+        let username = username.trim();
+        if username.is_empty() || username.len() > 64 || username == "root" {
+            return Response::err(ErrorCode::BadRequest, "invalid child username");
+        }
+        if let Some(owner) = self.get_owner()
+            && owner.username.eq_ignore_ascii_case(username)
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("cannot enroll the household owner '{username}' as a child account"),
+            );
+        }
+        let uid = match explicit_uid.or_else(|| uid_for_username(username)) {
+            Some(u) if u > 0 => u,
+            _ => {
+                return Response::err(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Linux user '{username}' not found (create the user account first or pass --uid for testing)"
+                    ),
+                );
+            }
+        };
+        let display = display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| username.to_string());
+
+        let store = self.store.lock().expect("store lock");
+        match store.add_child(uid, username, &display) {
+            Ok(child) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "child_added",
+                    &format!("enrolled {username} (uid {uid})"),
+                );
+                info!(username = %child.username, uid = child.uid, "enrolled child");
+                Response::ok(ResponseData::Child(child))
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_remove_child(&self, peer: &PeerIdentity, username: &str) -> Response {
+        let store = self.store.lock().expect("store lock");
+        match store.remove_child(username) {
+            Ok(()) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "child_removed",
+                    &format!("removed {username}"),
+                );
+                Response::ok(ResponseData::Removed {
+                    username: username.to_string(),
+                })
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_set_schedule(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        schedules: &[vesper_common::protocol::DaySchedule],
+    ) -> Response {
+        let store = self.store.lock().expect("store lock");
+        let child = match require_child(&store, username) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        if let Err(e) = store.set_schedules(child.uid, schedules) {
+            return db_err(e);
+        }
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "schedule_updated",
+            &format!("updated {} schedule entries for {username}", schedules.len()),
+        );
+        if let Ok(status) = self.build_child_status(&store, &child, Local::now()) {
+            self.emit(Event::StatusChanged {
+                child_uid: child.uid,
+                username: child.username.clone(),
+                access: status.access,
+            });
+        }
+        Response::ok(ResponseData::Schedules {
+            username: child.username,
+            schedules: schedules.to_vec(),
+        })
+    }
+
+    fn handle_grant_time(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        kind: GrantKind,
+        minutes: u32,
+        target: Option<String>,
+        reason: Option<String>,
+    ) -> Response {
+        if minutes == 0 || minutes > MAX_GRANT_MINUTES {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("minutes must be between 1 and {MAX_GRANT_MINUTES}"),
+            );
+        }
+        if let Some(ref r) = reason
+            && r.len() > MAX_TEXT_LEN
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("reason exceeds {MAX_TEXT_LEN} bytes"),
+            );
+        }
+        let store = self.store.lock().expect("store lock");
+        let child = match require_child(&store, username) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+
+        let now = Utc::now();
+        let expires_at = match kind {
+            GrantKind::ScreenTime => {
+                end_of_local_day_utc(Local::now()).max(now + ChronoDuration::minutes(i64::from(minutes)))
+            }
+            GrantKind::DowntimeBypass | GrantKind::AppTime | GrantKind::AppUnlock => {
+                now + ChronoDuration::minutes(i64::from(minutes))
+            }
+        };
+
+        let grant = match store.add_grant(NewGrant {
+            child_uid: child.uid,
+            kind,
+            delta_mins: minutes,
+            target,
+            granted_by: &peer.username,
+            reason: reason.clone(),
+            expires_at,
+        }) {
+            Ok(g) => g,
+            Err(e) => return db_err(e),
+        };
+
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "grant_added",
+            &format!(
+                "{:?} +{}m to {} ({})",
+                kind,
+                minutes,
+                child.username,
+                reason.as_deref().unwrap_or("no reason")
+            ),
+        );
+
+        self.grace_deadlines
+            .lock()
+            .expect("grace lock")
+            .remove(&child.uid);
+
+        if let Ok(status) = self.build_child_status(&store, &child, Local::now()) {
+            self.emit(Event::StatusChanged {
+                child_uid: child.uid,
+                username: child.username.clone(),
+                access: status.access,
+            });
+        }
+        Response::ok(ResponseData::Grant(grant))
+    }
+
+    fn handle_lock_child(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        minutes: Option<u32>,
+    ) -> Response {
+        let store = self.store.lock().expect("store lock");
+        let child = match require_child(&store, username) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let lock_until = match minutes {
+            Some(m) if m > 0 && m <= 7 * 24 * 60 => Utc::now() + ChronoDuration::minutes(i64::from(m)),
+            Some(_) => {
+                return Response::err(ErrorCode::BadRequest, "invalid lock duration");
+            }
+            None => Utc::now() + ChronoDuration::days(3650),
+        };
+        let updated = match store.set_manual_lock(child.uid, Some(lock_until)) {
+            Ok(c) => c,
+            Err(e) => return db_err(e),
+        };
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "child_locked",
+            &format!("locked {} until {}", updated.username, lock_until.to_rfc3339()),
+        );
+        if let Ok(status) = self.build_child_status(&store, &updated, Local::now()) {
+            self.emit(Event::StatusChanged {
+                child_uid: updated.uid,
+                username: updated.username.clone(),
+                access: status.access,
+            });
+        }
+        Response::ok(ResponseData::Child(updated))
+    }
+
+    fn handle_unlock_child(&self, peer: &PeerIdentity, username: &str) -> Response {
+        let store = self.store.lock().expect("store lock");
+        let child = match require_child(&store, username) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        let updated = match store.set_manual_lock(child.uid, None) {
+            Ok(c) => c,
+            Err(e) => return db_err(e),
+        };
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "child_unlocked",
+            &format!("cleared manual lock for {}", updated.username),
+        );
+        self.grace_deadlines
+            .lock()
+            .expect("grace lock")
+            .remove(&updated.uid);
+        if let Ok(status) = self.build_child_status(&store, &updated, Local::now()) {
+            self.emit(Event::StatusChanged {
+                child_uid: updated.uid,
+                username: updated.username.clone(),
+                access: status.access,
+            });
+        }
+        Response::ok(ResponseData::Child(updated))
+    }
+
+    fn handle_resolve_request(
+        &self,
+        peer: &PeerIdentity,
+        request_id: &str,
+        approve: bool,
+        override_mins: Option<u32>,
+    ) -> Response {
+        let store = self.store.lock().expect("store lock");
+        let resolved = match store.resolve_request(request_id, approve, &peer.username) {
+            Ok(r) => r,
+            Err(e) => return db_err(e),
+        };
+
+        if approve {
+            let mins = override_mins.unwrap_or(resolved.requested_mins).clamp(1, MAX_GRANT_MINUTES);
+            let now = Utc::now();
+            let (grant_kind, expires_at) = match resolved.kind {
+                RequestKind::MoreTime => (
+                    GrantKind::ScreenTime,
+                    end_of_local_day_utc(Local::now()).max(now + ChronoDuration::minutes(i64::from(mins))),
+                ),
+                RequestKind::DowntimeBypass => (
+                    GrantKind::DowntimeBypass,
+                    now + ChronoDuration::minutes(i64::from(mins)),
+                ),
+                RequestKind::UnlockApp => (
+                    GrantKind::AppUnlock,
+                    now + ChronoDuration::minutes(i64::from(mins)),
+                ),
+            };
+            let _ = store.add_grant(NewGrant {
+                child_uid: resolved.child_uid,
+                kind: grant_kind,
+                delta_mins: mins,
+                target: resolved.target.clone(),
+                granted_by: &peer.username,
+                reason: Some(format!("Approved request {}", resolved.id)),
+                expires_at,
+            });
+            self.grace_deadlines
+                .lock()
+                .expect("grace lock")
+                .remove(&resolved.child_uid);
+        }
+
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            if approve {
+                "request_approved"
+            } else {
+                "request_denied"
+            },
+            &format!("request {} for {}", resolved.id, resolved.username),
+        );
+
+        self.emit(Event::RequestResolved {
+            request: resolved.clone(),
+        });
+
+        if let Ok(Some(child)) = store.get_child_by_uid(resolved.child_uid)
+            && let Ok(status) = self.build_child_status(&store, &child, Local::now())
+        {
+            self.emit(Event::StatusChanged {
+                child_uid: child.uid,
+                username: child.username,
+                access: status.access,
+            });
+        }
+
+        Response::ok(ResponseData::Request(resolved))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_add_app_rule(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        label: &str,
+        match_type: AppMatchType,
+        match_value: &str,
+        action: AppAction,
+        daily_limit_mins: Option<u32>,
+    ) -> Response {
+        if label.len() > MAX_TEXT_LEN || match_value.len() > MAX_TEXT_LEN {
+            return Response::err(ErrorCode::BadRequest, "app rule fields exceed length limit");
+        }
+        if let Some(m) = daily_limit_mins
+            && m > MAX_GRANT_MINUTES
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("daily_limit_mins exceeds {MAX_GRANT_MINUTES}"),
+            );
+        }
+        let store = self.store.lock().expect("store lock");
+        let child = match require_child(&store, username) {
+            Ok(c) => c,
+            Err(resp) => return *resp,
+        };
+        match store.add_app_rule(NewAppRule {
+            child_uid: child.uid,
+            label,
+            match_type,
+            match_value,
+            action,
+            daily_limit_mins,
+        }) {
+            Ok(rule) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "app_rule_added",
+                    &format!(
+                        "{:?} {:?}:{} ({}) for {}",
+                        rule.action, rule.match_type, rule.match_value, rule.label, child.username
+                    ),
+                );
+                Response::ok(ResponseData::AppRule(rule))
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_set_pin(&self, peer: &PeerIdentity, pin: &str) -> Response {
+        let hash = match hash_pin(pin) {
+            Ok(h) => h,
+            Err(msg) => return Response::err(ErrorCode::BadRequest, msg),
+        };
+        let store = self.store.lock().expect("store lock");
+        if let Err(e) = store.set_setting(SETTING_PARENT_PIN_HASH, &hash) {
+            return db_err(e);
+        }
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "parent_pin_updated",
+            "updated Argon2id Parent PIN hash",
+        );
+        Response::ok(ResponseData::PinUpdated)
+    }
+
+    /// Periodic enforcement & screen-time accounting tick.
+    pub fn tick<Tz: TimeZone>(
+        &self,
+        provider: &dyn SessionProvider,
+        proc_provider: &dyn ProcessProvider,
+        elapsed: Duration,
+        now_local: DateTime<Tz>,
+    ) {
+        let delta_secs = clamp_tick_delta(elapsed, self.max_tick_secs);
+        let live_sessions = provider.list_sessions();
+
+        let mut by_uid: HashMap<u32, SessionInfo> = HashMap::new();
+        for s in live_sessions {
+            by_uid
+                .entry(s.uid)
+                .and_modify(|existing| {
+                    // Prefer an active, unlocked graphical session if the user has multiple.
+                    if (s.active && !s.locked) && (!existing.active || existing.locked) {
+                        *existing = s.clone();
+                    }
+                })
+                .or_insert(s);
+        }
+
+        let children = {
+            let store = self.store.lock().expect("store lock");
+            match store.list_children() {
+                Ok(list) => list,
+                Err(e) => {
+                    warn!("failed to list children on tick: {e}");
+                    return;
+                }
+            }
+        };
+
+        let today = now_local.date_naive();
+        let now_utc: DateTime<Utc> = now_local.to_utc();
+        let now_mono = Instant::now();
+
+        for child in &children {
+            let maybe_session = by_uid.get(&child.uid);
+            let snapshot = match maybe_session {
+                Some(s) => SessionSnapshot {
+                    online: true,
+                    locked: s.locked,
+                    idle: s.idle,
+                },
+                None => SessionSnapshot::default(),
+            };
+            self.sessions
+                .lock()
+                .expect("sessions lock")
+                .insert(child.uid, snapshot.clone());
+
+            let (schedules, active_secs, grants) = {
+                let store = self.store.lock().expect("store lock");
+                if delta_secs > 0
+                    && let Some(s) = maybe_session
+                    && s.active
+                    && !s.locked
+                {
+                    let (act, idl) = if s.idle { (0, delta_secs) } else { (delta_secs, 0) };
+                    if let Err(e) = store.record_usage(child.uid, today, act, idl) {
+                        warn!("failed to record usage for {}: {e}", child.username);
+                    }
+                }
+                let schedules = store.get_schedules(child.uid).unwrap_or_default();
+                let local_active = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+                let remote_active = store
+                    .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                    .unwrap_or(0);
+                let active_secs = local_active.saturating_add(remote_active);
+                let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+                (schedules, active_secs, grants)
+            };
+
+            let decision =
+                evaluate_access(child, &schedules, active_secs, &grants, now_local.clone());
+
+            // Emit warning transitions once per threshold crossing.
+            if decision.allowed {
+                self.grace_deadlines
+                    .lock()
+                    .expect("grace lock")
+                    .remove(&child.uid);
+
+                let mut last_warn = self.last_warnings.lock().expect("warn lock");
+                let prev = last_warn
+                    .get(&child.uid)
+                    .copied()
+                    .unwrap_or(WarningLevel::None);
+                if decision.warning_level != prev {
+                    last_warn.insert(child.uid, decision.warning_level);
+                    if decision.warning_level != WarningLevel::None {
+                        let rem = decision.remaining_secs.unwrap_or(0);
+                        let mins = rem.div_ceil(60);
+                        self.emit(Event::Warning {
+                            child_uid: child.uid,
+                            username: child.username.clone(),
+                            level: decision.warning_level,
+                            remaining_secs: rem,
+                            message: format!("{mins} minute(s) of screen time remaining."),
+                        });
+                    }
+                }
+            } else if let Some(s) = maybe_session
+                && s.active
+                && !s.locked
+            {
+                let reason = decision
+                    .lock_reason
+                    .clone()
+                    .unwrap_or(vesper_common::protocol::LockReason::DailyLimitReached);
+                let mut deadlines = self.grace_deadlines.lock().expect("grace lock");
+                match deadlines.get(&child.uid).copied() {
+                    None => {
+                        let deadline = now_mono + Duration::from_secs(self.grace_secs);
+                        deadlines.insert(child.uid, deadline);
+                        let msg = reason.user_message(decision.next_allowed.as_deref());
+                        self.emit(Event::LockOverlay {
+                            child_uid: child.uid,
+                            username: child.username.clone(),
+                            reason,
+                            grace_secs: self.grace_secs,
+                            message: msg,
+                        });
+                        if self.grace_secs == 0
+                            && let Err(e) = provider.lock_session(&s.id)
+                        {
+                            warn!("failed to lock session {}: {e}", s.id);
+                        }
+                    }
+                    Some(deadline) if now_mono >= deadline => {
+                        info!(
+                            user = %child.username,
+                            session = %s.id,
+                            "grace period elapsed; enforcing session lock"
+                        );
+                        if let Err(e) = provider.lock_session(&s.id) {
+                            warn!("failed to lock session {}: {e}", s.id);
+                        } else {
+                            deadlines.remove(&child.uid);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        self.tick_apps(&children, &by_uid, proc_provider, delta_secs, today, now_utc, now_mono);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_apps(
+        &self,
+        children: &[ChildRecord],
+        sessions_by_uid: &HashMap<u32, SessionInfo>,
+        proc_provider: &dyn ProcessProvider,
+        delta_secs: u64,
+        today: chrono::NaiveDate,
+        now_utc: DateTime<Utc>,
+        now_mono: Instant,
+    ) {
+        if children.is_empty() {
+            return;
+        }
+        let child_by_uid: HashMap<u32, &ChildRecord> =
+            children.iter().map(|c| (c.uid, c)).collect();
+        let uids: Vec<u32> = children.iter().map(|c| c.uid).collect();
+        let running = proc_provider.list_user_apps(&uids);
+
+        let live_pids: HashSet<u32> = running.iter().map(|a| a.pid).collect();
+        self.term_sent_at
+            .lock()
+            .expect("term lock")
+            .retain(|pid, _| live_pids.contains(pid));
+
+        // Group running PIDs by (uid, app_key) so multi-process apps only count 1x per tick.
+        let mut grouped: HashMap<(u32, String), Vec<RunningApp>> = HashMap::new();
+        for app in running {
+            grouped
+                .entry((app.uid, app.app_key.clone()))
+                .or_default()
+                .push(app);
+        }
+
+        for ((uid, app_key), instances) in grouped {
+            let Some(child) = child_by_uid.get(&uid) else {
+                continue;
+            };
+            let rep = &instances[0];
+            let session_active = sessions_by_uid
+                .get(&uid)
+                .map(|s| s.active && !s.locked && !s.idle)
+                .unwrap_or(false);
+
+            let (rules, grants, used_before) = {
+                let store = self.store.lock().expect("store lock");
+                let rules = store.list_app_rules(uid).unwrap_or_default();
+                let grants = store.active_grants(uid, now_utc).unwrap_or_default();
+                let used = store
+                    .app_active_secs_on_date(uid, today, &app_key)
+                    .unwrap_or(0);
+                (rules, grants, used)
+            };
+
+            let matched_rule = find_matching_rule(&rules, rep);
+            let display_label = matched_rule
+                .map(|r| r.label.as_str())
+                .unwrap_or(rep.app_label.as_str());
+
+            let decision_before = matched_rule
+                .map(|r| evaluate_app_rule(r, &app_key, used_before, &grants, now_utc));
+
+            let should_count_usage = delta_secs > 0
+                && session_active
+                && decision_before.as_ref().map(|d| d.allowed).unwrap_or(true);
+
+            let used_after = if should_count_usage {
+                let store = self.store.lock().expect("store lock");
+                if let Err(e) = store.record_app_usage(
+                    uid,
+                    today,
+                    &app_key,
+                    display_label,
+                    rep.category.as_deref(),
+                    delta_secs,
+                ) {
+                    warn!("failed to record app usage for {}: {e}", app_key);
+                }
+                used_before.saturating_add(delta_secs)
+            } else {
+                used_before
+            };
+
+            let Some(rule) = matched_rule else {
+                continue;
+            };
+            let decision = evaluate_app_rule(rule, &app_key, used_after, &grants, now_utc);
+
+            if decision.allowed {
+                if matches!(
+                    decision.warning_level,
+                    WarningLevel::FiveMin | WarningLevel::OneMin
+                ) {
+                    let key = (uid, app_key.clone());
+                    let mut warn_map = self.last_app_warnings.lock().expect("app warn lock");
+                    let prev = warn_map.get(&key).copied().unwrap_or(WarningLevel::None);
+                    if decision.warning_level != prev {
+                        warn_map.insert(key, decision.warning_level);
+                        let rem = decision.remaining_secs.unwrap_or(0);
+                        let mins = rem.div_ceil(60);
+                        self.emit(Event::AppWarning {
+                            child_uid: uid,
+                            username: child.username.clone(),
+                            app_key: app_key.clone(),
+                            app_label: display_label.to_string(),
+                            level: decision.warning_level,
+                            remaining_secs: rem,
+                            message: format!(
+                                "{mins} minute(s) left for {display_label}."
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // App is blocked or hit its daily limit: SIGTERM -> grace -> SIGKILL.
+            let mut newly_signaled = false;
+            {
+                let mut term_map = self.term_sent_at.lock().expect("term lock");
+                for inst in &instances {
+                    match term_map.get(&inst.pid).copied() {
+                        None => {
+                            newly_signaled = true;
+                            if let Err(e) = proc_provider.terminate_pid(inst.pid, false) {
+                                warn!("SIGTERM pid {} failed: {e}", inst.pid);
+                            }
+                            term_map.insert(inst.pid, now_mono);
+                        }
+                        Some(sent_at)
+                            if now_mono.saturating_duration_since(sent_at)
+                                >= Duration::from_secs(self.app_kill_grace_secs) =>
+                        {
+                            info!(
+                                pid = inst.pid,
+                                app = %app_key,
+                                "app survived SIGTERM grace; sending SIGKILL"
+                            );
+                            if let Err(e) = proc_provider.terminate_pid(inst.pid, true) {
+                                warn!("SIGKILL pid {} failed: {e}", inst.pid);
+                            }
+                            term_map.remove(&inst.pid);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+
+            if newly_signaled {
+                let reason = decision
+                    .reason
+                    .unwrap_or_else(|| format!("{display_label} is not allowed right now."));
+                {
+                    let store = self.store.lock().expect("store lock");
+                    let _ = store.record_app_blocked(
+                        uid,
+                        today,
+                        &app_key,
+                        display_label,
+                        rep.category.as_deref(),
+                    );
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &child.username,
+                        "app_blocked",
+                        &format!("{app_key} ({display_label}): {reason}"),
+                    );
+                }
+                self.emit(Event::AppBlocked {
+                    child_uid: uid,
+                    username: child.username.clone(),
+                    app_key: app_key.clone(),
+                    app_label: display_label.to_string(),
+                    reason: reason.clone(),
+                    message: reason,
+                });
+            }
+        }
+    }
+}
+
+fn require_child(store: &Store, username: &str) -> Result<ChildRecord, Box<Response>> {
+    match store.get_child_by_username(username) {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(Box::new(Response::err(
+            ErrorCode::NotFound,
+            format!("child '{username}' is not enrolled"),
+        ))),
+        Err(e) => Err(Box::new(db_err(e))),
+    }
+}
+
+fn db_err(err: DbError) -> Response {
+    match err {
+        DbError::NotFound(m) => Response::err(ErrorCode::NotFound, m),
+        DbError::Conflict(m) => Response::err(ErrorCode::Conflict, m),
+        DbError::Invalid(m) => Response::err(ErrorCode::BadRequest, m),
+        other => Response::err(ErrorCode::Internal, other.to_string()),
+    }
+}
+
+fn end_of_local_day_utc(now_local: DateTime<Local>) -> DateTime<Utc> {
+    let tomorrow = now_local.date_naive() + ChronoDuration::days(1);
+    tomorrow
+        .and_hms_opt(0, 0, 0)
+        .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(12))
+}

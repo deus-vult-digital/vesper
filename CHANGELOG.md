@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to **Vesper** are documented in this file.
+
+## [0.4.0] — 2026-12-04
+
+### Changed
+- **Rebranded to Vesper by Deus Vult Digital**:
+  - Renamed daemon, CLI, PAM helper, and launcher binaries to `vesperd`, `vesperctl`, `vesper-pam-check`, and `vesper-console`.
+  - Renamed system paths and isolated enforcement namespaces to `/run/vesper/`, `/var/lib/vesper/`, `/etc/vesper/vesperd.env`, `vesperd.service`, `table inet vesper`, and `/etc/{chromium,brave}/policies/managed/vesper.json`.
+  - Updated Omarchy plugin ID to `dev.deusvult.vesper` and copyright/publisher to **Deus Vult Digital**.
+- **Standalone Linux Support**:
+  - Added `sudo` alongside `wheel` and `vesper-admin` in `ADMIN_GROUPS` for out-of-the-box Ubuntu/Debian compatibility in addition to Arch/Fedora/Omarchy.
+  - Added distro-agnostic `packaging/install.sh` (`--prefix`, `--uninstall`) alongside Arch `packaging/PKGBUILD`.
+- **Guardian Console Reliability**:
+  - Added password-manager autofill suppression attributes (`data-1p-ignore`, `data-lpignore`, `data-bwignore`, `autocomplete="off"`, CSS-masked PIN fields) so browser extensions do not hijack PIN or form inputs on `*.ts.net`.
+
+## [0.3.0] — 2026-12-04
+
+### Added
+- **Installed Steam, Flatpak & Desktop App Discovery**:
+  - Daemon scans Steam libraries (`appmanifest_*.acf` + `libraryfolders.vdf`, filtering Proton/runtimes), Flatpak exports, and system `.desktop` entries via admin-gated `GET /api/apps/installed` and `app discover`.
+  - Searchable **Browse Installed Apps** picker inside **Rules → Apps, Steam & Flatpak Rules** with source filter tabs (`All`, `Steam`, `Flatpak`, `Desktop`) and 1-click `30m/d`, `1h/d`, `Allow`, and `Block` buttons.
+- **Native Desktop App Launcher Entry & Guardian Crest Logo**:
+  - Added desktop launcher script, `.desktop` entry, and scalable SVG icon so Vesper launches natively from application launchers (`Super + Space` on Omarchy), auto-enables Tailscale Serve if needed, and opens as a chromeless web app window.
+  - Designed the Vesper **Guardian Crest** logo (`web/icon.svg`) with an inline live-themeable SVG mark in the Guardian Console sidebar.
+
+## [0.2.0] — 2026-12-04
+
+### Added
+- **Guardian Console Redesign & Live Omarchy Theming**:
+  - Follows the active Omarchy theme (`~/.local/state/omarchy/current/theme/colors.toml` + `theme.name`) live over SSE (`Event::ThemeChanged` / `GET /api/theme`), deriving a harmonious 3-stop accent gradient and WCAG-accessible button contrast for both dark and light themes while preserving glass cards, status pills, and smooth GPU transitions.
+  - Fixed button hover specificity, removed stepped blinking and hover hitbox shifts, prevented background SSE ticks from wiping focused inputs, and fixed narrow mobile grid containment.
+- **Guided 1-Click Setup & Tailscale Automation**:
+  - Admin-gated `GET /api/setup/status`, `POST /api/setup/tailscale`, and `setup status|tailscale` commands backed by the root daemon (no terminal or privilege prompt needed for admin accounts).
+  - Auto-discovery of unenrolled non-admin Linux accounts for 1-click enrollment with starter age presets (`Younger`, `Balanced`, `Teen`, `Unlimited`).
+  - Inline 1-tap pending request approvals right on Overview, native time pickers, 1-click Schedule / App / DNS / Domain presets, and 1-click app rules from 7-day Activity rows.
+- **Omarchy Bar / Plugin Tray Guardian Onboarding**:
+  - First-run **Primary Guardian (Owner)** claim (`POST /api/setup/claim-owner`, `setup claim-owner`): binds the parent's Linux admin account and Tailscale login as household owner, automatically restricts Tailscale PWA access to the owner, and prevents enrolling the owner as a child.
+  - Admin sessions get a 1-click **Set Up as Owner & Enable Tailscale** onboarding flow and **Open Guardian Console** directly from the bar or plugin tray.
+  - Keyboard shortcuts (`1`–`5` tabs, `r` refresh) with monospace `<kbd>` hints in the Guardian Console.
+
+## [0.1.0] — 2026-12-04
+
+### Added
+- **Privileged Daemon, CLI & PAM Login Gate**:
+  - Root-owned SQLite (`WAL`, `0600`) store for child accounts, weekday/weekend budgets, bedtime windows, grants, requests, daily usage rollups, and audit logs.
+  - Operation-scoped Unix socket IPC authenticated via kernel `SO_PEERCRED`.
+  - Argon2id Parent PIN verification with exponential backoff and 3-strikes severe security alert escalation.
+  - Idle-aware `systemd-logind` screen-time tracking with sleep-gap clamping, 15m/5m/1m warnings, grace overlay, `loginctl lock-session` enforcement, and PAM login gate.
+- **Omarchy 4 Shell Plugin**:
+  - Root-level `manifest.json` (`service`, `bar-widget`, `overlay`, `keepLoaded: true`), `Service.qml`, `Panel.qml`, `Overlay.qml`, pure JS `lib/Model.js`, and `i18n/en.json`.
+  - Bar widget supports all 4 edges, inline `shell.json` settings, countdown warnings, child "Ask for more time" flow, parent quick-grants on admin sessions, and stdin-only local Parent PIN unlock.
+- **Per-App, Flatpak & Steam Game Enforcement**:
+  - `/proc` scanner detecting `SteamAppId`, `FLATPAK_ID`, desktop IDs, binaries, and categories (`games`, `browsers`, `chat`, `terminals`), deduplicating multi-PID apps with `SIGTERM` → 5s grace → `SIGKILL`.
+- **Tailscale-Only Guardian Console PWA**:
+  - Zero-TCP-port HTTP/SSE server bound strictly to a root-only Unix socket for `tailscale serve`.
+  - Mobile-first installable PWA embedded directly in the daemon with live SSE updates, Overview, Requests, Schedules, App Rules, Web & DNS Filtering, 7-day Activity charts, Audit log, and ntfy/webhook phone push alerts.
+- **Web & DNS Filtering**:
+  - Isolated per-UID `nftables` DNS redirection + DoT/DoQ (port 853) blocking + opt-in managed Chromium/Brave/Firefox SafeSearch & domain policies.
+- **Multi-Machine Homelab Sync**:
+  - Hub-and-spoke sync over Tailscale (`--sync-role hub|spoke`) with constant-time Bearer token auth (`0600` token file) pooling daily screen time across all household Linux machines.
+- **Packaging & CI**:
+  - Arch `PKGBUILD`, hardened systemd unit, PAM snippet, Forgejo CI workflow, and setup/release documentation.

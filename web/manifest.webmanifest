@@ -1,0 +1,17 @@
+{
+  "name": "Vesper Guardian Console",
+  "short_name": "Vesper",
+  "description": "Self-hosted Linux parental controls, screen-time limits, per-app budgets, and DNS filtering.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09080a",
+  "theme_color": "#09080a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

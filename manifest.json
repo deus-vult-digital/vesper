@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.deusvult.vesper",
+  "name": "Vesper",
+  "version": "0.4.0",
+  "author": "Deus Vult Digital",
+  "license": "MIT",
+  "description": "Linux parental controls, screen-time budgets, bedtime countdowns, time requests, and local guardian unlock for Omarchy.",
+  "kinds": [
+    "service",
+    "bar-widget",
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml",
+    "overlay": "Overlay.qml"
+  },
+  "barWidget": {
+    "displayName": "Vesper",
+    "description": "Remaining screen time, daily budget breakdown, and time requests",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showRemainingText": true,
+      "hideWhenUnmanaged": true,
+      "showNotifications": true,
+      "refreshSeconds": 30,
+      "command": "vesperctl",
+      "socketPath": "/run/vesper/ctl.sock"
+    },
+    "schema": [
+      {
+        "key": "showRemainingText",
+        "type": "boolean",
+        "label": "Show remaining time in bar",
+        "defaultValue": true
+      },
+      {
+        "key": "hideWhenUnmanaged",
+        "type": "boolean",
+        "label": "Hide widget on unmanaged accounts",
+        "defaultValue": true,
+        "description": "Hide the bar button when the signed-in user is not an enrolled child and has no pending requests."
+      },
+      {
+        "key": "showNotifications",
+        "type": "boolean",
+        "label": "Desktop countdown notifications",
+        "defaultValue": true
+      },
+      {
+        "key": "refreshSeconds",
+        "type": "integer",
+        "label": "Fallback refresh interval (seconds)",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 30
+      },
+      {
+        "key": "command",
+        "type": "string",
+        "label": "vesperctl binary",
+        "defaultValue": "vesperctl",
+        "description": "Executable name or absolute path for the vesperctl CLI."
+      },
+      {
+        "key": "socketPath",
+        "type": "string",
+        "label": "vesperd socket path",
+        "defaultValue": "/run/vesper/ctl.sock",
+        "description": "Path to the vesperd control Unix socket."
+      }
+    ]
+  }
+}

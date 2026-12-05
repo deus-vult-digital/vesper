@@ -1,0 +1,17 @@
+pub mod auth;
+pub mod db;
+pub mod policy;
+pub mod protocol;
+
+pub const DEFAULT_CTL_SOCKET: &str = "/run/vesper/ctl.sock";
+pub const DEFAULT_WEB_SOCKET: &str = "/run/vesper/web.sock";
+pub const DEFAULT_DB_PATH: &str = "/var/lib/vesper/state.db";
+
+/// Maximum newline-delimited JSON frame accepted over the control socket (64 KiB).
+pub const MAX_WIRE_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum note or reason string length accepted from clients.
+pub const MAX_TEXT_LEN: usize = 240;
+
+/// Maximum minutes granted or requested in a single operation (24 hours).
+pub const MAX_GRANT_MINUTES: u32 = 24 * 60;
