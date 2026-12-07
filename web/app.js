@@ -2104,16 +2104,29 @@
     });
     const pairKidInput = el("input", {
       type: "text",
-      placeholder: "e.g. alex",
-      value: state.pairingKidName || defaultKid,
+      placeholder: "e.g. alex (or alex, sam)",
+      value: state.pairingKidName !== undefined ? state.pairingKidName : defaultKid,
     });
     const buildSpokeOneLiner = (p) => {
       const targetHub = p.hub_url || p.lan_hub_url || "https://<this-host>.<your-tailnet>.ts.net:8443";
       const safeName = (pairNameInput.value || "kids-pc").trim().replace(/[^A-Za-z0-9._-]/g, "") || "kids-pc";
-      const safeKid = (pairKidInput.value || "").trim().replace(/[^a-z0-9_-]/g, "");
-      const kidArg = safeKid ? ` --kid '${safeKid}'` : "";
-      return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArg}`;
+      const kidList = (pairKidInput.value || "")
+        .split(/[\s,]+/)
+        .map((k) => k.trim().replace(/[^a-z0-9_-]/g, ""))
+        .filter((k) => /^[a-z_][a-z0-9_-]{0,31}$/.test(k));
+      const kidArgs = kidList.map((k) => ` --kid '${k}'`).join("");
+      return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArgs}`;
     };
+    const pairCodeEl = state.hubPairing ? el("code", null, buildSpokeOneLiner(state.hubPairing)) : null;
+    const syncPairPreview = () => {
+      state.pairingMachineName = pairNameInput.value;
+      state.pairingKidName = pairKidInput.value;
+      if (pairCodeEl && state.hubPairing) {
+        pairCodeEl.textContent = buildSpokeOneLiner(state.hubPairing);
+      }
+    };
+    pairNameInput.addEventListener("input", syncPairPreview);
+    pairKidInput.addEventListener("input", syncPairPreview);
 
     root.appendChild(
       el("div", { class: "card" },
@@ -2166,7 +2179,7 @@
                       ? el("div", { class: "kid-sub", style: "color:var(--warn);margin-bottom:6px;" }, "Enable either Home Wi-Fi (LAN) or Tailscale Serve above so the kid's machine can reach this Hub.")
                       : null,
                     el("div", { class: "code-line" },
-                      el("code", null, buildSpokeOneLiner(state.hubPairing)),
+                      pairCodeEl,
                       el("button", {
                         class: "btn sm",
                         type: "button",

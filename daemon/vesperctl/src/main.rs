@@ -306,6 +306,9 @@ enum SetupCliAction {
         /// Child Linux username(s) to enroll on the kid's machine (repeatable).
         #[arg(long = "kid")]
         kids: Vec<String>,
+        /// Prefer the Home Wi-Fi (LAN) Hub URL over Tailscale when both are enabled.
+        #[arg(long)]
+        lan: bool,
     },
 }
 
@@ -551,6 +554,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         return run_remote_view(&target, host.as_deref(), video.as_deref());
     }
 
+    let mut pair_spoke_opts: Option<(String, Vec<String>, bool)> = None;
     let req = match cli.command {
         Commands::Ping => Request::Ping,
         Commands::Status { user } => Request::GetStatus { username: user },
@@ -778,7 +782,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                     port,
                 }
             }
-            SetupCliAction::PairSpoke { .. } => Request::PrepareHubPairing,
+            SetupCliAction::PairSpoke { name, kids, lan } => {
+                let clean_name = validate_spoke_name(&name)?;
+                let mut clean_kids = Vec::with_capacity(kids.len());
+                for kid in &kids {
+                    clean_kids.push(validate_spoke_kid(kid)?);
+                }
+                pair_spoke_opts = Some((clean_name, clean_kids, lan));
+                Request::PrepareHubPairing
+            }
         },
         Commands::Remote { action } => match action {
             RemoteCliAction::Status => Request::GetRemoteStatus,
@@ -866,7 +878,26 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     match resp {
         Response::Ok { data } => {
-            print_human(&data);
+            if let (
+                Some((name, kids, prefer_lan)),
+                ResponseData::HubPairing {
+                    hub_url,
+                    lan_hub_url,
+                    sync_token,
+                },
+            ) = (pair_spoke_opts.as_ref(), &data)
+            {
+                print_hub_pairing(
+                    hub_url.as_deref(),
+                    lan_hub_url.as_deref(),
+                    sync_token,
+                    name,
+                    kids,
+                    *prefer_lan,
+                );
+            } else {
+                print_human(&data);
+            }
             Ok(())
         }
         Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
@@ -1647,21 +1678,149 @@ fn print_human(data: &ResponseData) {
             lan_hub_url,
             sync_token,
         } => {
-            let best_url = hub_url
-                .as_deref()
-                .or(lan_hub_url.as_deref())
-                .unwrap_or("https://<this-host>.<your-tailnet>.ts.net:8443");
-            println!("Sync Hub enabled.");
-            if let Some(ts) = hub_url {
-                println!("Tailscale Hub URL: {ts}");
-            }
-            if let Some(lan) = lan_hub_url {
-                println!("LAN Hub URL:       {lan}");
-            }
-            println!("\nRun this single command on the kid's Omarchy/Arch machine:");
-            println!(
-                "  curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '{best_url}' --token '{sync_token}' --name 'kids-pc' --kid 'alex'"
+            print_hub_pairing(
+                hub_url.as_deref(),
+                lan_hub_url.as_deref(),
+                sync_token,
+                "kids-pc",
+                &[],
+                false,
             );
         }
+    }
+}
+
+fn validate_spoke_name(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 64
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "invalid --name '{raw}' (use 1-64 characters: letters, digits, ., _, -)"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_spoke_kid(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let mut chars = s.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
+    if s.is_empty() || s.len() > 32 || !first_ok || !rest_ok {
+        return Err(format!(
+            "invalid --kid Linux username '{raw}' (expected lowercase Linux username like 'alex')"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn format_pair_spoke_command(
+    hub_url: Option<&str>,
+    lan_hub_url: Option<&str>,
+    sync_token: &str,
+    name: &str,
+    kids: &[String],
+    prefer_lan: bool,
+) -> String {
+    let best_url = if prefer_lan {
+        lan_hub_url
+            .or(hub_url)
+            .unwrap_or("http://<this-host-lan-ip>:8480")
+    } else {
+        hub_url
+            .or(lan_hub_url)
+            .unwrap_or("https://<this-host>.<your-tailnet>.ts.net:8443")
+    };
+    let mut cmd = format!(
+        "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '{best_url}' --token '{sync_token}' --name '{name}'"
+    );
+    for kid in kids {
+        cmd.push_str(&format!(" --kid '{kid}'"));
+    }
+    cmd
+}
+
+fn print_hub_pairing(
+    hub_url: Option<&str>,
+    lan_hub_url: Option<&str>,
+    sync_token: &str,
+    name: &str,
+    kids: &[String],
+    prefer_lan: bool,
+) {
+    println!("Sync Hub enabled.");
+    if let Some(ts) = hub_url {
+        println!("Tailscale Hub URL: {ts}");
+    }
+    if let Some(lan) = lan_hub_url {
+        println!("LAN Hub URL:       {lan}");
+    }
+    if hub_url.is_none() && lan_hub_url.is_none() {
+        println!(
+            "Note: Enable Home Wi-Fi (LAN) via `vesperctl setup lan --enable` or Tailscale Serve via `vesperctl setup tailscale` so the kid's machine can reach this Hub."
+        );
+    } else if prefer_lan && lan_hub_url.is_none() {
+        println!(
+            "Note: --lan was requested, but Home Wi-Fi (LAN) is disabled; falling back to Tailscale Hub URL. Run `vesperctl setup lan --enable` to use LAN."
+        );
+    }
+    let cmd = format_pair_spoke_command(hub_url, lan_hub_url, sync_token, name, kids, prefer_lan);
+    println!("\nRun this single command on the kid's Omarchy/Arch machine:");
+    println!("  {cmd}");
+    if kids.is_empty() {
+        println!("\nTip: pass --kid <username> (repeatable) to auto-enroll child accounts on the kid's PC.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_spoke_command_substitutes_name_and_multiple_kids() {
+        let cmd = format_pair_spoke_command(
+            Some("https://hub.example.ts.net:8443"),
+            Some("http://192.168.1.10:8480"),
+            "abcdef0123456789",
+            "alex-laptop",
+            &["alex".to_string(), "sam".to_string()],
+            false,
+        );
+        assert_eq!(
+            cmd,
+            "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub 'https://hub.example.ts.net:8443' --token 'abcdef0123456789' --name 'alex-laptop' --kid 'alex' --kid 'sam'"
+        );
+    }
+
+    #[test]
+    fn pair_spoke_command_prefers_lan_when_requested() {
+        let cmd = format_pair_spoke_command(
+            Some("https://hub.example.ts.net:8443"),
+            Some("http://192.168.1.10:8480"),
+            "abcdef0123456789",
+            "livingroom-pc",
+            &[],
+            true,
+        );
+        assert_eq!(
+            cmd,
+            "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub 'http://192.168.1.10:8480' --token 'abcdef0123456789' --name 'livingroom-pc'"
+        );
+    }
+
+    #[test]
+    fn pair_spoke_validation_rejects_shell_metachars() {
+        assert!(validate_spoke_name("alex-laptop_1.local").is_ok());
+        assert!(validate_spoke_name("bad name").is_err());
+        assert!(validate_spoke_name("bad'name").is_err());
+        assert!(validate_spoke_kid("alex_1").is_ok());
+        assert!(validate_spoke_kid("Alex").is_err());
+        assert!(validate_spoke_kid("alex;rm").is_err());
     }
 }
