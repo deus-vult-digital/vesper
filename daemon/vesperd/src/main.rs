@@ -30,7 +30,7 @@ use crate::server::{bind_ctl_socket, serve_ctl};
 use crate::sessions::LogindProvider;
 use crate::state::DaemonState;
 use crate::sync::{SyncConfig, hostname, load_sync_token, spawn_spoke_sync_loop};
-use crate::web::{WebConfig, bind_web_socket, serve_web};
+use crate::web::{WebConfig, bind_web_socket, serve_tcp_web, serve_web};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliSyncRole {
@@ -60,9 +60,13 @@ struct Args {
     #[arg(long, default_value = DEFAULT_WEB_SOCKET)]
     web_socket: PathBuf,
 
-    /// Disable the embedded Parent PWA socket.
+    /// Disable the embedded Parent PWA socket and local TCP web server.
     #[arg(long)]
     no_web: bool,
+
+    /// Disable the local loopback/LAN TCP Guardian Console listener (keep Unix socket only).
+    #[arg(long)]
+    no_local_web: bool,
 
     /// Comma-separated allowlist of `Tailscale-User-Login` emails permitted to access the Parent PWA.
     #[arg(long, value_delimiter = ',')]
@@ -194,7 +198,7 @@ async fn main() {
         }
     });
 
-    let web_handle = if !args.no_web {
+    let (web_handle, tcp_web_handle) = if !args.no_web {
         let web_listener = match bind_web_socket(&args.web_socket).await {
             Ok(l) => l,
             Err(e) => {
@@ -212,11 +216,24 @@ async fn main() {
             allow_dev_unauth: args.allow_dev_unauth_web,
         });
         let web_state = Arc::clone(&state);
-        Some(tokio::spawn(async move {
-            serve_web(web_listener, web_state, web_cfg).await;
-        }))
+        let unix_h = tokio::spawn(async move {
+            serve_web(web_listener, web_state, Arc::clone(&web_cfg)).await;
+        });
+        let tcp_h = if !args.no_local_web {
+            let tcp_state = Arc::clone(&state);
+            let tcp_cfg = Arc::new(WebConfig {
+                allowed_parents: Vec::new(),
+                allow_dev_unauth: args.allow_dev_unauth_web,
+            });
+            Some(tokio::spawn(async move {
+                serve_tcp_web(tcp_state, tcp_cfg).await;
+            }))
+        } else {
+            None
+        };
+        (Some(unix_h), tcp_h)
     } else {
-        None
+        (None, None)
     };
 
     info!(
@@ -236,6 +253,9 @@ async fn main() {
     }
 
     if let Some(h) = web_handle {
+        h.abort();
+    }
+    if let Some(h) = tcp_web_handle {
         h.abort();
     }
     let _ = std::fs::remove_file(&args.socket);
@@ -1194,5 +1214,249 @@ mod tests {
             }
             other => panic!("unexpected synced job status on hub: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_tcp_auth_lan_toggle_and_hub_gliff_sync() {
+        use crate::sync::{apply_spoke_bundle, build_spoke_heartbeat, handle_hub_heartbeat};
+        use crate::web::serve_tcp_listener;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let hub_tmp = tempdir().unwrap();
+        let spoke_tmp = tempdir().unwrap();
+
+        let mut hub_state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        hub_state.dry_run = true;
+        hub_state.remote_keys_dir = hub_tmp.path().to_path_buf();
+        let hub = Arc::new(hub_state);
+
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        // Kid cannot mint web ticket, toggle LAN, or prepare hub pairing.
+        for req in [
+            Request::IssueWebTicket,
+            Request::SetLanWeb {
+                enabled: true,
+                port: None,
+            },
+            Request::PrepareHubPairing,
+        ] {
+            assert!(matches!(
+                hub.handle_request(&kid, req),
+                Response::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ));
+        }
+
+        // Enabling LAN requires a Parent PIN first.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetLanWeb {
+                    enabled: true,
+                    port: Some(8480),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::PinNotConfigured,
+                ..
+            }
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(WebConfig {
+            allowed_parents: Vec::new(),
+            allow_dev_unauth: false,
+        });
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&hub), cfg));
+
+        async fn raw_tcp_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        }
+
+        // Unauthenticated TCP GET /api/overview must be rejected with 401.
+        let r_unauth = raw_tcp_http(addr, "GET /api/overview HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized"), "got: {r_unauth}");
+
+        // Mint single-use admin ticket and exchange it for a session cookie.
+        let ticket = match hub.handle_request(&admin, Request::IssueWebTicket) {
+            Response::Ok {
+                data: ResponseData::WebTicket { ticket, .. },
+            } => ticket,
+            other => panic!("unexpected ticket resp: {other:?}"),
+        };
+        let body = format!("{{\"ticket\":\"{ticket}\"}}");
+        let r_ex = raw_tcp_http(
+            addr,
+            &format!(
+                "POST /api/auth/ticket HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_ex.starts_with("HTTP/1.1 200 OK"), "got: {r_ex}");
+        let cookie_val = r_ex
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .and_then(|v| v.split(';').next())
+            .expect("Set-Cookie header")
+            .to_string();
+
+        // Replaying the exact same ticket must fail with 401.
+        let r_replay = raw_tcp_http(
+            addr,
+            &format!(
+                "POST /api/auth/ticket HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_replay.starts_with("HTTP/1.1 401 Unauthorized"), "got: {r_replay}");
+
+        // Session cookie grants access to /api/overview.
+        let r_ok = raw_tcp_http(
+            addr,
+            &format!("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_val}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_ok}");
+        assert!(r_ok.contains("\"auth_mode\":\"cookie\""));
+
+        // Set Parent PIN -> invalidates old cookies, enables LAN, and allows PIN login.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetParentPin {
+                    pin: "482910".to_string(),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::PinUpdated
+            }
+        ));
+        let r_after_pin = raw_tcp_http(
+            addr,
+            &format!("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_val}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_after_pin.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetLanWeb {
+                    enabled: true,
+                    port: Some(8480),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::SetupStatus(st)
+            } if st.web_access.lan_enabled
+        ));
+
+        let bad_login = "{\"pin\":\"000000\"}";
+        let r_bad = raw_tcp_http(
+            addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_login}",
+                bad_login.len()
+            ),
+        )
+        .await;
+        assert!(r_bad.starts_with("HTTP/1.1 401 Unauthorized"), "got: {r_bad}");
+
+        let good_login = "{\"pin\":\"482910\"}";
+        let r_good = raw_tcp_http(
+            addr,
+            &format!(
+                "POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{good_login}",
+                good_login.len()
+            ),
+        )
+        .await;
+        assert!(r_good.starts_with("HTTP/1.1 200 OK"), "got: {r_good}");
+
+        // PrepareHubPairing enables Hub mode + generates sync token; Hub syncs Gliff keys to Spoke.
+        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+            Response::Ok {
+                data: ResponseData::HubPairing { sync_token, .. },
+            } => {
+                assert!(sync_token.len() >= 32);
+                sync_token
+            }
+            other => panic!("unexpected pairing resp: {other:?}"),
+        };
+        assert_eq!(hub.effective_sync_role(), SyncRole::Hub);
+        assert_eq!(hub.effective_sync_token().as_deref(), Some(sync_token.as_str()));
+
+        let dummy_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001 dad@example";
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(1001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddRemoteKey {
+                    label: "Dad".to_string(),
+                    public_key: dummy_key.to_string(),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetChildRemote {
+                    username: "alex".to_string(),
+                    enabled: true,
+                }
+            ),
+            Response::Ok { .. }
+        ));
+
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        spoke.dry_run = true;
+        spoke.remote_keys_dir = spoke_tmp.path().to_path_buf();
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "alex-laptop".to_string();
+        spoke.sync.device_name = "Alex Laptop".to_string();
+        assert!(matches!(
+            spoke.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(1001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+
+        let hb = build_spoke_heartbeat(&spoke);
+        let resp = handle_hub_heartbeat(&hub, hb).expect("hub hb");
+        apply_spoke_bundle(&spoke, resp).expect("spoke apply");
+
+        let synced_auth = std::fs::read_to_string(spoke_tmp.path().join("alex"))
+            .expect("spoke synced authorized_keys/alex");
+        assert!(synced_auth.contains("vesper-remote-gliff --label 'Dad'"));
+
+        srv.abort();
     }
 }

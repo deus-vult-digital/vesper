@@ -12,7 +12,7 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
 - **Works on any systemd Linux distro** (Arch, Fedora, Ubuntu, Debian, Bazzite, Omarchy) — single monorepo, root-owned Rust daemon (`vesperd`), CLI (`vesperctl`), PAM login gate (`vesper-pam-check`), and an embedded mobile-friendly Guardian Console PWA.
 - **Even better on Omarchy** — ships a native Omarchy 4 Quattro shell plugin (`service`, `bar-widget`, `overlay`) at repo root (`manifest.json`), `Super + Space` launcher entry, 1-click bar onboarding, live automatic syncing with your active Omarchy theme, and tamper-proof **Gliff remote screen assist** with a visible guardian-name indicator on the child's bar.
-- **Zero cloud accounts, zero open TCP ports** — all state lives in root-only SQLite (`/var/lib/vesper/state.db`, `0600`), and the Guardian Console binds exclusively to a root-only Unix socket (`/run/vesper/web.sock`, `0600`) served over Tailscale HTTPS (`tailscale serve`).
+- **Works with or without Tailscale** — all enforcement runs 100% offline locally, the Guardian Console opens immediately on `127.0.0.1:8480` via single-use admin tickets, optional **Home Wi-Fi (LAN)** mode lets you manage from your phone with your Parent PIN, and optional **Tailscale Serve** gives you automatic HTTPS, SSO, zero open LAN ports, and access from anywhere.
 
 ## Architecture
 
@@ -35,7 +35,14 @@ Installs the signed `[deusvult]` pacman repository, the Vesper daemon/CLI/Gliff/
 
 ```bash
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-vesperctl setup claim-owner --enable-tailscale
+vesperctl setup claim-owner
+```
+
+Adding a kid's Omarchy/Arch machine (Spoke paired to your Hub)? Generate a 1-line command in **Setup → Multi-Machine Sync** or run `vesperctl setup pair-spoke`:
+
+```bash
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
+  --spoke --hub <hub-url> --token <sync-token> --name kids-pc --kid alex
 ```
 
 ### Pre-built Linux Tarball (`x86_64` / `aarch64`, any systemd Linux, no Rust required)

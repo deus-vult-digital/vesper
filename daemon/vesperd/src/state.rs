@@ -8,14 +8,16 @@ use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus,
     ErrorCode, Event, GrantKind, LoginDecision, MaintAction, MaintJob, MaintJobStatus,
     MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess, RemoteStatus,
-    Request, RequestKind, Response, ResponseData, SetupStatus, WarningLevel,
+    Request, RequestKind, Response, ResponseData, SetupStatus, SyncRole, WarningLevel,
+    WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
+use rand_core::{OsRng, RngCore};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 use crate::apps::{ProcessProvider, RunningApp, discover_installed_apps, find_matching_rule};
@@ -37,6 +39,15 @@ use crate::webfilter::{apply_web_policies, validate_web_policy};
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
 const SETTING_NOTIFICATIONS: &str = "notification_config";
 const SETTING_OWNER_RECORD: &str = "owner_record";
+const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
+const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
+const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
+const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
+
+pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
+const WEB_TICKET_TTL_SECS: u64 = 30;
+const WEB_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+const WEB_AUTH_RATE_LIMIT_UID: u32 = 0;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionSnapshot {
@@ -63,6 +74,9 @@ pub struct DaemonState {
     pub remote_keys_dir: PathBuf,
     pub maint_dir: PathBuf,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
+    web_tickets: Mutex<HashMap<String, (String, Instant)>>,
+    web_sessions: Mutex<HashMap<String, (String, Instant)>>,
+    tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
 }
 
@@ -70,6 +84,19 @@ impl DaemonState {
     pub fn new(store: Store, grace_secs: u64, max_tick_secs: u64) -> Self {
         let (events, _) = broadcast::channel(256);
         let initial_theme = load_active_omarchy_theme(None);
+        let initial_lan = store
+            .get_setting(SETTING_WEB_LAN_ENABLED)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
+        let initial_port = store
+            .get_setting(SETTING_WEB_LOCAL_PORT)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p >= 1024 || p == 80)
+            .unwrap_or(DEFAULT_LOCAL_WEB_PORT);
+        let (tcp_web_reload, _) = watch::channel((initial_lan, initial_port));
         Self {
             store: Mutex::new(store),
             started_at: Instant::now(),
@@ -88,8 +115,221 @@ impl DaemonState {
             remote_keys_dir: PathBuf::from(DEFAULT_REMOTE_KEYS_DIR),
             maint_dir: PathBuf::from(DEFAULT_MAINT_DIR),
             remote_sessions: Mutex::new(HashMap::new()),
+            web_tickets: Mutex::new(HashMap::new()),
+            web_sessions: Mutex::new(HashMap::new()),
+            tcp_web_reload,
             theme: Mutex::new(initial_theme),
         }
+    }
+
+    pub fn subscribe_tcp_web_reload(&self) -> watch::Receiver<(bool, u16)> {
+        self.tcp_web_reload.subscribe()
+    }
+
+    pub fn tcp_web_binding(&self) -> (bool, u16) {
+        *self.tcp_web_reload.borrow()
+    }
+
+    pub fn effective_sync_role(&self) -> SyncRole {
+        if self.sync.role != SyncRole::Standalone {
+            return self.sync.role;
+        }
+        let store = self.store.lock().expect("store lock");
+        if store
+            .get_setting(SETTING_HUB_ENABLED)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+        {
+            SyncRole::Hub
+        } else {
+            SyncRole::Standalone
+        }
+    }
+
+    pub fn effective_sync_token(&self) -> Option<String> {
+        if let Some(ref t) = self.sync.sync_token {
+            return Some(t.clone());
+        }
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_HUB_SYNC_TOKEN)
+            .ok()
+            .flatten()
+            .filter(|s| s.len() >= 16)
+    }
+
+    pub fn get_web_access_status(&self) -> WebAccessStatus {
+        let (lan_enabled, local_port) = self.tcp_web_binding();
+        let lan_urls = probe_lan_ipv4_addrs()
+            .into_iter()
+            .map(|ip| format!("http://{ip}:{local_port}"))
+            .collect();
+        WebAccessStatus {
+            local_port,
+            local_url: format!("http://127.0.0.1:{local_port}"),
+            lan_enabled,
+            lan_urls,
+            ufw_active: probe_ufw_active(),
+        }
+    }
+
+    pub fn issue_web_ticket(&self, actor: &str) -> (String, String) {
+        let (_, port) = self.tcp_web_binding();
+        let ticket = generate_random_hex(32);
+        let now = Instant::now();
+        {
+            let mut map = self.web_tickets.lock().expect("web tickets lock");
+            map.retain(|_, (_, exp)| *exp > now);
+            map.insert(
+                ticket.clone(),
+                (
+                    actor.to_string(),
+                    now + Duration::from_secs(WEB_TICKET_TTL_SECS),
+                ),
+            );
+        }
+        let url = format!("http://127.0.0.1:{port}/#ticket={ticket}");
+        (ticket, url)
+    }
+
+    pub fn consume_web_ticket(&self, ticket: &str) -> Option<(String, String)> {
+        let now = Instant::now();
+        let actor = {
+            let mut map = self.web_tickets.lock().expect("web tickets lock");
+            map.retain(|_, (_, exp)| *exp > now);
+            map.remove(ticket.trim()).map(|(a, _)| a)
+        }?;
+        let session = self.create_web_session(&actor);
+        Some((session, actor))
+    }
+
+    pub fn create_web_session(&self, actor: &str) -> String {
+        let token = generate_random_hex(32);
+        let now = Instant::now();
+        let mut map = self.web_sessions.lock().expect("web sessions lock");
+        map.retain(|_, (_, exp)| *exp > now);
+        map.insert(
+            token.clone(),
+            (
+                actor.to_string(),
+                now + Duration::from_secs(WEB_SESSION_TTL_SECS),
+            ),
+        );
+        token
+    }
+
+    pub fn validate_web_session(&self, token: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut map = self.web_sessions.lock().expect("web sessions lock");
+        map.retain(|_, (_, exp)| *exp > now);
+        map.get(token.trim()).map(|(actor, _)| actor.clone())
+    }
+
+    pub fn revoke_web_session(&self, token: &str) {
+        self.web_sessions
+            .lock()
+            .expect("web sessions lock")
+            .remove(token.trim());
+    }
+
+    pub fn clear_all_web_sessions(&self) {
+        self.web_sessions
+            .lock()
+            .expect("web sessions lock")
+            .clear();
+    }
+
+    pub fn verify_web_pin_login(&self, pin: &str) -> Result<(String, String), (u16, String)> {
+        let now = Utc::now();
+        let (stored_hash, owner_name) = {
+            let store = self.store.lock().expect("store lock");
+            let cooldown = store
+                .pin_cooldown_remaining_secs(WEB_AUTH_RATE_LIMIT_UID, now)
+                .unwrap_or(0);
+            if cooldown > 0 {
+                return Err((
+                    429,
+                    format!("Too many failed PIN attempts. Try again in {cooldown}s."),
+                ));
+            }
+            let hash = store.get_setting(SETTING_PARENT_PIN_HASH).ok().flatten();
+            let owner = store
+                .get_setting(SETTING_OWNER_RECORD)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<OwnerRecord>(&raw).ok())
+                .map(|o| o.username)
+                .unwrap_or_else(|| "guardian".to_string());
+            (hash, owner)
+        };
+
+        let Some(hash) = stored_hash else {
+            return Err((
+                400,
+                "Parent PIN is not configured yet. Open Vesper from the host desktop to set a Parent PIN first."
+                    .to_string(),
+            ));
+        };
+
+        if verify_pin(pin, &hash) {
+            {
+                let store = self.store.lock().expect("store lock");
+                let _ = store.clear_pin_failures(WEB_AUTH_RATE_LIMIT_UID);
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &owner_name,
+                    "web_pin_login",
+                    "guardian signed into local/LAN console with Parent PIN",
+                );
+            }
+            let session = self.create_web_session(&owner_name);
+            return Ok((session, owner_name));
+        }
+
+        let outcome = {
+            let store = self.store.lock().expect("store lock");
+            let out = store.record_pin_failure(WEB_AUTH_RATE_LIMIT_UID, now);
+            if let Ok(ref o) = out {
+                let sev = if o.escalated_severe {
+                    AuditSeverity::Severe
+                } else {
+                    AuditSeverity::Warn
+                };
+                let _ = store.append_audit(
+                    sev,
+                    "web-login",
+                    "web_pin_failed",
+                    &format!(
+                        "failed Guardian Console PIN attempt ({} recent; cooldown {}s)",
+                        o.recent_failures, o.cooldown_secs
+                    ),
+                );
+            }
+            out
+        };
+
+        if let Ok(o) = outcome
+            && o.escalated_severe
+        {
+            self.emit(Event::SecurityAlert {
+                child_uid: None,
+                severity: AuditSeverity::Severe,
+                action: "web_pin_failed".to_string(),
+                message: format!(
+                    "{} failed Guardian Console PIN attempts (locked out for {}s)",
+                    o.recent_failures, o.cooldown_secs
+                ),
+            });
+            return Err((
+                429,
+                format!(
+                    "Incorrect Parent PIN. Locked out for {}s.",
+                    o.cooldown_secs
+                ),
+            ));
+        }
+        Err((401, "Incorrect Parent PIN.".to_string()))
     }
 
     pub fn get_theme(&self) -> OmarchyTheme {
@@ -149,6 +389,7 @@ impl DaemonState {
             (owner, pin, names)
         };
         let tailscale = probe_tailscale(&self.web_socket_path);
+        let web_access = self.get_web_access_status();
         let candidate_accounts = discover_candidate_accounts(&enrolled_usernames);
         SetupStatus {
             owner,
@@ -156,6 +397,7 @@ impl DaemonState {
             pin_configured,
             child_count: enrolled_usernames.len(),
             tailscale,
+            web_access,
             candidate_accounts,
             dry_run: self.dry_run,
         }
@@ -518,10 +760,11 @@ impl DaemonState {
             }
 
             Request::SyncStatus => {
+                let role = self.effective_sync_role();
                 let store = self.store.lock().expect("store lock");
                 let devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
                 Response::ok(ResponseData::SyncStatus {
-                    role: self.sync.role,
+                    role,
                     device_id: self.sync.device_id.clone(),
                     device_name: self.sync.device_name.clone(),
                     hub_url: self.sync.hub_url.clone(),
@@ -612,6 +855,13 @@ impl DaemonState {
                 package_name,
             } => self.handle_run_maint_job(peer, device_id, action, source, package_name),
             Request::GetMaintJobLog { job_id } => self.handle_get_maint_job_log(&job_id),
+
+            Request::IssueWebTicket => {
+                let (ticket, url) = self.issue_web_ticket(&peer.username);
+                Response::ok(ResponseData::WebTicket { ticket, url })
+            }
+            Request::SetLanWeb { enabled, port } => self.handle_set_lan_web(peer, enabled, port),
+            Request::PrepareHubPairing => self.handle_prepare_hub_pairing(peer),
         }
     }
 
@@ -1948,7 +2198,110 @@ impl DaemonState {
             "parent_pin_updated",
             "updated Argon2id Parent PIN hash",
         );
+        drop(store);
+        self.clear_all_web_sessions();
         Response::ok(ResponseData::PinUpdated)
+    }
+
+    fn handle_set_lan_web(
+        &self,
+        peer: &PeerIdentity,
+        enabled: bool,
+        port_opt: Option<u16>,
+    ) -> Response {
+        let (_, cur_port) = self.tcp_web_binding();
+        let next_port = port_opt.unwrap_or(cur_port);
+        if next_port < 1024 && next_port != 80 {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "LAN port must be 80 or between 1024 and 65535",
+            );
+        }
+        {
+            let store = self.store.lock().expect("store lock");
+            if enabled {
+                let has_pin = store
+                    .get_setting(SETTING_PARENT_PIN_HASH)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if !has_pin {
+                    return Response::err(
+                        ErrorCode::PinNotConfigured,
+                        "Set a Parent PIN before enabling Home Wi-Fi (LAN) console access",
+                    );
+                }
+            }
+            if let Err(e) = store.set_setting(
+                SETTING_WEB_LAN_ENABLED,
+                if enabled { "true" } else { "false" },
+            ) {
+                return db_err(e);
+            }
+            if let Err(e) = store.set_setting(SETTING_WEB_LOCAL_PORT, &next_port.to_string()) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                if enabled {
+                    "web_lan_enabled"
+                } else {
+                    "web_lan_disabled"
+                },
+                &format!(
+                    "{} Home Wi-Fi (LAN) web console on port {next_port}",
+                    if enabled { "enabled" } else { "disabled" }
+                ),
+            );
+        }
+        self.tcp_web_reload.send_replace((enabled, next_port));
+        Response::ok(ResponseData::SetupStatus(Box::new(
+            self.build_setup_status_for(Some(&peer.username)),
+        )))
+    }
+
+    fn handle_prepare_hub_pairing(&self, peer: &PeerIdentity) -> Response {
+        if self.sync.role == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "This machine is configured as a Spoke. Generate pairing commands on your Hub machine.",
+            );
+        }
+        let token = if let Some(existing) = self.effective_sync_token() {
+            existing
+        } else {
+            let fresh = generate_random_hex(24);
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_HUB_SYNC_TOKEN, &fresh) {
+                return db_err(e);
+            }
+            fresh
+        };
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_HUB_ENABLED, "true") {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "hub_pairing_prepared",
+                "enabled Sync Hub mode and generated kid machine pairing command",
+            );
+        }
+        let ts = probe_tailscale(&self.web_socket_path);
+        let web = self.get_web_access_status();
+        let lan_hub_url = if web.lan_enabled {
+            web.lan_urls.first().cloned()
+        } else {
+            None
+        };
+        Response::ok(ResponseData::HubPairing {
+            hub_url: ts.serve_url,
+            lan_hub_url,
+            sync_token: token,
+        })
     }
 
     /// Periodic enforcement & screen-time accounting tick.
@@ -2311,4 +2664,64 @@ fn end_of_local_day_utc(now_local: DateTime<Local>) -> DateTime<Utc> {
         .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(12))
+}
+
+fn generate_random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    OsRng.fill_bytes(&mut buf);
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn probe_lan_ipv4_addrs() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let iface = cols[1];
+        if iface == "lo"
+            || iface.starts_with("tailscale")
+            || iface.starts_with("docker")
+            || iface.starts_with("virbr")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+        {
+            continue;
+        }
+        let ip = cols[3].split('/').next().unwrap_or("");
+        if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+            let octets = addr.octets();
+            let is_rfc1918 = octets[0] == 10
+                || (octets[0] == 192 && octets[1] == 168)
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]));
+            if is_rfc1918 && !out.iter().any(|x| x == ip) {
+                out.push(ip.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn probe_ufw_active() -> bool {
+    std::fs::read_to_string("/etc/ufw/ufw.conf")
+        .ok()
+        .is_some_and(|s| {
+            s.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
+        })
 }

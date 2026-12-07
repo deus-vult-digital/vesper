@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dev.deusvult.vesper",
   "name": "Vesper",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "author": "Deus Vult Digital",
   "license": "MIT",
   "description": "Linux parental controls, screen-time budgets, bedtime countdowns, time requests, and local guardian unlock for Omarchy.",

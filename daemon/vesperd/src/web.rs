@@ -10,8 +10,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
@@ -54,6 +54,14 @@ pub async fn bind_web_socket(path: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebTransport {
+    UnixSocket,
+    Tcp,
+}
+
+const SESSION_COOKIE_NAME: &str = "vesper_session";
+
 pub async fn serve_web(listener: UnixListener, state: Arc<DaemonState>, config: Arc<WebConfig>) {
     loop {
         match listener.accept().await {
@@ -61,10 +69,90 @@ pub async fn serve_web(listener: UnixListener, state: Arc<DaemonState>, config: 
                 let state = Arc::clone(&state);
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
-                    handle_http_connection(stream, state, config).await;
+                    handle_http_connection(stream, WebTransport::UnixSocket, state, config).await;
                 });
             }
             Err(e) => warn!("web socket accept error: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub async fn serve_tcp_listener(
+    listener: TcpListener,
+    state: Arc<DaemonState>,
+    config: Arc<WebConfig>,
+) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let state = Arc::clone(&state);
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    handle_http_connection(stream, WebTransport::Tcp, state, config).await;
+                });
+            }
+            Err(e) => warn!("TCP web accept error: {e}"),
+        }
+    }
+}
+
+/// Runs the local (`127.0.0.1:<port>`) or LAN (`0.0.0.0:<port>`) Guardian Console listener,
+/// hot-rebinding automatically whenever the parent toggles LAN access in Setup.
+pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
+    let mut reload_rx = state.subscribe_tcp_web_reload();
+    loop {
+        let (lan_enabled, port) = *reload_rx.borrow_and_update();
+        let bind_addr = if lan_enabled {
+            format!("0.0.0.0:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(l) => {
+                info!(
+                    addr = %bind_addr,
+                    lan_enabled,
+                    "listening on Guardian Console TCP endpoint"
+                );
+                l
+            }
+            Err(e) => {
+                warn!(addr = %bind_addr, "failed to bind TCP Guardian Console: {e}");
+                tokio::select! {
+                    res = reload_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => continue,
+                }
+            }
+        };
+
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let st = Arc::clone(&state);
+                            let cfg = Arc::clone(&config);
+                            tokio::spawn(async move {
+                                handle_http_connection(stream, WebTransport::Tcp, st, cfg).await;
+                            });
+                        }
+                        Err(e) => warn!("TCP web accept error: {e}"),
+                    }
+                }
+                changed = reload_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    info!("reloading Guardian Console TCP listener for updated Local/LAN settings");
+                    break;
+                }
+            }
         }
     }
 }
@@ -77,19 +165,20 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_http_connection(
-    stream: UnixStream,
+async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    transport: WebTransport,
     state: Arc<DaemonState>,
     config: Arc<WebConfig>,
 ) {
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     let req = match read_http_request(&mut reader).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err((status, msg)) => {
-            let _ = write_json_response(&mut write_half, status, &json!({ "error": msg })).await;
+            let _ = write_json_response(&mut write_half, status, &json!({ "error": msg }), None).await;
             return;
         }
     };
@@ -97,21 +186,55 @@ async fn handle_http_connection(
     // Machine-to-machine spoke sync heartbeat (uses constant-time Bearer token auth).
     if req.method == "POST" && req.path == "/api/sync/heartbeat" {
         let (status, payload) = handle_sync_http(&req, &state);
-        let _ = write_json_response(&mut write_half, status, &payload).await;
+        let _ = write_json_response(&mut write_half, status, &payload, None).await;
         return;
     }
 
-    // Authenticate caller using Tailscale Serve identity header (and claimed owner if set).
-    let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
-    let parent_actor = match authenticate_tailscale_parent(
-        &req.headers,
-        &config,
-        owner_login.as_deref(),
-    ) {
-        Ok(actor) => actor,
-        Err(msg) => {
-            let _ = write_json_response(&mut write_half, 403, &json!({ "error": msg })).await;
-            return;
+    // On TCP transport, serve static PWA assets before auth so the Sign-In gate renders cleanly.
+    if transport == WebTransport::Tcp
+        && (req.method == "GET" || req.method == "HEAD")
+        && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
+    {
+        return;
+    }
+
+    // Local/LAN session auth endpoints (only active on TCP; Tailscale Serve uses SSO headers).
+    if req.path.starts_with("/api/auth/") {
+        handle_auth_endpoint(&mut write_half, &req, transport, &state, &config).await;
+        return;
+    }
+
+    // Authenticate caller based on transport.
+    let (parent_actor, admin_prefix) = match transport {
+        WebTransport::UnixSocket => {
+            let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
+            match authenticate_tailscale_parent(&req.headers, &config, owner_login.as_deref()) {
+                Ok(actor) => (actor, "tailscale"),
+                Err(msg) => {
+                    let _ =
+                        write_json_response(&mut write_half, 403, &json!({ "error": msg }), None)
+                            .await;
+                    return;
+                }
+            }
+        }
+        WebTransport::Tcp => {
+            if let Some(cookie) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
+                && let Some(actor) = state.validate_web_session(&cookie)
+            {
+                (actor, "local")
+            } else if config.allow_dev_unauth {
+                ("local-dev".to_string(), "local")
+            } else {
+                let _ = write_json_response(
+                    &mut write_half,
+                    401,
+                    &json!({ "error": "Sign in required", "auth_required": true }),
+                    None,
+                )
+                .await;
+                return;
+            }
         }
     };
 
@@ -123,78 +246,193 @@ async fn handle_http_connection(
         return;
     }
 
-    // Static embedded PWA assets
-    if req.method == "GET" || req.method == "HEAD" {
-        let head_only = req.method == "HEAD";
-        match req.path.as_str() {
-            "/" | "/index.html" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "text/html; charset=utf-8",
-                    ASSET_INDEX_HTML.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            "/app.css" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "text/css; charset=utf-8",
-                    ASSET_APP_CSS.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            "/app.js" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "application/javascript; charset=utf-8",
-                    ASSET_APP_JS.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            "/manifest.webmanifest" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "application/manifest+json; charset=utf-8",
-                    ASSET_MANIFEST.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            "/sw.js" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "application/javascript; charset=utf-8",
-                    ASSET_SW_JS.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            "/icon.svg" => {
-                let _ = write_static_response(
-                    &mut write_half,
-                    "image/svg+xml",
-                    ASSET_ICON_SVG.as_bytes(),
-                    head_only,
-                )
-                .await;
-                return;
-            }
-            _ => {}
-        }
+    // Static embedded PWA assets on Tailscale Unix socket (after Tailscale identity verified)
+    if transport == WebTransport::UnixSocket
+        && (req.method == "GET" || req.method == "HEAD")
+        && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
+    {
+        return;
     }
 
-    // API endpoints (all operate as verified Tailscale parent admin)
-    let admin_peer = PeerIdentity::synthetic(0, format!("tailscale:{parent_actor}"), true);
-    let (status, payload) = route_api(&req, &state, &admin_peer, &parent_actor).await;
-    let _ = write_json_response(&mut write_half, status, &payload).await;
+    // API endpoints
+    let admin_peer = PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
+    let auth_mode = if transport == WebTransport::UnixSocket {
+        "tailscale"
+    } else {
+        "cookie"
+    };
+    let (status, payload) = route_api(&req, &state, &admin_peer, &parent_actor, auth_mode).await;
+    let _ = write_json_response(&mut write_half, status, &payload, None).await;
+}
+
+async fn try_serve_static<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    path: &str,
+    head_only: bool,
+) -> bool {
+    let asset: Option<(&str, &[u8])> = match path {
+        "/" | "/index.html" => Some(("text/html; charset=utf-8", ASSET_INDEX_HTML.as_bytes())),
+        "/app.css" => Some(("text/css; charset=utf-8", ASSET_APP_CSS.as_bytes())),
+        "/app.js" => Some((
+            "application/javascript; charset=utf-8",
+            ASSET_APP_JS.as_bytes(),
+        )),
+        "/manifest.webmanifest" => Some((
+            "application/manifest+json; charset=utf-8",
+            ASSET_MANIFEST.as_bytes(),
+        )),
+        "/sw.js" => Some((
+            "application/javascript; charset=utf-8",
+            ASSET_SW_JS.as_bytes(),
+        )),
+        "/icon.svg" => Some(("image/svg+xml", ASSET_ICON_SVG.as_bytes())),
+        _ => None,
+    };
+    if let Some((ct, body)) = asset {
+        let _ = write_static_response(write_half, ct, body, head_only).await;
+        true
+    } else {
+        false
+    }
+}
+
+async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    req: &HttpRequest,
+    transport: WebTransport,
+    state: &DaemonState,
+    config: &WebConfig,
+) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/auth/status") => {
+            let setup = state.build_setup_status();
+            let (authenticated, actor, mode) = match transport {
+                WebTransport::UnixSocket => {
+                    let owner_login = setup.owner.as_ref().and_then(|o| o.tailscale_login.as_deref());
+                    match authenticate_tailscale_parent(&req.headers, config, owner_login) {
+                        Ok(a) => (true, Some(a), "tailscale"),
+                        Err(_) => (false, None, "tailscale"),
+                    }
+                }
+                WebTransport::Tcp => {
+                    if let Some(c) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
+                        && let Some(a) = state.validate_web_session(&c)
+                    {
+                        (true, Some(a), "cookie")
+                    } else if config.allow_dev_unauth {
+                        (true, Some("local-dev".to_string()), "cookie")
+                    } else {
+                        (false, None, "cookie")
+                    }
+                }
+            };
+            let _ = write_json_response(
+                write_half,
+                200,
+                &json!({
+                    "authenticated": authenticated,
+                    "auth_mode": mode,
+                    "actor": actor,
+                    "pin_configured": setup.pin_configured,
+                }),
+                None,
+            )
+            .await;
+        }
+        ("POST", "/api/auth/ticket") => {
+            let body: TicketExchangeBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = write_json_response(write_half, 400, &json!({ "error": e }), None).await;
+                    return;
+                }
+            };
+            match state.consume_web_ticket(&body.ticket) {
+                Some((session, actor)) => {
+                    let cookie = format!(
+                        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+                    );
+                    let _ = write_json_response(
+                        write_half,
+                        200,
+                        &json!({ "ok": true, "actor": actor }),
+                        Some(&cookie),
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = write_json_response(
+                        write_half,
+                        401,
+                        &json!({ "error": "Invalid or expired launch ticket" }),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/api/auth/login") => {
+            let body: PinBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = write_json_response(write_half, 400, &json!({ "error": e }), None).await;
+                    return;
+                }
+            };
+            match state.verify_web_pin_login(&body.pin) {
+                Ok((session, actor)) => {
+                    let cookie = format!(
+                        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
+                    );
+                    let _ = write_json_response(
+                        write_half,
+                        200,
+                        &json!({ "ok": true, "actor": actor }),
+                        Some(&cookie),
+                    )
+                    .await;
+                }
+                Err((code, msg)) => {
+                    let _ = write_json_response(write_half, code, &json!({ "error": msg }), None)
+                        .await;
+                }
+            }
+        }
+        ("POST", "/api/auth/logout") => {
+            if let Some(c) = extract_cookie(&req.headers, SESSION_COOKIE_NAME) {
+                state.revoke_web_session(&c);
+            }
+            let clear_cookie =
+                format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            let _ = write_json_response(
+                write_half,
+                200,
+                &json!({ "ok": true }),
+                Some(&clear_cookie),
+            )
+            .await;
+        }
+        _ => {
+            let _ = write_json_response(write_half, 404, &json!({ "error": "not found" }), None)
+                .await;
+        }
+    }
+}
+
+fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<String> {
+    let raw = headers.get("cookie")?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn authenticate_tailscale_parent(
@@ -230,7 +468,7 @@ fn authenticate_tailscale_parent(
     }
 }
 
-async fn handle_sse(write_half: &mut tokio::net::unix::OwnedWriteHalf, state: Arc<DaemonState>) {
+async fn handle_sse<W: AsyncWrite + Unpin>(write_half: &mut W, state: Arc<DaemonState>) {
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream\r\n",
@@ -356,6 +594,17 @@ struct RunMaintJobBody {
     package_name: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct TicketExchangeBody {
+    ticket: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LanWebBody {
+    enabled: bool,
+    port: Option<u16>,
+}
+
 fn default_https_port() -> u16 {
     8443
 }
@@ -373,6 +622,7 @@ async fn route_api(
     state: &DaemonState,
     admin: &PeerIdentity,
     actor: &str,
+    auth_mode: &str,
 ) -> (u16, Value) {
     let segs: Vec<&str> = req
         .path
@@ -476,6 +726,7 @@ async fn route_api(
                 200,
                 json!({
                     "actor": actor,
+                    "auth_mode": auth_mode,
                     "version": env!("CARGO_PKG_VERSION"),
                     "children": enriched,
                     "pending_requests": requests,
@@ -816,18 +1067,36 @@ async fn route_api(
             },
         )),
 
+        ("POST", ["api", "setup", "lan"]) => {
+            let body: LanWebBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::SetLanWeb {
+                    enabled: body.enabled,
+                    port: body.port,
+                },
+            ))
+        }
+
+        ("POST", ["api", "sync", "pairing"]) => {
+            response_to_http(state.handle_request(admin, Request::PrepareHubPairing))
+        }
+
         _ => (404, json!({ "error": "not found" })),
     }
 }
 
 fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
-    if state.sync.role != SyncRole::Hub {
+    if state.effective_sync_role() != SyncRole::Hub {
         return (
             403,
             json!({ "error": "this vesperd instance is not configured as a sync hub" }),
         );
     }
-    let Some(expected) = state.sync.sync_token.as_deref() else {
+    let Some(expected) = state.effective_sync_token() else {
         return (
             403,
             json!({ "error": "hub sync token is not configured" }),
@@ -839,7 +1108,7 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .unwrap_or("");
-    if !constant_time_eq(provided, expected) {
+    if !constant_time_eq(provided, &expected) {
         return (403, json!({ "error": "invalid sync bearer token" }));
     }
     let hb: SyncHeartbeatRequest = match parse_json_body(&req.body) {
@@ -966,6 +1235,7 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -976,8 +1246,8 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
-async fn write_static_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_static_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     content_type: &str,
     body: &[u8],
     head_only: bool,
@@ -993,15 +1263,19 @@ async fn write_static_response(
     writer.flush().await
 }
 
-async fn write_json_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_json_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     status: u16,
     value: &Value,
+    set_cookie: Option<&str>,
 ) -> std::io::Result<()> {
     let body = serde_json::to_vec(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let cookie_hdr = set_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{cookie_hdr}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         status_reason(status),
         body.len()
     );

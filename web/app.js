@@ -42,6 +42,10 @@
     confirmRemoveKid: "",
     confirmRebootDevice: "",
     expandedMaintJob: "",
+    hubPairing: null,
+    pairingMachineName: "kids-pc",
+    pairingKidName: "",
+    sseConnected: false,
     busyTailscale: false,
     showPhoneGuide: false,
     toastTimer: null,
@@ -130,7 +134,10 @@
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.authRequired = Boolean(data.auth_required || res.status === 401);
+      throw err;
     }
     return data;
   }
@@ -293,15 +300,32 @@
     }
   }
 
+  function showAuthGate(msg) {
+    const gate = document.getElementById("authGate");
+    const errEl = document.getElementById("authError");
+    if (gate) gate.classList.remove("hidden");
+    if (errEl) errEl.textContent = msg || "";
+    const inp = document.getElementById("authPinInput");
+    if (inp) setTimeout(() => inp.focus(), 50);
+  }
+
+  function hideAuthGate() {
+    const gate = document.getElementById("authGate");
+    const errEl = document.getElementById("authError");
+    if (gate) gate.classList.add("hidden");
+    if (errEl) errEl.textContent = "";
+  }
+
   async function refreshOverview(fromBackground) {
     try {
       const data = await api("GET", "/api/overview");
+      hideAuthGate();
       state.overview = data;
       if (data.theme) applyTheme(data.theme);
       const owner = data.setup && data.setup.owner;
       document.getElementById("actorLabel").textContent = owner
         ? `${owner.display_name} · Owner`
-        : (data.actor || "Tailscale Parent");
+        : (data.actor || "Guardian");
 
       const kids = data.children || [];
       if (kids.length > 0 && !kids.some((k) => k.status.child.username === state.selectedKid)) {
@@ -319,7 +343,14 @@
       if (!fromBackground || !isEditingForm()) {
         renderCurrentTab();
       }
+      if (!state.sseConnected) {
+        connectSse();
+      }
     } catch (err) {
+      if (err && err.authRequired) {
+        showAuthGate("");
+        return;
+      }
       showToast(err.message);
     }
   }
@@ -1435,7 +1466,78 @@
       )
     );
 
-    // 1. 1-Click Tailscale Remote Access Card
+    // 1. Local Desktop & Home Wi-Fi (LAN) Access Card
+    const webAccess = setup.web_access || { local_port: 8480, local_url: "http://127.0.0.1:8480", lan_enabled: false, lan_urls: [], ufw_active: false };
+    const lanPortInput = el("input", {
+      type: "number",
+      min: "1024",
+      max: "65535",
+      value: String(webAccess.local_port || 8480),
+      style: "max-width:120px;",
+    });
+    const ufwCmd = `sudo ufw allow ${webAccess.local_port || 8480}/tcp`;
+    root.appendChild(
+      el("div", { class: "card" },
+        el("div", { class: "card-head" },
+          el("div", null,
+            makeEyebrow("Local & Home Wi-Fi", "Works Without Tailscale"),
+            el("div", { class: "kid-name" }, "Local & LAN Guardian Console"),
+            el("div", { class: "kid-sub" }, "Always available locally on this machine via one-time admin tickets. Enable Home Wi-Fi (LAN) to open the console from your phone on local Wi-Fi using your Parent PIN (6+ characters recommended).")
+          ),
+          makePill(webAccess.lan_enabled ? "ok" : "", webAccess.lan_enabled ? "LAN Active" : "Local Only")
+        ),
+        el("div", { class: "url-box" },
+          el("span", { class: "url-text" }, webAccess.local_url || "http://127.0.0.1:8480"),
+          el("button", { class: "btn sm", type: "button", onClick: () => copyText(webAccess.local_url || "http://127.0.0.1:8480", "Local URL copied") }, "Copy Local")
+        ),
+        ...(webAccess.lan_enabled && (webAccess.lan_urls || []).length > 0
+          ? webAccess.lan_urls.map((u) =>
+              el("div", { class: "url-box", style: "margin-top:8px;" },
+                el("span", { class: "url-text" }, u),
+                el("button", { class: "btn sm", type: "button", onClick: () => copyText(u, "LAN URL copied") }, "Copy LAN URL")
+              )
+            )
+          : []),
+        webAccess.lan_enabled && webAccess.ufw_active
+          ? el("div", { class: "code-line", style: "margin-top:8px;" },
+              el("code", null, ufwCmd),
+              el("button", { class: "btn sm", type: "button", onClick: () => copyText(ufwCmd, "Firewall command copied") }, "Copy ufw")
+            )
+          : null,
+        el("div", { class: "btn-row", style: "margin-top:12px;" },
+          lanPortInput,
+          el("button", {
+            class: webAccess.lan_enabled ? "btn danger" : "btn hot",
+            type: "button",
+            onClick: async () => {
+              try {
+                await api("POST", "/api/setup/lan", {
+                  enabled: !webAccess.lan_enabled,
+                  port: Number(lanPortInput.value) || 8480,
+                });
+                showToast(!webAccess.lan_enabled ? "Home Wi-Fi (LAN) console enabled" : "LAN disabled (loopback only)");
+                refreshOverview();
+              } catch (err) { showToast(err.message); }
+            },
+          }, webAccess.lan_enabled ? "Disable LAN (Local Only)" : "Enable Home Wi-Fi (LAN)"),
+          state.overview.auth_mode === "cookie"
+            ? el("button", {
+                class: "btn",
+                style: "margin-left:auto;",
+                type: "button",
+                onClick: async () => {
+                  try {
+                    await api("POST", "/api/auth/logout", {});
+                    showAuthGate("Signed out");
+                  } catch (err) { showToast(err.message); }
+                },
+              }, "Sign Out")
+            : null
+        )
+      )
+    );
+
+    // 1b. 1-Click Tailscale Remote Access Card
     const portInput = el("input", {
       type: "number",
       min: "443",
@@ -1443,19 +1545,19 @@
       value: String(ts.serve_port || 8443),
       style: "max-width:130px;",
     });
-    const pwaUrl = ts.serve_url || window.location.origin;
+    const pwaUrl = ts.serve_url || (webAccess.lan_enabled && webAccess.lan_urls && webAccess.lan_urls[0]) || window.location.origin;
 
     root.appendChild(
-      el("div", { class: ts.serve_active ? "card" : "card hotp" },
+      el("div", { class: "card" },
         el("div", { class: "card-head" },
           el("div", null,
-            makeEyebrow("Remote Access", "Tailscale Serve (0600 Unix Socket)"),
-            el("div", { class: "kid-name" }, "Tailscale Parent PWA"),
+            makeEyebrow("Access Anywhere (Optional)", "Tailscale Serve · Automatic HTTPS + SSO"),
+            el("div", { class: "kid-name" }, "Tailscale Remote Console"),
             el("div", { class: "kid-sub mono" }, ts.dns_name
               ? `${ts.dns_name}${ts.login_name ? ` · ${ts.login_name}` : ""}`
-              : "Tailscale not connected")
+              : "Optional: install Tailscale for zero open LAN ports, automatic HTTPS, and access away from home.")
           ),
-          makePill(ts.serve_active ? "ok" : ts.running ? "warn" : "danger", ts.serve_active ? "Serve Active" : ts.running ? "Ready to Enable" : "Offline")
+          makePill(ts.serve_active ? "ok" : ts.running ? "warn" : "", ts.serve_active ? "Serve Active" : ts.running ? "Ready" : "Optional")
         ),
         ts.serve_active
           ? el("div", { class: "url-box" },
@@ -1991,28 +2093,40 @@
       )
     );
 
-    // 5. Multi-Machine Homelab Sync
+    // 7. Multi-Machine Sync & 1-Line Kid Machine (Spoke) Installer
     const sync = state.overview.sync || { role: "standalone", devices: [] };
     const devices = sync.devices || [];
-    const spokeCmd = `VESPERD_EXTRA_ARGS="--sync-role spoke --sync-hub-url ${pwaUrl} --sync-token-file /etc/vesper/sync.token"`;
+    const defaultKid = (kids[0] && kids[0].status && kids[0].status.child && kids[0].status.child.username) || "alex";
+    const pairNameInput = el("input", {
+      type: "text",
+      placeholder: "e.g. alex-laptop",
+      value: state.pairingMachineName || "kids-pc",
+    });
+    const pairKidInput = el("input", {
+      type: "text",
+      placeholder: "e.g. alex",
+      value: state.pairingKidName || defaultKid,
+    });
+    const buildSpokeOneLiner = (p) => {
+      const targetHub = p.hub_url || p.lan_hub_url || "https://<this-host>.<your-tailnet>.ts.net:8443";
+      const safeName = (pairNameInput.value || "kids-pc").trim().replace(/[^A-Za-z0-9._-]/g, "") || "kids-pc";
+      const safeKid = (pairKidInput.value || "").trim().replace(/[^a-z0-9_-]/g, "");
+      const kidArg = safeKid ? ` --kid '${safeKid}'` : "";
+      return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArg}`;
+    };
+
     root.appendChild(
       el("div", { class: "card" },
         el("div", { class: "card-head" },
           el("div", null,
-            makeEyebrow("Multi-Machine Sync", "Pooled Cross-Device Screen Time"),
+            makeEyebrow("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates"),
             el("div", { class: "kid-name" }, sync.device_name || "This Host"),
-            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.1.0"}`)
+            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.4.5"}`)
           ),
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone")
         ),
         ...(devices.length === 0
-          ? [
-              el("div", { class: "empty" }, "Pool screen time across multiple Linux machines over Tailscale. On a spoke machine, set /etc/vesper/vesperd.env:"),
-              el("div", { class: "code-line" },
-                el("code", null, spokeCmd),
-                el("button", { class: "btn sm", type: "button", onClick: () => copyText(spokeCmd, "Spoke env copied") }, "Copy")
-              ),
-            ]
+          ? [el("div", { class: "empty" }, "No synced kids' machines yet. Generate a 1-line installer below to pair a kid's Omarchy/Arch PC over Tailscale or Home Wi-Fi (LAN).")]
           : devices.map((d) =>
               el("div", { class: "list-row" },
                 el("div", null,
@@ -2021,12 +2135,55 @@
                 ),
                 makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline")
               )
-            ))
+            )),
+        sync.role !== "spoke"
+          ? el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+              el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Pair a Kid's Machine (1-Line Omarchy / Arch Command)"),
+              el("form", {
+                onSubmit: async (e) => {
+                  e.preventDefault();
+                  state.pairingMachineName = pairNameInput.value.trim() || "kids-pc";
+                  state.pairingKidName = pairKidInput.value.trim();
+                  try {
+                    const res = await api("POST", "/api/sync/pairing", {});
+                    state.hubPairing = (res.data && res.data.payload) || null;
+                    showToast("Hub pairing command ready");
+                    refreshOverview();
+                  } catch (err) { showToast(err.message); }
+                },
+              },
+                el("div", { class: "form-grid two" },
+                  el("label", { class: "field" }, "Kid's machine name", pairNameInput),
+                  el("label", { class: "field" }, "Child Linux username", pairKidInput)
+                ),
+                el("div", { class: "btn-row", style: "margin-top:10px;" },
+                  el("button", { class: "btn hot", type: "submit" }, state.hubPairing ? "Refresh Pairing Command" : "+ Generate 1-Line Kid Machine Command")
+                )
+              ),
+              state.hubPairing
+                ? el("div", { style: "margin-top:10px;" },
+                    (!state.hubPairing.hub_url && !state.hubPairing.lan_hub_url)
+                      ? el("div", { class: "kid-sub", style: "color:var(--warn);margin-bottom:6px;" }, "Enable either Home Wi-Fi (LAN) or Tailscale Serve above so the kid's machine can reach this Hub.")
+                      : null,
+                    el("div", { class: "code-line" },
+                      el("code", null, buildSpokeOneLiner(state.hubPairing)),
+                      el("button", {
+                        class: "btn sm",
+                        type: "button",
+                        onClick: () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"),
+                      }, "Copy")
+                    )
+                  )
+                : null
+            )
+          : null
       )
     );
   }
 
   function connectSse() {
+    if (state.sseConnected) return;
+    state.sseConnected = true;
     const dot = document.getElementById("sseDot");
     const label = document.getElementById("sseLabel");
     const mPill = document.getElementById("mobileLivePill");
@@ -2088,10 +2245,52 @@
     }
   });
 
+  const authForm = document.getElementById("authForm");
+  if (authForm) {
+    authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("authPinInput");
+      const errEl = document.getElementById("authError");
+      const btn = document.getElementById("authSubmitBtn");
+      const pin = inp ? inp.value.trim() : "";
+      if (!pin) return;
+      if (btn) btn.disabled = true;
+      if (errEl) errEl.textContent = "";
+      try {
+        await api("POST", "/api/auth/login", { pin });
+        if (inp) inp.value = "";
+        hideAuthGate();
+        await refreshOverview(false);
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || "Sign-in failed";
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
 
-  refreshOverview();
-  connectSse();
+  async function bootstrap() {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#ticket=")) {
+      const ticket = decodeURIComponent(hash.slice("#ticket=".length));
+      try {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_) {}
+      if (ticket) {
+        try {
+          await api("POST", "/api/auth/ticket", { ticket });
+        } catch (err) {
+          showAuthGate(err.message || "Launch ticket expired — sign in with Parent PIN");
+          return;
+        }
+      }
+    }
+    await refreshOverview(false);
+  }
+
+  bootstrap();
 })();

@@ -2,6 +2,17 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.5] — 2026-12-07
+
+### Added
+- **Local-First & Opt-In Home Wi-Fi (LAN) Guardian Console (Zero Tailscale Required)**:
+  - `vesperd` now serves the Guardian Console locally on `127.0.0.1:8480` out of the box alongside the Tailscale Serve Unix socket (`/run/vesper/web.sock`).
+  - Launching `vesper-console` or clicking **Open Guardian Console** in the Omarchy bar mints a single-use 30-second `SO_PEERCRED` admin ticket (`vesperctl setup web-ticket`) for zero-friction desktop sign-in while blocking child accounts on the same PC with the Parent PIN Sign-In gate.
+  - Added 1-click **Home Wi-Fi (LAN)** toggle (`vesperctl setup lan --enable|--disable` and Setup card) with Argon2id Parent PIN authentication, `HttpOnly; SameSite=Strict` session cookies, 3-strikes exponential backoff + severe alerts, and hot TCP listener rebinding with zero daemon restart. Tailscale Serve remains the 1-click upgrade for automatic HTTPS, SSO, and remote access from anywhere.
+- **1-Line Kid Machine (Spoke) Pairing & Hub → Spoke Gliff Key Sync**:
+  - Added **+ Generate 1-Line Kid Machine Command** in the Guardian Console (`vesperctl setup pair-spoke` / `POST /api/sync/pairing`), which auto-enables Hub mode, generates a sync token, and outputs a ready-to-paste `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke ...` command.
+  - Hub → Spoke sync now automatically propagates registered Gliff guardian SSH keys and per-child remote assist flags to every paired kid's machine.
+
 ## [0.4.4] — 2026-12-07
 
 ### Fixed

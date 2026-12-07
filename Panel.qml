@@ -491,7 +491,7 @@ Ui.Panel {
           }
 
           Ui.Button {
-            visible: root.setupState.serveActive && root.setupState.serveUrl !== ""
+            visible: root.setupState.loaded
             width: parent.width
             text: strings.t("admin.openDashboard")
             bordered: true

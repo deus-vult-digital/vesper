@@ -284,6 +284,29 @@ enum SetupCliAction {
         #[arg(long, default_value_t = 8443)]
         https_port: u16,
     },
+    /// Mint a single-use 30-second ticket URL to open the local Guardian Console without typing a PIN.
+    WebTicket,
+    /// Enable or disable Home Wi-Fi (LAN) TCP access for the Guardian Console.
+    Lan {
+        /// Enable LAN access (requires a Parent PIN to be configured first).
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable LAN access (keeps loopback 127.0.0.1 only).
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// TCP port for the local/LAN Guardian Console (default 8480).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Enable Hub mode (auto-generating a sync token if needed) and print a 1-line kid machine (Spoke) install command.
+    PairSpoke {
+        /// Friendly machine name for the kid's computer (e.g. alex-laptop).
+        #[arg(long, default_value = "kids-pc")]
+        name: String,
+        /// Child Linux username(s) to enroll on the kid's machine (repeatable).
+        #[arg(long = "kid")]
+        kids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -741,6 +764,21 @@ async fn run(cli: Cli) -> Result<(), String> {
                 enable_tailscale,
                 https_port,
             },
+            SetupCliAction::WebTicket => Request::IssueWebTicket,
+            SetupCliAction::Lan {
+                enable,
+                disable,
+                port,
+            } => {
+                if !enable && !disable {
+                    return Err("specify either --enable or --disable".to_string());
+                }
+                Request::SetLanWeb {
+                    enabled: enable,
+                    port,
+                }
+            }
+            SetupCliAction::PairSpoke { .. } => Request::PrepareHubPairing,
         },
         Commands::Remote { action } => match action {
             RemoteCliAction::Status => Request::GetRemoteStatus,
@@ -1442,6 +1480,19 @@ fn print_human(data: &ResponseData) {
             println!("Parent PIN:     {}", if s.pin_configured { "configured" } else { "NOT SET" });
             println!("Enrolled kids:  {}", s.child_count);
             println!(
+                "Local console:  {} (LAN: {})",
+                s.web_access.local_url,
+                if s.web_access.lan_enabled {
+                    if s.web_access.lan_urls.is_empty() {
+                        "enabled".to_string()
+                    } else {
+                        s.web_access.lan_urls.join(", ")
+                    }
+                } else {
+                    "disabled (loopback only)".to_string()
+                }
+            );
+            println!(
                 "Tailscale:      installed={} running={} serve_active={}",
                 s.tailscale.installed, s.tailscale.running, s.tailscale.serve_active
             );
@@ -1587,6 +1638,30 @@ fn print_human(data: &ResponseData) {
             if !j.log_tail.is_empty() {
                 println!("--- Log ---\n{}", j.log_tail);
             }
+        }
+        ResponseData::WebTicket { url, .. } => {
+            println!("{url}");
+        }
+        ResponseData::HubPairing {
+            hub_url,
+            lan_hub_url,
+            sync_token,
+        } => {
+            let best_url = hub_url
+                .as_deref()
+                .or(lan_hub_url.as_deref())
+                .unwrap_or("https://<this-host>.<your-tailnet>.ts.net:8443");
+            println!("Sync Hub enabled.");
+            if let Some(ts) = hub_url {
+                println!("Tailscale Hub URL: {ts}");
+            }
+            if let Some(lan) = lan_hub_url {
+                println!("LAN Hub URL:       {lan}");
+            }
+            println!("\nRun this single command on the kid's Omarchy/Arch machine:");
+            println!(
+                "  curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '{best_url}' --token '{sync_token}' --name 'kids-pc' --kid 'alex'"
+            );
         }
     }
 }

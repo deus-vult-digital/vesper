@@ -84,7 +84,7 @@ pub fn handle_hub_heartbeat(
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let (parent_pin_hash, bundles, newly_imported_requests, updated_maint_jobs, pending_maint_jobs) = {
+    let (parent_pin_hash, bundles, newly_imported_requests, updated_maint_jobs, pending_maint_jobs, remote_keys) = {
         let store = state.lock_store();
 
         store
@@ -215,6 +215,7 @@ pub fn handle_hub_heartbeat(
                 web_policy,
                 active_grants,
                 other_devices_active_secs,
+                remote_enabled: store.is_child_remote_enabled(child.uid).unwrap_or(false),
             });
         }
 
@@ -222,7 +223,8 @@ pub fn handle_hub_heartbeat(
         let pending_maint = store
             .list_queued_maint_jobs_for_device(req.device_id.trim())
             .unwrap_or_default();
-        (pin_hash, bundles, imported, updated_jobs, pending_maint)
+        let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
+        (pin_hash, bundles, imported, updated_jobs, pending_maint, remote_keys)
     };
 
     for r in newly_imported_requests {
@@ -237,6 +239,7 @@ pub fn handle_hub_heartbeat(
         parent_pin_hash,
         children: bundles,
         pending_maint_jobs,
+        remote_keys,
     })
 }
 
@@ -273,6 +276,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 let _ = store.set_schedules(local_child.uid, &bundle.schedules);
             }
             let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
+            let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",
@@ -280,6 +284,10 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 bundle.other_devices_active_secs,
                 0,
             );
+        }
+
+        if let Some(ref keys) = resp.remote_keys {
+            let _ = store.replace_remote_keys(keys);
         }
 
         // Enqueue any unseen maintenance jobs dispatched by the Hub for this spoke.
@@ -295,6 +303,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
     }
 
     state.sync_web_policies();
+    state.sync_remote_authorized_keys();
     Ok(())
 }
 

@@ -134,6 +134,21 @@
     </main>
   </div>
 
+  <div id="authGate" class="auth-gate hidden">
+    <form id="authForm" class="card auth-card" autocomplete="off" data-1p-ignore="true" data-lpignore="true">
+      <div class="eyebrow caps"><b>Vesper</b> · Guardian Sign-In</div>
+      <div class="kid-name" style="margin-top:6px;">Unlock Guardian Console</div>
+      <div class="kid-sub" style="margin:6px 0 14px;">Enter your Parent PIN to manage screen time, apps, updates, and remote assist.</div>
+      <label class="field">Parent PIN
+        <input id="authPinInput" type="text" class="pin-mask" inputmode="numeric" spellcheck="false" autocapitalize="off" autocorrect="off" minlength="4" maxlength="32" placeholder="Enter Parent PIN" required />
+      </label>
+      <div id="authError" class="kid-sub" style="color:var(--danger);margin-top:10px;min-height:18px;"></div>
+      <div class="btn-row" style="margin-top:12px;">
+        <button id="authSubmitBtn" class="btn hot" type="submit" style="width:100%;">Sign In</button>
+      </div>
+    </form>
+  </div>
+
   <script src="/app.js" defer></script>
 </body>
 </html>

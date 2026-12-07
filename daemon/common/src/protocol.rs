@@ -272,6 +272,9 @@ pub struct ChildPolicyBundle {
     pub active_grants: Vec<Grant>,
     /// Active seconds used today across all *other* devices in the family Tailnet.
     pub other_devices_active_secs: u64,
+    /// Whether Gliff remote screen assist is enabled for this child on synced spokes.
+    #[serde(default)]
+    pub remote_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +298,9 @@ pub struct SyncHeartbeatResponse {
     pub children: Vec<ChildPolicyBundle>,
     #[serde(default)]
     pub pending_maint_jobs: Vec<MaintJob>,
+    /// Authorized Guardian SSH keys synced from Hub to Spokes for Gliff screen assist (`None` on older hubs).
+    #[serde(default)]
+    pub remote_keys: Option<Vec<RemoteKey>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +569,17 @@ pub struct OwnerRecord {
     pub claimed_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAccessStatus {
+    pub local_port: u16,
+    pub local_url: String,
+    pub lan_enabled: bool,
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
+    #[serde(default)]
+    pub ufw_active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub owner: Option<OwnerRecord>,
@@ -570,6 +587,8 @@ pub struct SetupStatus {
     pub pin_configured: bool,
     pub child_count: usize,
     pub tailscale: TailscaleInfo,
+    #[serde(default)]
+    pub web_access: WebAccessStatus,
     pub candidate_accounts: Vec<CandidateAccount>,
     pub dry_run: bool,
 }
@@ -746,6 +765,17 @@ pub enum Request {
     GetMaintJobLog {
         job_id: String,
     },
+
+    // --- Local / LAN web console & Spoke pairing ---
+    /// Admin mints a single-use 30s ticket to open the local Guardian Console without a password prompt.
+    IssueWebTicket,
+    /// Admin enables or disables Home Wi-Fi (LAN) TCP access for the Guardian Console.
+    SetLanWeb {
+        enabled: bool,
+        port: Option<u16>,
+    },
+    /// Admin prepares this machine as a Sync Hub (generating a sync token if needed) and returns Spoke pairing details.
+    PrepareHubPairing,
 }
 
 /// Daemon -> Client response enum.
@@ -839,6 +869,15 @@ pub enum ResponseData {
     },
     MaintStatus(Box<MaintOverview>),
     MaintJob(Box<MaintJob>),
+    WebTicket {
+        ticket: String,
+        url: String,
+    },
+    HubPairing {
+        hub_url: Option<String>,
+        lan_hub_url: Option<String>,
+        sync_token: String,
+    },
 }
 
 /// Daemon -> Subscribed clients real-time event frame.

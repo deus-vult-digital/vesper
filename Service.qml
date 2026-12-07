@@ -142,11 +142,17 @@ Item {
   }
 
   function openDashboard() {
-    if (!setupState || !Model.isSafeHttpsUrl(setupState.serveUrl)) return false
     if (openProc.running) return false
-    openProc.fallbackUrl = setupState.serveUrl
-    openProc.usedFallback = false
-    openProc.command = ["omarchy-launch-webapp", setupState.serveUrl]
+    if (setupState && Model.isSafeHttpsUrl(setupState.serveUrl)) {
+      openProc.fallbackUrl = setupState.serveUrl
+      openProc.usedFallback = false
+      openProc.command = ["omarchy-launch-webapp", setupState.serveUrl]
+      openProc.running = true
+      return true
+    }
+    openProc.fallbackUrl = ""
+    openProc.usedFallback = true
+    openProc.command = ["vesper-console"]
     openProc.running = true
     return true
   }

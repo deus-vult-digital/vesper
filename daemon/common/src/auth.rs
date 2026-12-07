@@ -208,7 +208,10 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetChildRemote { .. }
         | Request::GetMaintStatus
         | Request::RunMaintJob { .. }
-        | Request::GetMaintJobLog { .. } => {
+        | Request::GetMaintJobLog { .. }
+        | Request::IssueWebTicket
+        | Request::SetLanWeb { .. }
+        | Request::PrepareHubPairing => {
             if peer.is_admin {
                 Ok(())
             } else {

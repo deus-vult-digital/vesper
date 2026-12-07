@@ -1341,6 +1341,19 @@ impl Store {
         Ok(out)
     }
 
+    /// Replaces all stored Guardian SSH keys on a Spoke with the Hub's authoritative list.
+    pub fn replace_remote_keys(&self, keys: &[RemoteKey]) -> DbResult<()> {
+        self.conn.execute("DELETE FROM remote_keys", [])?;
+        for k in keys {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO remote_keys (id, label, public_key, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![k.id, k.label, k.public_key, k.created_at.to_rfc3339()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn set_child_remote_enabled(&self, child_uid: u32, enabled: bool) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO child_remote (child_uid, enabled) VALUES (?1, ?2)
