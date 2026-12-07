@@ -2,6 +2,12 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.6] — 2026-12-07
+
+### Polished
+- **`vesperctl setup pair-spoke` CLI**: Honor custom `--name` and repeatable `--kid` arguments in the generated 1-line kid machine command, validate inputs up front to match `vesper.sh`, add `--lan` to prefer the Home Wi-Fi LAN Hub URL when both Tailscale and LAN are enabled, and show clear guidance if neither LAN nor Tailscale Serve is enabled yet.
+- **Guardian Console Spoke Pairing Preview**: Live-update the displayed 1-line spoke command as machine name or child username(s) are edited, with support for comma/space-separated child usernames.
+
 ## [0.4.5] — 2026-12-07
 
 ### Added

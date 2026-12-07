@@ -2134,7 +2134,7 @@
           el("div", null,
             makeEyebrow("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates"),
             el("div", { class: "kid-name" }, sync.device_name || "This Host"),
-            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.4.5"}`)
+            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.4.6"}`)
           ),
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone")
         ),
