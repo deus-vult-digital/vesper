@@ -2,6 +2,11 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.4] — 2026-12-07
+
+### Fixed
+- **Omarchy One-Liner Multi-User Linking (`packaging/install-omarchy.sh`)**: Use `sudo test` / `sudo readlink` when checking other local Omarchy users' `0700` home directories so child accounts are linked to `/usr/share/vesper/omarchy-plugin` alongside the guardian account.
+
 ## [0.4.3] — 2026-12-07
 
 ### Added

@@ -90,19 +90,19 @@ link_omarchy_user() {
   local target="$plugins_dir/$PLUGIN_ID"
   local shell_json="$omarchy_cfg/shell.json"
 
-  [[ -d "$omarchy_cfg" ]] || return 0
+  $SUDO test -d "$omarchy_cfg" || return 0
   [[ -d "$PLUGIN_SRC" ]] || return 0
 
   $SUDO install -d -m 755 -o "$user" -g "$user" "$plugins_dir"
 
-  if [[ -L "$target" ]]; then
+  if $SUDO test -L "$target"; then
     local cur_dest
-    cur_dest="$(readlink "$target" || true)"
+    cur_dest="$($SUDO readlink "$target" || true)"
     if [[ "$cur_dest" != "$PLUGIN_SRC" ]]; then
       $SUDO ln -sfn "$PLUGIN_SRC" "$target"
       $SUDO chown -h "$user:$user" "$target"
     fi
-  elif [[ -e "$target" ]]; then
+  elif $SUDO test -e "$target"; then
     local backup="$plugins_dir/.${PLUGIN_ID}.bak.$(date +%Y%m%d%H%M%S)"
     log "Replacing previous standalone plugin copy for $user (backup: $backup) with pacman-managed link..."
     $SUDO mv "$target" "$backup"
@@ -114,7 +114,7 @@ link_omarchy_user() {
   fi
 
   # Ensure the bar widget is placed in bar.layout.right if shell.json exists
-  if [[ -f "$shell_json" ]] && command -v python3 >/dev/null 2>&1; then
+  if $SUDO test -f "$shell_json" && command -v python3 >/dev/null 2>&1; then
     $SUDO python3 - "$shell_json" "$PLUGIN_ID" <<'PY'
 import json, sys
 path, pid = sys.argv[1], sys.argv[2]
