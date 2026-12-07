@@ -145,3 +145,32 @@ To pool a child's daily screen-time budget across multiple Linux machines over T
    VESPERD_EXTRA_ARGS="--sync-role spoke --sync-hub-url https://<hub-host>.<your-tailnet>.ts.net:8443 --sync-token-file /etc/vesper/sync.token --device-name kids-laptop"
    ```
 4. Restart `vesperd.service` and check connected devices with `vesperctl sync status` or in the Guardian Console **Setup** tab. Spokes continue enforcing their last synced policy even if the Hub goes offline.
+
+## 8. Remote Parent Screen View & Assist (Omarchy / Gliff)
+
+Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or take over a child's desktop session over SSH (ideally over Tailscale) when troubleshooting or helping.
+
+- **Omarchy-first**: `gliff` and `gliff-server` ship preinstalled on Omarchy 4.6+, alongside Omarchy's native remote-session awareness.
+- **Other Linux desktops**: Install `gliff` on both the guardian and child machines (Wayland/Hyprland).
+- **Tamper-proof keys**: Vesper installs `/etc/ssh/sshd_config.d/90-vesper-remote.conf`, adding `/etc/vesper/authorized_keys/%u` alongside `~/.ssh/authorized_keys`. Because `/etc/vesper/authorized_keys/` is root-owned, the child cannot delete or edit guardian keys, and each key is locked with `restrict,command="/usr/bin/vesper-remote-gliff --label '<guardian>'"` (no interactive shell, no port forwarding).
+- **Visible transparency**: Whenever a guardian connects, the child's desktop immediately shows who is viewing (e.g., `Dad viewing` in the Omarchy bar pill, popout banner, and desktop notification), and `vesperd` records `remote_session_started` / `remote_session_ended` in the audit log.
+
+### Quick Setup
+
+1. Ensure `sshd` is running on the child's machine (`sudo systemctl enable --now sshd`) and reload it after installing Vesper (`sudo systemctl reload sshd`).
+2. Add one or more guardian SSH public keys (from the **Setup** tab of the Guardian Console, or CLI):
+   ```bash
+   vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
+   ```
+3. Enable remote screen assist for a specific child account:
+   ```bash
+   vesperctl remote enable alex
+   vesperctl remote status
+   ```
+4. Connect from the guardian's desktop:
+   ```bash
+   gliff alex@<child-machine.your-tailnet.ts.net>
+   # Or via Vesper's CLI wrapper:
+   vesperctl remote view alex --host <child-machine.your-tailnet.ts.net>
+   ```
+5. Disable at any time with `vesperctl remote disable alex` (immediately removes `/etc/vesper/authorized_keys/alex` and rejects new sessions).

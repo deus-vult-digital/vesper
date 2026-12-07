@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Forced-command SSH wrapper for Vesper parent screen assist via Omarchy Gliff.
+# Installed at /usr/bin/vesper-remote-gliff and referenced from root-owned
+# /etc/vesper/authorized_keys/<child> with `restrict,command=...`.
+#
+# IMPORTANT: stdout carries the binary gliff protocol stream; all logs go to stderr.
+
+LABEL="Guardian"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --label)
+      LABEL="${2:-Guardian}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if ! command -v gliff-server >/dev/null 2>&1; then
+  echo "vesper-remote-gliff: gliff-server is not installed on this machine (install gliff / Omarchy)." >&2
+  exit 1
+fi
+
+PEER=""
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+  read -r PEER _ <<<"$SSH_CONNECTION"
+fi
+
+SESSION_ARGS=(--guardian "$LABEL")
+if [[ -n "$PEER" ]]; then
+  SESSION_ARGS+=(--peer "$PEER")
+fi
+
+# Verify with vesperd that remote assist is currently enabled for this child UID,
+# record audit start, and show "<Guardian> is viewing" on the child's Omarchy bar.
+if ! vesperctl remote session-start "${SESSION_ARGS[@]}" </dev/null >/dev/null; then
+  echo "vesper-remote-gliff: remote screen assist is disabled or unauthorized for this account." >&2
+  exit 1
+fi
+
+CHILD_PID=""
+cleanup() {
+  if [[ -n "$CHILD_PID" ]]; then
+    kill "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  vesperctl remote session-end "${SESSION_ARGS[@]}" </dev/null >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM HUP
+
+# Discover the child's active Hyprland Wayland session if not already exported.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -d "$XDG_RUNTIME_DIR/hypr" ]]; then
+  for sock in $(ls -t "$XDG_RUNTIME_DIR"/hypr/*/.socket.sock 2>/dev/null || true); do
+    HYPRLAND_INSTANCE_SIGNATURE="$(basename "$(dirname "$sock")")"
+    export HYPRLAND_INSTANCE_SIGNATURE
+    break
+  done
+fi
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+  for ws in $(ls -t "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null || true); do
+    [[ "$ws" == *.lock ]] && continue
+    [[ -S "$ws" ]] || continue
+    WAYLAND_DISPLAY="$(basename "$ws")"
+    export WAYLAND_DISPLAY
+    break
+  done
+fi
+
+# Allowlist safe gliff-server flags forwarded by the gliff client in SSH_ORIGINAL_COMMAND.
+gliff_args=(--stdio)
+has_capture=0
+if [[ -n "${SSH_ORIGINAL_COMMAND:-}" ]]; then
+  read -r -a orig <<<"$SSH_ORIGINAL_COMMAND"
+  i=0
+  while (( i < ${#orig[@]} )); do
+    tok="${orig[$i]}"
+    case "$tok" in
+      --headless|--low-bandwidth|--full-chroma)
+        gliff_args+=("$tok")
+        ;;
+      --output|--instance|--render-node|--bitrate|--video|--capture)
+        next="${orig[$((i + 1))]:-}"
+        if [[ "$next" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+          gliff_args+=("$tok" "$next")
+          [[ "$tok" == "--capture" ]] && has_capture=1
+          i=$((i + 1))
+        fi
+        ;;
+    esac
+    i=$((i + 1))
+  done
+fi
+
+# Auto-enable wl_shm capture on QEMU/KVM virtio-gpu VMs if caller did not specify --capture.
+if (( has_capture == 0 )) && [[ -z "${GLIFF_CAPTURE:-}" ]]; then
+  if grep -qiE 'qemu|kvm|bochs' /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null; then
+    gliff_args+=(--capture shm)
+  fi
+fi
+
+# Preserve SSH stdin across the background job (POSIX non-interactive shells
+# otherwise redirect backgrounded commands' fd 0 to /dev/null).
+exec 3<&0
+gliff-server "${gliff_args[@]}" <&3 3<&- &
+CHILD_PID=$!
+exec 3<&-
+wait "$CHILD_PID"

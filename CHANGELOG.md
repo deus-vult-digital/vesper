@@ -2,6 +2,15 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.2] — 2026-12-06
+
+### Added
+- **Omarchy-First Remote Parent Screen Assist via Gliff**:
+  - Added root-managed guardian SSH key storage (`/etc/vesper/authorized_keys/<child>`, `0644 root:root`) and `/etc/ssh/sshd_config.d/90-vesper-remote.conf` (ordered ahead of `~/.ssh/authorized_keys` so child accounts cannot tamper with or bypass forced commands while unmanaged accounts remain untouched).
+  - Added `/usr/bin/vesper-remote-gliff`, a forced-command wrapper that verifies per-child remote policy with `vesperd`, preserves SSH stdin for `gliff-server --stdio`, auto-discovers the child's Hyprland Wayland session, allowlists safe flags, auto-enables `--capture shm` on QEMU/KVM VMs, and records session start/end with duration in the audit log.
+  - Added visible guardian transparency on the child's Omarchy bar (`<Guardian> viewing` pill, popout banner, tooltip, and desktop notification) powered by real-time `remote_session_changed` events.
+  - Added `vesperctl remote status | key add/remove | enable | disable | view` CLI commands, `/api/remote` + `/api/kids/<user>/remote` REST endpoints, and the **Remote Screen Assist (Omarchy / Gliff)** card + Overview **Gliff Assist** button in the Guardian Console PWA.
+
 ## [0.4.1] — 2026-12-05
 
 ### Added

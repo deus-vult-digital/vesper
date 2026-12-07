@@ -161,7 +161,9 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
                 Err("cannot query another user's data".to_string())
             }
         }
-        Request::SubmitRequest { .. } => Ok(()),
+        Request::SubmitRequest { .. }
+        | Request::RemoteSessionStart { .. }
+        | Request::RemoteSessionEnd { .. } => Ok(()),
         Request::VerifyPinUnlock { username: None, .. } => Ok(()),
         Request::VerifyPinUnlock {
             username: Some(u), ..
@@ -199,7 +201,11 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SyncStatus
         | Request::GetSetupStatus
         | Request::ConfigureTailscale { .. }
-        | Request::ClaimOwner { .. } => {
+        | Request::ClaimOwner { .. }
+        | Request::GetRemoteStatus
+        | Request::AddRemoteKey { .. }
+        | Request::RemoveRemoteKey { .. }
+        | Request::SetChildRemote { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

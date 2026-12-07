@@ -52,9 +52,11 @@ if [[ "$ACTION" == "uninstall" ]]; then
     "$BIN_DIR/vesperctl" \
     "$BIN_DIR/vesper-pam-check" \
     "$BIN_DIR/vesper-console" \
+    "$BIN_DIR/vesper-remote-gliff" \
     "$SHARE_DIR/applications/vesper.desktop" \
     "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg" \
-    "$SYSTEMD_DIR/vesperd.service"
+    "$SYSTEMD_DIR/vesperd.service" \
+    /etc/ssh/sshd_config.d/90-vesper-remote.conf
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
   fi
@@ -82,8 +84,11 @@ install -Dm755 "$TARGET/vesperd" "$BIN_DIR/vesperd"
 install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
 install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
 install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
+install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
 install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
 install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
+install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
+install -d -m755 /etc/vesper/authorized_keys
 
 sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
   "$ROOT/packaging/vesperd.service" > "$SYSTEMD_DIR/vesperd.service"

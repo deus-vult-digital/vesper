@@ -1,5 +1,5 @@
 pkgname=vesper
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Self-hosted Linux parental controls, screen-time budgets, Steam/Flatpak limits, and Tailscale Guardian Console"
 arch=('x86_64' 'aarch64')
@@ -8,6 +8,7 @@ license=('MIT')
 depends=('systemd' 'curl')
 optdepends=(
   'tailscale: expose the Guardian Console PWA securely over Tailscale Serve'
+  'gliff: Omarchy first-class parent screen viewing and remote assist over SSH'
   'nftables: per-UID DNS filtering and DoT blocking'
   'libnotify: desktop countdown notifications'
 )
@@ -34,9 +35,12 @@ package() {
   install -Dm755 daemon/target/release/vesperctl "$pkgdir/usr/bin/vesperctl"
   install -Dm755 daemon/target/release/vesper-pam-check "$pkgdir/usr/bin/vesper-pam-check"
   install -Dm755 packaging/vesper-console "$pkgdir/usr/bin/vesper-console"
+  install -Dm755 packaging/vesper-remote-gliff "$pkgdir/usr/bin/vesper-remote-gliff"
   install -Dm644 packaging/vesper.desktop "$pkgdir/usr/share/applications/vesper.desktop"
   install -Dm644 web/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vesper.svg"
   install -Dm644 packaging/vesperd.service "$pkgdir/usr/lib/systemd/system/vesperd.service"
+  install -Dm644 packaging/sshd-vesper-remote.conf "$pkgdir/etc/ssh/sshd_config.d/90-vesper-remote.conf"
+  install -d -m755 "$pkgdir/etc/vesper/authorized_keys"
   install -Dm600 packaging/vesperd.env.example "$pkgdir/etc/vesper/vesperd.env"
   install -Dm644 packaging/pam-vesper.conf "$pkgdir/usr/share/doc/$pkgname/pam-vesper.conf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

@@ -11,7 +11,7 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 ## Why Vesper?
 
 - **Works on any systemd Linux distro** (Arch, Fedora, Ubuntu, Debian, Bazzite, Omarchy) — single monorepo, root-owned Rust daemon (`vesperd`), CLI (`vesperctl`), PAM login gate (`vesper-pam-check`), and an embedded mobile-friendly Guardian Console PWA.
-- **Even better on Omarchy** — ships a native Omarchy 4 Quattro shell plugin (`service`, `bar-widget`, `overlay`) at repo root (`manifest.json`), `Super + Space` launcher entry, 1-click bar onboarding, and live automatic syncing with your active Omarchy theme.
+- **Even better on Omarchy** — ships a native Omarchy 4 Quattro shell plugin (`service`, `bar-widget`, `overlay`) at repo root (`manifest.json`), `Super + Space` launcher entry, 1-click bar onboarding, live automatic syncing with your active Omarchy theme, and tamper-proof **Gliff remote screen assist** with a visible guardian-name indicator on the child's bar.
 - **Zero cloud accounts, zero open TCP ports** — all state lives in root-only SQLite (`/var/lib/vesper/state.db`, `0600`), and the Guardian Console binds exclusively to a root-only Unix socket (`/run/vesper/web.sock`, `0600`) served over Tailscale HTTPS (`tailscale serve`).
 
 ## Architecture
@@ -83,6 +83,10 @@ vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
 vesperctl requests list / approve <id> / deny <id>
 vesperctl pin set
 vesperctl report <kid> --days 7 [--json]
+vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
+vesperctl remote enable <kid> / vesperctl remote disable <kid>
+vesperctl remote view <kid> [--host <tailscale-host>]
+vesperctl remote status
 vesperctl doctor [--json]
 ```
 

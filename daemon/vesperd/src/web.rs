@@ -337,6 +337,17 @@ struct ClaimOwnerBody {
     https_port: u16,
 }
 
+#[derive(Debug, Deserialize)]
+struct AddRemoteKeyBody {
+    label: String,
+    public_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetChildRemoteBody {
+    enabled: bool,
+}
+
 fn default_https_port() -> u16 {
     8443
 }
@@ -450,6 +461,7 @@ async fn route_api(
                 _ => json!({ "role": "standalone", "devices": [] }),
             };
             let setup_info = state.build_setup_status();
+            let remote_info = state.build_remote_status();
             let theme_info = state.get_theme();
             (
                 200,
@@ -462,6 +474,7 @@ async fn route_api(
                     "notifications": notifications,
                     "sync": sync_info,
                     "setup": setup_info,
+                    "remote": remote_info,
                     "theme": theme_info,
                 }),
             )
@@ -727,6 +740,43 @@ async fn route_api(
                     pin: body.pin,
                     enable_tailscale: body.enable_tailscale,
                     https_port: body.https_port,
+                },
+            ))
+        }
+
+        ("GET", ["api", "remote"]) => (200, json!(state.build_remote_status())),
+
+        ("POST", ["api", "remote", "keys"]) => {
+            let body: AddRemoteKeyBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::AddRemoteKey {
+                    label: body.label,
+                    public_key: body.public_key,
+                },
+            ))
+        }
+
+        ("DELETE", ["api", "remote", "keys", key_id]) => response_to_http(state.handle_request(
+            admin,
+            Request::RemoveRemoteKey {
+                key_id: (*key_id).to_string(),
+            },
+        )),
+
+        ("POST", ["api", "kids", username, "remote"]) => {
+            let body: SetChildRemoteBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::SetChildRemote {
+                    username: (*username).to_string(),
+                    enabled: body.enabled,
                 },
             ))
         }

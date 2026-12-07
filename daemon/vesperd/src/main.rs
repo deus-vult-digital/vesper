@@ -1,5 +1,6 @@
 mod apps;
 mod notify;
+mod remote;
 mod server;
 mod sessions;
 mod setup;
@@ -178,6 +179,7 @@ async fn main() {
     });
 
     spawn_notification_dispatcher(Arc::clone(&state));
+    state.sync_remote_authorized_keys();
 
     // Poll Omarchy active theme every 2s so theme switches propagate live over SSE.
     let theme_state = Arc::clone(&state);
@@ -823,6 +825,209 @@ mod tests {
             Response::Error {
                 code: ErrorCode::Forbidden,
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn remote_gliff_key_sync_and_session_lifecycle() {
+        let tmp = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut state = DaemonState::new(store, 15, 30);
+        state.remote_keys_dir = tmp.path().to_path_buf();
+
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+        let dummy_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001 dad@example";
+
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(1001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+
+        // Child cannot register guardian SSH keys or enable remote access.
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::AddRemoteKey {
+                    label: "Dad".to_string(),
+                    public_key: dummy_key.to_string(),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::SetChildRemote {
+                    username: "alex".to_string(),
+                    enabled: true,
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+
+        // Admin registers a guardian SSH key.
+        let key_id = match state.handle_request(
+            &admin,
+            Request::AddRemoteKey {
+                label: "Dad".to_string(),
+                public_key: dummy_key.to_string(),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::RemoteKey(k),
+            } => {
+                assert_eq!(k.label, "Dad");
+                k.id
+            }
+            other => panic!("unexpected add key response: {other:?}"),
+        };
+
+        // Before enabling remote for alex, no authorized_keys file is written and session start is denied.
+        let alex_key_file = tmp.path().join("alex");
+        assert!(!alex_key_file.exists());
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::RemoteSessionStart {
+                    guardian_name: "Dad".to_string(),
+                    peer: Some("100.64.0.10".to_string()),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+
+        // Enabling remote writes the forced-command authorized_keys file for alex.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::SetChildRemote {
+                    username: "alex".to_string(),
+                    enabled: true,
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::RemoteChildUpdated { enabled: true, .. }
+            }
+        ));
+        let rendered = std::fs::read_to_string(&alex_key_file).expect("authorized_keys written");
+        assert!(rendered.contains("restrict,command=\"/usr/bin/vesper-remote-gliff --label 'Dad'\""));
+        assert!(rendered.contains("AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001"));
+
+        let mut events = state.subscribe();
+
+        // Forced-command helper running as alex starts a session.
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::RemoteSessionStart {
+                    guardian_name: "Dad".to_string(),
+                    peer: Some("100.64.0.10".to_string()),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::RemoteSessionRecorded { active: true, .. }
+            }
+        ));
+        match events.try_recv().expect("start event") {
+            Event::RemoteSessionChanged {
+                child_uid,
+                username,
+                active,
+                guardian_name,
+                peer,
+            } => {
+                assert_eq!(child_uid, 1001);
+                assert_eq!(username, "alex");
+                assert!(active);
+                assert_eq!(guardian_name, "Dad");
+                assert_eq!(peer.as_deref(), Some("100.64.0.10"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // GetStatus exposes remote_enabled + active_remote_session to the child's bar widget.
+        match state.handle_request(&kid, Request::GetStatus { username: None }) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => {
+                assert_eq!(children.len(), 1);
+                let cs = &children[0];
+                assert!(cs.remote_enabled);
+                let active = cs.active_remote_session.as_ref().expect("active session");
+                assert_eq!(active.guardian_name, "Dad");
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // Ending the session clears active state and emits active=false.
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::RemoteSessionEnd {
+                    guardian_name: "Dad".to_string(),
+                    peer: Some("100.64.0.10".to_string()),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::RemoteSessionRecorded { active: false, .. }
+            }
+        ));
+        match events.try_recv().expect("end event") {
+            Event::RemoteSessionChanged { active, .. } => assert!(!active),
+            other => panic!("unexpected end event: {other:?}"),
+        }
+
+        // Disabling remote removes alex's authorized_keys file and rejects new sessions.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::SetChildRemote {
+                    username: "alex".to_string(),
+                    enabled: false,
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::RemoteChildUpdated { enabled: false, .. }
+            }
+        ));
+        assert!(!alex_key_file.exists());
+        assert!(matches!(
+            state.handle_request(
+                &kid,
+                Request::RemoteSessionStart {
+                    guardian_name: "Dad".to_string(),
+                    peer: None,
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+
+        // Removing the guardian key succeeds.
+        assert!(matches!(
+            state.handle_request(&admin, Request::RemoveRemoteKey { key_id }),
+            Response::Ok {
+                data: ResponseData::RemoteKeyRemoved { .. }
             }
         ));
     }

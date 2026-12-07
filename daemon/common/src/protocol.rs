@@ -357,6 +357,42 @@ pub struct AppDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteKey {
+    pub id: String,
+    pub label: String,
+    pub public_key: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRemoteSession {
+    pub child_uid: u32,
+    pub username: String,
+    pub guardian_name: String,
+    pub peer: Option<String>,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteChildAccess {
+    pub username: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub active_session: Option<ActiveRemoteSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStatus {
+    pub gliff_server_installed: bool,
+    pub gliff_client_installed: bool,
+    pub sshd_active: bool,
+    pub sshd_config_installed: bool,
+    pub tailscale_host: Option<String>,
+    pub keys: Vec<RemoteKey>,
+    pub children: Vec<RemoteChildAccess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildStatus {
     pub child: ChildRecord,
     pub online: bool,
@@ -367,6 +403,10 @@ pub struct ChildStatus {
     pub pending_requests: usize,
     #[serde(default)]
     pub app_usage_today: Vec<AppUsageDay>,
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default)]
+    pub active_remote_session: Option<ActiveRemoteSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,6 +622,34 @@ pub enum Request {
         enable_tailscale: bool,
         https_port: u16,
     },
+
+    // --- Remote Gliff screen assist ---
+    /// Admin queries Gliff remote screen assist readiness, keys, and per-child state.
+    GetRemoteStatus,
+    /// Admin registers a Guardian SSH public key for Gliff remote screen assist.
+    AddRemoteKey {
+        label: String,
+        public_key: String,
+    },
+    /// Admin removes a registered Guardian SSH public key.
+    RemoveRemoteKey {
+        key_id: String,
+    },
+    /// Admin enables or disables Gliff remote screen assist for a child account.
+    SetChildRemote {
+        username: String,
+        enabled: bool,
+    },
+    /// Forced-command helper (`vesper-remote-gliff`, running as the child's UID) validates policy and announces session start.
+    RemoteSessionStart {
+        guardian_name: String,
+        peer: Option<String>,
+    },
+    /// Forced-command helper (`vesper-remote-gliff`) announces session end.
+    RemoteSessionEnd {
+        guardian_name: String,
+        peer: Option<String>,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -660,6 +728,19 @@ pub enum ResponseData {
         devices: Vec<DeviceRecord>,
     },
     SetupStatus(Box<SetupStatus>),
+    RemoteStatus(Box<RemoteStatus>),
+    RemoteKey(RemoteKey),
+    RemoteKeyRemoved {
+        key_id: String,
+    },
+    RemoteChildUpdated {
+        username: String,
+        enabled: bool,
+    },
+    RemoteSessionRecorded {
+        active: bool,
+        guardian_name: String,
+    },
 }
 
 /// Daemon -> Subscribed clients real-time event frame.
@@ -716,6 +797,13 @@ pub enum Event {
     },
     ThemeChanged {
         theme: Box<OmarchyTheme>,
+    },
+    RemoteSessionChanged {
+        child_uid: u32,
+        username: String,
+        active: bool,
+        guardian_name: String,
+        peer: Option<String>,
     },
 }
 

@@ -50,6 +50,6 @@ jobs:
           fi
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/vesper-console
+          bash -n packaging/install.sh packaging/vesper-console packaging/vesper-remote-gliff
           node --check web/app.js
           node --check web/sw.js

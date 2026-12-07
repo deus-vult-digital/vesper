@@ -44,6 +44,14 @@ TestCase {
               session_locked: false,
               idle: false,
               pending_requests: 2,
+              remote_enabled: true,
+              active_remote_session: {
+                child_uid: 1001,
+                username: "alex",
+                guardian_name: "<b>Dad</b>",
+                peer: "100.64.0.2",
+                started_at: "2026-12-06T12:00:00Z"
+              },
               access: {
                 allowed: true,
                 active_secs_today: 3600,
@@ -66,6 +74,9 @@ TestCase {
     compare(st.displayName, "bAlex/b")
     compare(st.pendingRequests, 2)
     compare(st.warningLevel, "five_min")
+    verify(st.remoteEnabled)
+    verify(st.remoteViewing)
+    compare(st.remoteGuardianName, "bDad/b")
     verify(Model.isUrgentState(st))
     compare(Model.formatDurationCompact(st.remainingSecs), "5m")
     fuzzyCompare(Model.progressFraction(st.activeSecsToday, st.dailyLimitSecs, st.bonusSecsToday), 0.4, 0.001)
@@ -130,6 +141,21 @@ TestCase {
     }))
     compare(appOverlay.mode, "app_blocked")
     compare(appOverlay.appKey, "steam:1091500")
+
+    var remoteEvt = Model.parseEventLine(JSON.stringify({
+      event: "remote_session_changed",
+      child_uid: 1001,
+      username: "alex",
+      active: true,
+      guardian_name: "<i>Mom</i>",
+      peer: "100.64.0.9"
+    }))
+    verify(remoteEvt !== null)
+    compare(remoteEvt.event, "remote_session_changed")
+    compare(remoteEvt.childUid, 1001)
+    compare(remoteEvt.username, "alex")
+    compare(remoteEvt.active, true)
+    compare(remoteEvt.guardianName, "iMom/i")
 
     var barCfg = {
       layout: {

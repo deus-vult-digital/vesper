@@ -132,8 +132,69 @@ enum Commands {
         action: SetupCliAction,
     },
 
+    /// Configure or launch Omarchy Gliff parent screen assist.
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCliAction,
+    },
+
     /// Run health, isolation, and Tailscale readiness checks.
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCliAction {
+    /// Inspect Gliff / sshd readiness, authorized guardian keys, and per-child remote assist state.
+    Status,
+    /// Manage authorized Guardian SSH public keys for Gliff screen assist.
+    Key {
+        #[command(subcommand)]
+        action: RemoteKeyAction,
+    },
+    /// Enable Gliff screen assist for a child account.
+    Enable { username: String },
+    /// Disable Gliff screen assist for a child account.
+    Disable { username: String },
+    /// Launch desktop `gliff` to view/assist a child's Omarchy Hyprland session (`<kid>@<host>`).
+    View {
+        /// SSH target (`<child>@<host>` or `<child>` with `--host`).
+        target: String,
+        /// Remote hostname or Tailscale DNS name (when `target` is just a username).
+        #[arg(long)]
+        host: Option<String>,
+        /// Video pipeline passed to `gliff` (`gpu` or `cpu`).
+        #[arg(long)]
+        video: Option<String>,
+    },
+    /// Internal: called by `vesper-remote-gliff` when a guardian Gliff session connects.
+    #[command(hide = true)]
+    SessionStart {
+        #[arg(long)]
+        guardian: String,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Internal: called by `vesper-remote-gliff` when a guardian Gliff session disconnects.
+    #[command(hide = true)]
+    SessionEnd {
+        #[arg(long)]
+        guardian: String,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteKeyAction {
+    /// Register a Guardian SSH public key (pass key text, path to `.pub` file, or read from stdin).
+    Add {
+        /// Guardian display name shown in the child's bar when viewing (e.g. "Dad", "Mom").
+        label: String,
+        /// SSH public key string or path to a `.pub` file (omit to read one line from stdin).
+        key: Option<String>,
+    },
+    /// Remove a registered Guardian SSH public key by ID.
+    Remove { key_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -395,6 +456,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         return run_watch(&cli.socket).await;
     }
 
+    if let Commands::Remote {
+        action: RemoteCliAction::View { target, host, video },
+    } = cli.command
+    {
+        return run_remote_view(&target, host.as_deref(), video.as_deref());
+    }
+
     let req = match cli.command {
         Commands::Ping => Request::Ping,
         Commands::Status { user } => Request::GetStatus { username: user },
@@ -609,6 +677,33 @@ async fn run(cli: Cli) -> Result<(), String> {
                 https_port,
             },
         },
+        Commands::Remote { action } => match action {
+            RemoteCliAction::Status => Request::GetRemoteStatus,
+            RemoteCliAction::Key { action } => match action {
+                RemoteKeyAction::Add { label, key } => {
+                    let public_key = resolve_ssh_key_input(key)?;
+                    Request::AddRemoteKey { label, public_key }
+                }
+                RemoteKeyAction::Remove { key_id } => Request::RemoveRemoteKey { key_id },
+            },
+            RemoteCliAction::Enable { username } => Request::SetChildRemote {
+                username,
+                enabled: true,
+            },
+            RemoteCliAction::Disable { username } => Request::SetChildRemote {
+                username,
+                enabled: false,
+            },
+            RemoteCliAction::SessionStart { guardian, peer } => Request::RemoteSessionStart {
+                guardian_name: guardian,
+                peer,
+            },
+            RemoteCliAction::SessionEnd { guardian, peer } => Request::RemoteSessionEnd {
+                guardian_name: guardian,
+                peer,
+            },
+            RemoteCliAction::View { .. } => unreachable!(),
+        },
         Commands::Doctor | Commands::Watch | Commands::Tailscale { .. } => unreachable!(),
     };
 
@@ -630,6 +725,62 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
+    }
+}
+
+fn resolve_ssh_key_input(raw: Option<String>) -> Result<String, String> {
+    let val = match raw {
+        Some(v) => {
+            let p = Path::new(v.trim());
+            if p.is_file() {
+                std::fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read {}: {e}", p.display()))?
+            } else {
+                v
+            }
+        }
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .lock()
+                .read_line(&mut buf)
+                .map_err(|e| format!("failed to read SSH public key from stdin: {e}"))?;
+            buf
+        }
+    };
+    let line = val
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .ok_or_else(|| "no SSH public key provided".to_string())?;
+    Ok(line.to_string())
+}
+
+fn run_remote_view(target: &str, host: Option<&str>, video: Option<&str>) -> Result<(), String> {
+    let ssh_target = if target.contains('@') {
+        target.trim().to_string()
+    } else if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
+        format!("{}@{}", target.trim(), h.trim())
+    } else {
+        return Err(
+            "provide '<child>@<host>' or pass '--host <hostname>' to launch gliff".to_string(),
+        );
+    };
+
+    let mut cmd = Command::new("gliff");
+    if let Some(v) = video.filter(|v| !v.trim().is_empty()) {
+        cmd.arg("--video").arg(v.trim());
+    }
+    cmd.arg(&ssh_target);
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to launch `gliff` ({e}). Install gliff (included with Omarchy, or https://github.com/omacom/gliff)."
+        )
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("gliff exited with status {status}"))
     }
 }
 
@@ -1196,6 +1347,67 @@ fn print_human(data: &ResponseData) {
                     println!("  {} ({}, uid={})", c.username, c.display_name, c.uid);
                 }
             }
+        }
+        ResponseData::RemoteStatus(r) => {
+            println!(
+                "Gliff server:   {}",
+                if r.gliff_server_installed { "installed" } else { "NOT FOUND (recommended: install gliff / Omarchy)" }
+            );
+            println!(
+                "SSH daemon:     {} | sshd drop-in: {}",
+                if r.sshd_active { "active" } else { "inactive" },
+                if r.sshd_config_installed { "installed" } else { "missing (/etc/ssh/sshd_config.d/90-vesper-remote.conf)" }
+            );
+            if let Some(host) = &r.tailscale_host {
+                println!("Tailscale host: {host}");
+            }
+            println!("Guardian SSH keys ({}):", r.keys.len());
+            if r.keys.is_empty() {
+                println!("  (none — add one with `vesperctl remote key add \"Dad\" ~/.ssh/id_ed25519.pub`)");
+            }
+            for k in &r.keys {
+                let preview: String = k.public_key.chars().take(42).collect();
+                println!("  {} | {} | {}...", k.id, k.label, preview);
+            }
+            println!("Children:");
+            for c in &r.children {
+                let st = if c.enabled { "enabled" } else { "disabled" };
+                let viewing = c
+                    .active_session
+                    .as_ref()
+                    .map(|s| format!(" | VIEWING ({})", s.guardian_name))
+                    .unwrap_or_default();
+                let cmd_hint = if c.enabled {
+                    r.tailscale_host
+                        .as_deref()
+                        .map(|h| format!(" -> gliff {}@{h}", c.username))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                println!("  {} ({}) | {}{}{}", c.display_name, c.username, st, viewing, cmd_hint);
+            }
+        }
+        ResponseData::RemoteKey(k) => {
+            println!("Added guardian SSH key {} ({}).", k.id, k.label);
+        }
+        ResponseData::RemoteKeyRemoved { key_id } => {
+            println!("Removed guardian SSH key '{key_id}'.");
+        }
+        ResponseData::RemoteChildUpdated { username, enabled } => {
+            println!(
+                "{} Gliff remote screen assist for {username}.",
+                if *enabled { "Enabled" } else { "Disabled" }
+            );
+        }
+        ResponseData::RemoteSessionRecorded {
+            active,
+            guardian_name,
+        } => {
+            println!(
+                "Remote session {} ({guardian_name}).",
+                if *active { "started" } else { "ended" }
+            );
         }
     }
 }

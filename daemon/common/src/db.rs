@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity, ChildRecord,
-    DaySchedule, DeviceRecord, Grant, GrantKind, RequestKind, RequestStatus, SyncRole, TimeRequest,
-    TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
+    DaySchedule, DeviceRecord, Grant, GrantKind, RemoteKey, RequestKind, RequestStatus, SyncRole,
+    TimeRequest, TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
 };
 
 #[derive(Debug, Error)]
@@ -209,6 +209,18 @@ impl Store {
                 active_secs INTEGER NOT NULL DEFAULT 0,
                 idle_secs   INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (username, device_id, date)
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_keys (
+                id         TEXT PRIMARY KEY,
+                label      TEXT NOT NULL,
+                public_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS child_remote (
+                child_uid INTEGER PRIMARY KEY REFERENCES children(uid) ON DELETE CASCADE,
+                enabled   INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -1221,6 +1233,96 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    // --- Remote Gliff Screen Assist ---
+
+    pub fn add_remote_key(&self, label: &str, public_key: &str) -> DbResult<RemoteKey> {
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM remote_keys WHERE public_key = ?1",
+                params![public_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Err(DbError::Conflict(
+                "SSH public key is already registered".to_string(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO remote_keys (id, label, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, label, public_key, now.to_rfc3339()],
+        )?;
+        Ok(RemoteKey {
+            id,
+            label: label.to_string(),
+            public_key: public_key.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn remove_remote_key(&self, key_id: &str) -> DbResult<String> {
+        let label: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT label FROM remote_keys WHERE id = ?1",
+                params![key_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(label) = label else {
+            return Err(DbError::NotFound(format!(
+                "remote SSH key '{key_id}' not found"
+            )));
+        };
+        self.conn
+            .execute("DELETE FROM remote_keys WHERE id = ?1", params![key_id])?;
+        Ok(label)
+    }
+
+    pub fn list_remote_keys(&self) -> DbResult<Vec<RemoteKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label, public_key, created_at FROM remote_keys ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created_s: String = row.get(3)?;
+            Ok(RemoteKey {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                public_key: row.get(2)?,
+                created_at: parse_dt(&created_s),
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_child_remote_enabled(&self, child_uid: u32, enabled: bool) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO child_remote (child_uid, enabled) VALUES (?1, ?2)
+             ON CONFLICT(child_uid) DO UPDATE SET enabled = excluded.enabled",
+            params![child_uid, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_child_remote_enabled(&self, child_uid: u32) -> DbResult<bool> {
+        let v: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT enabled FROM child_remote WHERE child_uid = ?1",
+                params![child_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0) != 0)
     }
 }
 

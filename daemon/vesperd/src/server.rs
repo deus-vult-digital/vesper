@@ -123,7 +123,8 @@ fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
         | Event::Warning { child_uid, .. }
         | Event::LockOverlay { child_uid, .. }
         | Event::AppWarning { child_uid, .. }
-        | Event::AppBlocked { child_uid, .. } => *child_uid == peer.uid,
+        | Event::AppBlocked { child_uid, .. }
+        | Event::RemoteSessionChanged { child_uid, .. } => *child_uid == peer.uid,
         Event::RequestCreated { request } | Event::RequestResolved { request } => {
             request.child_uid == peer.uid
         }

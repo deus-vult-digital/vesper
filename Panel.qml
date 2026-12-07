@@ -31,9 +31,15 @@ Ui.Panel {
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
+  readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
+  readonly property string remoteGuardianName: famState.remoteGuardianName && famState.remoteGuardianName !== ""
+    ? famState.remoteGuardianName : "Guardian"
   readonly property string remainingLabel: famState.daemonReachable && famState.managed
     ? (!famState.allowed ? "0m" : (famState.remainingSecs >= 0 ? Model.formatDurationCompact(famState.remainingSecs) : ""))
     : ""
+  readonly property string barLabel: remoteViewing
+    ? strings.t("remote.viewingShort").arg(remoteGuardianName)
+    : remainingLabel
   readonly property bool isUrgent: Model.isUrgentState(famState)
   readonly property bool isWarning: Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
@@ -106,12 +112,15 @@ Ui.Panel {
     visible: root.shouldShowButton
     bar: root.bar
     text: root.shieldGlyph
-    labelText: root.showRemainingText && !vertical ? root.remainingLabel : ""
-    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.remainingLabel !== "" ? 2.6 : 1)
-    active: root.isUrgent || root.famState.pendingRequests > 0
+    labelText: root.showRemainingText && !vertical ? root.barLabel : ""
+    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing ? 4.2 : 2.6) : 1)
+    active: root.isUrgent || root.remoteViewing || root.famState.pendingRequests > 0
     tooltipText: {
       if (root.opened) return ""
       if (!root.famState.daemonReachable) return Model.sanitizePlainText(strings.t("tooltip.offline"), 120)
+      if (root.remoteViewing) {
+        return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
+      }
       if (!root.famState.managed) {
         if (root.famState.pendingRequests > 0) {
           return Model.sanitizePlainText(
@@ -241,6 +250,32 @@ Ui.Panel {
             font.bold: true
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
+          }
+        }
+
+        // Visible banner while a guardian is actively viewing via Gliff
+        Rectangle {
+          visible: root.remoteViewing
+          width: parent.width
+          implicitHeight: remoteViewingLabel.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius
+          color: Qt.alpha(Commons.Color.accent, 0.18)
+          border.width: 1
+          border.color: Qt.alpha(Commons.Color.accent, 0.55)
+
+          Text {
+            id: remoteViewingLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            textFormat: Text.PlainText
+            text: strings.t("remote.viewingBanner").arg(root.remoteGuardianName)
+            wrapMode: Text.WordWrap
+            color: root.barForeground
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
           }
         }
 

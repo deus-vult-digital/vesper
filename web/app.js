@@ -753,6 +753,9 @@
       };
 
       const webLabel = wp.enabled ? (wp.dns_server || "Filtered") : "Off";
+      const remoteInfo = state.overview.remote || {};
+      const remoteHost = remoteInfo.tailscale_host || window.location.hostname || "localhost";
+      const activeRemote = st.active_remote_session || null;
 
       grid.appendChild(
         el("div", { class: !access.allowed ? "card hotp" : "card" },
@@ -764,7 +767,10 @@
                 el("div", { class: "kid-sub mono" }, `@${child.username} · uid ${child.uid}`)
               )
             ),
-            makePill(pillKind, pillText)
+            el("div", { class: "btn-row", style: "gap:6px;" },
+              activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
+              makePill(pillKind, pillText)
+            )
           ),
           el("div", { class: "stats-row" },
             el("div", { class: "stat" },
@@ -793,6 +799,14 @@
               type: "button",
               onClick: doLockToggle,
             }, access.lock_reason === "manual_lock" ? "Unlock" : "Lock Now"),
+            st.remote_enabled
+              ? el("button", {
+                  class: activeRemote ? "btn hot sm" : "btn sm",
+                  type: "button",
+                  title: `Copy gliff ${child.username}@${remoteHost}`,
+                  onClick: () => copyText(`gliff ${child.username}@${remoteHost}`, `Copied: gliff ${child.username}@${remoteHost}`),
+                }, activeRemote ? "Viewing" : "Gliff Assist")
+              : null,
             el("button", {
               class: "btn sm",
               style: "margin-left:auto;",
@@ -1601,7 +1615,139 @@
       )
     );
 
-    // 4. Phone Notifications (ntfy / webhook)
+    // 4. Remote Screen Assist (Omarchy / Gliff)
+    const remote = state.overview.remote || { keys: [], children: [] };
+    const remoteReady = Boolean(remote.gliff_server_installed && remote.sshd_active && remote.sshd_config_installed);
+    const remoteHost = remote.tailscale_host || window.location.hostname || "localhost";
+    const keyLabelInput = el("input", {
+      type: "text",
+      maxlength: "48",
+      placeholder: "Guardian name (e.g. Dad)",
+      required: "true",
+    });
+    const keyPubInput = el("input", {
+      type: "text",
+      class: "mono",
+      placeholder: "ssh-ed25519 AAAA... guardian@laptop",
+      required: "true",
+    });
+    const remoteKeys = remote.keys || [];
+    const remoteKids = remote.children || [];
+
+    root.appendChild(
+      el("div", { class: "card" },
+        el("div", { class: "card-head" },
+          el("div", null,
+            makeEyebrow("Remote Screen Assist", "Omarchy-First via Gliff"),
+            el("div", { class: "kid-name" }, "Parent Screen View & Assist"),
+            el("div", { class: "kid-sub" }, "Connect from a guardian desktop with gliff over Tailscale SSH. Keys live under /etc/vesper/authorized_keys (tamper-proof), and the guardian's name is visibly shown in the child's bar while viewing.")
+          ),
+          makePill(remoteReady ? "ok" : "warn", remoteReady ? "Ready" : "Setup Needed")
+        ),
+        el("div", { class: "btn-row", style: "margin-bottom:12px;gap:6px;" },
+          makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
+          makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
+          makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
+        ),
+        !remote.gliff_server_installed
+          ? el("div", { class: "kid-sub", style: "margin-bottom:12px;" }, "Gliff ships preinstalled on Omarchy. On other Linux desktops, install gliff on both guardian and child machines.")
+          : null,
+        el("div", { style: "margin-top:8px;border-top:1px solid var(--line);padding-top:12px;" },
+          el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Child Remote Access"),
+          ...(remoteKids.length === 0
+            ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
+            : remoteKids.map((rk) => {
+                const gliffCmd = `gliff ${rk.username}@${remoteHost}`;
+                return el("div", { class: "list-row" },
+                  el("div", null,
+                    el("div", { style: "font-weight:500;font-size:13.5px;" }, rk.display_name),
+                    el("div", { class: "kid-sub mono" }, rk.active_session
+                      ? `@${rk.username} · ${rk.active_session.guardian_name} viewing now`
+                      : `@${rk.username}`)
+                  ),
+                  el("div", { class: "btn-row", style: "gap:6px;" },
+                    rk.enabled
+                      ? el("button", {
+                          class: "btn sm",
+                          type: "button",
+                          title: `Copy ${gliffCmd}`,
+                          onClick: () => copyText(gliffCmd, `Copied: ${gliffCmd}`),
+                        }, "Copy Command")
+                      : null,
+                    el("button", {
+                      class: rk.enabled ? "btn danger sm" : "btn ok sm",
+                      type: "button",
+                      onClick: async () => {
+                        try {
+                          await api("POST", `/api/kids/${encodeURIComponent(rk.username)}/remote`, {
+                            enabled: !rk.enabled,
+                          });
+                          showToast(!rk.enabled
+                            ? `Enabled Gliff screen assist for ${rk.display_name}`
+                            : `Disabled Gliff screen assist for ${rk.display_name}`);
+                          refreshOverview();
+                        } catch (err) { showToast(err.message); }
+                      },
+                    }, rk.enabled ? "Disable" : "Enable")
+                  )
+                );
+              }))
+        ),
+        el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+          el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, `Authorized Guardian SSH Keys (${remoteKeys.length})`),
+          ...(remoteKeys.length === 0
+            ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet. Add a guardian's SSH public key below to allow gliff connections.")]
+            : remoteKeys.map((k) => {
+                const shortKey = k.public_key.length > 56
+                  ? `${k.public_key.slice(0, 32)}…${k.public_key.slice(-18)}`
+                  : k.public_key;
+                return el("div", { class: "list-row" },
+                  el("div", null,
+                    el("div", { style: "font-weight:500;font-size:13.5px;" }, k.label),
+                    el("div", { class: "kid-sub mono" }, shortKey)
+                  ),
+                  el("button", {
+                    class: "btn danger sm",
+                    type: "button",
+                    onClick: async () => {
+                      try {
+                        await api("DELETE", `/api/remote/keys/${encodeURIComponent(k.id)}`);
+                        showToast(`Removed guardian key "${k.label}"`);
+                        refreshOverview();
+                      } catch (err) { showToast(err.message); }
+                    },
+                  }, "Remove")
+                );
+              })),
+          el("form", {
+            style: "margin-top:12px;",
+            onSubmit: async (e) => {
+              e.preventDefault();
+              try {
+                await api("POST", "/api/remote/keys", {
+                  label: keyLabelInput.value.trim(),
+                  public_key: keyPubInput.value.trim(),
+                });
+                keyLabelInput.value = "";
+                keyPubInput.value = "";
+                showToast("Guardian SSH key added");
+                refreshOverview();
+              } catch (err) { showToast(err.message); }
+            },
+          },
+            el("div", { class: "form-grid two" },
+              el("label", { class: "field" }, "Guardian name (shown on child's bar)", keyLabelInput),
+              el("label", { class: "field" }, "SSH public key", keyPubInput)
+            ),
+            el("div", { class: "btn-row", style: "margin-top:12px;" },
+              el("button", { class: "btn hot", type: "submit" }, "Add Guardian Key")
+            )
+          )
+        )
+      )
+    );
+
+    // 5. Phone Notifications (ntfy / webhook)
     const notif = state.overview.notifications || {};
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
@@ -1708,6 +1854,9 @@
           showToast(`${parsed.request.username} requested +${parsed.request.requested_mins}m`);
         } else if (parsed.event === "security_alert") {
           showToast(`Security alert: ${parsed.message}`);
+        } else if (parsed.event === "remote_session_changed") {
+          const who = parsed.guardian_name || "Guardian";
+          showToast(parsed.active ? `${who} started viewing ${parsed.username}` : `${who} stopped viewing ${parsed.username}`);
         }
       } catch (_) {}
       refreshOverview(true);

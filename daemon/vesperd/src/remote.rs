@@ -1,0 +1,267 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use vesper_common::protocol::RemoteKey;
+
+pub const DEFAULT_REMOTE_KEYS_DIR: &str = "/etc/vesper/authorized_keys";
+pub const SSHD_REMOTE_CONF_PATH: &str = "/etc/ssh/sshd_config.d/90-vesper-remote.conf";
+pub const REMOTE_GLIFF_HELPER: &str = "/usr/bin/vesper-remote-gliff";
+
+const ALLOWED_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-rsa",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEnvProbe {
+    pub gliff_server_installed: bool,
+    pub gliff_client_installed: bool,
+    pub sshd_active: bool,
+    pub sshd_config_installed: bool,
+}
+
+/// Validates and normalizes a human-readable guardian name/label (e.g. "Dad", "Mom", "Jordan").
+/// Restricted to safe display characters so it can be embedded safely inside an OpenSSH
+/// forced-command line and displayed in the child's Omarchy bar without markup or shell injection.
+pub fn validate_guardian_label(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("guardian name/label cannot contain control characters or newlines".to_string());
+    }
+    let normalized: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() || normalized.len() > 48 {
+        return Err("guardian name/label must be 1..=48 characters".to_string());
+    }
+    if !normalized
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+    {
+        return Err(
+            "guardian name/label may contain only letters, digits, spaces, '.', '-', and '_'"
+                .to_string(),
+        );
+    }
+    Ok(normalized)
+}
+
+/// Validates an OpenSSH public key line and normalizes it to `<key-type> <base64-blob>`.
+/// Rejects embedded key options, newlines, and control characters so arbitrary SSH options
+/// can never be injected into `/etc/vesper/authorized_keys/<child>`.
+pub fn validate_ssh_public_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("SSH public key must be 1..=8192 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c == '\n' || c == '\r' || c.is_control()) {
+        return Err("SSH public key must be a single line with no control characters".to_string());
+    }
+    let mut parts = trimmed.split_whitespace();
+    let key_type = parts
+        .next()
+        .ok_or_else(|| "SSH public key is missing key type".to_string())?;
+    if !ALLOWED_KEY_TYPES.contains(&key_type) {
+        return Err(format!(
+            "unsupported SSH key type '{key_type}' (expected ssh-ed25519, ecdsa-sha2-*, or ssh-rsa)"
+        ));
+    }
+    let blob = parts
+        .next()
+        .ok_or_else(|| "SSH public key is missing base64 key data".to_string())?;
+    if blob.len() < 32
+        || blob.len() > 4096
+        || !blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("SSH public key contains invalid base64 key data".to_string());
+    }
+    Ok(format!("{key_type} {blob}"))
+}
+
+/// Renders a root-owned OpenSSH authorized_keys file where every guardian key is forced
+/// through `/usr/bin/vesper-remote-gliff` with `restrict` (no shell, PTY, or forwarding).
+pub fn render_authorized_keys(keys: &[RemoteKey], helper_bin: &str) -> String {
+    let mut out = String::from(
+        "# Managed by vesperd for Gliff parent screen assist — do not edit manually.\n",
+    );
+    for key in keys {
+        let Ok(label) = validate_guardian_label(&key.label) else {
+            continue;
+        };
+        let Ok(pubkey) = validate_ssh_public_key(&key.public_key) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "restrict,command=\"{helper_bin} --label '{label}'\" {pubkey}\n"
+        ));
+    }
+    out
+}
+
+fn is_safe_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Synchronizes `/etc/vesper/authorized_keys/<child>` files for all enrolled children.
+/// Enabled children receive `0644 root:root` forced-command key files; disabled or removed
+/// children have their files removed immediately.
+pub fn sync_authorized_keys_dir(
+    dir: &Path,
+    children: &[(String, bool)],
+    keys: &[RemoteKey],
+    helper_bin: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+
+    let rendered = render_authorized_keys(keys, helper_bin);
+    let mut keep = std::collections::HashSet::new();
+
+    for (username, enabled) in children {
+        if !is_safe_username(username) {
+            continue;
+        }
+        let target = dir.join(username);
+        if *enabled && !keys.is_empty() {
+            let tmp = dir.join(format!(".{username}.tmp"));
+            fs::write(&tmp, &rendered)
+                .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+            fs::rename(&tmp, &target)
+                .map_err(|e| format!("failed to install {}: {e}", target.display()))?;
+            keep.insert(username.clone());
+        } else if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+    }
+
+    // Remove stale files for unenrolled/removed users.
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !keep.contains(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn binary_exists(name: &str) -> bool {
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+            return true;
+        }
+    }
+    Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn sshd_is_active() -> bool {
+    for unit in ["sshd.service", "ssh.service"] {
+        if Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn probe_remote_environment() -> RemoteEnvProbe {
+    RemoteEnvProbe {
+        gliff_server_installed: binary_exists("gliff-server"),
+        gliff_client_installed: binary_exists("gliff"),
+        sshd_active: sshd_is_active(),
+        sshd_config_installed: Path::new(SSHD_REMOTE_CONF_PATH).is_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn validates_guardian_labels_and_rejects_shell_chars() {
+        assert_eq!(validate_guardian_label("  Dad  ").unwrap(), "Dad");
+        assert_eq!(
+            validate_guardian_label("Mom   Laptop").unwrap(),
+            "Mom Laptop"
+        );
+        assert!(validate_guardian_label("").is_err());
+        assert!(validate_guardian_label("Dad' && rm -rf /").is_err());
+        assert!(validate_guardian_label("Dad\"$(id)").is_err());
+        assert!(validate_guardian_label("Dad\nEvil").is_err());
+    }
+
+    #[test]
+    fn validates_ssh_keys_and_strips_untrusted_comments() {
+        let raw = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001 dad@desktop";
+        let norm = validate_ssh_public_key(raw).unwrap();
+        assert_eq!(
+            norm,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001"
+        );
+        // Rejects embedded SSH options before the key type
+        assert!(validate_ssh_public_key("command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001").is_err());
+        assert!(validate_ssh_public_key("ssh-ed25519 short").is_err());
+        assert!(validate_ssh_public_key("ssh-ed25519 AAAA\nssh-ed25519 BBBB").is_err());
+    }
+
+    #[test]
+    fn syncs_and_cleans_authorized_keys_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vec![RemoteKey {
+            id: "k1".to_string(),
+            label: "Dad".to_string(),
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001".to_string(),
+            created_at: Utc::now(),
+        }];
+        sync_authorized_keys_dir(
+            dir.path(),
+            &[("alex".to_string(), true), ("sam".to_string(), false)],
+            &keys,
+            REMOTE_GLIFF_HELPER,
+        )
+        .unwrap();
+
+        let alex = fs::read_to_string(dir.path().join("alex")).unwrap();
+        assert!(alex.contains("restrict,command=\"/usr/bin/vesper-remote-gliff --label 'Dad'\" ssh-ed25519 "));
+        assert!(!dir.path().join("sam").exists());
+
+        // Disabling alex removes the key file immediately
+        sync_authorized_keys_dir(
+            dir.path(),
+            &[("alex".to_string(), false)],
+            &keys,
+            REMOTE_GLIFF_HELPER,
+        )
+        .unwrap();
+        assert!(!dir.path().join("alex").exists());
+    }
+}

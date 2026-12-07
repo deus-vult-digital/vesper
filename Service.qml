@@ -307,6 +307,13 @@ Item {
       refresh()
     } else if (evt.event === "request_created") {
       refresh()
+    } else if (evt.event === "remote_session_changed") {
+      let guardian = evt.guardianName !== "" ? evt.guardianName : "Guardian"
+      let note = evt.active
+        ? guardian + " is viewing your screen"
+        : guardian + " stopped viewing your screen"
+      sendNotification("Vesper", note, "normal")
+      refresh()
     }
   }
 

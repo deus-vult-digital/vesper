@@ -5,9 +5,9 @@ use vesper_common::auth::{
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{clamp_tick_delta, evaluate_access, evaluate_app_rule};
 use vesper_common::protocol::{
-    AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus, ErrorCode, Event, GrantKind,
-    LoginDecision, OmarchyTheme, OwnerRecord, Request, RequestKind, Response, ResponseData,
-    SetupStatus, WarningLevel,
+    ActiveRemoteSession, AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus,
+    ErrorCode, Event, GrantKind, LoginDecision, OmarchyTheme, OwnerRecord, RemoteChildAccess,
+    RemoteStatus, Request, RequestKind, Response, ResponseData, SetupStatus, WarningLevel,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,10 @@ use tracing::{info, warn};
 
 use crate::apps::{ProcessProvider, RunningApp, discover_installed_apps, find_matching_rule};
 use crate::notify::{NotificationConfig, validate_notification_config};
+use crate::remote::{
+    DEFAULT_REMOTE_KEYS_DIR, REMOTE_GLIFF_HELPER, probe_remote_environment,
+    sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
+};
 use crate::sessions::{SessionInfo, SessionProvider};
 use crate::setup::{configure_tailscale_serve, discover_candidate_accounts, probe_tailscale};
 use crate::sync::SyncConfig;
@@ -51,6 +55,8 @@ pub struct DaemonState {
     pub dry_run: bool,
     pub sync: SyncConfig,
     pub web_socket_path: PathBuf,
+    pub remote_keys_dir: PathBuf,
+    remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     theme: Mutex<OmarchyTheme>,
 }
 
@@ -73,6 +79,8 @@ impl DaemonState {
             dry_run: true,
             sync: SyncConfig::default(),
             web_socket_path: PathBuf::from(DEFAULT_WEB_SOCKET),
+            remote_keys_dir: PathBuf::from(DEFAULT_REMOTE_KEYS_DIR),
+            remote_sessions: Mutex::new(HashMap::new()),
             theme: Mutex::new(initial_theme),
         }
     }
@@ -160,6 +168,67 @@ impl DaemonState {
             store.list_all_web_policies().unwrap_or_default()
         };
         apply_web_policies(&policies, self.dry_run);
+    }
+
+    pub fn sync_remote_authorized_keys(&self) {
+        if self.dry_run && self.remote_keys_dir == std::path::Path::new(DEFAULT_REMOTE_KEYS_DIR) {
+            return;
+        }
+        let (entries, keys) = {
+            let store = self.store.lock().expect("store lock");
+            let children = store.list_children().unwrap_or_default();
+            let entries: Vec<(String, bool)> = children
+                .into_iter()
+                .map(|c| {
+                    let en = store.is_child_remote_enabled(c.uid).unwrap_or(false);
+                    (c.username, en)
+                })
+                .collect();
+            let keys = store.list_remote_keys().unwrap_or_default();
+            (entries, keys)
+        };
+        if let Err(e) =
+            sync_authorized_keys_dir(&self.remote_keys_dir, &entries, &keys, REMOTE_GLIFF_HELPER)
+        {
+            warn!("failed to sync remote authorized_keys: {e}");
+        }
+    }
+
+    pub fn build_remote_status(&self) -> RemoteStatus {
+        let env = probe_remote_environment();
+        let ts = probe_tailscale(&self.web_socket_path);
+        let (keys, children_rows) = {
+            let store = self.store.lock().expect("store lock");
+            let keys = store.list_remote_keys().unwrap_or_default();
+            let kids = store.list_children().unwrap_or_default();
+            let rows: Vec<(ChildRecord, bool)> = kids
+                .into_iter()
+                .map(|c| {
+                    let en = store.is_child_remote_enabled(c.uid).unwrap_or(false);
+                    (c, en)
+                })
+                .collect();
+            (keys, rows)
+        };
+        let active_map = self.remote_sessions.lock().expect("remote sessions lock");
+        let children = children_rows
+            .into_iter()
+            .map(|(c, enabled)| RemoteChildAccess {
+                username: c.username,
+                display_name: c.display_name,
+                enabled,
+                active_session: active_map.get(&c.uid).cloned(),
+            })
+            .collect();
+        RemoteStatus {
+            gliff_server_installed: env.gliff_server_installed,
+            gliff_client_installed: env.gliff_client_installed,
+            sshd_active: env.sshd_active,
+            sshd_config_installed: env.sshd_config_installed,
+            tailscale_host: ts.dns_name,
+            keys,
+            children,
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -506,6 +575,25 @@ impl DaemonState {
                 enable_tailscale,
                 https_port,
             ),
+
+            Request::GetRemoteStatus => {
+                Response::ok(ResponseData::RemoteStatus(Box::new(self.build_remote_status())))
+            }
+            Request::AddRemoteKey { label, public_key } => {
+                self.handle_add_remote_key(peer, &label, &public_key)
+            }
+            Request::RemoveRemoteKey { key_id } => self.handle_remove_remote_key(peer, &key_id),
+            Request::SetChildRemote { username, enabled } => {
+                self.handle_set_child_remote(peer, &username, enabled)
+            }
+            Request::RemoteSessionStart {
+                guardian_name,
+                peer: remote_peer,
+            } => self.handle_remote_session_start(peer, &guardian_name, remote_peer),
+            Request::RemoteSessionEnd {
+                guardian_name,
+                peer: remote_peer,
+            } => self.handle_remote_session_end(peer, &guardian_name, remote_peer),
         }
     }
 
@@ -535,6 +623,13 @@ impl DaemonState {
             .get(&child.uid)
             .cloned()
             .unwrap_or_default();
+        let remote_enabled = store.is_child_remote_enabled(child.uid).unwrap_or(false);
+        let active_remote_session = self
+            .remote_sessions
+            .lock()
+            .expect("remote sessions lock")
+            .get(&child.uid)
+            .cloned();
 
         Ok(ChildStatus {
             child: child.clone(),
@@ -545,6 +640,8 @@ impl DaemonState {
             active_grants,
             pending_requests,
             app_usage_today,
+            remote_enabled,
+            active_remote_session,
         })
     }
 
@@ -1018,21 +1115,298 @@ impl DaemonState {
     }
 
     fn handle_remove_child(&self, peer: &PeerIdentity, username: &str) -> Response {
-        let store = self.store.lock().expect("store lock");
-        match store.remove_child(username) {
+        let removed_ok = {
+            let store = self.store.lock().expect("store lock");
+            match store.remove_child(username) {
+                Ok(()) => {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "child_removed",
+                        &format!("removed {username}"),
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match removed_ok {
             Ok(()) => {
-                let _ = store.append_audit(
-                    AuditSeverity::Info,
-                    &peer.username,
-                    "child_removed",
-                    &format!("removed {username}"),
-                );
+                self.sync_remote_authorized_keys();
                 Response::ok(ResponseData::Removed {
                     username: username.to_string(),
                 })
             }
             Err(e) => db_err(e),
         }
+    }
+
+    fn handle_add_remote_key(
+        &self,
+        peer: &PeerIdentity,
+        label: &str,
+        public_key: &str,
+    ) -> Response {
+        let clean_label = match validate_guardian_label(label) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let clean_key = match validate_ssh_public_key(public_key) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let added = {
+            let store = self.store.lock().expect("store lock");
+            match store.add_remote_key(&clean_label, &clean_key) {
+                Ok(key) => {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "remote_key_added",
+                        &format!("added Gliff guardian SSH key '{clean_label}'"),
+                    );
+                    Ok(key)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match added {
+            Ok(key) => {
+                self.sync_remote_authorized_keys();
+                Response::ok(ResponseData::RemoteKey(key))
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_remove_remote_key(&self, peer: &PeerIdentity, key_id: &str) -> Response {
+        let removed = {
+            let store = self.store.lock().expect("store lock");
+            match store.remove_remote_key(key_id.trim()) {
+                Ok(label) => {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "remote_key_removed",
+                        &format!("removed Gliff guardian SSH key '{label}'"),
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match removed {
+            Ok(()) => {
+                self.sync_remote_authorized_keys();
+                Response::ok(ResponseData::RemoteKeyRemoved {
+                    key_id: key_id.trim().to_string(),
+                })
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_set_child_remote(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        enabled: bool,
+    ) -> Response {
+        let updated = {
+            let store = self.store.lock().expect("store lock");
+            let child = match require_child(&store, username) {
+                Ok(c) => c,
+                Err(resp) => return *resp,
+            };
+            match store.set_child_remote_enabled(child.uid, enabled) {
+                Ok(()) => {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        if enabled {
+                            "remote_enabled"
+                        } else {
+                            "remote_disabled"
+                        },
+                        &format!(
+                            "{} Gliff screen assist for {}",
+                            if enabled { "enabled" } else { "disabled" },
+                            child.username
+                        ),
+                    );
+                    Ok(child)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match updated {
+            Ok(child) => {
+                if !enabled {
+                    let prev = self
+                        .remote_sessions
+                        .lock()
+                        .expect("remote sessions lock")
+                        .remove(&child.uid);
+                    if let Some(sess) = prev {
+                        self.emit(Event::RemoteSessionChanged {
+                            child_uid: child.uid,
+                            username: child.username.clone(),
+                            active: false,
+                            guardian_name: sess.guardian_name,
+                            peer: sess.peer,
+                        });
+                    }
+                }
+                self.sync_remote_authorized_keys();
+                Response::ok(ResponseData::RemoteChildUpdated {
+                    username: child.username,
+                    enabled,
+                })
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_remote_session_start(
+        &self,
+        peer: &PeerIdentity,
+        guardian_name: &str,
+        remote_peer: Option<String>,
+    ) -> Response {
+        let clean_guardian = validate_guardian_label(guardian_name)
+            .unwrap_or_else(|_| "Guardian".to_string());
+        let clean_peer = remote_peer
+            .map(|p| {
+                p.trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty());
+
+        let child = {
+            let store = self.store.lock().expect("store lock");
+            let child = match store.get_child_by_uid(peer.uid) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Response::err(
+                        ErrorCode::Forbidden,
+                        "caller is not an enrolled child account",
+                    );
+                }
+                Err(e) => return db_err(e),
+            };
+            if !store.is_child_remote_enabled(child.uid).unwrap_or(false) {
+                return Response::err(
+                    ErrorCode::Forbidden,
+                    "remote Gliff screen assist is not enabled for this account",
+                );
+            }
+            let peer_note = clean_peer
+                .as_deref()
+                .map(|p| format!(" from {p}"))
+                .unwrap_or_default();
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &clean_guardian,
+                "remote_session_started",
+                &format!(
+                    "{clean_guardian} started Gliff screen assist for {}{peer_note}",
+                    child.username
+                ),
+            );
+            child
+        };
+
+        let session = ActiveRemoteSession {
+            child_uid: child.uid,
+            username: child.username.clone(),
+            guardian_name: clean_guardian.clone(),
+            peer: clean_peer.clone(),
+            started_at: Utc::now(),
+        };
+        self.remote_sessions
+            .lock()
+            .expect("remote sessions lock")
+            .insert(child.uid, session);
+
+        self.emit(Event::RemoteSessionChanged {
+            child_uid: child.uid,
+            username: child.username,
+            active: true,
+            guardian_name: clean_guardian.clone(),
+            peer: clean_peer,
+        });
+
+        Response::ok(ResponseData::RemoteSessionRecorded {
+            active: true,
+            guardian_name: clean_guardian,
+        })
+    }
+
+    fn handle_remote_session_end(
+        &self,
+        peer: &PeerIdentity,
+        guardian_name: &str,
+        remote_peer: Option<String>,
+    ) -> Response {
+        let clean_guardian = validate_guardian_label(guardian_name)
+            .unwrap_or_else(|_| "Guardian".to_string());
+        let clean_peer = remote_peer
+            .map(|p| {
+                p.trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty());
+
+        let prev = self
+            .remote_sessions
+            .lock()
+            .expect("remote sessions lock")
+            .remove(&peer.uid);
+
+        let child_username = {
+            let store = self.store.lock().expect("store lock");
+            let uname = store
+                .get_child_by_uid(peer.uid)
+                .ok()
+                .flatten()
+                .map(|c| c.username)
+                .unwrap_or_else(|| peer.username.clone());
+            let dur_note = prev
+                .as_ref()
+                .map(|s| {
+                    let secs = (Utc::now() - s.started_at).num_seconds().max(0);
+                    format!(" ({secs}s)")
+                })
+                .unwrap_or_default();
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &clean_guardian,
+                "remote_session_ended",
+                &format!(
+                    "{clean_guardian} ended Gliff screen assist for {uname}{dur_note}"
+                ),
+            );
+            uname
+        };
+
+        self.emit(Event::RemoteSessionChanged {
+            child_uid: peer.uid,
+            username: child_username,
+            active: false,
+            guardian_name: clean_guardian.clone(),
+            peer: clean_peer,
+        });
+
+        Response::ok(ResponseData::RemoteSessionRecorded {
+            active: false,
+            guardian_name: clean_guardian,
+        })
     }
 
     fn handle_set_schedule(

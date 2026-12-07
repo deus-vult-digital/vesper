@@ -54,5 +54,8 @@
   "admin.enablingTailscale": "Enabling Tailscale Serve…",
   "tooltip.offline": "Vesper: vesperd unavailable",
   "tooltip.locked": "Vesper: time is up",
-  "tooltip.active": "Vesper: %1 remaining"
+  "tooltip.active": "Vesper: %1 remaining",
+  "remote.viewingShort": "%1 viewing",
+  "remote.viewingBanner": "%1 is viewing your screen",
+  "remote.viewingTooltip": "Vesper: %1 is viewing your screen"
 }
