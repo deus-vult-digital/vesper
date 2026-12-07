@@ -1,6 +1,6 @@
 use chrono::{Local, Utc};
 use vesper_common::protocol::{
-    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, SyncHeartbeatRequest,
+    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, MaintJobStatus, SyncHeartbeatRequest,
     SyncHeartbeatResponse, SyncRole,
 };
 use std::fs;
@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+use crate::maint::{describe_job_action, probe_local_maint_status};
 use crate::state::DaemonState;
 
 #[derive(Debug, Clone)]
@@ -83,7 +84,7 @@ pub fn handle_hub_heartbeat(
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let (parent_pin_hash, bundles, newly_imported_requests) = {
+    let (parent_pin_hash, bundles, newly_imported_requests, updated_maint_jobs, pending_maint_jobs) = {
         let store = state.lock_store();
 
         store
@@ -95,6 +96,67 @@ pub fn handle_hub_heartbeat(
                 now,
             )
             .map_err(|e| e.to_string())?;
+
+        // Persist spoke maintenance capabilities & pending update counts.
+        if let Some(mut st) = req.maint_status {
+            st.device_id = req.device_id.trim().to_string();
+            st.device_name = req.device_name.trim().to_string();
+            st.is_local = false;
+            st.online = true;
+            let _ = store.upsert_device_maint_status(&st);
+        }
+
+        // Merge progress/results for maintenance jobs originally queued on this Hub for this spoke.
+        let mut updated_jobs = Vec::new();
+        for remote_job in &req.maint_job_updates {
+            if remote_job.device_id != req.device_id.trim() {
+                continue;
+            }
+            let Ok(Some(existing)) = store.get_maint_job(&remote_job.id) else {
+                continue;
+            };
+            if existing.device_id != req.device_id.trim() {
+                continue;
+            }
+            if existing.status != remote_job.status || existing.log_tail != remote_job.log_tail {
+                let transitioned_done = matches!(
+                    remote_job.status,
+                    MaintJobStatus::Succeeded | MaintJobStatus::Failed
+                ) && existing.status != remote_job.status;
+                if let Ok(saved) = store.update_maint_job(
+                    &remote_job.id,
+                    remote_job.status,
+                    remote_job.exit_code,
+                    remote_job.summary.as_deref(),
+                    &remote_job.log_tail,
+                    remote_job.started_at,
+                    remote_job.finished_at,
+                ) {
+                    if transitioned_done {
+                        let _ = store.append_audit(
+                            if saved.status == MaintJobStatus::Succeeded {
+                                AuditSeverity::Info
+                            } else {
+                                AuditSeverity::Warn
+                            },
+                            &saved.requested_by,
+                            if saved.status == MaintJobStatus::Succeeded {
+                                "maint_job_succeeded"
+                            } else {
+                                "maint_job_failed"
+                            },
+                            &format!(
+                                "{} on {}: {}",
+                                describe_job_action(&saved),
+                                saved.device_name,
+                                saved.summary.as_deref().unwrap_or("completed")
+                            ),
+                        );
+                    }
+                    updated_jobs.push(saved);
+                }
+            }
+        }
 
         // Record remote device's reported usage for today.
         for u in &req.usage_today {
@@ -157,17 +219,24 @@ pub fn handle_hub_heartbeat(
         }
 
         let pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
-        (pin_hash, bundles, imported)
+        let pending_maint = store
+            .list_queued_maint_jobs_for_device(req.device_id.trim())
+            .unwrap_or_default();
+        (pin_hash, bundles, imported, updated_jobs, pending_maint)
     };
 
     for r in newly_imported_requests {
         state.emit_event(Event::RequestCreated { request: r });
+    }
+    for j in updated_maint_jobs {
+        state.emit_event(Event::MaintJobUpdated { job: Box::new(j) });
     }
 
     Ok(SyncHeartbeatResponse {
         hub_time: now,
         parent_pin_hash,
         children: bundles,
+        pending_maint_jobs,
     })
 }
 
@@ -212,6 +281,17 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 0,
             );
         }
+
+        // Enqueue any unseen maintenance jobs dispatched by the Hub for this spoke.
+        for mut job in resp.pending_maint_jobs {
+            if job.device_id != state.sync.device_id {
+                continue;
+            }
+            if store.get_maint_job(&job.id).ok().flatten().is_none() {
+                job.status = MaintJobStatus::Queued;
+                let _ = store.create_maint_job(&job);
+            }
+        }
     }
 
     state.sync_web_policies();
@@ -236,6 +316,23 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         });
     }
     let pending_requests = store.list_requests(false).unwrap_or_default();
+    let existing_maint = store
+        .get_device_maint_status(&state.sync.device_id)
+        .ok()
+        .flatten();
+    let running_job_id = store
+        .list_running_maint_jobs_for_device(&state.sync.device_id)
+        .ok()
+        .and_then(|v| v.into_iter().next().map(|j| j.id));
+    let maint_status = Some(probe_local_maint_status(
+        &state.sync.device_id,
+        &state.sync.device_name,
+        existing_maint.as_ref(),
+        running_job_id,
+    ));
+    let maint_job_updates = store
+        .list_maint_jobs_for_device(&state.sync.device_id, 15)
+        .unwrap_or_default();
 
     SyncHeartbeatRequest {
         device_id: state.sync.device_id.clone(),
@@ -243,6 +340,8 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         version: env!("CARGO_PKG_VERSION").to_string(),
         usage_today,
         pending_requests,
+        maint_status,
+        maint_job_updates,
     }
 }
 

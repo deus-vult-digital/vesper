@@ -205,7 +205,10 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::GetRemoteStatus
         | Request::AddRemoteKey { .. }
         | Request::RemoveRemoteKey { .. }
-        | Request::SetChildRemote { .. } => {
+        | Request::SetChildRemote { .. }
+        | Request::GetMaintStatus
+        | Request::RunMaintJob { .. }
+        | Request::GetMaintJobLog { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

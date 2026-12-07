@@ -91,7 +91,7 @@ jobs:
 
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/vesper-console packaging/vesper-remote-gliff
+          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
           node --check web/app.js
           node --check web/sw.js
 
@@ -133,7 +133,8 @@ jobs:
           set -euo pipefail
           PKG_NAME="vesper-${VERSION}-${TARGET}"
           STAGE_DIR="stage/${PKG_NAME}"
-          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/packaging" "${STAGE_DIR}/web" dist
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/packaging" "${STAGE_DIR}/web" \
+            "${STAGE_DIR}/omarchy-plugin/lib" "${STAGE_DIR}/omarchy-plugin/i18n" dist
 
           for bin in vesperd vesperctl vesper-pam-check; do
             install -m 0755 "daemon/target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
@@ -141,21 +142,30 @@ jobs:
           done
 
           install -m 0755 packaging/install.sh "${STAGE_DIR}/packaging/install.sh"
+          install -m 0755 packaging/install-omarchy.sh "${STAGE_DIR}/packaging/install-omarchy.sh"
           install -m 0755 packaging/vesper-console "${STAGE_DIR}/packaging/vesper-console"
           install -m 0755 packaging/vesper-remote-gliff "${STAGE_DIR}/packaging/vesper-remote-gliff"
+          install -m 0755 packaging/vesper-maint-runner "${STAGE_DIR}/packaging/vesper-maint-runner"
           install -m 0644 packaging/vesper.desktop "${STAGE_DIR}/packaging/vesper.desktop"
           install -m 0644 packaging/vesperd.service "${STAGE_DIR}/packaging/vesperd.service"
+          install -m 0644 packaging/vesper-maint@.service "${STAGE_DIR}/packaging/vesper-maint@.service"
           install -m 0644 packaging/vesperd.env.example "${STAGE_DIR}/packaging/vesperd.env.example"
           install -m 0644 packaging/pam-vesper.conf "${STAGE_DIR}/packaging/pam-vesper.conf"
           install -m 0644 packaging/sshd-vesper-remote.conf "${STAGE_DIR}/packaging/sshd-vesper-remote.conf"
           install -m 0644 web/icon.svg "${STAGE_DIR}/web/icon.svg"
+          install -m 0644 manifest.json "${STAGE_DIR}/omarchy-plugin/manifest.json"
+          install -m 0644 Service.qml "${STAGE_DIR}/omarchy-plugin/Service.qml"
+          install -m 0644 Panel.qml "${STAGE_DIR}/omarchy-plugin/Panel.qml"
+          install -m 0644 Overlay.qml "${STAGE_DIR}/omarchy-plugin/Overlay.qml"
+          install -m 0644 lib/Model.js "${STAGE_DIR}/omarchy-plugin/lib/Model.js"
+          install -m 0644 i18n/en.json "${STAGE_DIR}/omarchy-plugin/i18n/en.json"
           install -m 0644 README.md CHANGELOG.md LICENSE "${STAGE_DIR}/"
 
           # Smoke-test staged binaries and scripts natively
           "${STAGE_DIR}/bin/vesperd" --help >/dev/null
           "${STAGE_DIR}/bin/vesperctl" --help >/dev/null
           "${STAGE_DIR}/bin/vesper-pam-check" --help >/dev/null
-          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff"
+          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/install-omarchy.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff" "${STAGE_DIR}/packaging/vesper-maint-runner"
 
           ARCHIVE="${PKG_NAME}.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner \

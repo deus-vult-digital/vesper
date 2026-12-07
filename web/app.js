@@ -40,6 +40,8 @@
     appFilterSource: "all",
     appSearch: "",
     confirmRemoveKid: "",
+    confirmRebootDevice: "",
+    expandedMaintJob: "",
     busyTailscale: false,
     showPhoneGuide: false,
     toastTimer: null,
@@ -1747,7 +1749,206 @@
       )
     );
 
-    // 5. Phone Notifications (ntfy / webhook)
+    // 5. System Updates & Remote App Installs
+    const maint = state.overview.maint || { devices: [], jobs: [] };
+    const maintDevices = maint.devices || [];
+    const maintJobs = maint.jobs || [];
+    const totalPendingUpdates = maintDevices.reduce(
+      (acc, d) => acc + (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0),
+      0
+    );
+    const anyRebootNeeded = maintDevices.some((d) => d.reboot_required);
+    const devSelect = el(
+      "select",
+      null,
+      ...maintDevices.map((d) =>
+        el("option", { value: d.device_id }, `${d.device_name}${d.is_local ? " (this host)" : d.online ? " (online)" : " (offline)"}`)
+      )
+    );
+    const srcSelect = el(
+      "select",
+      null,
+      el("option", { value: "system" }, "System package (pacman / apt / dnf)"),
+      el("option", { value: "flatpak" }, "Flatpak (Flathub App ID)")
+    );
+    const pkgInput = el("input", {
+      type: "text",
+      class: "mono",
+      placeholder: "e.g. blender, vlc, or org.gimp.GIMP",
+      required: "true",
+    });
+
+    const triggerMaint = async (payload, toastMsg) => {
+      try {
+        await api("POST", "/api/maint/jobs", payload);
+        showToast(toastMsg);
+        refreshOverview();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    const fmtMaintAction = (j) => {
+      if (j.action === "check_updates") return "Check Updates";
+      if (j.action === "system_update") return "System & Omarchy Update";
+      if (j.action === "install_package") return `Install ${j.package_name || "app"} (${j.source || "system"})`;
+      if (j.action === "remove_package") return `Remove ${j.package_name || "app"} (${j.source || "system"})`;
+      if (j.action === "reboot") return "Reboot Machine";
+      return j.action;
+    };
+
+    const maintStatusPill = (status) => {
+      if (status === "succeeded") return makePill("ok", "Succeeded");
+      if (status === "failed") return makePill("danger", "Failed");
+      if (status === "running") return makePill("warn", "Running");
+      return makePill("", "Queued");
+    };
+
+    root.appendChild(
+      el("div", { class: "card" },
+        el("div", { class: "card-head" },
+          el("div", null,
+            makeEyebrow("System Maintenance", "Updates & App Installs Without Giving Kids Sudo"),
+            el("div", { class: "kid-name" }, "Remote Updates & App Installs"),
+            el("div", { class: "kid-sub" }, "Run unattended Omarchy/system updates, install approved packages or Flatpaks, and reboot synced machines inside an isolated systemd maintenance unit.")
+          ),
+          makePill(
+            anyRebootNeeded ? "warn" : totalPendingUpdates > 0 ? "warn" : "ok",
+            anyRebootNeeded ? "Reboot Needed" : totalPendingUpdates > 0 ? `${totalPendingUpdates} Updates` : "Up to Date"
+          )
+        ),
+        ...maintDevices.map((d) => {
+          const pendingTotal = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
+          const isRebootConfirm = state.confirmRebootDevice === d.device_id;
+          const distroLabel = d.is_omarchy ? "Omarchy" : (d.distro || "Linux");
+          return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
+            el("div", null,
+              el("div", { style: "font-weight:500;font-size:13.5px;" },
+                d.device_name,
+                d.is_local ? " · This Host" : ""
+              ),
+              el("div", { class: "kid-sub mono" },
+                `${distroLabel} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""}) · ${pendingTotal} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`
+              )
+            ),
+            el("div", { class: "btn-row", style: "gap:6px;" },
+              el("button", {
+                class: "btn sm",
+                type: "button",
+                disabled: Boolean(d.active_job_id),
+                onClick: () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`),
+              }, "Check"),
+              el("button", {
+                class: pendingTotal > 0 ? "btn hot sm" : "btn ok sm",
+                type: "button",
+                disabled: Boolean(d.active_job_id),
+                onClick: () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`),
+              }, d.active_job_id ? "Running…" : "Update Now"),
+              isRebootConfirm
+                ? el("div", { class: "btn-row", style: "gap:4px;" },
+                    el("button", {
+                      class: "btn danger sm",
+                      type: "button",
+                      onClick: () => {
+                        state.confirmRebootDevice = "";
+                        triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`);
+                      },
+                    }, "Confirm Reboot"),
+                    el("button", {
+                      class: "btn sm",
+                      type: "button",
+                      onClick: () => { state.confirmRebootDevice = ""; renderSettings(); },
+                    }, "Cancel")
+                  )
+                : el("button", {
+                    class: d.reboot_required ? "btn danger sm" : "btn sm",
+                    type: "button",
+                    onClick: () => { state.confirmRebootDevice = d.device_id; renderSettings(); },
+                  }, "Reboot")
+            )
+          );
+        }),
+        el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+          el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Install or Remove Approved Package / Flatpak"),
+          el("form", {
+            onSubmit: async (e) => {
+              e.preventDefault();
+              const pkg = pkgInput.value.trim();
+              if (!pkg) return;
+              const targetDev = devSelect.value || (maintDevices[0] && maintDevices[0].device_id) || null;
+              await triggerMaint(
+                { device_id: targetDev, action: "install_package", source: srcSelect.value, package_name: pkg },
+                `Queued install of ${pkg}`
+              );
+              pkgInput.value = "";
+            },
+          },
+            el("div", { class: "form-grid two" },
+              el("label", { class: "field" }, "Target machine", devSelect),
+              el("label", { class: "field" }, "Package source", srcSelect)
+            ),
+            el("div", { class: "inline-form", style: "margin-top:10px;" },
+              pkgInput,
+              el("button", { class: "btn hot", type: "submit" }, "Install"),
+              el("button", {
+                class: "btn danger",
+                type: "button",
+                onClick: async () => {
+                  const pkg = pkgInput.value.trim();
+                  if (!pkg) {
+                    showToast("Enter a package name or Flatpak ID to remove");
+                    return;
+                  }
+                  const targetDev = devSelect.value || (maintDevices[0] && maintDevices[0].device_id) || null;
+                  await triggerMaint(
+                    { device_id: targetDev, action: "remove_package", source: srcSelect.value, package_name: pkg },
+                    `Queued removal of ${pkg}`
+                  );
+                  pkgInput.value = "";
+                },
+              }, "Remove")
+            )
+          )
+        ),
+        maintJobs.length > 0
+          ? el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+              el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, `Recent Maintenance Jobs (${maintJobs.length})`),
+              ...maintJobs.slice(0, 8).map((j) => {
+                const expanded = state.expandedMaintJob === j.id;
+                return el("div", { style: "padding:8px 0;border-bottom:1px solid var(--line);" },
+                  el("div", { class: "list-row", style: "border:none;padding:0;" },
+                    el("div", null,
+                      el("div", { style: "font-weight:500;font-size:13px;" }, `${fmtMaintAction(j)} · ${j.device_name}`),
+                      el("div", { class: "kid-sub mono" }, j.summary || j.status)
+                    ),
+                    el("div", { class: "btn-row", style: "gap:6px;" },
+                      maintStatusPill(j.status),
+                      j.log_tail
+                        ? el("button", {
+                            class: "btn sm",
+                            type: "button",
+                            onClick: () => {
+                              state.expandedMaintJob = expanded ? "" : j.id;
+                              renderSettings();
+                            },
+                          }, expanded ? "Hide Log" : "Log")
+                        : null
+                    )
+                  ),
+                  expanded
+                    ? el("pre", {
+                        class: "mono",
+                        style: "margin-top:8px;padding:10px;border-radius:8px;background:rgba(0,0,0,0.28);font-size:11.5px;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;",
+                      }, j.log_tail || "(no output yet)")
+                    : null
+                );
+              })
+            )
+          : null
+      )
+    );
+
+    // 6. Phone Notifications (ntfy / webhook)
     const notif = state.overview.notifications || {};
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
@@ -1857,6 +2058,11 @@
         } else if (parsed.event === "remote_session_changed") {
           const who = parsed.guardian_name || "Guardian";
           showToast(parsed.active ? `${who} started viewing ${parsed.username}` : `${who} stopped viewing ${parsed.username}`);
+        } else if (parsed.event === "maint_job_updated" && parsed.job) {
+          const j = parsed.job;
+          if (j.status === "succeeded" || j.status === "failed") {
+            showToast(`${j.device_name}: ${j.summary || j.status}`);
+          }
         }
       } catch (_) {}
       refreshOverview(true);

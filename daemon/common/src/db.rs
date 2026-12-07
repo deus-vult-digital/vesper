@@ -9,8 +9,9 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity, ChildRecord,
-    DaySchedule, DeviceRecord, Grant, GrantKind, RemoteKey, RequestKind, RequestStatus, SyncRole,
-    TimeRequest, TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
+    DaySchedule, DeviceMaintStatus, DeviceRecord, Grant, GrantKind, MaintAction, MaintJob,
+    MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, TimeRequest,
+    TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
 };
 
 #[derive(Debug, Error)]
@@ -221,6 +222,42 @@ impl Store {
             CREATE TABLE IF NOT EXISTS child_remote (
                 child_uid INTEGER PRIMARY KEY REFERENCES children(uid) ON DELETE CASCADE,
                 enabled   INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS maint_jobs (
+                id           TEXT PRIMARY KEY,
+                device_id    TEXT NOT NULL,
+                device_name  TEXT NOT NULL,
+                action       TEXT NOT NULL,
+                source       TEXT,
+                package_name TEXT,
+                requested_by TEXT NOT NULL,
+                status       TEXT NOT NULL,
+                exit_code    INTEGER,
+                summary      TEXT,
+                log_tail     TEXT NOT NULL DEFAULT '',
+                created_at   TEXT NOT NULL,
+                started_at   TEXT,
+                finished_at  TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_maint_jobs_device_created
+                ON maint_jobs(device_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS device_maint_status (
+                device_id               TEXT PRIMARY KEY,
+                device_name             TEXT NOT NULL,
+                distro                  TEXT NOT NULL,
+                is_omarchy              INTEGER NOT NULL DEFAULT 0,
+                pkg_manager             TEXT NOT NULL,
+                has_flatpak             INTEGER NOT NULL DEFAULT 0,
+                pending_system_updates  INTEGER NOT NULL DEFAULT 0,
+                pending_flatpak_updates INTEGER NOT NULL DEFAULT 0,
+                pending_packages_json   TEXT NOT NULL DEFAULT '[]',
+                reboot_required         INTEGER NOT NULL DEFAULT 0,
+                last_checked_at         TEXT,
+                last_updated_at         TEXT,
+                active_job_id           TEXT
             );
             "#,
         )?;
@@ -1324,6 +1361,334 @@ impl Store {
             .optional()?;
         Ok(v.unwrap_or(0) != 0)
     }
+
+    // --- Remote System & App Maintenance ---
+
+    pub fn create_maint_job(&self, job: &MaintJob) -> DbResult<()> {
+        let action_s = serde_json::to_string(&job.action)?;
+        let source_s = job
+            .source
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let status_s = serde_json::to_string(&job.status)?;
+        self.conn.execute(
+            "INSERT INTO maint_jobs (
+                id, device_id, device_name, action, source, package_name,
+                requested_by, status, exit_code, summary, log_tail,
+                created_at, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                job.id,
+                job.device_id,
+                job.device_name,
+                action_s,
+                source_s,
+                job.package_name,
+                job.requested_by,
+                status_s,
+                job.exit_code,
+                job.summary,
+                job.log_tail,
+                job.created_at.to_rfc3339(),
+                job.started_at.map(|d| d.to_rfc3339()),
+                job.finished_at.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_maint_job(&self, job: &MaintJob) -> DbResult<bool> {
+        let existing = self.get_maint_job(&job.id)?;
+        let action_s = serde_json::to_string(&job.action)?;
+        let source_s = job
+            .source
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let status_s = serde_json::to_string(&job.status)?;
+        self.conn.execute(
+            "INSERT INTO maint_jobs (
+                id, device_id, device_name, action, source, package_name,
+                requested_by, status, exit_code, summary, log_tail,
+                created_at, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                exit_code = excluded.exit_code,
+                summary = excluded.summary,
+                log_tail = excluded.log_tail,
+                started_at = COALESCE(excluded.started_at, maint_jobs.started_at),
+                finished_at = COALESCE(excluded.finished_at, maint_jobs.finished_at)",
+            params![
+                job.id,
+                job.device_id,
+                job.device_name,
+                action_s,
+                source_s,
+                job.package_name,
+                job.requested_by,
+                status_s,
+                job.exit_code,
+                job.summary,
+                job.log_tail,
+                job.created_at.to_rfc3339(),
+                job.started_at.map(|d| d.to_rfc3339()),
+                job.finished_at.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        Ok(existing.is_none())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_maint_job(
+        &self,
+        job_id: &str,
+        status: MaintJobStatus,
+        exit_code: Option<i32>,
+        summary: Option<&str>,
+        log_tail: &str,
+        started_at: Option<DateTime<Utc>>,
+        finished_at: Option<DateTime<Utc>>,
+    ) -> DbResult<MaintJob> {
+        let status_s = serde_json::to_string(&status)?;
+        let changed = self.conn.execute(
+            "UPDATE maint_jobs SET
+                status = ?2,
+                exit_code = COALESCE(?3, exit_code),
+                summary = COALESCE(?4, summary),
+                log_tail = ?5,
+                started_at = COALESCE(?6, started_at),
+                finished_at = COALESCE(?7, finished_at)
+             WHERE id = ?1",
+            params![
+                job_id,
+                status_s,
+                exit_code,
+                summary,
+                log_tail,
+                started_at.map(|d| d.to_rfc3339()),
+                finished_at.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("maintenance job '{job_id}' not found")));
+        }
+        self.get_maint_job(job_id)?
+            .ok_or_else(|| DbError::NotFound(format!("maintenance job '{job_id}' not found")))
+    }
+
+    pub fn get_maint_job(&self, job_id: &str) -> DbResult<Option<MaintJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, device_id, device_name, action, source, package_name,
+                    requested_by, status, exit_code, summary, log_tail,
+                    created_at, started_at, finished_at
+             FROM maint_jobs WHERE id = ?1",
+        )?;
+        stmt.query_row(params![job_id], row_to_maint_job)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_maint_jobs(&self, limit: u32) -> DbResult<Vec<MaintJob>> {
+        let limit = limit.clamp(1, 200);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, device_id, device_name, action, source, package_name,
+                    requested_by, status, exit_code, summary, log_tail,
+                    created_at, started_at, finished_at
+             FROM maint_jobs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::from(limit)], row_to_maint_job)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_maint_jobs_for_device(
+        &self,
+        device_id: &str,
+        limit: u32,
+    ) -> DbResult<Vec<MaintJob>> {
+        let limit = limit.clamp(1, 100);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, device_id, device_name, action, source, package_name,
+                    requested_by, status, exit_code, summary, log_tail,
+                    created_at, started_at, finished_at
+             FROM maint_jobs
+             WHERE device_id = ?1
+             ORDER BY created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![device_id, i64::from(limit)], row_to_maint_job)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_queued_maint_jobs_for_device(&self, device_id: &str) -> DbResult<Vec<MaintJob>> {
+        let queued_s = serde_json::to_string(&MaintJobStatus::Queued)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, device_id, device_name, action, source, package_name,
+                    requested_by, status, exit_code, summary, log_tail,
+                    created_at, started_at, finished_at
+             FROM maint_jobs
+             WHERE device_id = ?1 AND status = ?2
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![device_id, queued_s], row_to_maint_job)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_running_maint_jobs_for_device(&self, device_id: &str) -> DbResult<Vec<MaintJob>> {
+        let running_s = serde_json::to_string(&MaintJobStatus::Running)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, device_id, device_name, action, source, package_name,
+                    requested_by, status, exit_code, summary, log_tail,
+                    created_at, started_at, finished_at
+             FROM maint_jobs
+             WHERE device_id = ?1 AND status = ?2
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![device_id, running_s], row_to_maint_job)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_device_maint_status(&self, st: &DeviceMaintStatus) -> DbResult<()> {
+        let pkgs_json = serde_json::to_string(&st.pending_packages_sample)?;
+        self.conn.execute(
+            "INSERT INTO device_maint_status (
+                device_id, device_name, distro, is_omarchy, pkg_manager, has_flatpak,
+                pending_system_updates, pending_flatpak_updates, pending_packages_json,
+                reboot_required, last_checked_at, last_updated_at, active_job_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(device_id) DO UPDATE SET
+                device_name = excluded.device_name,
+                distro = excluded.distro,
+                is_omarchy = excluded.is_omarchy,
+                pkg_manager = excluded.pkg_manager,
+                has_flatpak = excluded.has_flatpak,
+                pending_system_updates = excluded.pending_system_updates,
+                pending_flatpak_updates = excluded.pending_flatpak_updates,
+                pending_packages_json = excluded.pending_packages_json,
+                reboot_required = excluded.reboot_required,
+                last_checked_at = COALESCE(excluded.last_checked_at, device_maint_status.last_checked_at),
+                last_updated_at = COALESCE(excluded.last_updated_at, device_maint_status.last_updated_at),
+                active_job_id = excluded.active_job_id",
+            params![
+                st.device_id,
+                st.device_name,
+                st.distro,
+                i64::from(st.is_omarchy),
+                st.pkg_manager,
+                i64::from(st.has_flatpak),
+                i64::from(st.pending_system_updates),
+                i64::from(st.pending_flatpak_updates),
+                pkgs_json,
+                i64::from(st.reboot_required),
+                st.last_checked_at.map(|d| d.to_rfc3339()),
+                st.last_updated_at.map(|d| d.to_rfc3339()),
+                st.active_job_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_device_maint_status(&self, device_id: &str) -> DbResult<Option<DeviceMaintStatus>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, device_name, distro, is_omarchy, pkg_manager, has_flatpak,
+                    pending_system_updates, pending_flatpak_updates, pending_packages_json,
+                    reboot_required, last_checked_at, last_updated_at, active_job_id
+             FROM device_maint_status WHERE device_id = ?1",
+        )?;
+        stmt.query_row(params![device_id], row_to_device_maint_status)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_device_maint_statuses(&self) -> DbResult<Vec<DeviceMaintStatus>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, device_name, distro, is_omarchy, pkg_manager, has_flatpak,
+                    pending_system_updates, pending_flatpak_updates, pending_packages_json,
+                    reboot_required, last_checked_at, last_updated_at, active_job_id
+             FROM device_maint_status ORDER BY device_name ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_device_maint_status)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_maint_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<MaintJob> {
+    let action_s: String = row.get(3)?;
+    let source_s: Option<String> = row.get(4)?;
+    let status_s: String = row.get(7)?;
+    let created_s: String = row.get(11)?;
+    let started_s: Option<String> = row.get(12)?;
+    let finished_s: Option<String> = row.get(13)?;
+
+    let action: MaintAction = serde_json::from_str(&action_s).unwrap_or(MaintAction::CheckUpdates);
+    let source: Option<PackageSource> = source_s
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let status: MaintJobStatus = serde_json::from_str(&status_s).unwrap_or(MaintJobStatus::Failed);
+
+    Ok(MaintJob {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        device_name: row.get(2)?,
+        action,
+        source,
+        package_name: row.get(5)?,
+        requested_by: row.get(6)?,
+        status,
+        exit_code: row.get(8)?,
+        summary: row.get(9)?,
+        log_tail: row.get(10)?,
+        created_at: parse_dt(&created_s),
+        started_at: started_s.as_deref().map(parse_dt),
+        finished_at: finished_s.as_deref().map(parse_dt),
+    })
+}
+
+fn row_to_device_maint_status(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceMaintStatus> {
+    let pkgs_json: String = row.get(8)?;
+    let pending_packages_sample: Vec<String> =
+        serde_json::from_str(&pkgs_json).unwrap_or_default();
+    let last_checked_s: Option<String> = row.get(10)?;
+    let last_updated_s: Option<String> = row.get(11)?;
+
+    Ok(DeviceMaintStatus {
+        device_id: row.get(0)?,
+        device_name: row.get(1)?,
+        is_local: false,
+        online: false,
+        distro: row.get(2)?,
+        is_omarchy: row.get::<_, i64>(3)? != 0,
+        pkg_manager: row.get(4)?,
+        has_flatpak: row.get::<_, i64>(5)? != 0,
+        pending_system_updates: row.get::<_, i64>(6)?.max(0) as u32,
+        pending_flatpak_updates: row.get::<_, i64>(7)?.max(0) as u32,
+        pending_packages_sample,
+        reboot_required: row.get::<_, i64>(9)? != 0,
+        last_checked_at: last_checked_s.as_deref().map(parse_dt),
+        last_updated_at: last_updated_s.as_deref().map(parse_dt),
+        active_job_id: row.get(12)?,
+    })
 }
 
 fn row_to_app_usage(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppUsageDay> {

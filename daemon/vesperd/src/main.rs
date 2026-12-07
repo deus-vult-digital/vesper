@@ -1,4 +1,5 @@
 mod apps;
+mod maint;
 mod notify;
 mod remote;
 mod server;
@@ -23,6 +24,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::apps::ProcfsProvider;
+use crate::maint::spawn_maint_monitor;
 use crate::notify::spawn_notification_dispatcher;
 use crate::server::{bind_ctl_socket, serve_ctl};
 use crate::sessions::LogindProvider;
@@ -180,6 +182,7 @@ async fn main() {
 
     spawn_notification_dispatcher(Arc::clone(&state));
     state.sync_remote_authorized_keys();
+    spawn_maint_monitor(Arc::clone(&state));
 
     // Poll Omarchy active theme every 2s so theme switches propagate live over SSE.
     let theme_state = Arc::clone(&state);
@@ -1030,5 +1033,166 @@ mod tests {
                 data: ResponseData::RemoteKeyRemoved { .. }
             }
         ));
+    }
+
+    #[test]
+    fn maint_job_auth_local_dry_run_and_hub_spoke_dispatch() {
+        use crate::sync::{apply_spoke_bundle, build_spoke_heartbeat, handle_hub_heartbeat};
+        use vesper_common::protocol::{MaintAction, MaintJobStatus, PackageSource};
+
+        let hub_tmp = tempdir().unwrap();
+        let spoke_tmp = tempdir().unwrap();
+
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        hub.dry_run = true;
+        hub.maint_dir = hub_tmp.path().to_path_buf();
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub-host".to_string();
+        hub.sync.device_name = "Parent Desktop".to_string();
+
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        spoke.dry_run = true;
+        spoke.maint_dir = spoke_tmp.path().to_path_buf();
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kids-laptop".to_string();
+        spoke.sync.device_name = "Kids Laptop".to_string();
+
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        // Child cannot query or queue maintenance jobs.
+        assert!(matches!(
+            hub.handle_request(&kid, Request::GetMaintStatus),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &kid,
+                Request::RunMaintJob {
+                    device_id: None,
+                    action: MaintAction::SystemUpdate,
+                    source: None,
+                    package_name: None,
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+
+        // Shell injection and malformed Flatpak IDs are rejected before queuing.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::RunMaintJob {
+                    device_id: None,
+                    action: MaintAction::InstallPackage,
+                    source: Some(PackageSource::System),
+                    package_name: Some("vlc; rm -rf /".to_string()),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::RunMaintJob {
+                    device_id: None,
+                    action: MaintAction::InstallPackage,
+                    source: Some(PackageSource::Flatpak),
+                    package_name: Some("not-reverse-dns".to_string()),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+
+        // Local dry-run job completes immediately and records log + status.
+        let local_job_id = match hub.handle_request(
+            &admin,
+            Request::RunMaintJob {
+                device_id: None,
+                action: MaintAction::InstallPackage,
+                source: Some(PackageSource::System),
+                package_name: Some("blender".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::MaintJob(j),
+            } => {
+                assert_eq!(j.status, MaintJobStatus::Succeeded);
+                assert_eq!(j.package_name.as_deref(), Some("blender"));
+                j.id
+            }
+            other => panic!("unexpected local maint job: {other:?}"),
+        };
+        assert!(matches!(
+            hub.handle_request(&admin, Request::GetMaintJobLog { job_id: local_job_id }),
+            Response::Ok {
+                data: ResponseData::MaintJob(j)
+            } if j.status == MaintJobStatus::Succeeded
+        ));
+
+        // Spoke registers via heartbeat.
+        let hb1 = build_spoke_heartbeat(&spoke);
+        let resp1 = handle_hub_heartbeat(&hub, hb1).expect("hb1");
+        apply_spoke_bundle(&spoke, resp1).expect("apply1");
+
+        // Hub queues a package install targeted at the Spoke.
+        let spoke_job_id = match hub.handle_request(
+            &admin,
+            Request::RunMaintJob {
+                device_id: Some("kids-laptop".to_string()),
+                action: MaintAction::InstallPackage,
+                source: Some(PackageSource::Flatpak),
+                package_name: Some("org.gimp.GIMP".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::MaintJob(j),
+            } => {
+                assert_eq!(j.status, MaintJobStatus::Queued);
+                assert_eq!(j.device_id, "kids-laptop");
+                j.id
+            }
+            other => panic!("unexpected spoke maint job: {other:?}"),
+        };
+
+        // Second heartbeat pulls the queued job down to the Spoke.
+        let hb2 = build_spoke_heartbeat(&spoke);
+        let resp2 = handle_hub_heartbeat(&hub, hb2).expect("hb2");
+        assert_eq!(resp2.pending_maint_jobs.len(), 1);
+        assert_eq!(resp2.pending_maint_jobs[0].id, spoke_job_id);
+        apply_spoke_bundle(&spoke, resp2).expect("apply2");
+
+        // Spoke executes its local queue (dry-run) and reports Succeeded back on heartbeat 3.
+        crate::maint::poll_local_maint_jobs(&spoke);
+        let hb3 = build_spoke_heartbeat(&spoke);
+        let resp3 = handle_hub_heartbeat(&hub, hb3).expect("hb3");
+        assert!(resp3.pending_maint_jobs.is_empty());
+
+        match hub.handle_request(
+            &admin,
+            Request::GetMaintJobLog {
+                job_id: spoke_job_id,
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::MaintJob(j),
+            } => {
+                assert_eq!(j.status, MaintJobStatus::Succeeded);
+                assert_eq!(j.exit_code, Some(0));
+            }
+            other => panic!("unexpected synced job status on hub: {other:?}"),
+        }
     }
 }

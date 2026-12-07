@@ -1,7 +1,7 @@
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    AppAction, AppMatchType, DaySchedule, ErrorCode, GrantKind, Request, Response, ResponseData,
-    SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
+    AppAction, AppMatchType, DaySchedule, ErrorCode, GrantKind, MaintAction, PackageSource,
+    Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -348,6 +348,14 @@ struct SetChildRemoteBody {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct RunMaintJobBody {
+    device_id: Option<String>,
+    action: MaintAction,
+    source: Option<PackageSource>,
+    package_name: Option<String>,
+}
+
 fn default_https_port() -> u16 {
     8443
 }
@@ -462,6 +470,7 @@ async fn route_api(
             };
             let setup_info = state.build_setup_status();
             let remote_info = state.build_remote_status();
+            let maint_info = state.build_maint_overview();
             let theme_info = state.get_theme();
             (
                 200,
@@ -475,6 +484,7 @@ async fn route_api(
                     "sync": sync_info,
                     "setup": setup_info,
                     "remote": remote_info,
+                    "maint": maint_info,
                     "theme": theme_info,
                 }),
             )
@@ -780,6 +790,31 @@ async fn route_api(
                 },
             ))
         }
+
+        ("GET", ["api", "maint"]) => (200, json!(state.build_maint_overview())),
+
+        ("POST", ["api", "maint", "jobs"]) => {
+            let body: RunMaintJobBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::RunMaintJob {
+                    device_id: body.device_id,
+                    action: body.action,
+                    source: body.source,
+                    package_name: body.package_name,
+                },
+            ))
+        }
+
+        ("GET", ["api", "maint", "jobs", job_id]) => response_to_http(state.handle_request(
+            admin,
+            Request::GetMaintJobLog {
+                job_id: (*job_id).to_string(),
+            },
+        )),
 
         _ => (404, json!({ "error": "not found" })),
     }

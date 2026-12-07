@@ -53,9 +53,11 @@ if [[ "$ACTION" == "uninstall" ]]; then
     "$BIN_DIR/vesper-pam-check" \
     "$BIN_DIR/vesper-console" \
     "$BIN_DIR/vesper-remote-gliff" \
+    "$BIN_DIR/vesper-maint-runner" \
     "$SHARE_DIR/applications/vesper.desktop" \
     "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg" \
     "$SYSTEMD_DIR/vesperd.service" \
+    "$SYSTEMD_DIR/vesper-maint@.service" \
     /etc/ssh/sshd_config.d/90-vesper-remote.conf
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
@@ -85,6 +87,7 @@ install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
 install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
 install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
 install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
+install -Dm755 "$ROOT/packaging/vesper-maint-runner" "$BIN_DIR/vesper-maint-runner"
 install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
 install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
 install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
@@ -93,6 +96,10 @@ install -d -m755 /etc/vesper/authorized_keys
 sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
   "$ROOT/packaging/vesperd.service" > "$SYSTEMD_DIR/vesperd.service"
 chmod 0644 "$SYSTEMD_DIR/vesperd.service"
+
+sed "s|^ExecStart=/usr/bin/vesper-maint-runner|ExecStart=$BIN_DIR/vesper-maint-runner|" \
+  "$ROOT/packaging/vesper-maint@.service" > "$SYSTEMD_DIR/vesper-maint@.service"
+chmod 0644 "$SYSTEMD_DIR/vesper-maint@.service"
 
 if [[ ! -f /etc/vesper/vesperd.env ]]; then
   install -Dm600 "$ROOT/packaging/vesperd.env.example" /etc/vesper/vesperd.env

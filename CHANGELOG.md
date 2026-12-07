@@ -2,6 +2,17 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.4.3] — 2026-12-07
+
+### Added
+- **Remote System Updates & App Installs (No Kid Sudo Required)**:
+  - Added privilege-isolated maintenance execution via `vesper-maint@.service` and `/usr/bin/vesper-maint-runner` (`KillMode=process`), keeping `vesperd.service` locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes` while ensuring package transactions survive daemon/systemd upgrades.
+  - Supports unattended Omarchy updates (`omarchy-snapshot` → `omarchy-update-keyring` → `omarchy-update-system-pkgs` → `omarchy-update-boot`), Arch `pacman`, Debian/Ubuntu `apt`, Fedora `dnf`, system Flatpaks (`flathub`), non-destructive update checks, `reboot_required` detection, and scheduled reboots with strict package/app-ID allowlist validation.
+  - Integrated maintenance status and remote job dispatch into Hub ↔ Spoke Tailscale sync so guardians can update, install/remove apps, or reboot kids' machines from `vesperctl maint` or the Guardian Console **Setup** tab with live streaming logs over SSE.
+- **Single-Command Omarchy Installer & Pacman-Managed Shell Plugin**:
+  - Bundled the Omarchy shell plugin into `/usr/share/vesper/omarchy-plugin/` inside release tarballs and Arch/Omarchy packages.
+  - Added `packaging/install-omarchy.sh` (hosted at `https://pkg.deusvult.dev/vesper.sh`) to trust the pinned `[deusvult]` signing key, configure the repo, install `vesper`, enable `vesperd.service`, and link `~/.config/omarchy/plugins/dev.deusvult.vesper` so `pacman -Syu` / `omarchy update` keeps both daemon and bar widget updated automatically.
+
 ## [0.4.2] — 2026-12-06
 
 ### Added

@@ -1,8 +1,17 @@
 # Vesper Setup & Hardening Guide
 
-## 1. Install the Privileged Daemon & CLI
+## 1. Install Vesper
 
-### Option A: Pre-built Linux Release Tarball (`x86_64` / `aarch64`)
+### Option A: Omarchy / Arch Linux One-Liner (Recommended)
+
+Adds the signed `[deusvult]` pacman repository (`pkg.deusvult.dev`, pinned GPG key `3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`), installs `vesper` via `pacman`, starts `vesperd.service`, reloads `sshd` if active, and links `~/.config/omarchy/plugins/dev.deusvult.vesper` → `/usr/share/vesper/omarchy-plugin` so future `pacman -Syu` / `omarchy update` runs upgrade the daemon, CLI, and Omarchy shell plugin together:
+
+```bash
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+vesperctl ping
+```
+
+### Option B: Pre-built Linux Release Tarball (`x86_64` / `aarch64`)
 
 Requires `systemd` and `curl` (no Rust toolchain needed). Download the tarball for your architecture and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
 
@@ -174,3 +183,22 @@ Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff
    vesperctl remote view alex --host <child-machine.your-tailnet.ts.net>
    ```
 5. Disable at any time with `vesperctl remote disable alex` (immediately removes `/etc/vesper/authorized_keys/alex` and rejects new sessions).
+
+## 9. Remote System Updates & App Installs (No Kid Sudo Required)
+
+Guardians can check for updates, run unattended Omarchy/system + Flatpak updates, install or remove approved packages (`pacman` / `apt` / `dnf` / Flathub), and reboot either the local machine or any synced kid's Spoke machine from the **Setup** tab of the Guardian Console or `vesperctl maint`.
+
+- **Privilege isolation**: `vesperd.service` stays locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes`. Maintenance jobs run in a dedicated PID 1 systemd oneshot unit (`vesper-maint@<job-id>.service` → `/usr/bin/vesper-maint-runner`) with `KillMode=process` so package transactions survive daemon or systemd upgrades without interrupting updates.
+- **Strict validation**: Package names and Flatpak reverse-DNS IDs are validated against strict allowlists — no arbitrary shell commands are accepted.
+- **Omarchy-first**: On Omarchy desktops, `system_update` takes a Snapper snapshot (when available), refreshes keyrings (`omarchy-update-keyring`), runs `omarchy-update-system-pkgs`, verifies boot files (`omarchy-update-boot`), and updates system Flatpaks.
+
+```bash
+vesperctl maint status
+vesperctl maint check [--device kids-laptop]
+vesperctl maint update [--device kids-laptop]
+vesperctl maint install blender [--device kids-laptop]
+vesperctl maint install org.gimp.GIMP --source flatpak [--device kids-laptop]
+vesperctl maint remove blender [--device kids-laptop]
+vesperctl maint reboot [--device kids-laptop]
+vesperctl maint log <job-id>
+```

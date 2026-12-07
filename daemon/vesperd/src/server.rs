@@ -128,7 +128,7 @@ fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
         Event::RequestCreated { request } | Event::RequestResolved { request } => {
             request.child_uid == peer.uid
         }
-        Event::SecurityAlert { .. } => false,
+        Event::SecurityAlert { .. } | Event::MaintJobUpdated { .. } => false,
         Event::ThemeChanged { .. } => true,
     }
 }

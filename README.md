@@ -29,7 +29,16 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
 ## Quick Install
 
-### Pre-built Linux Tarball (`x86_64` / `aarch64`, no Rust required)
+### Omarchy / Arch Linux (Recommended — Single Command, Updates via Pacman)
+
+Installs the signed `[deusvult]` pacman repository, the Vesper daemon/CLI/Gliff/maintenance tools, and links the pacman-managed Omarchy bar plugin so `pacman -Syu` / `omarchy update` updates everything together automatically:
+
+```bash
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+vesperctl setup claim-owner --enable-tailscale
+```
+
+### Pre-built Linux Tarball (`x86_64` / `aarch64`, any systemd Linux, no Rust required)
 
 Download the matching tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
 
@@ -41,7 +50,7 @@ sudo ./packaging/install.sh
 vesperctl setup claim-owner --enable-tailscale
 ```
 
-### Build from Source (any systemd Linux: Fedora, Ubuntu, Debian, Bazzite, etc.)
+### Build from Source (Fedora, Ubuntu, Debian, Bazzite, Arch)
 
 ```bash
 cargo build --release --locked --manifest-path daemon/Cargo.toml
@@ -49,19 +58,7 @@ sudo ./packaging/install.sh
 vesperctl setup claim-owner --enable-tailscale
 ```
 
-### Arch Linux / Omarchy
-
-```bash
-cd packaging && makepkg -si
-sudo systemctl enable --now vesperd.service
-vesperctl setup claim-owner --enable-tailscale
-```
-
-On Omarchy, also install the bar widget & lock overlay:
-
-```bash
-omarchy plugin add https://github.com/deus-vult-digital/vesper --enable
-```
+*(Prefer building the Arch package manually? Run `cd packaging && makepkg -si`.)*
 
 ## Common CLI Commands
 
@@ -87,6 +84,9 @@ vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
 vesperctl remote enable <kid> / vesperctl remote disable <kid>
 vesperctl remote view <kid> [--host <tailscale-host>]
 vesperctl remote status
+vesperctl maint status
+vesperctl maint check / update / reboot [--device <machine>]
+vesperctl maint install <pkg> [--source system|flatpak] [--device <machine>]
 vesperctl doctor [--json]
 ```
 

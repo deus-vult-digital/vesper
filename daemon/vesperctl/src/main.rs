@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 use vesper_common::auth::username_is_admin;
 use vesper_common::protocol::{
-    AppAction, AppMatchType, DaySchedule, GrantKind, Request, RequestKind, Response, ResponseData,
-    TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
+    AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource, Request,
+    RequestKind, Response, ResponseData, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
 };
 use serde_json::json;
 use std::io::{self, BufRead, Write};
@@ -138,6 +138,12 @@ enum Commands {
         action: RemoteCliAction,
     },
 
+    /// Run system/Omarchy updates, install/remove apps, or reboot this or synced kids' machines.
+    Maint {
+        #[command(subcommand)]
+        action: MaintCliAction,
+    },
+
     /// Run health, isolation, and Tailscale readiness checks.
     Doctor,
 }
@@ -182,6 +188,65 @@ enum RemoteCliAction {
         #[arg(long)]
         peer: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPackageSource {
+    System,
+    Flatpak,
+}
+
+impl From<CliPackageSource> for PackageSource {
+    fn from(v: CliPackageSource) -> Self {
+        match v {
+            CliPackageSource::System => PackageSource::System,
+            CliPackageSource::Flatpak => PackageSource::Flatpak,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum MaintCliAction {
+    /// Inspect update status, reboot flags, and recent maintenance jobs across all machines.
+    Status,
+    /// Check for available system and Flatpak updates (non-destructive).
+    Check {
+        /// Target machine ID or name (defaults to this host).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Run an unattended Omarchy / system + Flatpak update.
+    Update {
+        /// Target machine ID or name (defaults to this host).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Install an approved system package (pacman/apt/dnf) or Flatpak app ID.
+    Install {
+        package: String,
+        #[arg(long, value_enum, default_value_t = CliPackageSource::System)]
+        source: CliPackageSource,
+        /// Target machine ID or name (defaults to this host).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Remove a system package or Flatpak app ID.
+    Remove {
+        package: String,
+        #[arg(long, value_enum, default_value_t = CliPackageSource::System)]
+        source: CliPackageSource,
+        /// Target machine ID or name (defaults to this host).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Schedule a clean reboot on this or a synced kid's machine.
+    Reboot {
+        /// Target machine ID or name (defaults to this host).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Show status and output log for a maintenance job.
+    Log { job_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -703,6 +768,48 @@ async fn run(cli: Cli) -> Result<(), String> {
                 peer,
             },
             RemoteCliAction::View { .. } => unreachable!(),
+        },
+        Commands::Maint { action } => match action {
+            MaintCliAction::Status => Request::GetMaintStatus,
+            MaintCliAction::Check { device } => Request::RunMaintJob {
+                device_id: device,
+                action: MaintAction::CheckUpdates,
+                source: None,
+                package_name: None,
+            },
+            MaintCliAction::Update { device } => Request::RunMaintJob {
+                device_id: device,
+                action: MaintAction::SystemUpdate,
+                source: None,
+                package_name: None,
+            },
+            MaintCliAction::Install {
+                package,
+                source,
+                device,
+            } => Request::RunMaintJob {
+                device_id: device,
+                action: MaintAction::InstallPackage,
+                source: Some(source.into()),
+                package_name: Some(package),
+            },
+            MaintCliAction::Remove {
+                package,
+                source,
+                device,
+            } => Request::RunMaintJob {
+                device_id: device,
+                action: MaintAction::RemovePackage,
+                source: Some(source.into()),
+                package_name: Some(package),
+            },
+            MaintCliAction::Reboot { device } => Request::RunMaintJob {
+                device_id: device,
+                action: MaintAction::Reboot,
+                source: None,
+                package_name: None,
+            },
+            MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
         Commands::Doctor | Commands::Watch | Commands::Tailscale { .. } => unreachable!(),
     };
@@ -1408,6 +1515,78 @@ fn print_human(data: &ResponseData) {
                 "Remote session {} ({guardian_name}).",
                 if *active { "started" } else { "ended" }
             );
+        }
+        ResponseData::MaintStatus(m) => {
+            println!("Devices ({}):", m.devices.len());
+            for d in &m.devices {
+                let role = if d.is_local {
+                    "local"
+                } else if d.online {
+                    "spoke/online"
+                } else {
+                    "spoke/offline"
+                };
+                let om = if d.is_omarchy { "Omarchy" } else { d.distro.as_str() };
+                let reboot = if d.reboot_required { " | REBOOT NEEDED" } else { "" };
+                let active = d
+                    .active_job_id
+                    .as_deref()
+                    .map(|id| format!(" | running {id}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {} ({}) | {} | {} ({}) | updates: {} sys, {} flatpak{}{}",
+                    d.device_name,
+                    d.device_id,
+                    role,
+                    om,
+                    d.pkg_manager,
+                    d.pending_system_updates,
+                    d.pending_flatpak_updates,
+                    reboot,
+                    active
+                );
+            }
+            if !m.jobs.is_empty() {
+                println!("Recent jobs ({}):", m.jobs.len());
+                for j in m.jobs.iter().take(10) {
+                    let pkg = j
+                        .package_name
+                        .as_deref()
+                        .map(|p| format!(" {p}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  {} | {:?}{} on {} | {:?} | {}",
+                        j.id,
+                        j.action,
+                        pkg,
+                        j.device_name,
+                        j.status,
+                        j.summary.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        ResponseData::MaintJob(j) => {
+            let pkg = j
+                .package_name
+                .as_deref()
+                .map(|p| format!(" {p}"))
+                .unwrap_or_default();
+            println!(
+                "Job {} | {:?}{} on {} | status={:?}{}",
+                j.id,
+                j.action,
+                pkg,
+                j.device_name,
+                j.status,
+                j.exit_code.map(|c| format!(" exit={c}")).unwrap_or_default()
+            );
+            if let Some(s) = &j.summary {
+                println!("Summary: {s}");
+            }
+            if !j.log_tail.is_empty() {
+                println!("--- Log ---\n{}", j.log_tail);
+            }
         }
     }
 }

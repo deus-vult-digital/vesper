@@ -6,8 +6,9 @@ use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{clamp_tick_delta, evaluate_access, evaluate_app_rule};
 use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus,
-    ErrorCode, Event, GrantKind, LoginDecision, OmarchyTheme, OwnerRecord, RemoteChildAccess,
-    RemoteStatus, Request, RequestKind, Response, ResponseData, SetupStatus, WarningLevel,
+    ErrorCode, Event, GrantKind, LoginDecision, MaintAction, MaintJob, MaintJobStatus,
+    MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess, RemoteStatus,
+    Request, RequestKind, Response, ResponseData, SetupStatus, WarningLevel,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,10 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::apps::{ProcessProvider, RunningApp, discover_installed_apps, find_matching_rule};
+use crate::maint::{
+    DEFAULT_MAINT_DIR, describe_job_action, poll_local_maint_jobs, probe_local_maint_status,
+    read_log_tail, validate_package_name,
+};
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::remote::{
     DEFAULT_REMOTE_KEYS_DIR, REMOTE_GLIFF_HELPER, probe_remote_environment,
@@ -56,6 +61,7 @@ pub struct DaemonState {
     pub sync: SyncConfig,
     pub web_socket_path: PathBuf,
     pub remote_keys_dir: PathBuf,
+    pub maint_dir: PathBuf,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     theme: Mutex<OmarchyTheme>,
 }
@@ -80,6 +86,7 @@ impl DaemonState {
             sync: SyncConfig::default(),
             web_socket_path: PathBuf::from(DEFAULT_WEB_SOCKET),
             remote_keys_dir: PathBuf::from(DEFAULT_REMOTE_KEYS_DIR),
+            maint_dir: PathBuf::from(DEFAULT_MAINT_DIR),
             remote_sessions: Mutex::new(HashMap::new()),
             theme: Mutex::new(initial_theme),
         }
@@ -594,6 +601,17 @@ impl DaemonState {
                 guardian_name,
                 peer: remote_peer,
             } => self.handle_remote_session_end(peer, &guardian_name, remote_peer),
+
+            Request::GetMaintStatus => Response::ok(ResponseData::MaintStatus(Box::new(
+                self.build_maint_overview(),
+            ))),
+            Request::RunMaintJob {
+                device_id,
+                action,
+                source,
+                package_name,
+            } => self.handle_run_maint_job(peer, device_id, action, source, package_name),
+            Request::GetMaintJobLog { job_id } => self.handle_get_maint_job_log(&job_id),
         }
     }
 
@@ -1407,6 +1425,207 @@ impl DaemonState {
             active: false,
             guardian_name: clean_guardian,
         })
+    }
+
+    pub fn build_maint_overview(&self) -> MaintOverview {
+        let now = Utc::now();
+        let store = self.store.lock().expect("store lock");
+        let sync_devices = store.list_sync_devices(now).unwrap_or_default();
+        let online_map: HashMap<String, bool> = sync_devices
+            .iter()
+            .map(|d| (d.device_id.clone(), d.online))
+            .collect();
+
+        let existing_local = store
+            .get_device_maint_status(&self.sync.device_id)
+            .ok()
+            .flatten();
+        let local_active = store
+            .list_running_maint_jobs_for_device(&self.sync.device_id)
+            .ok()
+            .and_then(|v| v.into_iter().next().map(|j| j.id));
+        let local_status = probe_local_maint_status(
+            &self.sync.device_id,
+            &self.sync.device_name,
+            existing_local.as_ref(),
+            local_active,
+        );
+        let _ = store.upsert_device_maint_status(&local_status);
+
+        let mut devices = vec![local_status];
+        let mut seen = HashSet::new();
+        seen.insert(self.sync.device_id.clone());
+
+        for mut st in store.list_device_maint_statuses().unwrap_or_default() {
+            if seen.contains(&st.device_id) {
+                continue;
+            }
+            st.is_local = false;
+            st.online = online_map.get(&st.device_id).copied().unwrap_or(false);
+            seen.insert(st.device_id.clone());
+            devices.push(st);
+        }
+
+        // Also include synced spoke devices that haven't reported maint capabilities yet.
+        for sd in sync_devices {
+            if seen.contains(&sd.device_id) {
+                continue;
+            }
+            seen.insert(sd.device_id.clone());
+            devices.push(vesper_common::protocol::DeviceMaintStatus {
+                device_id: sd.device_id,
+                device_name: sd.device_name,
+                is_local: false,
+                online: sd.online,
+                distro: "linux".to_string(),
+                is_omarchy: false,
+                pkg_manager: "unknown".to_string(),
+                has_flatpak: false,
+                pending_system_updates: 0,
+                pending_flatpak_updates: 0,
+                pending_packages_sample: Vec::new(),
+                reboot_required: false,
+                last_checked_at: None,
+                last_updated_at: None,
+                active_job_id: None,
+            });
+        }
+
+        let jobs = store.list_maint_jobs(30).unwrap_or_default();
+        MaintOverview { devices, jobs }
+    }
+
+    fn handle_run_maint_job(
+        &self,
+        peer: &PeerIdentity,
+        device_id: Option<String>,
+        action: MaintAction,
+        source: Option<PackageSource>,
+        package_name: Option<String>,
+    ) -> Response {
+        let (clean_source, clean_pkg) = match action {
+            MaintAction::InstallPackage | MaintAction::RemovePackage => {
+                let src = source.unwrap_or(PackageSource::System);
+                let Some(raw_pkg) = package_name.as_deref() else {
+                    return Response::err(
+                        ErrorCode::BadRequest,
+                        "package_name is required for install/remove actions",
+                    );
+                };
+                match validate_package_name(src, raw_pkg) {
+                    Ok(valid) => (Some(src), Some(valid)),
+                    Err(e) => return Response::err(ErrorCode::BadRequest, e),
+                }
+            }
+            MaintAction::CheckUpdates | MaintAction::SystemUpdate | MaintAction::Reboot => {
+                (None, None)
+            }
+        };
+
+        let requested_id = device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (target_id, target_name, is_local) = match requested_id {
+            None => (
+                self.sync.device_id.clone(),
+                self.sync.device_name.clone(),
+                true,
+            ),
+            Some(id) if id == self.sync.device_id || id == "local" => (
+                self.sync.device_id.clone(),
+                self.sync.device_name.clone(),
+                true,
+            ),
+            Some(id) => {
+                let store = self.store.lock().expect("store lock");
+                let sync_match = store
+                    .list_sync_devices(Utc::now())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|d| d.device_id == id || d.device_name == id);
+                let maint_match = store.get_device_maint_status(id).ok().flatten();
+                if let Some(d) = sync_match {
+                    (d.device_id, d.device_name, false)
+                } else if let Some(m) = maint_match {
+                    (m.device_id, m.device_name, false)
+                } else {
+                    return Response::err(
+                        ErrorCode::NotFound,
+                        format!("unknown target device '{id}'"),
+                    );
+                }
+            }
+        };
+
+        let job = MaintJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            device_id: target_id,
+            device_name: target_name.clone(),
+            action,
+            source: clean_source,
+            package_name: clean_pkg,
+            requested_by: peer.username.clone(),
+            status: MaintJobStatus::Queued,
+            exit_code: None,
+            summary: Some(if is_local {
+                "Queued locally".to_string()
+            } else {
+                format!("Queued for {target_name} (runs on next spoke sync)")
+            }),
+            log_tail: String::new(),
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        };
+
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.create_maint_job(&job) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "maint_job_queued",
+                &format!("{} on {}", describe_job_action(&job), job.device_name),
+            );
+        }
+
+        self.emit(Event::MaintJobUpdated {
+            job: Box::new(job.clone()),
+        });
+
+        if is_local {
+            poll_local_maint_jobs(self);
+            let store = self.store.lock().expect("store lock");
+            if let Ok(Some(fresh)) = store.get_maint_job(&job.id) {
+                return Response::ok(ResponseData::MaintJob(Box::new(fresh)));
+            }
+        }
+
+        Response::ok(ResponseData::MaintJob(Box::new(job)))
+    }
+
+    fn handle_get_maint_job_log(&self, job_id: &str) -> Response {
+        let store = self.store.lock().expect("store lock");
+        match store.get_maint_job(job_id) {
+            Ok(Some(mut job)) => {
+                if job.device_id == self.sync.device_id {
+                    let live = read_log_tail(&self.maint_dir, &job.id);
+                    if !live.is_empty() {
+                        job.log_tail = live;
+                    }
+                }
+                Response::ok(ResponseData::MaintJob(Box::new(job)))
+            }
+            Ok(None) => Response::err(
+                ErrorCode::NotFound,
+                format!("maintenance job '{job_id}' not found"),
+            ),
+            Err(e) => db_err(e),
+        }
     }
 
     fn handle_set_schedule(

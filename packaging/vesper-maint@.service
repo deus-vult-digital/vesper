@@ -1,0 +1,11 @@
+[Unit]
+Description=Vesper Maintenance Job (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/vesper-maint-runner %i
+KillMode=process
+TimeoutStartSec=3600
+StandardOutput=journal
+StandardError=journal

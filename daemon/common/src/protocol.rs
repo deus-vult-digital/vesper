@@ -282,6 +282,10 @@ pub struct SyncHeartbeatRequest {
     pub usage_today: Vec<ChildSyncUsage>,
     #[serde(default)]
     pub pending_requests: Vec<TimeRequest>,
+    #[serde(default)]
+    pub maint_status: Option<DeviceMaintStatus>,
+    #[serde(default)]
+    pub maint_job_updates: Vec<MaintJob>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +293,8 @@ pub struct SyncHeartbeatResponse {
     pub hub_time: DateTime<Utc>,
     pub parent_pin_hash: Option<String>,
     pub children: Vec<ChildPolicyBundle>,
+    #[serde(default)]
+    pub pending_maint_jobs: Vec<MaintJob>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +396,81 @@ pub struct RemoteStatus {
     pub tailscale_host: Option<String>,
     pub keys: Vec<RemoteKey>,
     pub children: Vec<RemoteChildAccess>,
+}
+
+// --- Remote system & app maintenance ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintAction {
+    CheckUpdates,
+    SystemUpdate,
+    InstallPackage,
+    RemovePackage,
+    Reboot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageSource {
+    System,
+    Flatpak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintJobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintJob {
+    pub id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub action: MaintAction,
+    pub source: Option<PackageSource>,
+    pub package_name: Option<String>,
+    pub requested_by: String,
+    pub status: MaintJobStatus,
+    pub exit_code: Option<i32>,
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub log_tail: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceMaintStatus {
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub online: bool,
+    pub distro: String,
+    pub is_omarchy: bool,
+    pub pkg_manager: String,
+    pub has_flatpak: bool,
+    pub pending_system_updates: u32,
+    pub pending_flatpak_updates: u32,
+    #[serde(default)]
+    pub pending_packages_sample: Vec<String>,
+    pub reboot_required: bool,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_updated_at: Option<DateTime<Utc>>,
+    pub active_job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintOverview {
+    pub devices: Vec<DeviceMaintStatus>,
+    pub jobs: Vec<MaintJob>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,6 +731,21 @@ pub enum Request {
         guardian_name: String,
         peer: Option<String>,
     },
+
+    // --- Remote system & app maintenance ---
+    /// Admin queries maintenance status across this host and any synced spokes.
+    GetMaintStatus,
+    /// Admin queues a system update, package install/remove, update check, or reboot on a device.
+    RunMaintJob {
+        device_id: Option<String>,
+        action: MaintAction,
+        source: Option<PackageSource>,
+        package_name: Option<String>,
+    },
+    /// Admin fetches full status and latest log tail for a maintenance job.
+    GetMaintJobLog {
+        job_id: String,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -741,6 +837,8 @@ pub enum ResponseData {
         active: bool,
         guardian_name: String,
     },
+    MaintStatus(Box<MaintOverview>),
+    MaintJob(Box<MaintJob>),
 }
 
 /// Daemon -> Subscribed clients real-time event frame.
@@ -804,6 +902,9 @@ pub enum Event {
         active: bool,
         guardian_name: String,
         peer: Option<String>,
+    },
+    MaintJobUpdated {
+        job: Box<MaintJob>,
     },
 }
 

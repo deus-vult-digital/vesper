@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Root-only maintenance job runner executed by systemd (`vesper-maint@<job-id>.service`).
+# Keeps `vesperd.service` locked down with ProtectSystem=strict while running
+# system/Omarchy updates, package installs/removals, and reboots in an isolated
+# PID 1 service cgroup that survives daemon/systemd upgrades.
+
+JOB_ID="${1:-}"
+if [[ ! "$JOB_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+  echo "vesper-maint-runner: invalid job ID" >&2
+  exit 2
+fi
+
+JOBS_DIR="${VESPER_MAINT_DIR:-/var/lib/vesper/maint/jobs}"
+SPEC_FILE="$JOBS_DIR/${JOB_ID}.spec"
+LOG_FILE="$JOBS_DIR/${JOB_ID}.log"
+EXIT_FILE="$JOBS_DIR/${JOB_ID}.exit"
+UPDATES_FILE="$JOBS_DIR/${JOB_ID}.updates"
+
+if [[ ! -f "$SPEC_FILE" ]]; then
+  echo "vesper-maint-runner: spec file not found: $SPEC_FILE" >&2
+  exit 2
+fi
+
+ACTION=""
+SOURCE=""
+PACKAGE=""
+
+# Parse KEY=VALUE strictly without sourcing or evaluating shell syntax.
+while IFS='=' read -r key val; do
+  case "$key" in
+    ACTION) ACTION="$val" ;;
+    SOURCE) SOURCE="$val" ;;
+    PACKAGE) PACKAGE="$val" ;;
+  esac
+done < "$SPEC_FILE"
+
+umask 077
+: > "$LOG_FILE"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+SUMMARY=""
+write_exit() {
+  local code="$1"
+  local msg="${2:-$SUMMARY}"
+  local tmp="${EXIT_FILE}.tmp"
+  {
+    printf 'EXIT_CODE=%s\n' "$code"
+    if [[ -n "$msg" ]]; then
+      printf 'SUMMARY=%s\n' "$msg"
+    fi
+  } > "$tmp"
+  mv -f "$tmp" "$EXIT_FILE"
+}
+
+on_exit() {
+  local rc=$?
+  if [[ ! -f "$EXIT_FILE" ]]; then
+    write_exit "$rc" "${SUMMARY:-}"
+  fi
+}
+trap on_exit EXIT
+
+detect_pkg_mgr() {
+  if command -v pacman >/dev/null 2>&1; then
+    echo "pacman"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  else
+    echo "unknown"
+  fi
+}
+
+validate_pkg() {
+  local src="$1"
+  local pkg="$2"
+  if [[ -z "$pkg" || "$pkg" == -* || "$pkg" == *..* || "$pkg" == */* ]]; then
+    echo "Invalid package identifier: $pkg" >&2
+    return 1
+  fi
+  if [[ "$src" == "flatpak" ]]; then
+    [[ "$pkg" =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+){2,}$ ]] || {
+      echo "Invalid Flatpak app ID: $pkg" >&2
+      return 1
+    }
+  else
+    [[ "$pkg" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$ ]] || {
+      echo "Invalid system package name: $pkg" >&2
+      return 1
+    }
+  fi
+}
+
+IS_OMARCHY=0
+if [[ -x /usr/share/omarchy/bin/omarchy-update ]]; then
+  IS_OMARCHY=1
+  export OMARCHY_PATH="/usr/share/omarchy"
+  export PATH="/usr/share/omarchy/bin:$PATH"
+fi
+
+PKG_MGR="$(detect_pkg_mgr)"
+echo "==> Vesper maintenance job $JOB_ID"
+echo "==> Action: $ACTION | Distro pkg manager: $PKG_MGR | Omarchy: $IS_OMARCHY"
+
+case "$ACTION" in
+  check_updates)
+    sys_lines=()
+    fp_lines=()
+
+    case "$PKG_MGR" in
+      pacman)
+        if command -v checkupdates >/dev/null 2>&1; then
+          mapfile -t sys_lines < <(checkupdates --nocolor 2>/dev/null || true)
+        else
+          pacman -Sy --noconfirm >/dev/null 2>&1 || true
+          mapfile -t sys_lines < <(pacman -Qu 2>/dev/null || true)
+        fi
+        ;;
+      apt)
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+        mapfile -t sys_lines < <(apt list --upgradable 2>/dev/null | tail -n +2 || true)
+        ;;
+      dnf)
+        mapfile -t sys_lines < <(dnf check-update -q 2>/dev/null | awk 'NF>=3 && $1 !~ /^Last/ && $1 !~ /^Obsoleting/ {print $1 " " $2}' || true)
+        ;;
+    esac
+
+    if command -v flatpak >/dev/null 2>&1; then
+      mapfile -t fp_lines < <(flatpak remote-ls --system --updates --columns=application 2>/dev/null | sed '/^$/d' || true)
+    fi
+
+    sys_count="${#sys_lines[@]}"
+    fp_count="${#fp_lines[@]}"
+    echo "System updates available: $sys_count"
+    echo "Flatpak updates available: $fp_count"
+
+    tmp_up="${UPDATES_FILE}.tmp"
+    {
+      printf 'SYSTEM_COUNT=%s\n' "$sys_count"
+      printf 'FLATPAK_COUNT=%s\n' "$fp_count"
+      for line in "${sys_lines[@]:0:30}"; do
+        [[ -n "$line" ]] && printf 'PKG=%s\n' "$line"
+      done
+      for app in "${fp_lines[@]:0:10}"; do
+        [[ -n "$app" ]] && printf 'PKG=flatpak:%s\n' "$app"
+      done
+    } > "$tmp_up"
+    mv -f "$tmp_up" "$UPDATES_FILE"
+
+    total=$((sys_count + fp_count))
+    if (( total == 0 )); then
+      SUMMARY="System is up to date"
+    else
+      SUMMARY="$sys_count system and $fp_count Flatpak update(s) available"
+    fi
+    ;;
+
+  system_update)
+    if (( IS_OMARCHY == 1 )); then
+      export OMARCHY_UPDATE_UNATTENDED=1
+      echo "==> Running Omarchy unattended system update"
+      if command -v omarchy-snapshot >/dev/null 2>&1; then
+        omarchy-snapshot create || true
+      fi
+      if command -v omarchy-update-keyring >/dev/null 2>&1; then
+        omarchy-update-keyring
+      fi
+      if command -v omarchy-update-system-pkgs >/dev/null 2>&1; then
+        omarchy-update-system-pkgs
+      else
+        LC_ALL=C pacman -Syu --noconfirm --overwrite '/usr/share/omarchy/*'
+      fi
+      if command -v omarchy-update-boot >/dev/null 2>&1; then
+        omarchy-update-boot || true
+      fi
+    else
+      case "$PKG_MGR" in
+        pacman)
+          echo "==> Running pacman -Syu --noconfirm"
+          LC_ALL=C pacman -Syu --noconfirm
+          ;;
+        apt)
+          echo "==> Running apt-get update && upgrade"
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+          ;;
+        dnf)
+          echo "==> Running dnf upgrade -y"
+          dnf upgrade -y
+          ;;
+        *)
+          echo "Unsupported package manager: $PKG_MGR" >&2
+          exit 1
+          ;;
+      esac
+    fi
+
+    if command -v flatpak >/dev/null 2>&1; then
+      echo "==> Updating system Flatpaks"
+      flatpak update -y --noninteractive --system || true
+    fi
+
+    SUMMARY="System update completed"
+    ;;
+
+  install_package)
+    validate_pkg "$SOURCE" "$PACKAGE"
+    if [[ "$SOURCE" == "flatpak" ]]; then
+      if ! command -v flatpak >/dev/null 2>&1; then
+        echo "flatpak is not installed on this machine" >&2
+        exit 1
+      fi
+      if ! flatpak remotes --system --columns=name 2>/dev/null | grep -qx flathub; then
+        flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      fi
+      echo "==> Installing Flatpak $PACKAGE"
+      flatpak install -y --noninteractive --system flathub "$PACKAGE"
+      SUMMARY="Installed Flatpak $PACKAGE"
+    else
+      case "$PKG_MGR" in
+        pacman)
+          echo "==> Installing Arch/Omarchy package $PACKAGE"
+          LC_ALL=C pacman -Sy --noconfirm --needed -- "$PACKAGE"
+          ;;
+        apt)
+          echo "==> Installing Debian/Ubuntu package $PACKAGE"
+          DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -- "$PACKAGE"
+          ;;
+        dnf)
+          echo "==> Installing Fedora package $PACKAGE"
+          dnf install -y -- "$PACKAGE"
+          ;;
+        *)
+          echo "Unsupported package manager: $PKG_MGR" >&2
+          exit 1
+          ;;
+      esac
+      SUMMARY="Installed $PACKAGE"
+    fi
+    ;;
+
+  remove_package)
+    validate_pkg "$SOURCE" "$PACKAGE"
+    if [[ "$SOURCE" == "flatpak" ]]; then
+      if ! command -v flatpak >/dev/null 2>&1; then
+        echo "flatpak is not installed on this machine" >&2
+        exit 1
+      fi
+      echo "==> Removing Flatpak $PACKAGE"
+      flatpak uninstall -y --noninteractive --system "$PACKAGE"
+      SUMMARY="Removed Flatpak $PACKAGE"
+    else
+      case "$PKG_MGR" in
+        pacman)
+          echo "==> Removing Arch/Omarchy package $PACKAGE"
+          if pacman -Q -- "$PACKAGE" >/dev/null 2>&1; then
+            LC_ALL=C pacman -Rns --noconfirm -- "$PACKAGE"
+          else
+            echo "Package $PACKAGE is not installed."
+          fi
+          ;;
+        apt)
+          echo "==> Removing Debian/Ubuntu package $PACKAGE"
+          DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "$PACKAGE"
+          ;;
+        dnf)
+          echo "==> Removing Fedora package $PACKAGE"
+          dnf remove -y -- "$PACKAGE"
+          ;;
+        *)
+          echo "Unsupported package manager: $PKG_MGR" >&2
+          exit 1
+          ;;
+      esac
+      SUMMARY="Removed $PACKAGE"
+    fi
+    ;;
+
+  reboot)
+    echo "==> Scheduling clean system reboot in 3 seconds"
+    SUMMARY="Reboot scheduled"
+    write_exit 0 "$SUMMARY"
+    systemd-run --on-active=3s --quiet systemctl reboot
+    ;;
+
+  *)
+    echo "Unknown maintenance action: $ACTION" >&2
+    exit 2
+    ;;
+esac
+
+echo "==> Done: ${SUMMARY:-completed}"
