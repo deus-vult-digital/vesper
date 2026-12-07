@@ -1,7 +1,7 @@
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
     AppAction, AppMatchType, DaySchedule, ErrorCode, GrantKind, MaintAction, PackageSource,
-    Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
+    Request, Response, ResponseData, RewardPreset, SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,12 +15,14 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
-use crate::notify::{NotificationConfig, dispatch_test_notification};
+use crate::notify::{
+    NotificationConfig, dispatch_test_notification, dispatch_weekly_digest,
+};
 use crate::state::DaemonState;
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 
 const ASSET_INDEX_HTML: &str = include_str!("../../../web/index.html");
 const ASSET_APP_CSS: &str = include_str!("../../../web/app.css");
@@ -208,7 +210,13 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let (parent_actor, admin_prefix) = match transport {
         WebTransport::UnixSocket => {
             let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
-            match authenticate_tailscale_parent(&req.headers, &config, owner_login.as_deref()) {
+            let co_guardians = state.get_co_guardians();
+            match authenticate_tailscale_parent(
+                &req.headers,
+                &config,
+                owner_login.as_deref(),
+                &co_guardians,
+            ) {
                 Ok(actor) => (actor, "tailscale"),
                 Err(msg) => {
                     let _ =
@@ -252,6 +260,61 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
     {
         return;
+    }
+
+    // CSV report export (authenticated guardian only)
+    if req.method == "GET" && req.path.starts_with("/api/kids/") && req.path.ends_with("/report.csv") {
+        let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+        if segs.len() == 4 && segs[0] == "api" && segs[1] == "kids" && segs[3] == "report.csv" {
+            let username = segs[2];
+            let days = req
+                .query
+                .get("days")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(7)
+                .clamp(1, 90);
+            let admin_peer =
+                PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
+            match state.handle_request(
+                &admin_peer,
+                Request::GetReport {
+                    username: username.to_string(),
+                    days,
+                },
+            ) {
+                Response::Ok {
+                    data: ResponseData::Report(report),
+                } => {
+                    let mut csv = String::from("date,active_minutes,idle_minutes,bonus_minutes\n");
+                    for d in &report.days {
+                        csv.push_str(&format!(
+                            "{},{},{},{}\n",
+                            d.date,
+                            d.active_secs / 60,
+                            d.idle_secs / 60,
+                            d.bonus_mins
+                        ));
+                    }
+                    let safe_name: String = username
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .collect();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"vesper-{safe_name}-{days}d.csv\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                        csv.len()
+                    );
+                    let _ = write_half.write_all(head.as_bytes()).await;
+                    let _ = write_half.write_all(csv.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    return;
+                }
+                other => {
+                    let (st, payload) = response_to_http(other);
+                    let _ = write_json_response(&mut write_half, st, &payload, None).await;
+                    return;
+                }
+            }
+        }
     }
 
     // API endpoints
@@ -309,7 +372,12 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
             let (authenticated, actor, mode) = match transport {
                 WebTransport::UnixSocket => {
                     let owner_login = setup.owner.as_ref().and_then(|o| o.tailscale_login.as_deref());
-                    match authenticate_tailscale_parent(&req.headers, config, owner_login) {
+                    match authenticate_tailscale_parent(
+                        &req.headers,
+                        config,
+                        owner_login,
+                        &setup.co_guardians,
+                    ) {
                         Ok(a) => (true, Some(a), "tailscale"),
                         Err(_) => (false, None, "tailscale"),
                     }
@@ -439,6 +507,7 @@ fn authenticate_tailscale_parent(
     headers: &HashMap<String, String>,
     config: &WebConfig,
     owner_login: Option<&str>,
+    co_guardians: &[String],
 ) -> Result<String, String> {
     let login = headers
         .get("tailscale-user-login")
@@ -453,7 +522,14 @@ fn authenticate_tailscale_parent(
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(&user));
             let matches_owner = owner_login.is_some_and(|o| o.eq_ignore_ascii_case(&user));
-            if (has_explicit || owner_login.is_some()) && !in_explicit && !matches_owner {
+            let matches_co = co_guardians
+                .iter()
+                .any(|cg| cg.eq_ignore_ascii_case(&user));
+            if (has_explicit || owner_login.is_some() || !co_guardians.is_empty())
+                && !in_explicit
+                && !matches_owner
+                && !matches_co
+            {
                 return Err(format!(
                     "Tailscale user '{user}' is not an authorized household guardian"
                 ));
@@ -603,6 +679,30 @@ struct TicketExchangeBody {
 struct LanWebBody {
     enabled: bool,
     port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FamilyPauseBody {
+    minutes: Option<u32>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FocusModeBody {
+    minutes: Option<u32>,
+    #[serde(default)]
+    pause_budget: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CoGuardianBody {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RewardPresetsBody {
+    presets: Vec<RewardPreset>,
 }
 
 fn default_https_port() -> u16 {
@@ -944,6 +1044,13 @@ async fn route_api(
             }
         }
 
+        ("POST", ["api", "settings", "notifications", "digest"]) => {
+            match dispatch_weekly_digest(state).await {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+
         ("GET", ["api", "setup", "status"]) => (200, json!(state.build_setup_status())),
 
         ("GET", ["api", "theme"]) => (200, json!(state.get_theme())),
@@ -1085,6 +1192,89 @@ async fn route_api(
             response_to_http(state.handle_request(admin, Request::PrepareHubPairing))
         }
 
+        ("POST", ["api", "sync", "rotate-token"]) => {
+            response_to_http(state.handle_request(admin, Request::RotateSyncToken))
+        }
+
+        ("DELETE", ["api", "sync", "devices", device_id]) => response_to_http(
+            state.handle_request(
+                admin,
+                Request::RemoveSyncDevice {
+                    device_id: (*device_id).to_string(),
+                },
+            ),
+        ),
+
+        ("POST", ["api", "family", "pause"]) => {
+            let body: FamilyPauseBody = if req.body.is_empty() {
+                FamilyPauseBody {
+                    minutes: Some(60),
+                    reason: None,
+                }
+            } else {
+                match parse_json_body(&req.body) {
+                    Ok(b) => b,
+                    Err(e) => return (400, json!({ "error": e })),
+                }
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::LockAllChildren {
+                    minutes: body.minutes,
+                    reason: body.reason,
+                },
+            ))
+        }
+
+        ("POST", ["api", "family", "resume"]) => {
+            response_to_http(state.handle_request(admin, Request::UnlockAllChildren))
+        }
+
+        ("POST", ["api", "kids", username, "focus"]) => {
+            let body: FocusModeBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::SetFocusMode {
+                    username: (*username).to_string(),
+                    minutes: body.minutes,
+                    pause_budget: body.pause_budget,
+                    reason: body.reason,
+                },
+            ))
+        }
+
+        ("POST", ["api", "setup", "guardians"]) => {
+            let body: CoGuardianBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(
+                state.handle_request(admin, Request::AddCoGuardian { login: body.login }),
+            )
+        }
+
+        ("DELETE", ["api", "setup", "guardians", login]) => response_to_http(
+            state.handle_request(
+                admin,
+                Request::RemoveCoGuardian {
+                    login: url_decode_segment(login),
+                },
+            ),
+        ),
+
+        ("PUT", ["api", "settings", "rewards"]) => {
+            let body: RewardPresetsBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(
+                state.handle_request(admin, Request::SetRewardPresets { presets: body.presets }),
+            )
+        }
+
         _ => (404, json!({ "error": "not found" })),
     }
 }
@@ -1122,6 +1312,28 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
         },
         Err(e) => (400, json!({ "error": e })),
     }
+}
+
+fn url_decode_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String> {

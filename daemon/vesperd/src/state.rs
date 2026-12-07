@@ -5,11 +5,11 @@ use vesper_common::auth::{
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{clamp_tick_delta, evaluate_access, evaluate_app_rule};
 use vesper_common::protocol::{
-    ActiveRemoteSession, AppAction, AppMatchType, AuditSeverity, ChildRecord, ChildStatus,
-    ErrorCode, Event, GrantKind, LoginDecision, MaintAction, MaintJob, MaintJobStatus,
-    MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess, RemoteStatus,
-    Request, RequestKind, Response, ResponseData, SetupStatus, SyncRole, WarningLevel,
-    WebAccessStatus,
+    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, ChildRecord,
+    ChildStatus, ErrorCode, Event, GrantKind, InstalledApp, LoginDecision, MaintAction, MaintJob,
+    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
+    RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset, SetupStatus,
+    SyncRole, WarningLevel, WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use rand_core::{OsRng, RngCore};
@@ -31,7 +31,9 @@ use crate::remote::{
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
 use crate::sessions::{SessionInfo, SessionProvider};
-use crate::setup::{configure_tailscale_serve, discover_candidate_accounts, probe_tailscale};
+use crate::setup::{
+    configure_tailscale_serve, discover_candidate_accounts, probe_pam_status, probe_tailscale,
+};
 use crate::sync::SyncConfig;
 use crate::theme::load_active_omarchy_theme;
 use crate::webfilter::{apply_web_policies, validate_web_policy};
@@ -43,6 +45,25 @@ const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
 const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
 const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
+const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
+const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
+
+pub fn default_reward_presets() -> Vec<RewardPreset> {
+    vec![
+        RewardPreset {
+            label: "Chores".to_string(),
+            minutes: 30,
+        },
+        RewardPreset {
+            label: "Reading".to_string(),
+            minutes: 30,
+        },
+        RewardPreset {
+            label: "Homework".to_string(),
+            minutes: 15,
+        },
+    ]
+}
 
 pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
 const WEB_TICKET_TTL_SECS: u64 = 30;
@@ -78,6 +99,7 @@ pub struct DaemonState {
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
+    installed_apps_cache: Mutex<Option<(Instant, Vec<InstalledApp>)>>,
 }
 
 impl DaemonState {
@@ -119,6 +141,7 @@ impl DaemonState {
             web_sessions: Mutex::new(HashMap::new()),
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
+            installed_apps_cache: Mutex::new(None),
         }
     }
 
@@ -363,6 +386,78 @@ impl DaemonState {
             .and_then(|raw| serde_json::from_str(&raw).ok())
     }
 
+    pub fn get_co_guardians(&self) -> Vec<String> {
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_CO_GUARDIANS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn get_reward_presets(&self) -> Vec<RewardPreset> {
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_REWARD_PRESETS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<RewardPreset>>(&raw).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_reward_presets)
+    }
+
+    pub fn local_ssh_host_and_lan_ip(&self) -> (Option<String>, Option<String>) {
+        let ts = probe_tailscale(&self.web_socket_path);
+        let lan_ip = probe_lan_ipv4_addrs().into_iter().next();
+        let ssh_host = ts.dns_name.or_else(|| lan_ip.clone());
+        (ssh_host, lan_ip)
+    }
+
+    pub fn local_active_child_usernames(&self) -> Vec<String> {
+        let children = {
+            let store = self.store.lock().expect("store lock");
+            store.list_children().unwrap_or_default()
+        };
+        let sessions = self.sessions.lock().expect("sessions lock");
+        children
+            .into_iter()
+            .filter(|c| {
+                sessions
+                    .get(&c.uid)
+                    .is_some_and(|s| s.online && !s.locked)
+            })
+            .map(|c| c.username)
+            .collect()
+    }
+
+    pub fn local_gliff_ready(&self) -> bool {
+        let env = probe_remote_environment();
+        env.gliff_server_installed && env.sshd_active && env.sshd_config_installed
+    }
+
+    pub fn cached_local_installed_apps(&self) -> Vec<InstalledApp> {
+        let now = Instant::now();
+        {
+            let guard = self
+                .installed_apps_cache
+                .lock()
+                .expect("installed apps cache lock");
+            if let Some((fetched_at, ref apps)) = *guard
+                && now.saturating_duration_since(fetched_at) < Duration::from_secs(300)
+            {
+                return apps.clone();
+            }
+        }
+        let fresh = discover_installed_apps();
+        let mut guard = self
+            .installed_apps_cache
+            .lock()
+            .expect("installed apps cache lock");
+        *guard = Some((now, fresh.clone()));
+        fresh
+    }
+
     pub fn build_setup_status(&self) -> SetupStatus {
         self.build_setup_status_for(None)
     }
@@ -391,6 +486,9 @@ impl DaemonState {
         let tailscale = probe_tailscale(&self.web_socket_path);
         let web_access = self.get_web_access_status();
         let candidate_accounts = discover_candidate_accounts(&enrolled_usernames);
+        let co_guardians = self.get_co_guardians();
+        let pam = probe_pam_status();
+        let reward_presets = self.get_reward_presets();
         SetupStatus {
             owner,
             current_user: current_user.map(ToOwned::to_owned),
@@ -400,6 +498,9 @@ impl DaemonState {
             web_access,
             candidate_accounts,
             dry_run: self.dry_run,
+            co_guardians,
+            pam,
+            reward_presets,
         }
     }
 
@@ -707,9 +808,35 @@ impl DaemonState {
                 }
             }
 
-            Request::DiscoverApps => Response::ok(ResponseData::InstalledApps {
-                apps: discover_installed_apps(),
-            }),
+            Request::DiscoverApps => {
+                let mut apps = discover_installed_apps();
+                let mut seen: HashSet<(AppMatchType, String, Option<String>)> = apps
+                    .iter()
+                    .map(|a| (a.match_type, a.match_value.clone(), a.device_name.clone()))
+                    .collect();
+                let synced = {
+                    let store = self.store.lock().expect("store lock");
+                    store.list_synced_installed_apps().unwrap_or_default()
+                };
+                for app in synced {
+                    // Only include spoke-discovered apps not already installed locally with the same key.
+                    let local_key = (app.match_type, app.match_value.clone(), None);
+                    let spoke_key = (
+                        app.match_type,
+                        app.match_value.clone(),
+                        app.device_name.clone(),
+                    );
+                    if !seen.contains(&local_key) && seen.insert(spoke_key) {
+                        apps.push(app);
+                    }
+                }
+                apps.sort_by(|a, b| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                });
+                Response::ok(ResponseData::InstalledApps { apps })
+            }
 
             Request::GetWebPolicy { username } => {
                 let store = self.store.lock().expect("store lock");
@@ -862,6 +989,23 @@ impl DaemonState {
             }
             Request::SetLanWeb { enabled, port } => self.handle_set_lan_web(peer, enabled, port),
             Request::PrepareHubPairing => self.handle_prepare_hub_pairing(peer),
+            Request::RemoveSyncDevice { device_id } => {
+                self.handle_remove_sync_device(peer, &device_id)
+            }
+            Request::RotateSyncToken => self.handle_rotate_sync_token(peer),
+            Request::LockAllChildren { minutes, reason } => {
+                self.handle_lock_all_children(peer, minutes, reason)
+            }
+            Request::UnlockAllChildren => self.handle_unlock_all_children(peer),
+            Request::SetFocusMode {
+                username,
+                minutes,
+                pause_budget,
+                reason,
+            } => self.handle_set_focus_mode(peer, &username, minutes, pause_budget, reason),
+            Request::AddCoGuardian { login } => self.handle_add_co_guardian(peer, &login),
+            Request::RemoveCoGuardian { login } => self.handle_remove_co_guardian(peer, &login),
+            Request::SetRewardPresets { presets } => self.handle_set_reward_presets(peer, presets),
         }
     }
 
@@ -898,10 +1042,32 @@ impl DaemonState {
             .expect("remote sessions lock")
             .get(&child.uid)
             .cloned();
+        let focus_state = store.get_child_focus(child.uid, now_utc).unwrap_or_default();
+        let focus_mode = if focus_state.active {
+            Some(focus_state)
+        } else {
+            None
+        };
+
+        let mut online = snap.online;
+        let mut active_device_name: Option<String> = None;
+        let mut active_ssh_host: Option<String> = None;
+        if snap.online && !snap.locked {
+            active_device_name = Some(self.sync.device_name.clone());
+            active_ssh_host = self.local_ssh_host_and_lan_ip().0;
+        } else if let Ok(devices) = store.list_sync_devices(now_utc)
+            && let Some(dev) = devices
+                .into_iter()
+                .find(|d| d.online && d.active_users.iter().any(|u| u == &child.username))
+        {
+            online = true;
+            active_device_name = Some(dev.device_name);
+            active_ssh_host = dev.ssh_host.or(dev.lan_ip);
+        }
 
         Ok(ChildStatus {
             child: child.clone(),
-            online: snap.online,
+            online,
             session_locked: snap.locked,
             idle: snap.idle,
             access,
@@ -910,6 +1076,9 @@ impl DaemonState {
             app_usage_today,
             remote_enabled,
             active_remote_session,
+            active_device_name,
+            active_ssh_host,
+            focus_mode,
         })
     }
 
@@ -2304,6 +2473,366 @@ impl DaemonState {
         })
     }
 
+    fn handle_remove_sync_device(&self, peer: &PeerIdentity, device_id: &str) -> Response {
+        let clean = device_id.trim();
+        if clean.is_empty() {
+            return Response::err(ErrorCode::BadRequest, "device_id cannot be empty");
+        }
+        let store = self.store.lock().expect("store lock");
+        match store.remove_sync_device(clean) {
+            Ok(true) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "sync_device_removed",
+                    &format!("removed synced spoke device '{clean}'"),
+                );
+                Response::ok(ResponseData::SyncDeviceRemoved {
+                    device_id: clean.to_string(),
+                })
+            }
+            Ok(false) => Response::err(
+                ErrorCode::NotFound,
+                format!("synced device '{clean}' not found"),
+            ),
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_rotate_sync_token(&self, peer: &PeerIdentity) -> Response {
+        if self.sync.role == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Cannot rotate Hub sync token on a Spoke machine.",
+            );
+        }
+        if self.sync.sync_token.is_some() {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Sync token is configured via --sync-token-file; rotate that file and restart vesperd.",
+            );
+        }
+        let fresh = generate_random_hex(24);
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_HUB_SYNC_TOKEN, &fresh) {
+                return db_err(e);
+            }
+            if let Err(e) = store.set_setting(SETTING_HUB_ENABLED, "true") {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Warn,
+                &peer.username,
+                "hub_sync_token_rotated",
+                "rotated Hub sync token (existing spokes must update /etc/vesper/sync.token)",
+            );
+        }
+        let ts = probe_tailscale(&self.web_socket_path);
+        let web = self.get_web_access_status();
+        let lan_hub_url = if web.lan_enabled {
+            web.lan_urls.first().cloned()
+        } else {
+            None
+        };
+        Response::ok(ResponseData::HubPairing {
+            hub_url: ts.serve_url,
+            lan_hub_url,
+            sync_token: fresh,
+        })
+    }
+
+    fn handle_lock_all_children(
+        &self,
+        peer: &PeerIdentity,
+        minutes: Option<u32>,
+        reason: Option<String>,
+    ) -> Response {
+        if let Some(m) = minutes
+            && (m == 0 || m > MAX_GRANT_MINUTES)
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("minutes must be between 1 and {MAX_GRANT_MINUTES}"),
+            );
+        }
+        let until = match minutes {
+            Some(m) => Utc::now() + ChronoDuration::minutes(i64::from(m)),
+            None => Utc::now() + ChronoDuration::days(3650),
+        };
+        let clean_reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let (count, updates) = {
+            let store = self.store.lock().expect("store lock");
+            let kids = match store.list_children() {
+                Ok(v) => v,
+                Err(e) => return db_err(e),
+            };
+            let now_local = Local::now();
+            let mut ups = Vec::new();
+            for kid in &kids {
+                if let Ok(updated) = store.set_manual_lock(kid.uid, Some(until))
+                    && let Ok(st) = self.build_child_status(&store, &updated, now_local)
+                {
+                    ups.push((updated.uid, updated.username, st.access));
+                }
+            }
+            let dur_desc = minutes
+                .map(|m| format!("{m}m"))
+                .unwrap_or_else(|| "until resumed".to_string());
+            let reason_desc = clean_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "family_paused",
+                &format!("paused {} child account(s) for {dur_desc}{reason_desc}", ups.len()),
+            );
+            (ups.len(), ups)
+        };
+        for (uid, username, access) in updates {
+            self.emit(Event::StatusChanged {
+                child_uid: uid,
+                username,
+                access,
+            });
+        }
+        Response::ok(ResponseData::FamilyLockUpdated {
+            locked: true,
+            count,
+        })
+    }
+
+    fn handle_unlock_all_children(&self, peer: &PeerIdentity) -> Response {
+        let (count, updates) = {
+            let store = self.store.lock().expect("store lock");
+            let kids = match store.list_children() {
+                Ok(v) => v,
+                Err(e) => return db_err(e),
+            };
+            let now_local = Local::now();
+            let mut ups = Vec::new();
+            for kid in &kids {
+                if kid.manual_lock_until.is_some()
+                    && let Ok(updated) = store.set_manual_lock(kid.uid, None)
+                    && let Ok(st) = self.build_child_status(&store, &updated, now_local)
+                {
+                    ups.push((updated.uid, updated.username, st.access));
+                }
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "family_resumed",
+                &format!("resumed {} locked child account(s)", ups.len()),
+            );
+            (ups.len(), ups)
+        };
+        for (uid, username, access) in updates {
+            self.emit(Event::StatusChanged {
+                child_uid: uid,
+                username,
+                access,
+            });
+        }
+        Response::ok(ResponseData::FamilyLockUpdated {
+            locked: false,
+            count,
+        })
+    }
+
+    fn handle_set_focus_mode(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        minutes: Option<u32>,
+        pause_budget: bool,
+        reason: Option<String>,
+    ) -> Response {
+        if let Some(m) = minutes
+            && (m == 0 || m > MAX_GRANT_MINUTES)
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("focus minutes must be between 1 and {MAX_GRANT_MINUTES}"),
+            );
+        }
+        let clean_reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        if let Some(ref r) = clean_reason
+            && r.len() > MAX_TEXT_LEN
+        {
+            return Response::err(ErrorCode::BadRequest, "reason is too long");
+        }
+        let until = minutes.map(|m| Utc::now() + ChronoDuration::minutes(i64::from(m)));
+        let (child_uid, child_username, focus, access) = {
+            let store = self.store.lock().expect("store lock");
+            let child = match require_child(&store, username) {
+                Ok(c) => c,
+                Err(resp) => return *resp,
+            };
+            let focus = match store.set_child_focus(
+                child.uid,
+                until,
+                pause_budget && until.is_some(),
+                clean_reason.as_deref(),
+            ) {
+                Ok(f) => f,
+                Err(e) => return db_err(e),
+            };
+            let desc = if let Some(m) = minutes {
+                format!(
+                    "enabled Focus Mode for {} ({m}m, pause_budget={}{})",
+                    child.username,
+                    pause_budget,
+                    clean_reason
+                        .as_deref()
+                        .map(|r| format!(", reason={r}"))
+                        .unwrap_or_default()
+                )
+            } else {
+                format!("ended Focus Mode for {}", child.username)
+            };
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "focus_mode_updated", &desc);
+            let access = self
+                .build_child_status(&store, &child, Local::now())
+                .map(|s| s.access)
+                .ok();
+            (child.uid, child.username, focus, access)
+        };
+        if let Some(acc) = access {
+            self.emit(Event::StatusChanged {
+                child_uid,
+                username: child_username.clone(),
+                access: acc,
+            });
+        }
+        Response::ok(ResponseData::FocusModeUpdated {
+            username: child_username,
+            focus,
+        })
+    }
+
+    fn handle_add_co_guardian(&self, peer: &PeerIdentity, raw_login: &str) -> Response {
+        let login = raw_login.trim().to_ascii_lowercase();
+        if login.is_empty()
+            || login.len() > 128
+            || login.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !login.contains('@')
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "invalid Tailscale login (expected an email-style Tailscale login like parent2@example.com)",
+            );
+        }
+        let mut list = self.get_co_guardians();
+        if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&login)) {
+            list.push(login.clone());
+            list.sort();
+        }
+        let raw = match serde_json::to_string(&list) {
+            Ok(s) => s,
+            Err(e) => return Response::err(ErrorCode::Internal, e.to_string()),
+        };
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_CO_GUARDIANS, &raw) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "co_guardian_added",
+                &format!("added Co-Guardian Tailscale login '{login}'"),
+            );
+        }
+        Response::ok(ResponseData::CoGuardiansUpdated { co_guardians: list })
+    }
+
+    fn handle_remove_co_guardian(&self, peer: &PeerIdentity, raw_login: &str) -> Response {
+        let target = raw_login.trim().to_ascii_lowercase();
+        let mut list = self.get_co_guardians();
+        let before = list.len();
+        list.retain(|existing| !existing.eq_ignore_ascii_case(&target));
+        if list.len() == before {
+            return Response::err(
+                ErrorCode::NotFound,
+                format!("Co-Guardian '{target}' not found"),
+            );
+        }
+        let raw = match serde_json::to_string(&list) {
+            Ok(s) => s,
+            Err(e) => return Response::err(ErrorCode::Internal, e.to_string()),
+        };
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_CO_GUARDIANS, &raw) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "co_guardian_removed",
+                &format!("removed Co-Guardian Tailscale login '{target}'"),
+            );
+        }
+        Response::ok(ResponseData::CoGuardiansUpdated { co_guardians: list })
+    }
+
+    fn handle_set_reward_presets(
+        &self,
+        peer: &PeerIdentity,
+        presets: Vec<RewardPreset>,
+    ) -> Response {
+        if presets.is_empty() || presets.len() > 8 {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "provide between 1 and 8 reward presets",
+            );
+        }
+        let mut cleaned = Vec::with_capacity(presets.len());
+        for p in presets {
+            let label = p.label.trim().to_string();
+            if label.is_empty() || label.len() > 32 || label.chars().any(char::is_control) {
+                return Response::err(
+                    ErrorCode::BadRequest,
+                    "each reward preset label must be 1..=32 safe characters",
+                );
+            }
+            if p.minutes == 0 || p.minutes > MAX_GRANT_MINUTES {
+                return Response::err(
+                    ErrorCode::BadRequest,
+                    format!("each reward preset must grant 1..={MAX_GRANT_MINUTES} minutes"),
+                );
+            }
+            cleaned.push(RewardPreset {
+                label,
+                minutes: p.minutes,
+            });
+        }
+        let raw = match serde_json::to_string(&cleaned) {
+            Ok(s) => s,
+            Err(e) => return Response::err(ErrorCode::Internal, e.to_string()),
+        };
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_REWARD_PRESETS, &raw) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "reward_presets_updated",
+                &format!("updated {} quick-grant reward preset(s)", cleaned.len()),
+            );
+        }
+        Response::ok(ResponseData::RewardPresetsUpdated { presets: cleaned })
+    }
+
     /// Periodic enforcement & screen-time accounting tick.
     pub fn tick<Tz: TimeZone>(
         &self,
@@ -2360,12 +2889,17 @@ impl DaemonState {
 
             let (schedules, active_secs, grants) = {
                 let store = self.store.lock().expect("store lock");
+                let focus = store.get_child_focus(child.uid, now_utc).unwrap_or_default();
                 if delta_secs > 0
                     && let Some(s) = maybe_session
                     && s.active
                     && !s.locked
                 {
-                    let (act, idl) = if s.idle { (0, delta_secs) } else { (delta_secs, 0) };
+                    let (act, idl) = if s.idle || (focus.active && focus.pause_budget) {
+                        (0, delta_secs)
+                    } else {
+                        (delta_secs, 0)
+                    };
                     if let Err(e) = store.record_usage(child.uid, today, act, idl) {
                         warn!("failed to record usage for {}: {e}", child.username);
                     }
@@ -2500,14 +3034,15 @@ impl DaemonState {
                 .map(|s| s.active && !s.locked && !s.idle)
                 .unwrap_or(false);
 
-            let (rules, grants, used_before) = {
+            let (rules, grants, used_before, focus) = {
                 let store = self.store.lock().expect("store lock");
                 let rules = store.list_app_rules(uid).unwrap_or_default();
                 let grants = store.active_grants(uid, now_utc).unwrap_or_default();
                 let used = store
                     .app_active_secs_on_date(uid, today, &app_key)
                     .unwrap_or(0);
-                (rules, grants, used)
+                let focus = store.get_child_focus(uid, now_utc).unwrap_or_default();
+                (rules, grants, used, focus)
             };
 
             let matched_rule = find_matching_rule(&rules, rep);
@@ -2515,8 +3050,26 @@ impl DaemonState {
                 .map(|r| r.label.as_str())
                 .unwrap_or(rep.app_label.as_str());
 
-            let decision_before = matched_rule
-                .map(|r| evaluate_app_rule(r, &app_key, used_before, &grants, now_utc));
+            let focus_blocks_app = focus.active
+                && matches!(rep.category.as_deref(), Some("games" | "chat"))
+                && !matches!(matched_rule.map(|r| r.action), Some(AppAction::Allow));
+
+            let decision_before = if focus_blocks_app {
+                Some(AppDecision {
+                    allowed: false,
+                    remaining_secs: Some(0),
+                    warning_level: WarningLevel::None,
+                    reason: Some(
+                        focus
+                            .reason
+                            .as_deref()
+                            .map(|r| format!("Blocked during Focus Mode ({r})."))
+                            .unwrap_or_else(|| "Blocked during Homework / Focus Mode.".to_string()),
+                    ),
+                })
+            } else {
+                matched_rule.map(|r| evaluate_app_rule(r, &app_key, used_before, &grants, now_utc))
+            };
 
             let should_count_usage = delta_secs > 0
                 && session_active
@@ -2539,10 +3092,14 @@ impl DaemonState {
                 used_before
             };
 
-            let Some(rule) = matched_rule else {
-                continue;
+            let decision = if focus_blocks_app {
+                decision_before.expect("focus decision")
+            } else {
+                let Some(rule) = matched_rule else {
+                    continue;
+                };
+                evaluate_app_rule(rule, &app_key, used_after, &grants, now_utc)
             };
-            let decision = evaluate_app_rule(rule, &app_key, used_after, &grants, now_utc);
 
             if decision.allowed {
                 if matches!(

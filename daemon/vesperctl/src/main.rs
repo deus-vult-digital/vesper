@@ -77,6 +77,35 @@ enum Commands {
     /// Clear a manual lock on a child's account.
     Unlock { username: String },
 
+    /// Pause all managed children at once (e.g. Dinner or Family Time).
+    Pause {
+        /// Optional pause duration in minutes (omit to pause until `vesperctl resume`).
+        #[arg(long)]
+        minutes: Option<u32>,
+        /// Optional reason recorded in the audit log (e.g. "Dinner").
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Resume (unlock) all manually paused children at once.
+    Resume,
+
+    /// Start or end Homework / Focus Mode for a child (blocks games & chat while keeping schoolwork open).
+    Focus {
+        username: String,
+        /// Duration in minutes (omit with --off to end Focus Mode early).
+        minutes: Option<u32>,
+        /// End Focus Mode immediately.
+        #[arg(long)]
+        off: bool,
+        /// Pause daily play-budget burn while Focus Mode is active.
+        #[arg(long)]
+        pause_budget: bool,
+        /// Optional label (e.g. "Homework").
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// List, submit, approve, or deny "Ask for more time" requests.
     Requests {
         #[command(subcommand)]
@@ -310,6 +339,26 @@ enum SetupCliAction {
         #[arg(long)]
         lan: bool,
     },
+    /// Add or remove secondary Co-Guardian Tailscale logins (e.g. Mom + Dad).
+    Guardian {
+        #[command(subcommand)]
+        action: GuardianCliAction,
+    },
+    /// Enable or disable the Vesper PAM bedtime/lockout login gate safely (with automatic backup).
+    Pam {
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GuardianCliAction {
+    /// Allow an additional parent's Tailscale login to access the Guardian Console.
+    Add { login: String },
+    /// Revoke a secondary Co-Guardian Tailscale login.
+    Remove { login: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -353,6 +402,10 @@ enum WebCliAction {
 enum SyncCliAction {
     /// Print sync role, device identity, and connected machines.
     Status,
+    /// Remove/unpair a stale Spoke device record from this Hub.
+    Remove { device_id: String },
+    /// Rotate the Hub sync token (invalidates old tokens and prints a fresh Spoke pairing command).
+    RotateToken,
 }
 
 #[derive(Debug, Subcommand)]
@@ -551,7 +604,17 @@ async fn run(cli: Cli) -> Result<(), String> {
         action: RemoteCliAction::View { target, host, video },
     } = cli.command
     {
-        return run_remote_view(&target, host.as_deref(), video.as_deref());
+        return run_remote_view(&cli.socket, &target, host.as_deref(), video.as_deref()).await;
+    }
+
+    if let Commands::Setup {
+        action: SetupCliAction::Pam { enable, disable },
+    } = cli.command
+    {
+        if !enable && !disable {
+            return Err("specify either --enable or --disable".to_string());
+        }
+        return run_setup_pam(enable, cli.json);
     }
 
     let mut pair_spoke_opts: Option<(String, Vec<String>, bool)> = None;
@@ -619,6 +682,28 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Lock { username, minutes } => Request::LockChild { username, minutes },
         Commands::Unlock { username } => Request::UnlockChild { username },
+        Commands::Pause { minutes, reason } => Request::LockAllChildren { minutes, reason },
+        Commands::Resume => Request::UnlockAllChildren,
+        Commands::Focus {
+            username,
+            minutes,
+            off,
+            pause_budget,
+            reason,
+        } => {
+            if !off && minutes.is_none() {
+                return Err(
+                    "specify focus duration in minutes (e.g. `vesperctl focus alex 45`) or `--off`"
+                        .to_string(),
+                );
+            }
+            Request::SetFocusMode {
+                username,
+                minutes: if off { None } else { minutes },
+                pause_budget,
+                reason,
+            }
+        }
         Commands::Requests { action } => match action {
             RequestAction::List { all } => Request::ListRequests {
                 include_resolved: all,
@@ -746,6 +831,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Sync { action } => match action {
             SyncCliAction::Status => Request::SyncStatus,
+            SyncCliAction::Remove { device_id } => Request::RemoveSyncDevice { device_id },
+            SyncCliAction::RotateToken => Request::RotateSyncToken,
         },
         Commands::Setup { action } => match action {
             SetupCliAction::Status => Request::GetSetupStatus,
@@ -791,6 +878,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 pair_spoke_opts = Some((clean_name, clean_kids, lan));
                 Request::PrepareHubPairing
             }
+            SetupCliAction::Guardian { action } => match action {
+                GuardianCliAction::Add { login } => Request::AddCoGuardian { login },
+                GuardianCliAction::Remove { login } => Request::RemoveCoGuardian { login },
+            },
+            SetupCliAction::Pam { .. } => unreachable!(),
         },
         Commands::Remote { action } => match action {
             RemoteCliAction::Status => Request::GetRemoteStatus,
@@ -932,15 +1024,48 @@ fn resolve_ssh_key_input(raw: Option<String>) -> Result<String, String> {
     Ok(line.to_string())
 }
 
-fn run_remote_view(target: &str, host: Option<&str>, video: Option<&str>) -> Result<(), String> {
+async fn run_remote_view(
+    socket: &Path,
+    target: &str,
+    host: Option<&str>,
+    video: Option<&str>,
+) -> Result<(), String> {
     let ssh_target = if target.contains('@') {
         target.trim().to_string()
     } else if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
         format!("{}@{}", target.trim(), h.trim())
     } else {
-        return Err(
-            "provide '<child>@<host>' or pass '--host <hostname>' to launch gliff".to_string(),
-        );
+        // Auto-resolve the child's active machine (Spoke or Hub) from vesperd!
+        let child_name = target.trim();
+        let mut resolved_host: Option<String> = None;
+        if let Ok(Response::Ok {
+            data: ResponseData::Status { children, .. },
+        }) = send_request(
+            socket,
+            &Request::GetStatus {
+                username: Some(child_name.to_string()),
+            },
+        )
+        .await
+            && let Some(st) = children.first()
+        {
+            resolved_host = st.active_ssh_host.clone();
+        }
+        if resolved_host.is_none()
+            && let Ok(Response::Ok {
+                data: ResponseData::RemoteStatus(r),
+            }) = send_request(socket, &Request::GetRemoteStatus).await
+        {
+            resolved_host = r.tailscale_host;
+        }
+        if let Some(h) = resolved_host {
+            format!("{child_name}@{h}")
+        } else {
+            return Err(
+                "could not auto-detect active host for child; provide '<child>@<host>' or pass '--host <hostname>'"
+                    .to_string(),
+            );
+        }
     };
 
     let mut cmd = Command::new("gliff");
@@ -1205,6 +1330,21 @@ async fn run_doctor(socket: &Path, as_json: bool) -> Result<(), String> {
         "detail": if ts_ok { "tailscale installed (ready for tailscale serve)" } else { "tailscale binary not found" }
     }));
 
+    // 5. PAM login gate check
+    let pam_info = probe_pam_file_in(Path::new("/etc/pam.d"));
+    checks.push(json!({
+        "name": "pam_login_gate",
+        "ok": pam_info.0,
+        "detail": if pam_info.0 {
+            format!("vesper-pam-check active in {}", pam_info.1.as_deref().unwrap_or("/etc/pam.d"))
+        } else {
+            format!(
+                "not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})",
+                pam_info.1.as_deref().unwrap_or("none found")
+            )
+        }
+    }));
+
     if as_json {
         println!(
             "{}",
@@ -1438,9 +1578,14 @@ fn print_human(data: &ResponseData) {
         ResponseData::InstalledApps { apps } => {
             println!("Discovered {} installed apps/games:", apps.len());
             for a in apps {
+                let host_tag = a
+                    .device_name
+                    .as_deref()
+                    .map(|d| format!(" (on {d})"))
+                    .unwrap_or_default();
                 println!(
-                    "  [{:<7}] {:32} | {:?}:{}",
-                    a.source, a.label, a.match_type, a.match_value
+                    "  [{:<7}] {:32} | {:?}:{}{}",
+                    a.source, a.label, a.match_type, a.match_value, host_tag
                 );
             }
         }
@@ -1486,12 +1631,27 @@ fn print_human(data: &ResponseData) {
                 println!("Peers:");
                 for d in devices {
                     let st = if d.online { "online" } else { "offline" };
+                    let ssh = d
+                        .ssh_host
+                        .as_deref()
+                        .or(d.lan_ip.as_deref())
+                        .map(|h| format!(" | ssh={h}"))
+                        .unwrap_or_default();
+                    let active = if d.active_users.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | active=[{}]", d.active_users.join(","))
+                    };
+                    let gliff = if d.gliff_ready { " | gliff=ready" } else { "" };
                     println!(
-                        "  {} ({}) | {} | v{} | last seen {}",
+                        "  {} ({}) | {} | v{}{}{}{} | last seen {}",
                         d.device_name,
                         d.device_id,
                         st,
                         d.version,
+                        ssh,
+                        active,
+                        gliff,
                         d.last_seen.to_rfc3339()
                     );
                 }
@@ -1509,6 +1669,20 @@ fn print_human(data: &ResponseData) {
                 println!("Owner:          UNCLAIMED (run `vesperctl setup claim-owner --enable-tailscale`)");
             }
             println!("Parent PIN:     {}", if s.pin_configured { "configured" } else { "NOT SET" });
+            if !s.co_guardians.is_empty() {
+                println!("Co-Guardians:   {}", s.co_guardians.join(", "));
+            }
+            println!(
+                "PAM login gate: {}",
+                if s.pam.installed {
+                    format!(
+                        "enabled ({})",
+                        s.pam.target_file.as_deref().unwrap_or("/etc/pam.d")
+                    )
+                } else {
+                    "not enabled (run `sudo vesperctl setup pam --enable`)".to_string()
+                }
+            );
             println!("Enrolled kids:  {}", s.child_count);
             println!(
                 "Local console:  {} (LAN: {})",
@@ -1687,7 +1861,223 @@ fn print_human(data: &ResponseData) {
                 false,
             );
         }
+        ResponseData::SyncDeviceRemoved { device_id } => {
+            println!("Removed synced Spoke device '{device_id}'.");
+        }
+        ResponseData::FamilyLockUpdated { locked, count } => {
+            if *locked {
+                println!("Paused {count} child account(s).");
+            } else {
+                println!("Resumed {count} child account(s).");
+            }
+        }
+        ResponseData::FocusModeUpdated { username, focus } => {
+            if focus.active {
+                let until_s = focus
+                    .until
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(|| "now".to_string());
+                let pause_note = if focus.pause_budget {
+                    " (play budget paused)"
+                } else {
+                    ""
+                };
+                println!("Focus Mode enabled for {username} until {until_s}{pause_note}.");
+            } else {
+                println!("Focus Mode ended for {username}.");
+            }
+        }
+        ResponseData::CoGuardiansUpdated { co_guardians } => {
+            if co_guardians.is_empty() {
+                println!("Co-Guardians: (none)");
+            } else {
+                println!("Co-Guardians: {}", co_guardians.join(", "));
+            }
+        }
+        ResponseData::RewardPresetsUpdated { presets } => {
+            let labels: Vec<String> = presets
+                .iter()
+                .map(|p| format!("{} (+{}m)", p.label, p.minutes))
+                .collect();
+            println!("Updated reward presets: {}", labels.join(", "));
+        }
     }
+}
+
+const PAM_MARKER: &str = "# vesper-pam-gate";
+
+fn probe_pam_file_in(pam_dir: &Path) -> (bool, Option<String>) {
+    let candidates = [
+        "system-login",
+        "system-auth",
+        "password-auth",
+        "common-account",
+        "login",
+    ];
+    let mut first_target: Option<String> = None;
+    for name in &candidates {
+        let p = pam_dir.join(name);
+        if p.is_file() {
+            if first_target.is_none() {
+                first_target = Some(p.display().to_string());
+            }
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let active = raw.lines().any(|l| {
+                    let t = l.trim();
+                    !t.starts_with('#') && t.contains("pam_exec.so") && t.contains("vesper-pam-check")
+                });
+                if active {
+                    return (true, Some(p.display().to_string()));
+                }
+            }
+        }
+    }
+    (false, first_target)
+}
+
+fn configure_pam_in_dir(
+    pam_dir: &Path,
+    backup_dir: &Path,
+    helper_bin: &Path,
+    enable: bool,
+) -> Result<(PathBuf, Option<PathBuf>, bool), String> {
+    if enable && !helper_bin.is_file() {
+        return Err(format!(
+            "PAM helper binary not found at {}",
+            helper_bin.display()
+        ));
+    }
+    let candidates = [
+        "system-login",
+        "system-auth",
+        "password-auth",
+        "common-account",
+        "login",
+    ];
+    let target = candidates
+        .iter()
+        .map(|c| pam_dir.join(c))
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("no supported PAM account file found in {}", pam_dir.display()))?;
+
+    let original = std::fs::read_to_string(&target)
+        .map_err(|e| format!("failed to read {} (run with sudo): {e}", target.display()))?;
+
+    let gate_line = format!(
+        "account    required   pam_exec.so quiet stdout {} {}",
+        helper_bin.display(),
+        PAM_MARKER
+    );
+    let already_present = original.lines().any(|l| {
+        let t = l.trim();
+        !t.starts_with('#') && t.contains("pam_exec.so") && t.contains("vesper-pam-check")
+    });
+
+    if enable && already_present {
+        return Ok((target, None, false));
+    }
+    if !enable && !already_present {
+        return Ok((target, None, false));
+    }
+
+    std::fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("failed to create backup dir {}: {e}", backup_dir.display()))?;
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pam");
+    let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let backup_path = backup_dir.join(format!("{fname}.{ts}.bak"));
+    std::fs::write(&backup_path, &original)
+        .map_err(|e| format!("failed to write PAM backup {}: {e}", backup_path.display()))?;
+
+    let updated = if enable {
+        let mut out_lines = Vec::new();
+        let mut inserted = false;
+        for line in original.lines() {
+            out_lines.push(line.to_string());
+            let trimmed = line.trim();
+            if !inserted
+                && !trimmed.starts_with('#')
+                && trimmed.starts_with("account")
+                && trimmed.contains("pam_unix.so")
+            {
+                out_lines.push(gate_line.clone());
+                inserted = true;
+            }
+        }
+        if !inserted {
+            out_lines.push(gate_line);
+        }
+        let mut s = out_lines.join("\n");
+        s.push('\n');
+        s
+    } else {
+        let mut out_lines: Vec<&str> = original
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !(t.contains("pam_exec.so") && t.contains("vesper-pam-check"))
+            })
+            .collect();
+        if out_lines.last().is_some_and(|l| l.is_empty()) {
+            out_lines.pop();
+        }
+        let mut s = out_lines.join("\n");
+        s.push('\n');
+        s
+    };
+
+    let tmp_path = target.with_extension("vesper-tmp");
+    std::fs::write(&tmp_path, &updated)
+        .map_err(|e| format!("failed to write {}: {e} (run with sudo)", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &target)
+        .map_err(|e| format!("failed to replace {}: {e}", target.display()))?;
+
+    Ok((target, Some(backup_path), true))
+}
+
+fn run_setup_pam(enable: bool, as_json: bool) -> Result<(), String> {
+    let helper = if Path::new("/usr/bin/vesper-pam-check").is_file() {
+        Path::new("/usr/bin/vesper-pam-check")
+    } else {
+        Path::new("/usr/local/bin/vesper-pam-check")
+    };
+    let (target, backup, changed) = configure_pam_in_dir(
+        Path::new("/etc/pam.d"),
+        Path::new("/var/lib/vesper/pam-backups"),
+        helper,
+        enable,
+    )?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "enabled": enable,
+                "changed": changed,
+                "target": target,
+                "backup": backup,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else if !changed {
+        println!(
+            "PAM login gate already {} in {}.",
+            if enable { "enabled" } else { "disabled" },
+            target.display()
+        );
+    } else {
+        println!(
+            "{} Vesper PAM login gate in {}.",
+            if enable { "Enabled" } else { "Disabled" },
+            target.display()
+        );
+        if let Some(bak) = backup {
+            println!("Backup saved to: {}", bak.display());
+        }
+    }
+    Ok(())
 }
 
 fn validate_spoke_name(raw: &str) -> Result<String, String> {
@@ -1822,5 +2212,56 @@ mod tests {
         assert!(validate_spoke_kid("alex_1").is_ok());
         assert!(validate_spoke_kid("Alex").is_err());
         assert!(validate_spoke_kid("alex;rm").is_err());
+    }
+
+    #[test]
+    fn pam_configure_backs_up_inserts_and_removes_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "vesper-pam-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let pam_dir = base.join("pam.d");
+        let backup_dir = base.join("backups");
+        let helper = base.join("vesper-pam-check");
+        std::fs::create_dir_all(&pam_dir).unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            pam_dir.join("system-auth"),
+            "auth required pam_unix.so\naccount required pam_unix.so\nsession optional pam_systemd.so\n",
+        )
+        .unwrap();
+
+        assert!(!probe_pam_file_in(&pam_dir).0);
+
+        let (target, bak, changed) =
+            configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("enable pam");
+        assert!(changed);
+        assert!(bak.expect("backup created").is_file());
+        assert!(probe_pam_file_in(&pam_dir).0);
+        let content = std::fs::read_to_string(&target).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        let unix_idx = lines
+            .iter()
+            .position(|l| l.contains("account required pam_unix.so"))
+            .unwrap();
+        assert!(lines[unix_idx + 1].contains("vesper-pam-check"));
+
+        // Second enable is idempotent.
+        let (_, bak2, changed2) =
+            configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("idempotent");
+        assert!(!changed2);
+        assert!(bak2.is_none());
+
+        // Disable removes the line cleanly.
+        let (_, bak3, changed3) =
+            configure_pam_in_dir(&pam_dir, &backup_dir, &helper, false).expect("disable pam");
+        assert!(changed3);
+        assert!(bak3.expect("disable backup").is_file());
+        assert!(!probe_pam_file_in(&pam_dir).0);
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert!(!after.contains("vesper-pam-check"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

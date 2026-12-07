@@ -1459,4 +1459,354 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn spoke_discovery_gliff_routing_and_device_management() {
+        use crate::sync::{apply_spoke_bundle, handle_hub_heartbeat};
+        use vesper_common::protocol::{AppMatchType, InstalledApp, SyncHeartbeatRequest};
+
+        let mut hub_state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        hub_state.dry_run = true;
+        let hub = Arc::new(hub_state);
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+
+        // Enroll alex on Hub and enable Hub pairing.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(1001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        let token1 = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+            Response::Ok {
+                data: ResponseData::HubPairing { sync_token, .. },
+            } => sync_token,
+            other => panic!("unexpected pairing resp: {other:?}"),
+        };
+
+        // Simulate a Spoke heartbeat reporting active child, SSH host, Gliff ready, and a Steam game.
+        let hb = SyncHeartbeatRequest {
+            device_id: "alex-laptop".to_string(),
+            device_name: "Alex Laptop".to_string(),
+            version: "0.5.0".to_string(),
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: None,
+            maint_job_updates: vec![],
+            ssh_host: Some("alex-laptop.example.ts.net".to_string()),
+            lan_ip: Some("192.168.1.55".to_string()),
+            active_users: vec!["alex".to_string()],
+            gliff_ready: true,
+            installed_apps: vec![InstalledApp {
+                label: "Hades II".to_string(),
+                match_type: AppMatchType::SteamAppId,
+                match_value: "1145350".to_string(),
+                source: "steam".to_string(),
+                category: Some("games".to_string()),
+                device_name: None,
+            }],
+        };
+        let resp = handle_hub_heartbeat(&hub, hb).expect("hub heartbeat");
+
+        // Hub status for alex should reflect active Spoke machine and SSH host for Gliff Assist.
+        match hub.handle_request(
+            &admin,
+            Request::GetStatus {
+                username: Some("alex".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => {
+                assert!(children[0].online);
+                assert_eq!(
+                    children[0].active_device_name.as_deref(),
+                    Some("Alex Laptop")
+                );
+                assert_eq!(
+                    children[0].active_ssh_host.as_deref(),
+                    Some("alex-laptop.example.ts.net")
+                );
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // Hub DiscoverApps should include Spoke's installed Steam game tagged with device_name.
+        match hub.handle_request(&admin, Request::DiscoverApps) {
+            Response::Ok {
+                data: ResponseData::InstalledApps { apps },
+            } => {
+                let hades = apps
+                    .iter()
+                    .find(|a| a.match_value == "1145350")
+                    .expect("spoke Steam game missing from Hub DiscoverApps");
+                assert_eq!(hades.label, "Hades II");
+                assert_eq!(hades.device_name.as_deref(), Some("Alex Laptop"));
+            }
+            other => panic!("unexpected discover apps: {other:?}"),
+        }
+
+        // Rotate sync token produces a new token.
+        let token2 = match hub.handle_request(&admin, Request::RotateSyncToken) {
+            Response::Ok {
+                data: ResponseData::HubPairing { sync_token, .. },
+            } => sync_token,
+            other => panic!("unexpected rotate resp: {other:?}"),
+        };
+        assert_ne!(token1, token2);
+
+        // Remove synced Spoke cleans up the device record.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::RemoveSyncDevice {
+                    device_id: "alex-laptop".to_string(),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::SyncDeviceRemoved { .. }
+            }
+        ));
+        match hub.handle_request(&admin, Request::SyncStatus) {
+            Response::Ok {
+                data: ResponseData::SyncStatus { devices, .. },
+            } => assert!(devices.is_empty()),
+            other => panic!("unexpected sync status: {other:?}"),
+        }
+
+        // Verify bundle still applies cleanly on a Spoke.
+        let spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        apply_spoke_bundle(&spoke, resp).expect("apply bundle");
+    }
+
+    #[tokio::test]
+    async fn family_pause_focus_mode_coguardians_and_csv_export() {
+        use crate::apps::RunningApp;
+        use crate::web::serve_web;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixStream;
+        use vesper_common::protocol::{ALL_DAYS_MASK, DaySchedule, RewardPreset};
+
+        let tmp = tempdir().unwrap();
+        let web_sock = tmp.path().join("web.sock");
+
+        let mut state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        state.dry_run = true;
+        let state = Arc::new(state);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+
+        for (user, uid) in [("alex", 1001u32), ("sam", 1002u32)] {
+            assert!(matches!(
+                state.handle_request(
+                    &admin,
+                    Request::AddChild {
+                        username: user.to_string(),
+                        uid: Some(uid),
+                        display_name: Some(user.to_string()),
+                    }
+                ),
+                Response::Ok { .. }
+            ));
+            assert!(matches!(
+                state.handle_request(
+                    &admin,
+                    Request::SetSchedule {
+                        username: user.to_string(),
+                        schedules: vec![DaySchedule {
+                            day_mask: ALL_DAYS_MASK,
+                            daily_limit_mins: Some(60),
+                            allowed_windows: vec![],
+                        }],
+                    }
+                ),
+                Response::Ok { .. }
+            ));
+        }
+
+        // 1. Pause All locks both kids; Resume All unlocks both.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::LockAllChildren {
+                    minutes: Some(60),
+                    reason: Some("Dinner".to_string()),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::FamilyLockUpdated {
+                    locked: true,
+                    count: 2
+                }
+            }
+        ));
+        match state.handle_request(&admin, Request::GetStatus { username: None }) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => {
+                assert_eq!(children.len(), 2);
+                assert!(children.iter().all(|c| !c.access.allowed));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            state.handle_request(&admin, Request::UnlockAllChildren),
+            Response::Ok {
+                data: ResponseData::FamilyLockUpdated {
+                    locked: false,
+                    count: 2
+                }
+            }
+        ));
+
+        // 2. Focus Mode blocks Steam games while pausing daily play budget and allowing browsers.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::SetFocusMode {
+                    username: "alex".to_string(),
+                    minutes: Some(45),
+                    pause_budget: true,
+                    reason: Some("Homework".to_string()),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::FocusModeUpdated { focus, .. }
+            } if focus.active && focus.pause_budget
+        ));
+
+        let sessions = FakeProvider::new(vec![SessionInfo {
+            id: "s-alex".to_string(),
+            uid: 1001,
+            username: "alex".to_string(),
+            active: true,
+            locked: false,
+            idle: false,
+        }]);
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(
+                4201,
+                1001,
+                "hl2_linux".to_string(),
+                "hl2_linux".to_string(),
+                None,
+                Some("440".to_string()),
+                None,
+            ),
+            RunningApp::from_metadata(
+                4202,
+                1001,
+                "firefox".to_string(),
+                "firefox".to_string(),
+                None,
+                None,
+                Some("firefox".to_string()),
+            ),
+        ]);
+
+        state.tick(&sessions, &procs, Duration::from_secs(30), Local::now());
+
+        // Daily active budget was NOT burned during Focus Mode (pause_budget=true)!
+        match state.handle_request(
+            &admin,
+            Request::GetStatus {
+                username: Some("alex".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => {
+                assert_eq!(children[0].access.active_secs_today, 0);
+                assert!(children[0].focus_mode.as_ref().is_some_and(|f| f.active));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Game PID 4201 was signaled with SIGTERM; browser PID 4202 was NOT touched!
+        let termed = procs.signals.lock().unwrap().clone();
+        assert_eq!(termed, vec![(4201, false)]);
+
+        // 3. Custom Reward Presets persist cleanly.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::SetRewardPresets {
+                    presets: vec![RewardPreset {
+                        label: "Piano".to_string(),
+                        minutes: 20,
+                    }]
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::RewardPresetsUpdated { .. }
+            }
+        ));
+        assert_eq!(state.get_reward_presets()[0].label, "Piano");
+
+        // 4. Co-Guardian Tailscale login allowlist + CSV report export over web Unix socket.
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::ClaimOwner {
+                    display_name: Some("Dad".to_string()),
+                    tailscale_login: Some("dad@example.com".to_string()),
+                    pin: None,
+                    enable_tailscale: false,
+                    https_port: 8443,
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::AddCoGuardian {
+                    login: "mom@example.com".to_string(),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::CoGuardiansUpdated { co_guardians }
+            } if co_guardians == vec!["mom@example.com".to_string()]
+        ));
+
+        let listener = bind_web_socket(&web_sock).await.unwrap();
+        let cfg = Arc::new(WebConfig {
+            allowed_parents: vec![],
+            allow_dev_unauth: false,
+        });
+        let srv = tokio::spawn(serve_web(listener, Arc::clone(&state), cfg));
+
+        async fn raw_unix_http(path: &std::path::Path, req: &str) -> String {
+            let mut s = UnixStream::connect(path).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        }
+
+        // Stranger rejected (403); Co-Guardian (mom@example.com) accepted (200) and gets CSV!
+        let r_stranger = raw_unix_http(
+            &web_sock,
+            "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: stranger@example.com\r\n\r\n",
+        )
+        .await;
+        assert!(r_stranger.starts_with("HTTP/1.1 403 Forbidden"), "got: {r_stranger}");
+
+        let r_csv = raw_unix_http(
+            &web_sock,
+            "GET /api/kids/alex/report.csv?days=7 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: mom@example.com\r\n\r\n",
+        )
+        .await;
+        assert!(r_csv.starts_with("HTTP/1.1 200 OK"), "got: {r_csv}");
+        assert!(r_csv.contains("Content-Type: text/csv"), "got: {r_csv}");
+        assert!(
+            r_csv.contains("date,active_minutes,idle_minutes,bonus_minutes"),
+            "got: {r_csv}"
+        );
+
+        srv.abort();
+    }
 }

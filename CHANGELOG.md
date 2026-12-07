@@ -2,6 +2,23 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.5.0] — 2026-12-07
+
+### Added
+- **Track 1 — Seamless Multi-Machine (Hub ↔ Spoke) Control**:
+  - **Cross-Machine Gliff Assist**: Spokes now report their reachable SSH host (Tailscale FQDN + LAN IP), Gliff readiness, and active logged-in child sessions in heartbeats. The Hub Overview shows which machine each child is active on, the **Gliff Assist** button targets the active Spoke automatically, and `vesperctl remote view <kid>` auto-resolves the active machine with no `--host` required.
+  - **Cross-Machine App Discovery**: Spokes cache and report installed Steam, Flatpak, and `.desktop` apps to the Hub so **Rules → Browse Installed Apps** lets parents browse and limit games installed on kids' machines (tagged with `on <device>`).
+  - **Spoke Lifecycle Management**: Remove stale Spokes (`vesperctl sync remove <id>` / Setup UI) and rotate the Hub sync token (`vesperctl sync rotate-token` / Setup UI).
+- **Track 2 — Everyday Family Workflows**:
+  - **Instant Pause All ("Dinner / Family Time") & Resume All**: One-tap household pause (`30m`, `Dinner 1h`, `Pause All`, `Resume All`) in Overview and via `vesperctl pause` / `vesperctl resume`.
+  - **Homework / Focus Mode**: Per-child Focus Mode (`vesperctl focus <kid> 45 --pause-budget --reason "Homework"` and Overview **Focus 45m** toggle) that blocks `games` and `chat` apps (while respecting explicit `Allow` overrides), optionally pauses daily play-budget burn, and syncs from Hub to Spokes.
+  - **Co-Guardians (Mom + Dad)**: Manage additional authorized Tailscale guardian logins directly in **Setup → Household & Security** or via `vesperctl setup guardian add|remove <login>`.
+  - **Custom Reward Presets, Weekly Digests & CSV Exports**: Editable Overview quick-grant reward buttons (`Chores +30m`, `Reading +30m`, `Homework +15m`), optional Sunday evening 7-day ntfy/webhook family summary (+ manual **Send Weekly Summary**), and 1-click **Export CSV** on the Activity tab (`GET /api/kids/<user>/report.csv`).
+- **Track 3 — Hardening, Cross-Distro Reach & CI Hygiene**:
+  - **1-Click Backup-Protected PAM Login Gate**: `sudo vesperctl setup pam --enable|--disable` safely backs up the distro's PAM account file to `/var/lib/vesper/pam-backups/`, wires `vesper-pam-check` after `pam_unix.so` (never blocking `root` or unmanaged admins), and reports live status in `vesperctl doctor` and Setup UI.
+  - **Universal Linux Single-Command Installer (`packaging/install-linux.sh`)**: Verified GitHub Release tarball + `SHA256SUMS` 1-liner for Fedora, Ubuntu, Debian, Bazzite, and any systemd Linux distro, with full `--spoke` pairing flag parity.
+  - Updated `docs/SETUP.md`, `README.md`, and upgraded GitHub Actions workflows to Node 24-native action releases.
+
 ## [0.4.6] — 2026-12-07
 
 ### Polished

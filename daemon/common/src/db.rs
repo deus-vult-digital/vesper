@@ -9,9 +9,9 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity, ChildRecord,
-    DaySchedule, DeviceMaintStatus, DeviceRecord, Grant, GrantKind, MaintAction, MaintJob,
-    MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, TimeRequest,
-    TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
+    DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState, Grant, GrantKind, InstalledApp,
+    MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus,
+    SyncRole, TimeRequest, TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
 };
 
 #[derive(Debug, Error)]
@@ -261,6 +261,47 @@ impl Store {
             );
             "#,
         )?;
+        self.ensure_column("sync_devices", "ssh_host", "TEXT")?;
+        self.ensure_column("sync_devices", "lan_ip", "TEXT")?;
+        self.ensure_column(
+            "sync_devices",
+            "active_users_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column(
+            "sync_devices",
+            "gliff_ready",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column(
+            "sync_devices",
+            "installed_apps_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column("children", "focus_until", "TEXT")?;
+        self.ensure_column(
+            "children",
+            "focus_pause_budget",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column("children", "focus_reason", "TEXT")?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, col_def: &str) -> DbResult<()> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -367,6 +408,55 @@ impl Store {
         }
         self.get_child_by_uid(child_uid)?
             .ok_or_else(|| DbError::NotFound(format!("child uid {child_uid} not found")))
+    }
+
+    pub fn set_child_focus(
+        &self,
+        child_uid: u32,
+        focus_until: Option<DateTime<Utc>>,
+        pause_budget: bool,
+        reason: Option<&str>,
+    ) -> DbResult<FocusModeState> {
+        let until_s = focus_until.map(|dt| dt.to_rfc3339());
+        let affected = self.conn.execute(
+            "UPDATE children SET focus_until = ?1, focus_pause_budget = ?2, focus_reason = ?3 WHERE uid = ?4",
+            params![
+                until_s,
+                if pause_budget { 1 } else { 0 },
+                reason.map(|s| s.to_string()),
+                child_uid
+            ],
+        )?;
+        if affected == 0 {
+            return Err(DbError::NotFound(format!("child uid {child_uid} not found")));
+        }
+        self.get_child_focus(child_uid, Utc::now())
+    }
+
+    pub fn get_child_focus(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<FocusModeState> {
+        let row: Option<(Option<String>, i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT focus_until, focus_pause_budget, focus_reason FROM children WHERE uid = ?1",
+                params![child_uid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((until_raw, pause_i, reason)) = row else {
+            return Ok(FocusModeState::default());
+        };
+        let until = until_raw.as_deref().map(parse_dt);
+        let active = until.is_some_and(|dt| dt > now);
+        if active {
+            Ok(FocusModeState {
+                active: true,
+                until,
+                pause_budget: pause_i != 0,
+                reason,
+            })
+        } else {
+            Ok(FocusModeState::default())
+        }
     }
 
     // --- Schedules ---
@@ -893,9 +983,89 @@ impl Store {
         Ok(())
     }
 
+    pub fn upsert_sync_device_meta(
+        &self,
+        device_id: &str,
+        ssh_host: Option<&str>,
+        lan_ip: Option<&str>,
+        active_users: &[String],
+        gliff_ready: bool,
+        installed_apps: Option<&[InstalledApp]>,
+    ) -> DbResult<()> {
+        let users_json = serde_json::to_string(active_users)?;
+        if let Some(apps) = installed_apps {
+            let apps_json = serde_json::to_string(apps)?;
+            self.conn.execute(
+                "UPDATE sync_devices
+                 SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, gliff_ready = ?5, installed_apps_json = ?6
+                 WHERE device_id = ?1",
+                params![
+                    device_id,
+                    ssh_host,
+                    lan_ip,
+                    users_json,
+                    if gliff_ready { 1 } else { 0 },
+                    apps_json
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE sync_devices
+                 SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, gliff_ready = ?5
+                 WHERE device_id = ?1",
+                params![
+                    device_id,
+                    ssh_host,
+                    lan_ip,
+                    users_json,
+                    if gliff_ready { 1 } else { 0 }
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_sync_device(&self, device_id: &str) -> DbResult<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM sync_devices WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM device_maint_status WHERE device_id = ?1",
+            params![device_id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM sync_remote_usage WHERE device_id = ?1",
+            params![device_id],
+        );
+        Ok(affected > 0)
+    }
+
+    pub fn list_synced_installed_apps(&self) -> DbResult<Vec<InstalledApp>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_name, installed_apps_json FROM sync_devices ORDER BY device_name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (device_name, apps_json) = item?;
+            let apps: Vec<InstalledApp> = serde_json::from_str(&apps_json).unwrap_or_default();
+            for mut app in apps {
+                if app.device_name.is_none() {
+                    app.device_name = Some(device_name.clone());
+                }
+                out.push(app);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT device_id, device_name, role, version, last_seen
+            "SELECT device_id, device_name, role, version, last_seen,
+                    ssh_host, lan_ip, active_users_json, gliff_ready
              FROM sync_devices ORDER BY device_name ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -905,13 +1075,29 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for item in rows {
-            let (device_id, device_name, role_s, version, last_s) = item?;
+            let (
+                device_id,
+                device_name,
+                role_s,
+                version,
+                last_s,
+                ssh_host,
+                lan_ip,
+                active_users_json,
+                gliff_ready_i,
+            ) = item?;
             let last_seen = parse_dt(&last_s);
             let online = (now - last_seen).num_seconds() <= 120;
+            let active_users: Vec<String> =
+                serde_json::from_str(&active_users_json).unwrap_or_default();
             out.push(DeviceRecord {
                 device_id,
                 device_name,
@@ -919,6 +1105,10 @@ impl Store {
                 version,
                 last_seen,
                 online,
+                ssh_host,
+                lan_ip,
+                active_users,
+                gliff_ready: gliff_ready_i != 0,
             });
         }
         Ok(out)

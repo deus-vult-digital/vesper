@@ -22,6 +22,9 @@ pub struct NotificationConfig {
     /// Send notifications for severe security alerts (e.g. 3 failed PIN attempts).
     #[serde(default = "default_true")]
     pub on_security_alerts: bool,
+    /// Send an automated weekly 7-day family screen-time summary every Sunday evening.
+    #[serde(default)]
+    pub weekly_digest: bool,
 }
 
 fn default_true() -> bool {
@@ -55,6 +58,7 @@ pub fn validate_notification_config(cfg: &NotificationConfig) -> Result<(), Stri
 
 /// Spawns a background task that listens to daemon events and dispatches phone alerts.
 pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
+    let state_digest = Arc::clone(&state);
     tokio::spawn(async move {
         let mut rx = state.subscribe();
         loop {
@@ -99,6 +103,78 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
             }
         }
     });
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30 * 60));
+        loop {
+            ticker.tick().await;
+            maybe_send_scheduled_weekly_digest(&state_digest).await;
+        }
+    });
+}
+
+pub fn build_weekly_digest_text(state: &DaemonState) -> String {
+    let store = state.lock_store();
+    let children = store.list_children().unwrap_or_default();
+    if children.is_empty() {
+        return "No enrolled children yet.".to_string();
+    }
+    let mut lines = vec!["7-Day Family Screen Time Summary:".to_string()];
+    for child in &children {
+        if let Ok(rep) = store.usage_report(child, 7) {
+            let total_mins = rep.total_active_secs / 60;
+            let hrs = total_mins / 60;
+            let rem = total_mins % 60;
+            let avg = total_mins / 7;
+            lines.push(format!(
+                "- {} ({}): {}h {}m total (~{}m/day)",
+                child.display_name, child.username, hrs, rem, avg
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub async fn dispatch_weekly_digest(state: &DaemonState) -> Result<(), String> {
+    let cfg = state.get_notification_config();
+    validate_notification_config(&cfg)?;
+    if cfg.webhook_url.trim().is_empty() {
+        return Err("webhook_url is not configured".to_string());
+    }
+    let body = build_weekly_digest_text(state);
+    post_notification(&cfg, "Vesper Weekly Family Summary", &body, "default").await
+}
+
+async fn maybe_send_scheduled_weekly_digest(state: &DaemonState) {
+    use chrono::{Datelike, Local, Timelike, Weekday};
+    let cfg = state.get_notification_config();
+    if !cfg.weekly_digest || cfg.webhook_url.trim().is_empty() {
+        return;
+    }
+    let now = Local::now();
+    if now.weekday() != Weekday::Sun || now.hour() < 18 {
+        return;
+    }
+    let iso_week = format!("{}-W{:02}", now.iso_week().year(), now.iso_week().week());
+    let already_sent = {
+        let store = state.lock_store();
+        store
+            .get_setting("last_weekly_digest_week")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(iso_week.as_str())
+    };
+    if already_sent {
+        return;
+    }
+    match dispatch_weekly_digest(state).await {
+        Ok(()) => {
+            let store = state.lock_store();
+            let _ = store.set_setting("last_weekly_digest_week", &iso_week);
+        }
+        Err(e) => warn!("scheduled weekly digest failed: {e}"),
+    }
 }
 
 pub async fn dispatch_test_notification(cfg: &NotificationConfig) -> Result<(), String> {

@@ -17,7 +17,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine release metadata and verify versions
         id: meta
@@ -91,7 +91,7 @@ jobs:
 
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
+          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
           node --check web/app.js
           node --check web/sw.js
 
@@ -108,7 +108,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -143,6 +143,7 @@ jobs:
 
           install -m 0755 packaging/install.sh "${STAGE_DIR}/packaging/install.sh"
           install -m 0755 packaging/install-omarchy.sh "${STAGE_DIR}/packaging/install-omarchy.sh"
+          install -m 0755 packaging/install-linux.sh "${STAGE_DIR}/packaging/install-linux.sh"
           install -m 0755 packaging/vesper-console "${STAGE_DIR}/packaging/vesper-console"
           install -m 0755 packaging/vesper-remote-gliff "${STAGE_DIR}/packaging/vesper-remote-gliff"
           install -m 0755 packaging/vesper-maint-runner "${STAGE_DIR}/packaging/vesper-maint-runner"
@@ -165,7 +166,7 @@ jobs:
           "${STAGE_DIR}/bin/vesperd" --help >/dev/null
           "${STAGE_DIR}/bin/vesperctl" --help >/dev/null
           "${STAGE_DIR}/bin/vesper-pam-check" --help >/dev/null
-          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/install-omarchy.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff" "${STAGE_DIR}/packaging/vesper-maint-runner"
+          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/install-omarchy.sh" "${STAGE_DIR}/packaging/install-linux.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff" "${STAGE_DIR}/packaging/vesper-maint-runner"
 
           ARCHIVE="${PKG_NAME}.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner \
@@ -178,7 +179,7 @@ jobs:
           )
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -192,10 +193,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download release tarballs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: dist
@@ -235,23 +236,21 @@ jobs:
 
           install_notes = textwrap.dedent(
               f"""\
-              ### Pre-built Linux Tarballs
-
-              Download the tarball matching your architecture (`x86_64` or `aarch64`), verify its checksum, and install:
+              ### Omarchy / Arch Linux (Single Command — Updates via Pacman)
 
               ```bash
-              sha256sum -c SHA256SUMS --ignore-missing
-              tar -xzf vesper-{tag}-x86_64-unknown-linux-gnu.tar.gz
-              cd vesper-{tag}-x86_64-unknown-linux-gnu
-              sudo ./packaging/install.sh
-              vesperctl setup claim-owner --enable-tailscale
+              curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+              vesperctl setup claim-owner
               ```
 
-              On Omarchy, install or update the shell plugin with:
+              ### Any systemd Linux Distro (Fedora, Ubuntu, Debian, Bazzite)
 
               ```bash
-              omarchy plugin add https://github.com/deus-vult-digital/vesper --enable
-              ```"""
+              curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/{tag}/packaging/install-linux.sh | bash
+              vesperctl setup claim-owner
+              ```
+
+              Or download the tarball matching your architecture (`x86_64` or `aarch64`), verify `SHA256SUMS`, and run `sudo ./packaging/install.sh`."""
           )
           body_parts.append(install_notes)
 

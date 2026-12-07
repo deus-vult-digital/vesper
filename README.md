@@ -1,6 +1,6 @@
 # Vesper
 
-Self-hosted, tamper-resistant **Linux family management**: screen-time budgets, bedtime login gates, per-app/Steam/Flatpak game limits, per-UID DNS filtering, multi-machine Tailnet sync, and a **Tailscale-only Guardian Console PWA** — built for any systemd Linux desktop, with first-class [Omarchy](https://omarchy.org) integration.
+Self-hosted, tamper-resistant **Linux family management**: screen-time budgets, bedtime login gates, Focus/Homework mode, instant family pause, per-app/Steam/Flatpak game limits, per-UID DNS filtering, multi-machine Hub/Spoke sync, Gliff remote screen assist, remote updates/app installs, and a **local-first Guardian Console PWA** (with opt-in Home Wi-Fi LAN & Tailscale Serve) — built for any systemd Linux desktop, with first-class [Omarchy](https://omarchy.org) integration.
 
 Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
@@ -23,7 +23,7 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
   - Idle-aware `systemd-logind` time tracking with sleep-gap clamping, 15m/5m/1m warnings, grace overlay, and hard `loginctl lock-session` enforcement.
   - `/proc` process, Flatpak (`FLATPAK_ID`), Steam (`SteamAppId`), desktop ID, and category matcher with multi-PID deduplication, `SIGTERM` → grace → `SIGKILL` enforcement, and automatic installed Steam/Flatpak/Desktop app discovery (`vesperctl app discover` / `GET /api/apps/installed`).
   - Per-UID `nftables` DNS redirection (`table inet vesper`) + DoT (port 853) blocking + opt-in managed Chromium/Brave/Firefox SafeSearch & domain policies.
-- **`web/` (Tailscale-Only Guardian Console PWA)** — Installable PWA embedded inside `vesperd` and served exclusively over `/run/vesper/web.sock` (`0600`) via `tailscale serve --bg --https=8443 unix:/run/vesper/web.sock` — automatic Tailnet HTTPS, `Tailscale-User-Login` verification, live Omarchy theme syncing over SSE, keyboard shortcuts (`1`–`5`, `R`), searchable 1-click installed Steam/Flatpak app picker, 7-day charts, and optional ntfy/webhook phone push alerts.
+- **`web/` (Local-First + LAN + Tailscale Guardian Console PWA)** — Installable PWA embedded inside `vesperd`: works immediately on `127.0.0.1:8480` via single-use `SO_PEERCRED` admin tickets, optionally over Home Wi-Fi LAN (`0.0.0.0:8480`) with Argon2id Parent PIN cookies, or over `/run/vesper/web.sock` (`0600`) via `tailscale serve` for automatic HTTPS & multi-guardian SSO. Features live Omarchy theme syncing over SSE, Pause All & Focus Mode, searchable cross-machine installed Steam/Flatpak app picker, 7-day charts + CSV export, and ntfy/webhook phone push + weekly digests.
 - **Optional Omarchy Shell Plugin (`manifest.json`, `Service.qml`, `Panel.qml`, `Overlay.qml`)** — Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) showing remaining time, daily usage & top apps, "Ask for more time" requests, local Parent PIN unlock (stdin-only), and 1-click **Set Up as Owner / Open Guardian Console** from the bar or plugin tray.
 - **`packaging/` & `docs/SETUP.md`** — Distro-agnostic `install.sh` (any systemd Linux), Arch `PKGBUILD`, hardened `vesperd.service`, `vesper-console` desktop launcher + crest icon, PAM login gate snippet, and setup guide.
 
@@ -45,17 +45,16 @@ curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
   --spoke --hub <hub-url> --token <sync-token> --name kids-pc --kid alex
 ```
 
-### Pre-built Linux Tarball (`x86_64` / `aarch64`, any systemd Linux, no Rust required)
+### Any systemd Linux Distro (Fedora, Ubuntu, Debian, Bazzite — Verified Single Command)
 
-Download the matching tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
+Downloads the matching `x86_64` or `aarch64` release tarball, verifies `SHA256SUMS`, and installs `vesperd` + `vesperctl` + `vesper-pam-check`:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
-cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu
-sudo ./packaging/install.sh
-vesperctl setup claim-owner --enable-tailscale
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
+vesperctl setup claim-owner
 ```
+
+*(Or download a tarball manually from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) and run `sudo ./packaging/install.sh`.)*
 
 ### Build from Source (Fedora, Ubuntu, Debian, Bazzite, Arch)
 
@@ -71,29 +70,32 @@ vesperctl setup claim-owner --enable-tailscale
 
 ```bash
 vesperctl setup status
-vesperctl setup claim-owner --enable-tailscale
+vesperctl setup claim-owner [--enable-tailscale]
+vesperctl setup lan --enable | --disable
 vesperctl setup tailscale --https-port 8443
+vesperctl setup guardian add <tailscale-login>
+sudo vesperctl setup pam --enable
+vesperctl setup pair-spoke --name alex-laptop --kid alex [--lan]
 vesperctl status [--user <kid>] [--json]
 vesperctl kid add <username> --display-name "Alex"
 vesperctl schedule set <kid> --weekday 120 --weekend 240 --window 07:00-20:00
+vesperctl pause [--minutes 60] [--reason "Dinner"] / vesperctl resume
+vesperctl focus <kid> 45 --pause-budget --reason "Homework" / vesperctl focus <kid> --off
 vesperctl app discover
 vesperctl app limit <kid> category:games 60 --label "All Games"
 vesperctl app allow <kid> steam:413150 --label "Stardew Valley"
 vesperctl app block <kid> flatpak:com.discordapp.Discord
 vesperctl web set <kid> --dns 1.1.1.3 --block tiktok.com
-vesperctl web show <kid>
 vesperctl grant <kid> 30 --reason "Finished homework"
 vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
 vesperctl requests list / approve <id> / deny <id>
 vesperctl pin set
 vesperctl report <kid> --days 7 [--json]
+vesperctl sync status / remove <device-id> / rotate-token
 vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
 vesperctl remote enable <kid> / vesperctl remote disable <kid>
-vesperctl remote view <kid> [--host <tailscale-host>]
-vesperctl remote status
-vesperctl maint status
-vesperctl maint check / update / reboot [--device <machine>]
-vesperctl maint install <pkg> [--source system|flatpak] [--device <machine>]
+vesperctl remote view <kid> [--host <ssh-host>]
+vesperctl maint status / check / update / install <pkg> / reboot [--device <machine>]
 vesperctl doctor [--json]
 ```
 

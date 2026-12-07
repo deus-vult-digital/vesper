@@ -96,6 +96,19 @@ pub fn handle_hub_heartbeat(
                 now,
             )
             .map_err(|e| e.to_string())?;
+        let apps_opt = if req.installed_apps.is_empty() {
+            None
+        } else {
+            Some(req.installed_apps.as_slice())
+        };
+        let _ = store.upsert_sync_device_meta(
+            req.device_id.trim(),
+            req.ssh_host.as_deref(),
+            req.lan_ip.as_deref(),
+            &req.active_users,
+            req.gliff_ready,
+            apps_opt,
+        );
 
         // Persist spoke maintenance capabilities & pending update counts.
         if let Some(mut st) = req.maint_status {
@@ -205,6 +218,7 @@ pub fn handle_hub_heartbeat(
                 .unwrap_or(0);
             let other_devices_active_secs = hub_local.saturating_add(other_spokes);
 
+            let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
             bundles.push(ChildPolicyBundle {
                 username: child.username,
                 display_name: child.display_name,
@@ -216,6 +230,9 @@ pub fn handle_hub_heartbeat(
                 active_grants,
                 other_devices_active_secs,
                 remote_enabled: store.is_child_remote_enabled(child.uid).unwrap_or(false),
+                focus_until: if focus.active { focus.until } else { None },
+                focus_pause_budget: focus.active && focus.pause_budget,
+                focus_reason: if focus.active { focus.reason } else { None },
             });
         }
 
@@ -277,6 +294,12 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             }
             let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
             let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
+            let _ = store.set_child_focus(
+                local_child.uid,
+                bundle.focus_until,
+                bundle.focus_pause_budget,
+                bundle.focus_reason.as_deref(),
+            );
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",
@@ -311,37 +334,45 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
 pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
-    let store = state.lock_store();
+    let (usage_today, pending_requests, maint_status, maint_job_updates) = {
+        let store = state.lock_store();
 
-    let children = store.list_children().unwrap_or_default();
-    let mut usage_today = Vec::with_capacity(children.len());
-    for child in children {
-        let active_secs = store.active_secs_on_date(child.uid, today).unwrap_or(0);
-        usage_today.push(ChildSyncUsage {
-            username: child.username,
-            date: today_s.clone(),
-            active_secs,
-            idle_secs: 0,
-        });
-    }
-    let pending_requests = store.list_requests(false).unwrap_or_default();
-    let existing_maint = store
-        .get_device_maint_status(&state.sync.device_id)
-        .ok()
-        .flatten();
-    let running_job_id = store
-        .list_running_maint_jobs_for_device(&state.sync.device_id)
-        .ok()
-        .and_then(|v| v.into_iter().next().map(|j| j.id));
-    let maint_status = Some(probe_local_maint_status(
-        &state.sync.device_id,
-        &state.sync.device_name,
-        existing_maint.as_ref(),
-        running_job_id,
-    ));
-    let maint_job_updates = store
-        .list_maint_jobs_for_device(&state.sync.device_id, 15)
-        .unwrap_or_default();
+        let children = store.list_children().unwrap_or_default();
+        let mut usage_today = Vec::with_capacity(children.len());
+        for child in children {
+            let active_secs = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+            usage_today.push(ChildSyncUsage {
+                username: child.username,
+                date: today_s.clone(),
+                active_secs,
+                idle_secs: 0,
+            });
+        }
+        let pending_requests = store.list_requests(false).unwrap_or_default();
+        let existing_maint = store
+            .get_device_maint_status(&state.sync.device_id)
+            .ok()
+            .flatten();
+        let running_job_id = store
+            .list_running_maint_jobs_for_device(&state.sync.device_id)
+            .ok()
+            .and_then(|v| v.into_iter().next().map(|j| j.id));
+        let maint_status = Some(probe_local_maint_status(
+            &state.sync.device_id,
+            &state.sync.device_name,
+            existing_maint.as_ref(),
+            running_job_id,
+        ));
+        let maint_job_updates = store
+            .list_maint_jobs_for_device(&state.sync.device_id, 15)
+            .unwrap_or_default();
+        (usage_today, pending_requests, maint_status, maint_job_updates)
+    };
+
+    let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
+    let active_users = state.local_active_child_usernames();
+    let gliff_ready = state.local_gliff_ready();
+    let installed_apps = state.cached_local_installed_apps();
 
     SyncHeartbeatRequest {
         device_id: state.sync.device_id.clone(),
@@ -351,6 +382,11 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         pending_requests,
         maint_status,
         maint_job_updates,
+        ssh_host,
+        lan_ip,
+        active_users,
+        gliff_ready,
+        installed_apps,
     }
 }
 

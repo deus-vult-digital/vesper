@@ -215,7 +215,7 @@ pub struct AccessDecision {
     pub warning_level: WarningLevel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppMatchType {
     Binary,
@@ -250,6 +250,35 @@ pub struct DeviceRecord {
     pub version: String,
     pub last_seen: DateTime<Utc>,
     pub online: bool,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub active_users: Vec<String>,
+    #[serde(default)]
+    pub gliff_ready: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusModeState {
+    pub active: bool,
+    pub until: Option<DateTime<Utc>>,
+    pub pause_budget: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardPreset {
+    pub label: String,
+    pub minutes: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PamStatus {
+    pub installed: bool,
+    pub helper_present: bool,
+    pub target_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +304,13 @@ pub struct ChildPolicyBundle {
     /// Whether Gliff remote screen assist is enabled for this child on synced spokes.
     #[serde(default)]
     pub remote_enabled: bool,
+    /// Optional active Homework / Focus Mode expiration synced from Hub to Spokes.
+    #[serde(default)]
+    pub focus_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub focus_pause_budget: bool,
+    #[serde(default)]
+    pub focus_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +325,16 @@ pub struct SyncHeartbeatRequest {
     pub maint_status: Option<DeviceMaintStatus>,
     #[serde(default)]
     pub maint_job_updates: Vec<MaintJob>,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub active_users: Vec<String>,
+    #[serde(default)]
+    pub gliff_ready: bool,
+    #[serde(default)]
+    pub installed_apps: Vec<InstalledApp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +404,8 @@ pub struct InstalledApp {
     pub match_value: String,
     pub source: String,
     pub category: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +542,12 @@ pub struct ChildStatus {
     pub remote_enabled: bool,
     #[serde(default)]
     pub active_remote_session: Option<ActiveRemoteSession>,
+    #[serde(default)]
+    pub active_device_name: Option<String>,
+    #[serde(default)]
+    pub active_ssh_host: Option<String>,
+    #[serde(default)]
+    pub focus_mode: Option<FocusModeState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +645,12 @@ pub struct SetupStatus {
     pub web_access: WebAccessStatus,
     pub candidate_accounts: Vec<CandidateAccount>,
     pub dry_run: bool,
+    #[serde(default)]
+    pub co_guardians: Vec<String>,
+    #[serde(default)]
+    pub pam: PamStatus,
+    #[serde(default)]
+    pub reward_presets: Vec<RewardPreset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,6 +836,41 @@ pub enum Request {
     },
     /// Admin prepares this machine as a Sync Hub (generating a sync token if needed) and returns Spoke pairing details.
     PrepareHubPairing,
+    /// Admin removes/unpairs a Spoke device record from the Hub.
+    RemoveSyncDevice {
+        device_id: String,
+    },
+    /// Admin rotates the Hub sync token (invalidating previous tokens) and returns fresh pairing info.
+    RotateSyncToken,
+
+    // --- Everyday family controls (Pause All, Focus Mode, Co-Guardians, Reward Presets) ---
+    /// Admin locks all managed children at once (e.g. Dinner / Family Time).
+    LockAllChildren {
+        minutes: Option<u32>,
+        reason: Option<String>,
+    },
+    /// Admin resumes (unlocks) all manually locked children at once.
+    UnlockAllChildren,
+    /// Admin starts (`minutes: Some(m)`) or ends (`minutes: None`) Homework / Focus Mode for a child.
+    SetFocusMode {
+        username: String,
+        minutes: Option<u32>,
+        #[serde(default)]
+        pause_budget: bool,
+        reason: Option<String>,
+    },
+    /// Admin adds a secondary Tailscale Co-Guardian login (e.g. Mom / Dad).
+    AddCoGuardian {
+        login: String,
+    },
+    /// Admin removes a secondary Tailscale Co-Guardian login.
+    RemoveCoGuardian {
+        login: String,
+    },
+    /// Admin saves custom quick-grant reward presets (e.g. Chores +30m, Reading +30m).
+    SetRewardPresets {
+        presets: Vec<RewardPreset>,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -877,6 +972,23 @@ pub enum ResponseData {
         hub_url: Option<String>,
         lan_hub_url: Option<String>,
         sync_token: String,
+    },
+    SyncDeviceRemoved {
+        device_id: String,
+    },
+    FamilyLockUpdated {
+        locked: bool,
+        count: usize,
+    },
+    FocusModeUpdated {
+        username: String,
+        focus: FocusModeState,
+    },
+    CoGuardiansUpdated {
+        co_guardians: Vec<String>,
+    },
+    RewardPresetsUpdated {
+        presets: Vec<RewardPreset>,
     },
 }
 

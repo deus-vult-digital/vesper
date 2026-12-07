@@ -1,5 +1,5 @@
 use vesper_common::auth::username_is_admin;
-use vesper_common::protocol::{CandidateAccount, TailscaleInfo};
+use vesper_common::protocol::{CandidateAccount, PamStatus, TailscaleInfo};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
@@ -77,6 +77,55 @@ pub fn configure_tailscale_serve(
     }
 
     Ok(probe_tailscale(web_socket))
+}
+
+/// Probes whether Vesper's PAM login gate (`vesper-pam-check`) is configured on this system.
+pub fn probe_pam_status() -> PamStatus {
+    probe_pam_status_in(
+        Path::new("/etc/pam.d"),
+        Path::new("/usr/bin/vesper-pam-check"),
+    )
+}
+
+pub fn probe_pam_status_in(pam_dir: &Path, helper_bin: &Path) -> PamStatus {
+    let helper_present = helper_bin.exists()
+        || Path::new("/usr/local/bin/vesper-pam-check").exists();
+    let candidates = [
+        "system-login",
+        "system-auth",
+        "password-auth",
+        "common-account",
+        "login",
+    ];
+    let mut target_file: Option<String> = None;
+    for name in &candidates {
+        let p = pam_dir.join(name);
+        if p.is_file() {
+            if target_file.is_none() {
+                target_file = Some(p.display().to_string());
+            }
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let active = raw.lines().any(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.starts_with('#')
+                        && trimmed.contains("pam_exec.so")
+                        && trimmed.contains("vesper-pam-check")
+                });
+                if active {
+                    return PamStatus {
+                        installed: true,
+                        helper_present,
+                        target_file: Some(p.display().to_string()),
+                    };
+                }
+            }
+        }
+    }
+    PamStatus {
+        installed: false,
+        helper_present,
+        target_file,
+    }
 }
 
 /// Parses `/etc/passwd` to suggest non-admin, unenrolled regular Linux accounts for 1-click enrollment.
@@ -294,5 +343,30 @@ svc:x:1003:1003:Service:/var/lib/svc:/usr/bin/nologin
         assert_eq!(candidates[0].username, "sam");
         assert_eq!(candidates[0].display_name, "Sam");
         assert_eq!(candidates[0].uid, 1002);
+    }
+
+    #[test]
+    fn probes_pam_status_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("vesper-pam-check");
+        std::fs::write(&helper, "bin").unwrap();
+        let pam_file = dir.path().join("system-auth");
+        std::fs::write(&pam_file, "account required pam_unix.so\n").unwrap();
+
+        let before = probe_pam_status_in(dir.path(), &helper);
+        assert!(!before.installed);
+        assert!(before.helper_present);
+        assert_eq!(
+            before.target_file.as_deref(),
+            Some(pam_file.to_string_lossy().as_ref())
+        );
+
+        std::fs::write(
+            &pam_file,
+            "account required pam_unix.so\naccount required pam_exec.so quiet stdout /usr/bin/vesper-pam-check\n",
+        )
+        .unwrap();
+        let after = probe_pam_status_in(dir.path(), &helper);
+        assert!(after.installed);
     }
 }

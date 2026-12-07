@@ -725,7 +725,36 @@
       return;
     }
 
-    root.appendChild(makeEyebrow("Household", `${kids.length} enrolled`));
+    const anyLocked = kids.some((k) => k.status && k.status.access && k.status.access.lock_reason === "manual_lock");
+    const doFamilyPause = async (minutes, reason) => {
+      try {
+        await api("POST", "/api/family/pause", { minutes, reason });
+        showToast(reason ? `Paused all kids (${reason})` : minutes ? `Paused all kids for ${minutes}m` : "Paused all kids");
+        refreshOverview();
+      } catch (e) { showToast(e.message); }
+    };
+    const doFamilyResume = async () => {
+      try {
+        await api("POST", "/api/family/resume", {});
+        showToast("Resumed all paused kids");
+        refreshOverview();
+      } catch (e) { showToast(e.message); }
+    };
+
+    root.appendChild(
+      el("div", { class: "card-head", style: "margin-bottom:10px;" },
+        makeEyebrow("Household", `${kids.length} enrolled`),
+        el("div", { class: "btn-row", style: "gap:6px;" },
+          el("button", { class: "btn sm", type: "button", onClick: () => doFamilyPause(30, "Break") }, "Pause 30m"),
+          el("button", { class: "btn sm", type: "button", onClick: () => doFamilyPause(60, "Dinner") }, "Dinner (1h)"),
+          el("button", { class: "btn danger sm", type: "button", onClick: () => doFamilyPause(null, "Family Time") }, "Pause All"),
+          anyLocked
+            ? el("button", { class: "btn hot sm", type: "button", onClick: doFamilyResume }, "Resume All")
+            : null
+        )
+      )
+    );
+    const rewardPresets = (state.overview.setup && state.overview.setup.reward_presets) || [];
     const grid = el("div", { class: "grid" });
     for (const item of kids) {
       const st = item.status;
@@ -762,16 +791,37 @@
           )
         : null;
 
-      const doGrant = async (mins) => {
+      const doGrant = async (mins, reasonText) => {
         try {
           const kind = !access.allowed && access.lock_reason === "outside_allowed_hours"
             ? "downtime_bypass" : "screen_time";
           await api("POST", `/api/kids/${encodeURIComponent(child.username)}/grant`, {
             minutes: mins,
             kind,
-            reason: "Granted from Parent PWA",
+            reason: reasonText || "Granted from Parent PWA",
           });
-          showToast(`Granted +${mins}m to ${child.display_name}`);
+          showToast(`Granted +${mins}m to ${child.display_name}${reasonText ? ` (${reasonText})` : ""}`);
+          refreshOverview();
+        } catch (e) { showToast(e.message); }
+      };
+
+      const focusMode = st.focus_mode && st.focus_mode.active ? st.focus_mode : null;
+      const doFocusToggle = async () => {
+        try {
+          if (focusMode) {
+            await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
+              minutes: null,
+              pause_budget: false,
+            });
+            showToast(`Ended Focus Mode for ${child.display_name}`);
+          } else {
+            await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
+              minutes: 45,
+              pause_budget: true,
+              reason: "Homework",
+            });
+            showToast(`Homework / Focus Mode active (45m) for ${child.display_name}`);
+          }
           refreshOverview();
         } catch (e) { showToast(e.message); }
       };
@@ -787,8 +837,9 @@
 
       const webLabel = wp.enabled ? (wp.dns_server || "Filtered") : "Off";
       const remoteInfo = state.overview.remote || {};
-      const remoteHost = remoteInfo.tailscale_host || window.location.hostname || "localhost";
+      const remoteHost = st.active_ssh_host || remoteInfo.tailscale_host || window.location.hostname || "localhost";
       const activeRemote = st.active_remote_session || null;
+      const activeDeviceLabel = st.active_device_name ? ` · on ${st.active_device_name}` : "";
 
       grid.appendChild(
         el("div", { class: !access.allowed ? "card hotp" : "card" },
@@ -797,10 +848,11 @@
               el("div", { class: "avatar" }, initials(child.display_name)),
               el("div", null,
                 el("div", { class: "kid-name" }, child.display_name),
-                el("div", { class: "kid-sub mono" }, `@${child.username} · uid ${child.uid}`)
+                el("div", { class: "kid-sub mono" }, `@${child.username} · uid ${child.uid}${activeDeviceLabel}`)
               )
             ),
             el("div", { class: "btn-row", style: "gap:6px;" },
+              focusMode ? makePill("plan", focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode") : null,
               activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
               makePill(pillKind, pillText)
             )
@@ -827,6 +879,20 @@
             el("button", { class: "btn ok sm", type: "button", onClick: () => doGrant(15) }, "+15m"),
             el("button", { class: "btn ok sm", type: "button", onClick: () => doGrant(30) }, "+30m"),
             el("button", { class: "btn sm", type: "button", onClick: () => doGrant(60) }, "+1h"),
+            ...rewardPresets.slice(0, 3).map((rp) =>
+              el("button", {
+                class: "btn chip sm",
+                type: "button",
+                title: `Grant +${rp.minutes}m (${rp.label})`,
+                onClick: () => doGrant(rp.minutes, rp.label),
+              }, `${rp.label} +${rp.minutes}m`)
+            ),
+            el("button", {
+              class: focusMode ? "btn hot sm" : "btn sm",
+              type: "button",
+              title: focusMode ? "End Homework / Focus Mode" : "Block games & chat for 45m while pausing daily play budget",
+              onClick: doFocusToggle,
+            }, focusMode ? "End Focus" : "Focus 45m"),
             el("button", {
               class: access.lock_reason === "manual_lock" ? "btn hot sm" : "btn danger sm",
               type: "button",
@@ -1067,7 +1133,8 @@
         if (!q) return true;
         return a.label.toLowerCase().includes(q)
           || a.match_value.toLowerCase().includes(q)
-          || (a.category || "").toLowerCase().includes(q);
+          || (a.category || "").toLowerCase().includes(q)
+          || (a.device_name || "").toLowerCase().includes(q);
       });
       if (filtered.length === 0) {
         pickerListEl.appendChild(el("div", { class: "empty" }, "No matching installed apps or games found."));
@@ -1078,7 +1145,7 @@
           el("div", { class: "list-row" },
             el("div", { style: "min-width:0;" },
               el("div", { style: "font-weight:500;font-size:13.5px;" }, app.label),
-              el("div", { class: "kid-sub mono" }, `${app.source} · ${app.match_value}${app.category ? ` · ${app.category}` : ""}`)
+              el("div", { class: "kid-sub mono" }, `${app.source} · ${app.match_value}${app.category ? ` · ${app.category}` : ""}${app.device_name ? ` · on ${app.device_name}` : ""}`)
             ),
             el("div", { class: "btn-row" },
               el("button", { class: "btn sm", type: "button", onClick: () => addRuleDirect(app.label, app.match_type, app.match_value, "limit", 30) }, "30m/d"),
@@ -1329,7 +1396,15 @@
 
     const repData = state.reportCache[state.selectedKid];
     const chartCard = el("div", { class: "card" },
-      makeEyebrow("Screen Time", "Last 7 Days")
+      el("div", { class: "card-head" },
+        makeEyebrow("Screen Time", "Last 7 Days"),
+        el("a", {
+          class: "btn sm",
+          href: `/api/kids/${encodeURIComponent(state.selectedKid)}/report.csv?days=7`,
+          download: `vesper-${state.selectedKid}-7d.csv`,
+          style: "text-decoration:none;",
+        }, "Export CSV")
+      )
     );
 
     if (!repData) {
@@ -2050,10 +2125,11 @@
       )
     );
 
-    // 6. Phone Notifications (ntfy / webhook)
+    // 6. Phone Notifications (ntfy / webhook) & Weekly Digest
     const notif = state.overview.notifications || {};
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
+    const weeklyDigestBox = makeCheckbox(notif.weekly_digest === true, "Send automated Sunday evening 7-day family summary");
     root.appendChild(
       el("form", {
         class: "card",
@@ -2065,6 +2141,7 @@
               pwa_url: pwaInput.value.trim(),
               on_requests: true,
               on_security_alerts: true,
+              weekly_digest: weeklyDigestBox.input.checked,
             });
             showToast("Notification settings saved");
             refreshOverview();
@@ -2072,11 +2149,12 @@
         },
       },
         makeEyebrow("Alerts", "Phone Push via ntfy / Webhook"),
-        el("div", { class: "kid-sub" }, "Get instant notifications when a child asks for more time or triggers 3 failed PIN attempts."),
+        el("div", { class: "kid-sub" }, "Get instant notifications when a child asks for more time, triggers 3 failed PIN attempts, or weekly Sunday summaries."),
         el("div", { class: "form-grid" },
           el("label", { class: "field" }, "ntfy or webhook URL", hookInput),
           el("label", { class: "field" }, "PWA click-through URL", pwaInput)
         ),
+        el("div", { style: "margin-top:10px;" }, weeklyDigestBox.el),
         el("div", { class: "btn-row", style: "margin-top:14px;" },
           el("button", { class: "btn hot", type: "submit" }, "Save Alerts"),
           el("button", {
@@ -2088,7 +2166,128 @@
                 showToast("Test notification sent");
               } catch (err) { showToast(err.message); }
             },
-          }, "Send Test")
+          }, "Send Test"),
+          el("button", {
+            class: "btn",
+            type: "button",
+            onClick: async () => {
+              try {
+                await api("POST", "/api/settings/notifications/digest");
+                showToast("Weekly summary sent");
+              } catch (err) { showToast(err.message); }
+            },
+          }, "Send Weekly Summary")
+        )
+      )
+    );
+
+    // 6b. Co-Guardians (Mom + Dad), Reward Presets & PAM Login Gate
+    const coGuardians = (setup && setup.co_guardians) || [];
+    const coGuardianInput = el("input", {
+      type: "email",
+      placeholder: "parent2@example.com (Tailscale login)",
+    });
+    const currentPresets = (setup && setup.reward_presets) || [
+      { label: "Chores", minutes: 30 },
+      { label: "Reading", minutes: 30 },
+      { label: "Homework", minutes: 15 },
+    ];
+    const presetsInput = el("input", {
+      type: "text",
+      value: currentPresets.map((p) => `${p.label}:${p.minutes}`).join(", "),
+      placeholder: "Chores:30, Reading:30, Homework:15",
+    });
+    const pamInfo = (setup && setup.pam) || { installed: false, helper_present: false, target_file: null };
+    root.appendChild(
+      el("div", { class: "card" },
+        makeEyebrow("Household & Security", "Co-Guardians, Rewards & PAM Login Gate"),
+        el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Co-Guardians (Additional Tailscale Logins)"),
+        ...(coGuardians.length === 0
+          ? [el("div", { class: "kid-sub", style: "margin-bottom:8px;" }, "Only the Primary Owner can open the Tailscale console right now. Add a second parent's Tailscale login below.")]
+          : coGuardians.map((cg) =>
+              el("div", { class: "list-row" },
+                el("span", { class: "mono", style: "font-size:13px;" }, cg),
+                el("button", {
+                  class: "btn danger sm",
+                  type: "button",
+                  onClick: async () => {
+                    try {
+                      await api("DELETE", `/api/setup/guardians/${encodeURIComponent(cg)}`);
+                      showToast(`Removed Co-Guardian ${cg}`);
+                      refreshOverview();
+                    } catch (err) { showToast(err.message); }
+                  },
+                }, "Remove")
+              )
+            )),
+        el("form", {
+          style: "margin-top:8px;",
+          onSubmit: async (e) => {
+            e.preventDefault();
+            const login = coGuardianInput.value.trim();
+            if (!login) return;
+            try {
+              await api("POST", "/api/setup/guardians", { login });
+              coGuardianInput.value = "";
+              showToast(`Added Co-Guardian ${login}`);
+              refreshOverview();
+            } catch (err) { showToast(err.message); }
+          },
+        },
+          el("div", { class: "btn-row" },
+            el("div", { style: "flex:1;min-width:200px;" }, coGuardianInput),
+            el("button", { class: "btn hot sm", type: "submit" }, "+ Add Co-Guardian")
+          )
+        ),
+        el("form", {
+          style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;",
+          onSubmit: async (e) => {
+            e.preventDefault();
+            const parsed = presetsInput.value
+              .split(",")
+              .map((part) => part.trim())
+              .filter(Boolean)
+              .map((part) => {
+                const [lbl, minsRaw] = part.split(":");
+                return { label: (lbl || "").trim(), minutes: Number((minsRaw || "").trim()) };
+              })
+              .filter((p) => p.label && Number.isFinite(p.minutes) && p.minutes > 0);
+            if (parsed.length === 0) {
+              showToast("Use format: Chores:30, Reading:30, Homework:15");
+              return;
+            }
+            try {
+              await api("PUT", "/api/settings/rewards", { presets: parsed });
+              showToast("Quick-grant reward presets saved");
+              refreshOverview();
+            } catch (err) { showToast(err.message); }
+          },
+        },
+          el("label", { class: "field" }, "Overview Quick-Grant Reward Presets (Label:Minutes)", presetsInput),
+          el("div", { class: "btn-row", style: "margin-top:8px;" },
+            el("button", { class: "btn sm", type: "submit" }, "Save Reward Presets")
+          )
+        ),
+        el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+          el("div", { class: "card-head", style: "margin-bottom:6px;" },
+            el("div", null,
+              el("div", { style: "font-weight:500;font-size:13.5px;" }, "PAM Bedtime & Lockout Login Gate"),
+              el("div", { class: "kid-sub mono" }, pamInfo.installed
+                ? `Active in ${pamInfo.target_file || "/etc/pam.d"}`
+                : `Not enabled yet${pamInfo.target_file ? ` (target: ${pamInfo.target_file})` : ""}`)
+            ),
+            makePill(pamInfo.installed ? "ok" : "warn", pamInfo.installed ? "Active" : "Optional")
+          ),
+          !pamInfo.installed
+            ? el("div", { class: "code-line" },
+                el("code", null, "sudo vesperctl setup pam --enable"),
+                el("button", {
+                  class: "btn sm",
+                  type: "button",
+                  onClick: () => copyText("sudo vesperctl setup pam --enable", "PAM setup command copied"),
+                }, "Copy")
+              )
+            : null
         )
       )
     );
@@ -2134,21 +2333,40 @@
           el("div", null,
             makeEyebrow("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates"),
             el("div", { class: "kid-name" }, sync.device_name || "This Host"),
-            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.4.6"}`)
+            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.5.0"}`)
           ),
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone")
         ),
         ...(devices.length === 0
           ? [el("div", { class: "empty" }, "No synced kids' machines yet. Generate a 1-line installer below to pair a kid's Omarchy/Arch PC over Tailscale or Home Wi-Fi (LAN).")]
-          : devices.map((d) =>
-              el("div", { class: "list-row" },
+          : devices.map((d) => {
+              const hostInfo = d.ssh_host || d.lan_ip || "";
+              const activeInfo = (d.active_users && d.active_users.length > 0)
+                ? ` · active: ${d.active_users.join(", ")}`
+                : "";
+              return el("div", { class: "list-row" },
                 el("div", null,
                   el("div", { style: "font-weight:500;font-size:13.5px;" }, d.device_name),
-                  el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}`)
+                  el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${hostInfo ? ` · ${hostInfo}` : ""}${activeInfo}`)
                 ),
-                makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline")
-              )
-            )),
+                el("div", { class: "btn-row", style: "gap:6px;" },
+                  d.gliff_ready ? makePill("ok", "Gliff") : null,
+                  makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
+                  el("button", {
+                    class: "btn danger sm",
+                    type: "button",
+                    onClick: async () => {
+                      if (!confirm(`Remove synced device "${d.device_name}" from this Hub?`)) return;
+                      try {
+                        await api("DELETE", `/api/sync/devices/${encodeURIComponent(d.device_id)}`);
+                        showToast(`Removed ${d.device_name}`);
+                        refreshOverview();
+                      } catch (err) { showToast(err.message); }
+                    },
+                  }, "Remove")
+                )
+              );
+            })),
         sync.role !== "spoke"
           ? el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
               el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Pair a Kid's Machine (1-Line Omarchy / Arch Command)"),
@@ -2170,7 +2388,22 @@
                   el("label", { class: "field" }, "Child Linux username", pairKidInput)
                 ),
                 el("div", { class: "btn-row", style: "margin-top:10px;" },
-                  el("button", { class: "btn hot", type: "submit" }, state.hubPairing ? "Refresh Pairing Command" : "+ Generate 1-Line Kid Machine Command")
+                  el("button", { class: "btn hot", type: "submit" }, state.hubPairing ? "Refresh Pairing Command" : "+ Generate 1-Line Kid Machine Command"),
+                  sync.role === "hub"
+                    ? el("button", {
+                        class: "btn sm",
+                        type: "button",
+                        onClick: async () => {
+                          if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
+                          try {
+                            const res = await api("POST", "/api/sync/rotate-token", {});
+                            state.hubPairing = (res.data && res.data.payload) || null;
+                            showToast("Hub sync token rotated");
+                            refreshOverview();
+                          } catch (err) { showToast(err.message); }
+                        },
+                      }, "Rotate Sync Token")
+                    : null
                 )
               ),
               state.hubPairing

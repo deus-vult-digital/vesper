@@ -11,26 +11,25 @@ curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 vesperctl ping
 ```
 
-### Option B: Pre-built Linux Release Tarball (`x86_64` / `aarch64`)
+### Option B: Universal Linux One-Liner (Fedora, Ubuntu, Debian, Bazzite, any systemd Linux)
 
-Requires `systemd` and `curl` (no Rust toolchain needed). Download the tarball for your architecture and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest):
+Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, verifies `SHA256SUMS`, installs `vesperd` / `vesperctl` / `vesper-pam-check`, and starts `vesperd.service` (no Rust toolchain needed):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
+vesperctl ping
+```
+
+*(Supports the same `--spoke --hub <url> --token <token> --name <machine> --kid <user>` flags as `vesper.sh` for kid machines!)*
+
+### Option C: Manual Pre-built Tarball or Build from Source
+
+Download a tarball + `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) (or run `cargo build --release --locked --manifest-path daemon/Cargo.toml`):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
 cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu
-sudo ./packaging/install.sh
-vesperctl ping
-```
-
-*(Replace `x86_64-unknown-linux-gnu` with `aarch64-unknown-linux-gnu` on 64-bit ARM Linux.)*
-
-### Option B: Build from Source (Fedora, Ubuntu, Debian, Bazzite, etc.)
-
-Requires Rust (`cargo`), `systemd`, and `curl`. Build as your normal user, then install system-wide as root:
-
-```bash
-cargo build --release --locked --manifest-path daemon/Cargo.toml
 sudo ./packaging/install.sh
 vesperctl ping
 ```
@@ -41,40 +40,31 @@ To uninstall later (preserves `/etc/vesper` and `/var/lib/vesper`):
 sudo ./packaging/install.sh --uninstall
 ```
 
-### Option C: Arch Linux / Omarchy (`PKGBUILD`)
+## 2. Guardian Console Access (Local-First, Home Wi-Fi LAN, or Tailscale)
 
-```bash
-cd packaging
-makepkg -si
-sudo systemctl enable --now vesperd.service
-vesperctl ping
-```
+Vesper works **100% locally with no Tailscale required**, and seamlessly scales up when you want phone or anywhere access:
 
-Optionally restrict Tailscale guardian logins in `/etc/vesper/vesperd.env` (`0600 root:root`):
+1. **Local Desktop (On by default — `http://127.0.0.1:8480`)**:
+   - Launch **Vesper** from your App Launcher (`Super + Space` on Omarchy) or run `vesper-console`.
+   - `vesper-console` mints a single-use 30-second `SO_PEERCRED` admin ticket (`vesperctl setup web-ticket`) so guardians sign in automatically while child accounts on the same PC are stopped by the Parent PIN gate.
+2. **Home Wi-Fi / LAN Access (Opt-in — `http://<host-lan-ip>:8480`)**:
+   - Set a Parent PIN (`vesperctl pin set` or in Setup), then toggle **Home Wi-Fi (LAN)** in **Setup → Access & Networking** or run:
+     ```bash
+     vesperctl setup lan --enable
+     ```
+   - `vesperd` hot-rebinds its TCP listener in place (`127.0.0.1` ↔ `0.0.0.0`) with zero daemon restart. Phone browsers sign in with your Argon2id Parent PIN (`HttpOnly; SameSite=Strict` cookie + 3-strikes rate-limit & severe alert).
+3. **Access Anywhere via Tailscale Serve (Optional — automatic HTTPS + SSO)**:
+   - `vesperd` also listens on a root-only Unix socket (`/run/vesper/web.sock`, `0600`) for `tailscale serve`.
+   - Enable in **Setup → Access & Networking**, from the Omarchy bar, or via CLI:
+     ```bash
+     vesperctl setup claim-owner --enable-tailscale --https-port 8443
+     ```
+   - Add a second parent (Mom + Dad) anytime in **Setup → Co-Guardians** or:
+     ```bash
+     vesperctl setup guardian add parent2@example.com
+     ```
 
-```bash
-VESPERD_EXTRA_ARGS="--allowed-parents parent@example.com"
-```
-
-## 2. 1-Click Guardian Onboarding & Tailscale Serve
-
-`vesperd` serves the embedded Guardian Console PWA exclusively over `/run/vesper/web.sock` (`0600 root:root`), opening **zero TCP ports**. Local non-root users cannot connect to it.
-
-As a guardian (`wheel`, `sudo`, or `vesper-admin`), you have three 1-click ways to finish setup:
-
-1. **From the CLI (any Linux distro)**:
-   ```bash
-   vesperctl setup claim-owner --enable-tailscale --https-port 8443
-   vesperctl setup status
-   ```
-2. **From your App Launcher** (`Super + Space` on Omarchy, or your desktop's application menu): Launch **Vesper** (`vesper-console`). It auto-enables Tailscale Serve if needed and opens the Guardian Console.
-3. **From the Omarchy Bar / Plugin Tray**: Click the Vesper shield icon → click **Set Up as Owner & Enable Tailscale**. This claims your account as Primary Guardian, locks Tailscale PWA access to your Tailscale login, enables Tailscale Serve on `:8443`, and opens the Guardian Console in a native Omarchy app window.
-
-The Guardian Console works on your phone at `https://<your-host>.<your-tailnet>.ts.net:8443` (**Add to Home Screen** for standalone PWA mode), and on Omarchy it automatically follows your active desktop theme (`~/.local/state/omarchy/current/theme/colors.toml`) live over SSE.
-
-Recommended Tailscale ACL rule: restrict access to port `8443` on this machine exclusively to guardian devices/tags.
-
-## 3. Enroll Child Linux Accounts
+## 3. Enroll Child Linux Accounts & Everyday Controls
 
 Create a standard **non-admin** Linux account (not in `wheel`, `sudo`, or `vesper-admin`) for each child:
 
@@ -86,119 +76,96 @@ vesperctl schedule set alex --weekday 120 --weekend 240 --window 07:00-20:00 --w
 vesperctl pin set
 ```
 
-### Example App & Game Rules
+### Everyday Family Commands
 
 ```bash
-# Discover installed Steam, Flatpak, and desktop apps
+# Instant family pause (dinner / chores / family time) and resume
+vesperctl pause --minutes 60 --reason "Dinner"
+vesperctl resume
+
+# Homework / Focus Mode (blocks games & chat while pausing daily play-budget burn)
+vesperctl focus alex 45 --pause-budget --reason "Homework"
+vesperctl focus alex --off
+
+# Discover installed Steam, Flatpak, and desktop apps (including on paired kid Spokes!)
 vesperctl app discover
-
-# Limit all games to 60 minutes/day
 vesperctl app limit alex category:games 60 --label "All Games"
-
-# Override: allow an educational or approved Steam game without eating the games cap
 vesperctl app allow alex steam:413150 --label "Stardew Valley"
-
-# Block a specific Flatpak app
 vesperctl app block alex flatpak:com.discordapp.Discord --label "Discord"
 ```
 
-## 4. Enable PAM Login Gate (Optional, Recommended)
+## 4. Enable PAM Bedtime & Lockout Login Gate (Recommended)
 
-To block logins during bedtime or after the daily screen-time budget is exhausted, add the line from `packaging/pam-vesper.conf` to `/etc/pam.d/system-local-login` (or your display manager's PAM file such as `sddm`, `greetd`, or `gdm-password`):
-
-```text
-account required pam_exec.so quiet /usr/bin/vesper-pam-check
-```
-
-*(Adjust `/usr/bin` to `/usr/local/bin` if installed with `install.sh` using the default `/usr/local` prefix.)*
-
-`vesper-pam-check` never blocks `root` or unmanaged accounts.
-
-## 5. Optional: Install the Omarchy Shell Plugin
-
-On Omarchy desktops, add the native bar widget and grace/PIN lock overlay for guardian and child accounts:
+To prevent a child from logging back into a fresh TTY or display-manager session during bedtime or after daily time expires, run the 1-click backup-protected setup:
 
 ```bash
-omarchy plugin add https://github.com/deus-vult-digital/vesper --enable
-# Or symlink a local checkout for development:
-# ln -s "$PWD" ~/.config/omarchy/plugins/dev.deusvult.vesper
-# omarchy plugin validate ~/.config/omarchy/plugins/dev.deusvult.vesper/
-# omarchy-shell shell rescanPlugins
-# omarchy plugin enable dev.deusvult.vesper
-# omarchy restart shell
+sudo vesperctl setup pam --enable
 ```
 
-## 6. Hardening Checklist
+- Automatically backs up your PAM file to `/var/lib/vesper/pam-backups/` before inserting `account required pam_exec.so quiet stdout /usr/bin/vesper-pam-check` after `pam_unix.so`.
+- `vesper-pam-check` **never** blocks `root` or unmanaged/admin accounts.
+- Roll back anytime with `sudo vesperctl setup pam --disable`.
 
-Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP clock synchronization, and Tailscale readiness:
+## 5. Hardening Checklist
+
+Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP clock sync, PAM login gate status, and Tailscale readiness:
 
 - Child accounts must **not** be in `wheel`, `sudo`, or `vesper-admin`.
 - Keep `/var/lib/vesper` (`0700 root:root`) and `/run/vesper/web.sock` (`0600 root:root`).
-- Configure an outbound ntfy/webhook URL in the Guardian Console **Setup** tab for instant phone notifications on time requests and 3-strikes failed PIN alerts.
+- Configure an outbound ntfy/webhook URL in **Setup → Alerts** for instant phone notifications on time requests, 3-strikes failed PIN alerts, and optional Sunday evening 7-day summaries.
 
-## 7. Multi-Machine Homelab Sync (Optional)
+## 6. Multi-Machine Family Sync (1-Line Kid Machine Spoke Pairing)
 
-To pool a child's daily screen-time budget across multiple Linux machines over Tailscale:
+Pool daily screen time, sync schedules/app rules/web filters/Focus Mode/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines:
 
-1. Generate a shared token (`0600 root:root`) and copy it to `/etc/vesper/sync.token` on the Hub and each Spoke:
+1. On your **Hub** (guardian PC), open **Setup → Multi-Machine Sync** and click **+ Generate 1-Line Kid Machine Command**, or run:
    ```bash
-   openssl rand -hex 24 | sudo tee /etc/vesper/sync.token >/dev/null
-   sudo chmod 600 /etc/vesper/sync.token
+   vesperctl setup pair-spoke --name alex-laptop --kid alex
+   # Pass --lan to prefer Home Wi-Fi LAN over Tailscale when both are enabled
    ```
-2. On the **Hub** machine (the one running `tailscale serve` for the Guardian Console), set in `/etc/vesper/vesperd.env`:
+2. Paste the generated command on the kid's Omarchy/Arch machine (or swap `https://pkg.deusvult.dev/vesper.sh` with `install-linux.sh` on Fedora/Ubuntu/Debian/Bazzite):
    ```bash
-   VESPERD_EXTRA_ARGS="--allowed-parents parent@example.com --sync-role hub --sync-token-file /etc/vesper/sync.token"
+   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
+     --spoke --hub 'http://<hub-ip>:8480' --token '<sync-token>' --name 'alex-laptop' --kid 'alex'
    ```
-3. On each **Spoke** machine, enroll the same child username(s) and set in `/etc/vesper/vesperd.env`:
+3. Manage paired machines anytime:
    ```bash
-   VESPERD_EXTRA_ARGS="--sync-role spoke --sync-hub-url https://<hub-host>.<your-tailnet>.ts.net:8443 --sync-token-file /etc/vesper/sync.token --device-name kids-laptop"
+   vesperctl sync status
+   vesperctl sync remove <stale-device-id>
+   vesperctl sync rotate-token
    ```
-4. Restart `vesperd.service` and check connected devices with `vesperctl sync status` or in the Guardian Console **Setup** tab. Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
-## 8. Remote Parent Screen View & Assist (Omarchy / Gliff)
+Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
-Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or take over a child's desktop session over SSH (ideally over Tailscale) when troubleshooting or helping.
+## 7. Remote Parent Screen View & Assist (Omarchy / Gliff)
 
-- **Omarchy-first**: `gliff` and `gliff-server` ship preinstalled on Omarchy 4.6+, alongside Omarchy's native remote-session awareness.
-- **Other Linux desktops**: Install `gliff` on both the guardian and child machines (Wayland/Hyprland).
-- **Tamper-proof keys**: Vesper installs `/etc/ssh/sshd_config.d/90-vesper-remote.conf`, adding `/etc/vesper/authorized_keys/%u` alongside `~/.ssh/authorized_keys`. Because `/etc/vesper/authorized_keys/` is root-owned, the child cannot delete or edit guardian keys, and each key is locked with `restrict,command="/usr/bin/vesper-remote-gliff --label '<guardian>'"` (no interactive shell, no port forwarding).
-- **Visible transparency**: Whenever a guardian connects, the child's desktop immediately shows who is viewing (e.g., `Dad viewing` in the Omarchy bar pill, popout banner, and desktop notification), and `vesperd` records `remote_session_started` / `remote_session_ended` in the audit log.
+Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or take over a child's desktop session over SSH (Tailscale or Home Wi-Fi) when troubleshooting or helping.
 
-### Quick Setup
+- **Tamper-proof keys**: `/etc/ssh/sshd_config.d/90-vesper-remote.conf` puts `/etc/vesper/authorized_keys/%u` ahead of `~/.ssh/authorized_keys`. Children cannot delete or edit guardian keys, and each key is locked with `restrict,command="/usr/bin/vesper-remote-gliff --label '<guardian>'"` (no interactive shell, no port forwarding).
+- **Hub → Spoke automatic sync**: Guardian keys and per-child enable flags sync automatically to every paired kid's Spoke PC, and Spokes report which child is actively logged in + their SSH host so the Hub knows where to connect.
+- **Visible transparency**: Whenever a guardian connects, the child's desktop immediately shows who is viewing (e.g., `Dad viewing` in the Omarchy bar pill, popout banner, and desktop notification), and `vesperd` audits session start/end and duration.
 
-1. Ensure `sshd` is running on the child's machine (`sudo systemctl enable --now sshd`) and reload it after installing Vesper (`sudo systemctl reload sshd`).
-2. Add one or more guardian SSH public keys (from the **Setup** tab of the Guardian Console, or CLI):
-   ```bash
-   vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
-   ```
-3. Enable remote screen assist for a specific child account:
-   ```bash
-   vesperctl remote enable alex
-   vesperctl remote status
-   ```
-4. Connect from the guardian's desktop:
-   ```bash
-   gliff alex@<child-machine.your-tailnet.ts.net>
-   # Or via Vesper's CLI wrapper:
-   vesperctl remote view alex --host <child-machine.your-tailnet.ts.net>
-   ```
-5. Disable at any time with `vesperctl remote disable alex` (immediately removes `/etc/vesper/authorized_keys/alex` and rejects new sessions).
+```bash
+vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
+vesperctl remote enable alex
+vesperctl remote view alex          # auto-resolves the active Spoke or Hub host!
+vesperctl remote disable alex
+```
 
-## 9. Remote System Updates & App Installs (No Kid Sudo Required)
+## 8. Remote System Updates & App Installs (No Kid Sudo Required)
 
-Guardians can check for updates, run unattended Omarchy/system + Flatpak updates, install or remove approved packages (`pacman` / `apt` / `dnf` / Flathub), and reboot either the local machine or any synced kid's Spoke machine from the **Setup** tab of the Guardian Console or `vesperctl maint`.
+Guardians can check for updates, run unattended Omarchy/system + Flatpak updates, install or remove approved packages (`pacman` / `apt` / `dnf` / Flathub), and reboot either the local machine or any synced kid's Spoke machine from **Setup** or `vesperctl maint`:
 
-- **Privilege isolation**: `vesperd.service` stays locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes`. Maintenance jobs run in a dedicated PID 1 systemd oneshot unit (`vesper-maint@<job-id>.service` → `/usr/bin/vesper-maint-runner`) with `KillMode=process` so package transactions survive daemon or systemd upgrades without interrupting updates.
+- **Privilege isolation**: `vesperd.service` stays locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes`. Maintenance runs in an isolated PID 1 unit (`vesper-maint@<job-id>.service` → `/usr/bin/vesper-maint-runner`, `KillMode=process`) so upgrades survive daemon/systemd restarts.
 - **Strict validation**: Package names and Flatpak reverse-DNS IDs are validated against strict allowlists — no arbitrary shell commands are accepted.
-- **Omarchy-first**: On Omarchy desktops, `system_update` takes a Snapper snapshot (when available), refreshes keyrings (`omarchy-update-keyring`), runs `omarchy-update-system-pkgs`, verifies boot files (`omarchy-update-boot`), and updates system Flatpaks.
 
 ```bash
 vesperctl maint status
-vesperctl maint check [--device kids-laptop]
-vesperctl maint update [--device kids-laptop]
-vesperctl maint install blender [--device kids-laptop]
-vesperctl maint install org.gimp.GIMP --source flatpak [--device kids-laptop]
-vesperctl maint remove blender [--device kids-laptop]
-vesperctl maint reboot [--device kids-laptop]
+vesperctl maint check [--device alex-laptop]
+vesperctl maint update [--device alex-laptop]
+vesperctl maint install blender [--device alex-laptop]
+vesperctl maint install org.gimp.GIMP --source flatpak [--device alex-laptop]
+vesperctl maint remove blender [--device alex-laptop]
+vesperctl maint reboot [--device alex-laptop]
 vesperctl maint log <job-id>
 ```

@@ -211,7 +211,15 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::GetMaintJobLog { .. }
         | Request::IssueWebTicket
         | Request::SetLanWeb { .. }
-        | Request::PrepareHubPairing => {
+        | Request::PrepareHubPairing
+        | Request::RemoveSyncDevice { .. }
+        | Request::RotateSyncToken
+        | Request::LockAllChildren { .. }
+        | Request::UnlockAllChildren
+        | Request::SetFocusMode { .. }
+        | Request::AddCoGuardian { .. }
+        | Request::RemoveCoGuardian { .. }
+        | Request::SetRewardPresets { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

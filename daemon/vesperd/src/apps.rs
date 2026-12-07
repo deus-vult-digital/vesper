@@ -580,6 +580,7 @@ fn parse_steam_acf(raw: &str) -> Option<InstalledApp> {
         match_value: id,
         source: "steam".to_string(),
         category: Some("games".to_string()),
+        device_name: None,
     })
 }
 
@@ -643,6 +644,7 @@ fn parse_desktop_entry(
         match_value: stem.to_string(),
         source: source.to_string(),
         category,
+        device_name: None,
     })
 }
 
