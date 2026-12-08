@@ -17,7 +17,7 @@ use vesper_common::protocol::{
 };
 
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
-use crate::pair::PairAnnounceBody;
+use crate::pair::{PairAnnounceBody, PairLocalDecisionBody};
 use crate::state::DaemonState;
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
@@ -167,10 +167,14 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // Machine-to-machine unclaimed Spoke discovery & 6-digit code pairing endpoints.
+    // Machine-to-machine unclaimed Spoke discovery & on-demand 6-digit code pairing endpoints.
     if matches!(
         req.path.as_str(),
-        "/api/pair/hub" | "/api/pair/announce" | "/api/pair/poll"
+        "/api/pair/hub"
+            | "/api/pair/announce"
+            | "/api/pair/poll"
+            | "/api/pair/local-accept"
+            | "/api/pair/local-reject"
     ) {
         let (status, payload) = handle_pair_public_http(&req, &state);
         let _ = write_json(&mut write_half, status, &payload, None).await;
@@ -750,7 +754,12 @@ async fn route_api(
         ("GET", ["api", "pair", "unclaimed"]) => run(Request::ListUnclaimedDevices),
         ("POST", ["api", "pair", "challenge"]) => {
             let v = json_body!();
-            run(Request::ChallengeUnclaimedDevice { device_id: field!(v, "device_id") })
+            run(Request::ChallengeUnclaimedDevice {
+                device_id: field!(v, "device_id"),
+                device_name: opt!(v, "device_name"),
+                kids: def!(v, "kids", Vec::new()),
+                prefer_lan: def!(v, "prefer_lan", false),
+            })
         }
         ("POST", ["api", "pair", "approve"]) => {
             let v = json_body!();
@@ -863,6 +872,20 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
             }
             (200, json!(state.poll_unclaimed_grant(device_id, nonce)))
         }
+        ("POST", "/api/pair/local-accept") => match parse_json::<PairLocalDecisionBody>(&req.body) {
+            Ok(b) => match state.handle_pair_local_accept(b) {
+                Ok(resp) => (200, json!(resp)),
+                Err((st, msg)) => (st, json!({ "error": msg })),
+            },
+            Err(e) => (400, json!({ "error": e })),
+        },
+        ("POST", "/api/pair/local-reject") => match parse_json::<PairLocalDecisionBody>(&req.body) {
+            Ok(b) => match state.handle_pair_local_reject(b) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err((st, msg)) => (st, json!({ "error": msg })),
+            },
+            Err(e) => (400, json!({ "error": e })),
+        },
         _ => (405, json!({ "error": "method not allowed" })),
     }
 }

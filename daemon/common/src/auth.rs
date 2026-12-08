@@ -228,6 +228,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::JoinHubManual { .. }
         | Request::ListUnclaimedDevices
         | Request::ChallengeUnclaimedDevice { .. }
+        | Request::AcceptPairingChallenge
+        | Request::RejectPairingChallenge
         | Request::ApproveUnclaimedDevice { .. }
         | Request::AddFocusWindow { .. }
         | Request::RemoveFocusWindow { .. }

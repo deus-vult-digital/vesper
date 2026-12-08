@@ -135,19 +135,17 @@ if (( SPOKE_MODE == 1 )); then
   printf '\n==> Kid'\''s machine '\''%s'\'' is installed and paired to Hub (%s)!\n' "$DEVICE_NAME" "$HUB_URL"
 else
   wait_daemon || true
-  PAIR_CODE=""
+  PAIR_ELIGIBLE="0"
   if command -v vesperctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    PAIR_CODE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; p=json.load(sys.stdin).get("data",{}).get("payload",{}); print(p.get("code","") if p.get("eligible") else "")' 2>/dev/null || true)"
+    PAIR_ELIGIBLE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; p=json.load(sys.stdin).get("data",{}).get("payload",{}); print("1" if p.get("eligible") else "0")' 2>/dev/null || echo 0)"
   fi
   printf '\n==> Vesper is installed (auto-updates via pacman -Syu / omarchy update)!\n\n'
   printf 'Setting up as your main Parent Hub?\n  Launch Vesper from your app launcher (Super + Space), click the shield icon in your Omarchy bar, or run: vesperctl setup claim-owner\n'
-  if [[ -n "$PAIR_CODE" ]]; then
+  if [[ "$PAIR_ELIGIBLE" == "1" ]]; then
     printf '\nSetting up as a Kid'\''s Computer? (No flags or tokens needed!)\n'
-    printf '  ┌──────────────────────────────────────────────────────────┐\n'
-    printf '  │  Pair Code:  %s   (valid for 15 minutes)           │\n' "$PAIR_CODE"
-    printf '  └──────────────────────────────────────────────────────────┘\n'
-    printf '  Open Vesper on your parent PC or phone -> Setup -> Multi-Machine Sync -> Connect,\n'
-    printf '  then enter this code to pair automatically over Home Wi-Fi or Tailscale.\n'
-    printf '  (Need a new code later? Run: vesperctl setup pair-code --refresh)\n'
+    printf '  This PC is now automatically discoverable over Tailscale or Home Wi-Fi.\n'
+    printf '  Open Vesper on your parent PC or phone -> click Claim, then either:\n'
+    printf '    1. Click "Accept & Connect" when the prompt pops up on this PC, OR\n'
+    printf '    2. Enter the 6-digit code shown on this PC into your parent Hub.\n'
   fi
 fi

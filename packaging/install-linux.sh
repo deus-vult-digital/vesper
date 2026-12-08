@@ -94,12 +94,12 @@ if (( SPOKE_MODE == 1 )); then
   printf '\nThis kid machine (%s) is paired to %s.\nVerify sync with: vesperctl sync status\n' "$DEVICE_NAME" "$HUB_URL"
 else
   wait_daemon || true
-  PAIR_CODE=""
+  PAIR_ELIGIBLE="0"
   if command -v vesperctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    PAIR_CODE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; p=json.load(sys.stdin).get("data",{}).get("payload",{}); print(p.get("code","") if p.get("eligible") else "")' 2>/dev/null || true)"
+    PAIR_ELIGIBLE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; p=json.load(sys.stdin).get("data",{}).get("payload",{}); print("1" if p.get("eligible") else "0")' 2>/dev/null || echo 0)"
   fi
   printf '\nSetting up as your main Parent Hub?\n  1. Claim ownership:        vesperctl setup claim-owner\n  2. Open Guardian Console:  vesper-console\n  3. Optional bedtime PAM:   sudo vesperctl setup pam --enable\n  4. Optional phone access:  vesperctl setup lan --enable  (or vesperctl setup tailscale)\n'
-  if [[ -n "$PAIR_CODE" ]]; then
-    printf '\nSetting up as a Kid'\''s Computer? (No flags or tokens needed!)\n  Pair Code: %s  (valid for 15 minutes)\n  Open Vesper on your parent PC or phone -> Setup -> Multi-Machine Sync -> Connect,\n  then enter this code to pair automatically over Home Wi-Fi or Tailscale.\n' "$PAIR_CODE"
+  if [[ "$PAIR_ELIGIBLE" == "1" ]]; then
+    printf '\nSetting up as a Kid'\''s Computer? (No flags or tokens needed!)\n  This PC is now discoverable by your parent Hub over Tailscale or Home Wi-Fi.\n  Open Vesper on your parent PC -> click Claim, then enter the 6-digit code shown here or run: vesperctl setup pair-accept\n'
   fi
 fi

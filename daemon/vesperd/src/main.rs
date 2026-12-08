@@ -708,47 +708,83 @@ mod tests {
         let mut spoke = make_state(15);
         spoke.sync.device_id = "alex-laptop-id".into(); spoke.sync.device_name = "alex-laptop".into();
         assert!(spoke.is_unclaimed_for_pairing());
-        let pair_info = spoke.get_pair_code_info(false);
-        assert!(pair_info.eligible);
-        let display_code = pair_info.code.expect("6-digit code");
-        let (code_digits, nonce, _) = spoke.active_local_pair_params().expect("active params");
+        // Initially unclaimed PC has NO upfront code until challenged by Hub!
+        let idle_info = spoke.get_pair_code_info(false);
+        assert!(idle_info.eligible && idle_info.code.is_none());
+        let (code_before, nonce, _) = spoke.local_pair_params();
+        assert!(code_before.is_none());
 
         let r_hub = raw_tcp_http(addr, "GET /api/pair/hub HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(r_hub.starts_with("HTTP/1.1 200 OK") && r_hub.contains("\"vesper_hub\":true"));
 
-        let announce_body = serde_json::to_string(&PairAnnounceBody {
-            device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.6.0".into(),
+        // 1. Spoke announces itself without a code yet (always discoverable while unclaimed).
+        let announce_idle = serde_json::to_string(&PairAnnounceBody {
+            device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.42".into()),
             candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
-            nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
+            nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
-        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_body)).await.starts_with("HTTP/1.1 200 OK"));
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_idle)).await.starts_with("HTTP/1.1 200 OK"));
+        assert!(matches!(hub.handle_request(&admin, Request::ListUnclaimedDevices), Response::Ok { data: ResponseData::UnclaimedDevices { devices } } if devices.len() == 1 && !devices[0].code_ready && !devices[0].challenged));
 
-        assert!(matches!(hub.handle_request(&admin, Request::ListUnclaimedDevices), Response::Ok { data: ResponseData::UnclaimedDevices { devices } } if devices.len() == 1 && devices[0].device_id == "alex-laptop-id" && devices[0].candidate_users[0].username == "alex"));
-        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "alex-laptop-id".into() }), Response::Ok { data: ResponseData::PairingChallenged { .. } }));
-
+        // 2. Hub clicks Claim -> sends challenge; Spoke polls, generates on-demand 6-digit code, and commits.
+        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "alex-laptop-id".into(), device_name: Some("Alex Laptop".into()), kids: vec!["alex".into()], prefer_lan: true }), Response::Ok { data: ResponseData::PairingChallenged { .. } }));
         let poll_req = format!("GET /api/pair/poll?device_id=alex-laptop-id&nonce={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let r_chal = raw_tcp_http(addr, &poll_req).await;
         assert!(r_chal.starts_with("HTTP/1.1 200 OK"));
         let chal_resp: PairPollResponse = serde_json::from_str(r_chal.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert!(chal_resp.status == "challenge" && chal_resp.hub_name.is_some());
 
+        let (code_digits, display_code, _) = spoke.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
+        assert!(spoke.get_pair_code_info(false).challenge_hub_name.as_deref() == Some("odin"));
+        let announce_commit = serde_json::to_string(&PairAnnounceBody {
+            device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
+            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.42".into()),
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
+            nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
+        }).unwrap();
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_commit)).await.starts_with("HTTP/1.1 200 OK"));
+        assert!(matches!(hub.handle_request(&admin, Request::ListUnclaimedDevices), Response::Ok { data: ResponseData::UnclaimedDevices { devices } } if devices[0].challenged && devices[0].code_ready));
+
+        // 3a. Approval on Hub via 6-digit code (wrong code rejected, right code succeeds).
         let wrong_code = if code_digits == "000000" { "111111" } else { "000000" };
         assert!(matches!(hub.handle_request(&admin, Request::ApproveUnclaimedDevice { device_id: "alex-laptop-id".into(), code: wrong_code.into(), device_name: Some("Alex's Laptop".into()), kids: vec!["alex".into()], prefer_lan: true }), Response::Error { code: ErrorCode::BadRequest, .. }));
         assert!(matches!(hub.handle_request(&admin, Request::ApproveUnclaimedDevice { device_id: "alex-laptop-id".into(), code: display_code, device_name: Some("Alex Laptop".into()), kids: vec!["alex".into()], prefer_lan: true }), Response::Ok { data: ResponseData::PairingApproved { .. } }));
         assert_eq!(hub.effective_sync_role(), SyncRole::Hub);
 
         let r_poll = raw_tcp_http(addr, &poll_req).await;
-        assert!(r_poll.starts_with("HTTP/1.1 200 OK"));
         let poll_resp: PairPollResponse = serde_json::from_str(r_poll.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(poll_resp.status, "approved");
-
         let grant = open_pairing_grant(&nonce, &code_digits, &poll_resp.grant.unwrap()).expect("decrypt grant");
         assert_eq!((grant.device_name.as_str(), grant.sync_token.as_str()), ("Alex Laptop", hub.effective_sync_token().unwrap().as_str()));
 
         spoke.activate_paired_spoke(&grant.hub_url, &grant.sync_token, &grant.device_name, &grant.kids).expect("activate spoke");
         assert_eq!((spoke.effective_sync_role(), spoke.effective_device_name().as_str()), (SyncRole::Spoke, "Alex Laptop"));
         assert!(!spoke.is_unclaimed_for_pairing() && !spoke.get_pair_code_info(true).eligible);
+
+        // 3b. Dual approval test: second unclaimed spoke accepts directly on the kid's PC via /api/pair/local-accept!
+        let mut spoke2 = make_state(15);
+        spoke2.sync.device_id = "sam-pc-id".into(); spoke2.sync.device_name = "sam-pc".into();
+        let (_, nonce2, _) = spoke2.local_pair_params();
+        let ann2 = serde_json::to_string(&PairAnnounceBody {
+            device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
+            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.43".into()),
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
+            nonce: nonce2.clone(), commitment: String::new(),
+        }).unwrap();
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2)).await.starts_with("HTTP/1.1 200 OK"));
+        // Unchallenged local-accept MUST be rejected (prevents rogue PC from pairing uninvited!)
+        let unchal_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"123456\"}}");
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &unchal_body)).await.starts_with("HTTP/1.1 403"));
+        // Once Hub clicks Claim (challenge), local-accept succeeds and returns the encrypted grant immediately!
+        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true }), Response::Ok { .. }));
+        let (code2, _, _) = spoke2.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
+        let acc_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"{code2}\"}}");
+        let r_acc = raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await;
+        assert!(r_acc.starts_with("HTTP/1.1 200 OK"));
+        let acc_resp: PairPollResponse = serde_json::from_str(r_acc.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let grant2 = open_pairing_grant(&nonce2, &code2, &acc_resp.grant.unwrap()).expect("open local-accept grant");
+        assert_eq!((grant2.device_name.as_str(), grant2.kids.as_slice()), ("Sam Desktop", &["sam".to_string()][..]));
         srv.abort();
     }
 

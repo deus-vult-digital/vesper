@@ -401,7 +401,10 @@ Ui.Panel {
               anchors.margins: Style.space(8)
               spacing: Style.space(2)
 
-              BodyLabel { opacity: 0.78; text: strings.t("admin.pairCodeTitle") }
+              BodyLabel {
+                opacity: 0.78
+                text: strings.t("admin.pairCodeTitle").arg(root.setupState.pairChallengeHub !== "" ? root.setupState.pairChallengeHub : "Vesper Hub")
+              }
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
@@ -412,6 +415,27 @@ Ui.Panel {
                 font.bold: true
               }
               BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
+              Row {
+                visible: root.setupState.pairChallengeHub !== ""
+                width: parent.width
+                spacing: Style.space(6)
+                ActionBtn {
+                  width: (parent.width - Style.space(6)) / 2
+                  text: strings.t("admin.pairAccept")
+                  enabled: !root.famService || !root.famService.actionBusy
+                  onClicked: {
+                    if (root.famService && root.famService.acceptPairChallenge()) {
+                      root.localFeedback = strings.t("admin.pairAccepted")
+                    }
+                  }
+                }
+                ActionBtn {
+                  width: (parent.width - Style.space(6)) / 2
+                  text: strings.t("admin.pairDecline")
+                  enabled: !root.famService || !root.famService.actionBusy
+                  onClicked: { if (root.famService) root.famService.rejectPairChallenge() }
+                }
+              }
             }
           }
 

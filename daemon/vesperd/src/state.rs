@@ -33,7 +33,8 @@ use crate::maint::{
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::pair::{
-    HubPairingRegistry, LocalPairSession, PairAnnounceBody, PairPollResponse, PairingGrantPayload,
+    ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
+    PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
 };
 use crate::remote::{
     DEFAULT_REMOTE_KEYS_DIR, REMOTE_GLIFF_HELPER, probe_remote_environment,
@@ -278,16 +279,36 @@ impl DaemonState {
         }
     }
 
-    pub fn active_local_pair_params(&self) -> Option<(String, String, Vec<String>)> {
+    pub fn local_pair_params(&self) -> (Option<String>, String, Vec<String>) {
         let g = self.local_pair.lock().expect("local pair lock");
-        g.is_active().then(|| (g.code_digits.clone(), g.nonce.clone(), g.manual_hub_urls.clone()))
+        (g.active_code().map(str::to_string), g.nonce.clone(), g.manual_hub_urls.clone())
+    }
+
+    pub fn activate_incoming_pair_challenge(&self, hub_name: &str, hub_url: &str) -> (String, String, u64) {
+        let mut g = self.local_pair.lock().expect("local pair lock");
+        let digits = g.activate_challenge(hub_name.to_string(), hub_url.to_string());
+        let display = format_pair_code(&digits);
+        let rem = g.remaining_secs();
+        (digits, display, rem)
+    }
+
+    pub fn take_local_pair_decision(&self) -> Option<(LocalPairDecision, String, String, Option<String>)> {
+        let mut g = self.local_pair.lock().expect("local pair lock");
+        let decision = g.pending_decision.take()?;
+        let hub_url = g.challenge_hub_url.clone()?;
+        let nonce = g.nonce.clone();
+        let code = g.active_code().map(str::to_string);
+        if decision == LocalPairDecision::Reject {
+            g.clear_challenge();
+        }
+        Some((decision, hub_url, nonce, code))
     }
 
     pub fn update_discovered_hubs(&self, hubs: Vec<String>) {
         self.local_pair.lock().expect("local pair lock").discovered_hubs = hubs;
     }
 
-    pub fn get_pair_code_info(&self, refresh: bool) -> SpokePairCodeInfo {
+    pub fn get_pair_code_info(&self, ensure_or_refresh: bool) -> SpokePairCodeInfo {
         if !self.is_unclaimed_for_pairing() {
             let reason = match self.effective_sync_role() {
                 SyncRole::Spoke => "Already paired as a kid's Spoke machine",
@@ -297,10 +318,8 @@ impl DaemonState {
             return self.local_pair.lock().expect("local pair lock").to_info(false, Some(reason.to_string()));
         }
         let mut g = self.local_pair.lock().expect("local pair lock");
-        if refresh || !g.is_active() {
-            let prev = g.manual_hub_urls.clone();
-            *g = LocalPairSession::fresh();
-            g.manual_hub_urls = prev;
+        if ensure_or_refresh {
+            g.ensure_code(true);
             drop(g);
             self.wake_pair_loop();
             return self.local_pair.lock().expect("local pair lock").to_info(true, None);
@@ -312,10 +331,61 @@ impl DaemonState {
         if !self.can_accept_spoke_pairing() {
             return Err("this machine is not accepting spoke pairing".to_string());
         }
-        let (is_new, count) = self.hub_pairing.lock().expect("hub pairing lock").record_announcement(body)?;
-        if is_new {
+        let (changed, count) = self.hub_pairing.lock().expect("hub pairing lock").record_announcement(body)?;
+        if changed {
             self.emit(Event::UnclaimedDevicesChanged { count });
         }
+        Ok(())
+    }
+
+    pub fn handle_pair_local_accept(&self, body: PairLocalDecisionBody) -> Result<PairPollResponse, (u16, String)> {
+        if !self.can_accept_spoke_pairing() {
+            return Err((403, "this machine is not accepting spoke pairing".to_string()));
+        }
+        let Some(code) = body.code.as_deref() else {
+            return Err((400, "missing 6-digit code".to_string()));
+        };
+        let Some((dev, opts)) = self.hub_pairing.lock().expect("hub pairing lock").challenge_options_for(&body.device_id) else {
+            return Err((404, "no active pairing request for this computer".to_string()));
+        };
+        let sync_token = match self.ensure_hub_token_and_enable() {
+            Ok(t) => t,
+            Err(_) => return Err((500, "failed to prepare Hub sync token".to_string())),
+        };
+        let (ts_url, lan_url) = self.probe_hub_urls();
+        let hub_url = if opts.prefer_lan || dev.transport == "lan" { lan_url.or(ts_url) } else { ts_url.or(lan_url) }
+            .ok_or_else(|| (400, "Hub has no active LAN or Tailscale URL".to_string()))?;
+        let device_name = opts
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .unwrap_or(&dev.hostname)
+            .to_string();
+        let kids: Vec<String> = if !opts.kids.is_empty() {
+            opts.kids
+        } else {
+            dev.candidate_users.iter().map(|c| c.username.clone()).collect()
+        };
+        let payload = PairingGrantPayload { hub_url, sync_token, device_name, kids: kids.clone() };
+        let (sealed, approved_name, remaining) = self
+            .hub_pairing
+            .lock()
+            .expect("hub pairing lock")
+            .accept_local(&body.device_id, &body.nonce, code, payload)?;
+        let _ = self.lock_store().append_audit(
+            AuditSeverity::Info,
+            "local-accept",
+            "spoke_pairing_approved",
+            &format!("kid's computer '{approved_name}' ({}) accepted Hub pairing request directly (kids: {kids:?})", body.device_id),
+        );
+        self.emit(Event::UnclaimedDevicesChanged { count: remaining });
+        Ok(PairPollResponse { status: "approved".to_string(), grant: Some(sealed), hub_name: None })
+    }
+
+    pub fn handle_pair_local_reject(&self, body: PairLocalDecisionBody) -> Result<(), (u16, String)> {
+        let count = self.hub_pairing.lock().expect("hub pairing lock").reject_local(&body.device_id, &body.nonce)?;
+        self.emit(Event::UnclaimedDevicesChanged { count });
         Ok(())
     }
 
@@ -778,14 +848,20 @@ impl DaemonState {
             Request::GetPairCode { refresh } => Response::ok(ResponseData::PairCode(self.get_pair_code_info(refresh))),
             Request::JoinHubManual { hub_url } => self.handle_join_hub_manual(&hub_url),
             Request::ListUnclaimedDevices => Response::ok(ResponseData::UnclaimedDevices { devices: self.list_unclaimed_devices() }),
-            Request::ChallengeUnclaimedDevice { device_id } => {
+            Request::ChallengeUnclaimedDevice { device_id, device_name, kids, prefer_lan } => {
                 let hub_name = self.effective_device_name();
-                match self.hub_pairing.lock().expect("hub pairing lock").challenge(&device_id, &hub_name) {
-                    Ok(()) => Response::ok(ResponseData::PairingChallenged { device_id }),
+                let opts = ChallengeOptions { device_name, kids, prefer_lan };
+                match self.hub_pairing.lock().expect("hub pairing lock").challenge(&device_id, &hub_name, opts) {
+                    Ok(count) => {
+                        self.emit(Event::UnclaimedDevicesChanged { count });
+                        Response::ok(ResponseData::PairingChallenged { device_id })
+                    }
                     Err((404, msg)) => Response::err(ErrorCode::NotFound, msg),
                     Err((_, msg)) => Response::err(ErrorCode::BadRequest, msg),
                 }
             }
+            Request::AcceptPairingChallenge => self.handle_accept_pairing_challenge(),
+            Request::RejectPairingChallenge => self.handle_reject_pairing_challenge(),
             Request::ApproveUnclaimedDevice { device_id, code, device_name, kids, prefer_lan } => {
                 self.handle_approve_unclaimed_device(peer, &device_id, &code, device_name.as_deref(), kids, prefer_lan)
             }
@@ -1941,17 +2017,45 @@ impl DaemonState {
         }
         {
             let mut g = self.local_pair.lock().expect("local pair lock");
-            if !g.is_active() {
-                let prev = g.manual_hub_urls.clone();
-                *g = LocalPairSession::fresh();
-                g.manual_hub_urls = prev;
-            }
             if !g.manual_hub_urls.iter().any(|u| u == clean) {
                 g.manual_hub_urls.push(clean.to_string());
             }
         }
         self.wake_pair_loop();
         Response::ok(ResponseData::PairCode(self.get_pair_code_info(false)))
+    }
+
+    fn handle_accept_pairing_challenge(&self) -> Response {
+        if !self.is_unclaimed_for_pairing() {
+            return Response::err(ErrorCode::Conflict, "This machine is already claimed or paired.");
+        }
+        let hub_name = {
+            let mut g = self.local_pair.lock().expect("local pair lock");
+            if g.active_code().is_none() || g.challenge_hub_url.is_none() {
+                return Response::err(ErrorCode::BadRequest, "No active pairing request from a parent Hub to accept.");
+            }
+            g.pending_decision = Some(LocalPairDecision::Accept);
+            g.challenge_hub_name.clone().unwrap_or_else(|| "Vesper Hub".to_string())
+        };
+        self.wake_pair_loop();
+        Response::ok(ResponseData::PairingAccepted { hub_name })
+    }
+
+    fn handle_reject_pairing_challenge(&self) -> Response {
+        let has_hub = {
+            let mut g = self.local_pair.lock().expect("local pair lock");
+            if g.challenge_hub_url.is_some() {
+                g.pending_decision = Some(LocalPairDecision::Reject);
+                true
+            } else {
+                g.clear_challenge();
+                false
+            }
+        };
+        if has_hub {
+            self.wake_pair_loop();
+        }
+        Response::ok(ResponseData::PairingRejected)
     }
 
     fn handle_approve_unclaimed_device(

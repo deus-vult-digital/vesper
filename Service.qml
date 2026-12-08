@@ -184,6 +184,14 @@ Item {
     return runAction("redeem", ["bank", "redeem", String(Model.clampMinutes(minutes))])
   }
 
+  function acceptPairChallenge() {
+    return runAction("pair_accept", ["setup", "pair-accept"])
+  }
+
+  function rejectPairChallenge() {
+    return runAction("pair_reject", ["setup", "pair-reject"])
+  }
+
   function pauseFamily(minutes, reason) {
     var args = ["pause"]
     var mins = Math.round(Number(minutes) || 0)
@@ -237,7 +245,9 @@ Item {
       refresh()
     } else if (evt.event === "pair_code_requested") {
       if (evt.pairCode) {
-        sendNotification("Vesper Pairing Request", (evt.hubName || "Vesper Hub") + " wants to connect — Pair Code: " + evt.pairCode, "critical")
+        let hub = evt.hubName || "Vesper Hub"
+        sendNotification("Vesper Pairing Request", hub + " wants to connect — Code: " + evt.pairCode + " (click Accept on screen or enter on " + hub + ")", "critical")
+        summonOverlay({ mode: "pair_request", pairCode: evt.pairCode, hubName: hub, enforced: false })
       }
       refreshSetup()
     }
@@ -320,8 +330,12 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank" }
+            const okMsgs = { grant: "Time granted", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined" }
             msg = okMsgs[actionProc.actionKind] || "Request sent"
+            if (actionProc.actionKind === "pair_accept" || actionProc.actionKind === "pair_reject") {
+              root.hideOverlay()
+              root.refreshSetup()
+            }
           } else if (parsed && parsed.message) {
             msg = Model.sanitizePlainText(parsed.message, 160)
           }

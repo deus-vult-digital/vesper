@@ -20,7 +20,8 @@ use crate::state::DaemonState;
 use crate::sync::constant_time_eq;
 
 pub const DISCOVERY_UDP_PORT: u16 = 8481;
-pub const PAIR_CODE_TTL_SECS: u64 = 15 * 60;
+pub const PAIR_CODE_TTL_SECS: u64 = 10 * 60;
+const CHALLENGE_TTL_SECS: i64 = 5 * 60;
 const UNCLAIMED_TTL_SECS: i64 = 90;
 const MAX_UNCLAIMED_DEVICES: usize = 32;
 const MAX_CODE_ATTEMPTS: u8 = 5;
@@ -71,6 +72,21 @@ pub struct PairPollResponse {
     pub hub_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairLocalDecisionBody {
+    pub device_id: String,
+    pub nonce: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChallengeOptions {
+    pub device_name: Option<String>,
+    pub kids: Vec<String>,
+    pub prefer_lan: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PendingUnclaimed {
     device: UnclaimedDevice,
@@ -78,6 +94,9 @@ struct PendingUnclaimed {
     commitment: String,
     failed_attempts: u8,
     challenge_hub_name: Option<String>,
+    challenge_pending_poll: bool,
+    challenge_expires_at: Option<DateTime<Utc>>,
+    challenge_options: ChallengeOptions,
     approved_grant: Option<SealedGrant>,
 }
 
@@ -90,6 +109,14 @@ impl HubPairingRegistry {
     fn prune(&mut self, now: DateTime<Utc>) {
         self.entries
             .retain(|_, e| (now - e.device.last_seen).num_seconds() <= UNCLAIMED_TTL_SECS);
+        for e in self.entries.values_mut() {
+            if e.challenge_expires_at.is_some_and(|exp| exp <= now) {
+                e.challenge_hub_name = None;
+                e.challenge_pending_poll = false;
+                e.challenge_expires_at = None;
+                e.device.challenged = false;
+            }
+        }
     }
 
     pub fn record_announcement(&mut self, body: PairAnnounceBody) -> Result<(bool, usize), String> {
@@ -97,7 +124,8 @@ impl HubPairingRegistry {
         if device_id.is_empty() || device_id.len() > 96 {
             return Err("invalid device_id".to_string());
         }
-        if !is_hex_len(&body.nonce, 16, 64) || !is_hex_len(&body.commitment, 64, 64) {
+        let has_commit = !body.commitment.trim().is_empty();
+        if !is_hex_len(&body.nonce, 16, 64) || (has_commit && !is_hex_len(&body.commitment, 64, 64)) {
             return Err("invalid pairing nonce or commitment".to_string());
         }
         let now = Utc::now();
@@ -118,8 +146,10 @@ impl HubPairingRegistry {
         }
         .to_string();
 
+        let mut notify_change = is_new;
         if let Some(existing) = self.entries.get_mut(device_id) {
-            let nonce_changed = existing.nonce != body.nonce || existing.commitment != body.commitment;
+            let nonce_changed = existing.nonce != body.nonce;
+            let commit_changed = existing.commitment != body.commitment;
             existing.device.hostname = clean_hostname;
             existing.device.version = clean_version;
             existing.device.distro = clean_distro;
@@ -135,8 +165,19 @@ impl HubPairingRegistry {
                 existing.commitment = body.commitment;
                 existing.failed_attempts = 0;
                 existing.challenge_hub_name = None;
+                existing.challenge_pending_poll = false;
+                existing.challenge_expires_at = None;
                 existing.approved_grant = None;
+                existing.device.challenged = false;
+                existing.device.code_ready = has_commit;
                 existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
+                notify_change = true;
+            } else if commit_changed {
+                existing.commitment = body.commitment;
+                existing.failed_attempts = 0;
+                existing.device.code_ready = has_commit;
+                existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
+                notify_change = true;
             }
         } else {
             self.entries.insert(
@@ -154,11 +195,16 @@ impl HubPairingRegistry {
                         first_seen: now,
                         last_seen: now,
                         attempts_remaining: MAX_CODE_ATTEMPTS,
+                        challenged: false,
+                        code_ready: has_commit,
                     },
                     nonce: body.nonce,
                     commitment: body.commitment,
                     failed_attempts: 0,
                     challenge_hub_name: None,
+                    challenge_pending_poll: false,
+                    challenge_expires_at: None,
+                    challenge_options: ChallengeOptions::default(),
                     approved_grant: None,
                 },
             );
@@ -169,7 +215,7 @@ impl HubPairingRegistry {
             .values()
             .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
             .count();
-        Ok((is_new, visible_count))
+        Ok((notify_change, visible_count))
     }
 
     pub fn list_unclaimed(&mut self) -> Vec<UnclaimedDevice> {
@@ -211,6 +257,14 @@ impl HubPairingRegistry {
             ));
         }
 
+        if entry.commitment.is_empty() {
+            return Err((
+                409,
+                "waiting for the kid's computer to generate its 6-digit code — try again in 2 seconds"
+                    .to_string(),
+            ));
+        }
+
         let expected = compute_commitment(&entry.nonce, &digits);
         if !constant_time_eq(&expected, &entry.commitment) {
             entry.failed_attempts = entry.failed_attempts.saturating_add(1);
@@ -239,8 +293,14 @@ impl HubPairingRegistry {
         Ok((final_name, remaining_visible))
     }
 
-    pub fn challenge(&mut self, device_id: &str, hub_name: &str) -> Result<(), (u16, String)> {
-        self.prune(Utc::now());
+    pub fn challenge(
+        &mut self,
+        device_id: &str,
+        hub_name: &str,
+        options: ChallengeOptions,
+    ) -> Result<usize, (u16, String)> {
+        let now = Utc::now();
+        self.prune(now);
         let Some(entry) = self.entries.get_mut(device_id.trim()) else {
             return Err((
                 404,
@@ -248,7 +308,85 @@ impl HubPairingRegistry {
             ));
         };
         entry.challenge_hub_name = Some(sanitize_label(hub_name, "Vesper Hub", 64));
-        Ok(())
+        entry.challenge_pending_poll = true;
+        entry.challenge_expires_at = Some(now + chrono::Duration::seconds(CHALLENGE_TTL_SECS));
+        entry.challenge_options = options;
+        entry.device.challenged = true;
+        let visible = self
+            .entries
+            .values()
+            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
+            .count();
+        Ok(visible)
+    }
+
+    pub fn challenge_options_for(&mut self, device_id: &str) -> Option<(UnclaimedDevice, ChallengeOptions)> {
+        self.prune(Utc::now());
+        self.entries
+            .get(device_id.trim())
+            .map(|e| (e.device.clone(), e.challenge_options.clone()))
+    }
+
+    pub fn accept_local(
+        &mut self,
+        device_id: &str,
+        nonce: &str,
+        raw_code: &str,
+        payload: PairingGrantPayload,
+    ) -> Result<(SealedGrant, String, usize), (u16, String)> {
+        let now = Utc::now();
+        self.prune(now);
+        let digits = normalize_pair_code(raw_code)
+            .ok_or_else(|| (400, "invalid 6-digit code in local acceptance".to_string()))?;
+        let key = device_id.trim();
+        let Some(entry) = self.entries.get(key) else {
+            return Err((404, "no active pairing request for this computer".to_string()));
+        };
+        if entry.challenge_expires_at.is_none_or(|exp| exp <= now) {
+            return Err((403, "no active Hub claim request to accept".to_string()));
+        }
+        if !constant_time_eq(&entry.nonce, nonce.trim()) {
+            return Err((403, "pairing nonce mismatch".to_string()));
+        }
+        if !entry.commitment.is_empty() {
+            let expected = compute_commitment(&entry.nonce, &digits);
+            if !constant_time_eq(&expected, &entry.commitment) {
+                return Err((403, "pairing code commitment mismatch".to_string()));
+            }
+        }
+        let hub_nonce = random_hex(16);
+        let sealed = seal_pairing_grant(&entry.nonce, &hub_nonce, &digits, &payload)
+            .map_err(|e| (500, e))?;
+        let final_name = payload.device_name;
+        self.entries.remove(key);
+        let remaining = self
+            .entries
+            .values()
+            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
+            .count();
+        Ok((sealed, final_name, remaining))
+    }
+
+    pub fn reject_local(&mut self, device_id: &str, nonce: &str) -> Result<usize, (u16, String)> {
+        self.prune(Utc::now());
+        let Some(entry) = self.entries.get_mut(device_id.trim()) else {
+            return Err((404, "device not found".to_string()));
+        };
+        if !constant_time_eq(&entry.nonce, nonce.trim()) {
+            return Err((403, "pairing nonce mismatch".to_string()));
+        }
+        entry.challenge_hub_name = None;
+        entry.challenge_pending_poll = false;
+        entry.challenge_expires_at = None;
+        entry.commitment.clear();
+        entry.device.challenged = false;
+        entry.device.code_ready = false;
+        let visible = self
+            .entries
+            .values()
+            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
+            .count();
+        Ok(visible)
     }
 
     pub fn poll(&mut self, device_id: &str, nonce: &str) -> PairPollResponse {
@@ -269,12 +407,13 @@ impl HubPairingRegistry {
         }
         if let Some(entry) = self.entries.get_mut(key)
             && constant_time_eq(&entry.nonce, nonce.trim())
-            && let Some(hub_name) = entry.challenge_hub_name.take()
+            && entry.challenge_pending_poll
         {
+            entry.challenge_pending_poll = false;
             return PairPollResponse {
                 status: "challenge".to_string(),
                 grant: None,
-                hub_name: Some(hub_name),
+                hub_name: entry.challenge_hub_name.clone(),
             };
         }
         PairPollResponse {
@@ -285,34 +424,79 @@ impl HubPairingRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPairDecision {
+    Accept,
+    Reject,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalPairSession {
-    pub code_digits: String,
+    pub code_digits: Option<String>,
     pub nonce: String,
-    pub expires_at: Instant,
+    pub code_expires_at: Option<Instant>,
     pub manual_hub_urls: Vec<String>,
     pub discovered_hubs: Vec<String>,
+    pub challenge_hub_name: Option<String>,
+    pub challenge_hub_url: Option<String>,
+    pub pending_decision: Option<LocalPairDecision>,
 }
 
 impl LocalPairSession {
     pub fn fresh() -> Self {
         Self {
-            code_digits: generate_pair_code_digits(),
+            code_digits: None,
             nonce: random_hex(16),
-            expires_at: Instant::now() + Duration::from_secs(PAIR_CODE_TTL_SECS),
+            code_expires_at: None,
             manual_hub_urls: Vec::new(),
             discovered_hubs: Vec::new(),
+            challenge_hub_name: None,
+            challenge_hub_url: None,
+            pending_decision: None,
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.expires_at > Instant::now()
+    pub fn active_code(&self) -> Option<&str> {
+        let exp = self.code_expires_at?;
+        if exp > Instant::now() {
+            self.code_digits.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn ensure_code(&mut self, force_new: bool) -> String {
+        if !force_new && let Some(existing) = self.active_code() {
+            return existing.to_string();
+        }
+        let code = generate_pair_code_digits();
+        self.code_digits = Some(code.clone());
+        self.code_expires_at = Some(Instant::now() + Duration::from_secs(PAIR_CODE_TTL_SECS));
+        code
+    }
+
+    pub fn activate_challenge(&mut self, hub_name: String, hub_url: String) -> String {
+        let code = generate_pair_code_digits();
+        self.code_digits = Some(code.clone());
+        self.code_expires_at = Some(Instant::now() + Duration::from_secs(CHALLENGE_TTL_SECS as u64));
+        self.challenge_hub_name = Some(hub_name);
+        self.challenge_hub_url = Some(hub_url);
+        self.pending_decision = None;
+        code
+    }
+
+    pub fn clear_challenge(&mut self) {
+        self.code_digits = None;
+        self.code_expires_at = None;
+        self.challenge_hub_name = None;
+        self.challenge_hub_url = None;
+        self.pending_decision = None;
     }
 
     pub fn remaining_secs(&self) -> u64 {
-        self.expires_at
-            .saturating_duration_since(Instant::now())
-            .as_secs()
+        self.code_expires_at
+            .map(|e| e.saturating_duration_since(Instant::now()).as_secs())
+            .unwrap_or(0)
     }
 
     pub fn to_info(&self, eligible: bool, reason: Option<String>) -> SpokePairCodeInfo {
@@ -323,20 +507,25 @@ impl LocalPairSession {
                 expires_in_secs: 0,
                 discovered_hubs: Vec::new(),
                 reason,
+                challenge_hub_name: None,
             };
         }
         let rem = self.remaining_secs();
+        let active_code = (rem > 0)
+            .then(|| self.code_digits.as_deref().map(format_pair_code))
+            .flatten();
         SpokePairCodeInfo {
             eligible: true,
-            code: if rem > 0 {
-                Some(format_pair_code(&self.code_digits))
+            code: active_code.clone(),
+            expires_in_secs: rem,
+            discovered_hubs: self.discovered_hubs.clone(),
+            reason: if active_code.is_none() {
+                Some("Ready to pair — click Claim on your parent Hub to generate a code".to_string())
             } else {
                 None
             },
-            expires_in_secs: rem,
-            discovered_hubs: self.discovered_hubs.clone(),
-            reason: if rem == 0 {
-                Some("Pair code expired — click Refresh or run `vesperctl setup pair-code --refresh`".to_string())
+            challenge_hub_name: if active_code.is_some() {
+                self.challenge_hub_name.clone()
             } else {
                 None
             },
@@ -593,12 +782,64 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                 continue;
             }
 
-            let Some((code_digits, nonce, manual_urls)) = state.active_local_pair_params() else {
-                if wakeup.changed().await.is_err() {
-                    return;
+            // Handle any pending Accept / Reject decision clicked locally on this kid's PC.
+            if let Some((decision, hub_url, nonce, maybe_code)) = state.take_local_pair_decision() {
+                match decision {
+                    LocalPairDecision::Accept => {
+                        if let Some(code_digits) = maybe_code {
+                            let body = PairLocalDecisionBody {
+                                device_id: state.sync.device_id.clone(),
+                                nonce: nonce.clone(),
+                                code: Some(code_digits.clone()),
+                            };
+                            match crate::http_client::http_post_json::<_, PairPollResponse>(
+                                &format!("{hub_url}/api/pair/local-accept"),
+                                5,
+                                None,
+                                &body,
+                            )
+                            .await
+                            {
+                                Ok(resp) if resp.status == "approved" => {
+                                    if let Some(sealed) = resp.grant {
+                                        match open_pairing_grant(&nonce, &code_digits, &sealed) {
+                                            Ok(grant) => {
+                                                info!(hub = %grant.hub_url, name = %grant.device_name, "locally accepted Hub pairing; activating Spoke mode");
+                                                if let Err(e) = state.activate_paired_spoke(
+                                                    &grant.hub_url, &grant.sync_token, &grant.device_name, &grant.kids,
+                                                ) {
+                                                    warn!("failed to activate paired Spoke: {e}");
+                                                } else {
+                                                    state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
+                                                    continue;
+                                                }
+                                            }
+                                            Err(e) => warn!("rejected invalid grant after local accept: {e}"),
+                                        }
+                                    }
+                                }
+                                Ok(resp) => warn!("local accept returned status={}", resp.status),
+                                Err(e) => warn!("local accept request to {hub_url} failed: {e}"),
+                            }
+                        }
+                    }
+                    LocalPairDecision::Reject => {
+                        let body = PairLocalDecisionBody {
+                            device_id: state.sync.device_id.clone(),
+                            nonce,
+                            code: None,
+                        };
+                        let _ = crate::http_client::http_post_json_unit(
+                            &format!("{hub_url}/api/pair/local-reject"),
+                            4,
+                            &body,
+                        )
+                        .await;
+                    }
                 }
-                continue;
-            };
+            }
+
+            let (code_digits_opt, nonce, manual_urls) = state.local_pair_params();
 
             let mut targets: Vec<(String, String, String)> = Vec::new(); // (url, transport, label)
             let mut seen_urls: HashSet<String> = HashSet::new();
@@ -651,13 +892,15 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                 let empty_set = HashSet::new();
                 let candidates = discover_candidate_accounts(&empty_set);
                 let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
-                let commitment = match cached_commit.as_ref() {
-                    Some((n, c, com)) if n == &nonce && c == &code_digits => com.clone(),
-                    _ => {
-                        let com = compute_commitment(&nonce, &code_digits);
-                        cached_commit = Some((nonce.clone(), code_digits.clone(), com.clone()));
+                let mut active_code = code_digits_opt;
+                let mut commitment = match (&active_code, cached_commit.as_ref()) {
+                    (Some(c), Some((n, cc, com))) if n == &nonce && cc == c => com.clone(),
+                    (Some(c), _) => {
+                        let com = compute_commitment(&nonce, c);
+                        cached_commit = Some((nonce.clone(), c.clone(), com.clone()));
                         com
                     }
+                    (None, _) => String::new(),
                 };
 
                 for (hub_url, transport, _) in &targets {
@@ -673,7 +916,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         distro: maint.distro.clone(),
                         is_omarchy: maint.is_omarchy,
                         transport: transport.clone(),
-                        address: addr,
+                        address: addr.clone(),
                         candidate_users: candidates.clone(),
                         nonce: nonce.clone(),
                         commitment: commitment.clone(),
@@ -695,25 +938,35 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         crate::http_client::http_get_json::<PairPollResponse>(&poll_url, 3).await
                     {
                         if poll.status == "challenge" {
-                            let info = state.get_pair_code_info(false);
-                            if let Some(display_code) = info.code {
-                                let hub_name = poll
-                                    .hub_name
-                                    .unwrap_or_else(|| "Vesper Hub".to_string());
-                                info!(
-                                    hub = %hub_name,
-                                    "Hub requested pairing confirmation; displaying 6-digit code on screen"
-                                );
-                                state.emit_event(Event::PairCodeRequested {
-                                    code: display_code,
-                                    hub_name,
-                                    expires_in_secs: info.expires_in_secs,
-                                });
-                            }
+                            let hub_name = poll.hub_name.unwrap_or_else(|| "Vesper Hub".to_string());
+                            let (fresh_digits, display_code, expires_in_secs) =
+                                state.activate_incoming_pair_challenge(&hub_name, hub_url);
+                            let fresh_commit = compute_commitment(&nonce, &fresh_digits);
+                            cached_commit = Some((nonce.clone(), fresh_digits.clone(), fresh_commit.clone()));
+                            active_code = Some(fresh_digits);
+                            commitment = fresh_commit.clone();
+
+                            // Immediately announce the fresh on-demand commitment back to this Hub.
+                            let mut commit_body = body.clone();
+                            commit_body.commitment = fresh_commit;
+                            let _ = crate::http_client::http_post_json_unit(
+                                &format!("{hub_url}/api/pair/announce"),
+                                4,
+                                &commit_body,
+                            )
+                            .await;
+
+                            info!(hub = %hub_name, "Hub requested pairing; generated on-demand 6-digit code");
+                            state.emit_event(Event::PairCodeRequested {
+                                code: display_code,
+                                hub_name,
+                                expires_in_secs,
+                            });
                         } else if poll.status == "approved"
                             && let Some(sealed) = poll.grant
+                            && let Some(ref code_digits) = active_code
                         {
-                            match open_pairing_grant(&nonce, &code_digits, &sealed) {
+                            match open_pairing_grant(&nonce, code_digits, &sealed) {
                                 Ok(grant) => {
                                     info!(
                                         hub = %grant.hub_url,

@@ -48,6 +48,7 @@
     focusPauseBudget: true,
     bankPickerKid: "",
     connectingDeviceId: "",
+    openSections: {},
     showManualPairing: false,
     hubPairing: null,
     pairingMachineName: "kids-pc",
@@ -84,6 +85,11 @@
   }
 
   const clear = (n) => { while (n.firstChild) n.removeChild(n.firstChild); };
+  function mountKeepScroll(root, nodes) {
+    const sx = window.scrollX, sy = window.scrollY;
+    root.replaceChildren(...nodes.filter(Boolean));
+    if (sx !== 0 || sy !== 0) window.scrollTo(sx, sy);
+  }
   const enc = encodeURIComponent;
   const btn = (label, cls, onClick, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "button", onClick, ...extra }, label);
   const submitBtn = (label, cls, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "submit", ...extra }, label);
@@ -442,12 +448,92 @@
     );
   }
 
+  function renderUnclaimedRow(u, rerender) {
+    const expanded = state.connectingDeviceId === u.device_id;
+    const cands = u.candidate_users || [];
+    let form = null;
+    if (expanded) {
+      const codeIn = el("input", { type: "text", class: "mono", placeholder: "482-917", inputmode: "numeric", maxlength: "9" });
+      const nameIn = el("input", { type: "text", value: u.hostname || "kids-pc", placeholder: "e.g. alex-laptop" });
+      const kidBoxes = cands.map((c) => ({ username: c.username, box: makeCheckbox(true, `${c.display_name || c.username} (@${c.username})`) }));
+      form = el("form", {
+        class: "sub-box",
+        onSubmit: (e) => {
+          e.preventDefault();
+          const code = codeIn.value.trim();
+          if (!code) { showToast("Enter the 6-digit code shown on the kid's computer (or click Accept on it)"); return; }
+          const dName = nameIn.value.trim() || u.hostname;
+          act("POST", "/api/pair/approve", {
+            device_id: u.device_id, code, device_name: dName,
+            kids: kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username), prefer_lan: u.transport === "lan",
+          }, `Connected ${dName}!`, { onSuccess: () => { state.connectingDeviceId = ""; setTimeout(() => refreshOverview(true), 2500); } });
+        },
+      },
+        el("div", { class: "kid-sub mb-8" }, u.code_ready
+          ? `A 6-digit code is now showing on ${u.hostname}'s screen — enter it below OR click "Accept & Connect" directly on ${u.hostname} (${u.attempts_remaining || 5} tries left):`
+          : `Requesting a fresh 6-digit code on ${u.hostname}'s screen (takes ~2s)… Once it appears, enter it below or click Accept directly on ${u.hostname}.`),
+        el("div", { class: "form-grid two" }, field("6-digit Pair Code", codeIn), field("Friendly machine name", nameIn)),
+        kidBoxes.length > 0 ? el("div", { class: "mt-10" },
+          el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Auto-enroll detected child account(s) on this computer:"),
+          ...kidBoxes.map((kb) => el("div", { style: "margin-bottom:4px;" }, kb.box.row))
+        ) : null,
+        el("div", { class: "btn-row mt-10" },
+          submitBtn("Confirm & Pair", "hot sm"),
+          btn("Re-send Code", "sm", async () => {
+            try { await api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: nameIn.value.trim() || u.hostname, kids: kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username), prefer_lan: u.transport === "lan" }); showToast(`Sent fresh code request to ${u.hostname}`); } catch (e) { showToast(e.message); }
+          }),
+          btn("Cancel", "sm ml-auto", () => { state.connectingDeviceId = ""; rerender(); })
+        )
+      );
+    }
+
+    return el("div", { style: "padding:10px 0;border-bottom:1px solid var(--line);" },
+      el("div", { class: "card-head", style: "margin:0;" },
+        el("div", null,
+          el("div", { class: "row-title" }, u.hostname),
+          el("div", { class: "kid-sub mono" }, `${u.is_omarchy ? "Omarchy" : (u.distro || "Linux")} · v${u.version}${u.address ? ` · ${u.address}` : ""}${cands.length ? ` · accounts: ${cands.map((c) => c.username).join(", ")}` : ""}`)
+        ),
+        el("div", { class: "btn-row gap-6" },
+          makePill("plan", u.transport === "tailscale" ? "Tailscale" : u.transport === "lan" ? "Home Wi-Fi" : "Direct"),
+          btn(expanded ? "Close" : "Claim", expanded ? "sm" : "hot sm", async () => {
+            if (expanded) { state.connectingDeviceId = ""; rerender(); return; }
+            state.connectingDeviceId = u.device_id;
+            rerender();
+            try {
+              await api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: u.hostname, kids: cands.map((c) => c.username), prefer_lan: u.transport === "lan" });
+              showToast(`Requested code on ${u.hostname} — enter it here or click Accept on ${u.hostname}`);
+            } catch (e) { showToast(e.message); }
+          })
+        )
+      ),
+      form
+    );
+  }
+
+  async function scanForKidComputers() {
+    await refreshOverview(false);
+    const unclaimed = state.overview?.sync?.unclaimed || [];
+    const setup = state.overview?.setup || {};
+    const lanOn = Boolean(setup.web_access?.lan_enabled);
+    const tsOn = Boolean(setup.tailscale?.serve_active);
+    if (unclaimed.length > 0) {
+      showToast(`Found ${unclaimed.length} unclaimed computer${unclaimed.length === 1 ? "" : "s"} — click Claim!`);
+    } else if (!lanOn && tsOn) {
+      showToast("None found yet — Tailscale discovery is ON; enable Home Wi-Fi (LAN) below if the kid's PC isn't on Tailscale");
+    } else if (!lanOn && !tsOn) {
+      showToast("Enable Tailscale Serve or Home Wi-Fi (LAN) first so kid PCs can find this Hub");
+    } else {
+      showToast("Scanned — waiting for an unclaimed kid's PC to announce");
+    }
+  }
+
   function renderOverview() {
     const root = document.getElementById("tab-overview");
-    clear(root);
+    const out = [];
     const kids = state.overview.children || [];
     const reqs = state.overview.pending_requests || [];
-    const setup = state.overview.setup || { tailscale: {} };
+    const setup = state.overview.setup || { tailscale: {}, web_access: {} };
+    const unclaimed = state.overview.sync?.unclaimed || [];
     const prog = setupProgress(setup);
     const activeCount = kids.filter((k) => k.status.online && !k.status.session_locked && k.status.access.allowed).length;
 
@@ -455,13 +541,26 @@
       el("div", { class: "caps", style: "color:var(--dim);" }, label),
       el("div", { class: `kpi-val${valCls ? ` ${valCls}` : ""}`, style: valStyle }, String(val))
     );
-    root.appendChild(el("div", { class: "kpi-strip" },
+    out.push(el("div", { class: "kpi-strip" },
       kpi("Children", kids.length, "grad"),
       kpi("Active Now", activeCount, "", activeCount > 0 ? "color:var(--ok);" : ""),
       kpi("Requests", reqs.length, "", reqs.length > 0 ? "color:var(--o1);" : "", reqs.length > 0 ? "hotp clickable" : "clickable", () => setTab("requests")),
       kpi("Tailscale", setup.tailscale?.serve_active ? `:${setup.tailscale.serve_port || 8443}` : "Setup", "mono",
         `font-size:16px;padding-top:4px;color:${setup.tailscale?.serve_active ? "var(--ok)" : "var(--o1)"};`, "clickable", () => setTab("settings"))
     ));
+
+    if (unclaimed.length > 0) {
+      out.push(el("div", { class: "card hotp" },
+        el("div", { class: "card-head", style: "margin-bottom:6px;" },
+          el("div", null,
+            makeEyebrow("New Kid's Computer Found", `${unclaimed.length} ready to claim`),
+            el("div", { class: "kid-sub" }, "Click Claim to pop up a 6-digit code & Accept button on the kid's computer.")
+          ),
+          btn("Scan", "sm", scanForKidComputers)
+        ),
+        ...unclaimed.map((u) => renderUnclaimedRow(u, renderOverview))
+      ));
+    }
 
     const hubVer = state.overview.version || "";
     const syncDevices = state.overview.sync?.devices || [];
@@ -473,7 +572,7 @@
       return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
     });
     if (outdatedFleet.length > 0) {
-      root.appendChild(el("div", { class: "card hotp" },
+      out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:0;" },
           el("div", null,
             makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
@@ -487,19 +586,39 @@
     }
 
     if (reqs.length > 0) {
-      root.appendChild(makeEyebrow("Needs Attention", `${reqs.length} pending`));
-      for (const r of reqs) root.appendChild(renderRequestCard(r, true));
-      root.appendChild(el("div", { style: "height:14px;" }));
+      out.push(makeEyebrow("Needs Attention", `${reqs.length} pending`));
+      for (const r of reqs) out.push(renderRequestCard(r, true));
+      out.push(el("div", { style: "height:14px;" }));
     }
-    if (!prog.allDone) root.appendChild(renderSetupWizardCard(true));
-    if (kids.length === 0) return;
+    if (kids.length === 0 && unclaimed.length === 0) {
+      const lanOn = Boolean(setup.web_access?.lan_enabled);
+      const tsOn = Boolean(setup.tailscale?.serve_active);
+      out.push(el("div", { class: "card" },
+        el("div", { class: "card-head", style: "margin-bottom:8px;" },
+          el("div", null,
+            makeEyebrow("Kid's Computers", "1-Click Claim"),
+            el("div", { class: "kid-name" }, "Connect a Kid's Computer"),
+            el("div", { class: "kid-sub" }, "Run this on your kid's PC (no flags needed) — it will appear right here automatically.")
+          ),
+          btn("Scan", "sm", scanForKidComputers)
+        ),
+        codeLine(INSTALL_CMD, "Install command copied", "Copy", "mb-10"),
+        el("div", { class: "btn-row gap-6" },
+          makePill(tsOn ? "ok" : "", tsOn ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
+          makePill(lanOn ? "ok" : "warn", lanOn ? "Home Wi-Fi Discovery: ON" : "Home Wi-Fi Discovery: OFF"),
+          btn("Configure in Setup →", "sm ml-auto", () => setTab("settings"))
+        )
+      ));
+    }
+    if (!prog.allDone) out.push(renderSetupWizardCard(true));
+    if (kids.length === 0) { mountKeepScroll(root, out); return; }
 
     const anyLocked = kids.some((k) => k.status?.access?.lock_reason === "manual_lock");
     const allHoliday = kids.every((k) => k.status?.holiday_today);
     const doPause = (minutes, reason) => act("POST", "/api/family/pause", { minutes, reason },
       reason ? `Paused all kids (${reason})` : minutes ? `Paused all kids for ${minutes}m` : "Paused all kids");
 
-    root.appendChild(el("div", { class: "card-head mb-10" },
+    out.push(el("div", { class: "card-head mb-10" },
       makeEyebrow("Household", `${kids.length} enrolled`),
       el("div", { class: "btn-row gap-6" },
         btn(allHoliday ? "No School: ON" : "No School Today", allHoliday ? "ok sm" : "sm",
@@ -625,19 +744,18 @@
           : null
       ));
     }
-    root.appendChild(grid);
+    out.push(grid);
+    mountKeepScroll(root, out);
   }
 
   function renderRequests() {
     const root = document.getElementById("tab-requests");
-    clear(root);
     const reqs = state.overview.pending_requests || [];
     if (reqs.length === 0) {
-      root.appendChild(el("div", { class: "card" }, makeEyebrow("Inbox", "All clear"), el("div", { class: "empty" }, "No pending screen-time or app unlock requests right now. New requests appear here instantly over SSE.")));
+      mountKeepScroll(root, [el("div", { class: "card" }, makeEyebrow("Inbox", "All clear"), el("div", { class: "empty" }, "No pending screen-time or app unlock requests right now. New requests appear here instantly over SSE."))]);
       return;
     }
-    root.appendChild(makeEyebrow("Pending Approvals", `${reqs.length} waiting`));
-    for (const r of reqs) root.appendChild(renderRequestCard(r, true));
+    mountKeepScroll(root, [makeEyebrow("Pending Approvals", `${reqs.length} waiting`), ...reqs.map((r) => renderRequestCard(r, true))]);
   }
 
   function renderKidPillBar(onSelect) {
@@ -649,19 +767,18 @@
 
   function renderRules() {
     const root = document.getElementById("tab-rules");
-    clear(root);
     const kids = state.overview.children || [];
     if (kids.length === 0) {
-      root.appendChild(el("div", { class: "card" }, el("div", { class: "kid-name" }, "No child accounts enrolled"),
+      mountKeepScroll(root, [el("div", { class: "card" }, el("div", { class: "kid-name" }, "No child accounts enrolled"),
         el("div", { class: "empty" }, "Enroll a child in Setup first to configure schedules, game limits, and DNS filtering."),
-        btn("Go to Setup", "hot", () => setTab("settings"))));
+        btn("Go to Setup", "hot", () => setTab("settings")))]);
       return;
     }
 
     const current = kids.find((k) => k.status.child.username === state.selectedKid) || kids[0];
     state.selectedKid = current.status.child.username;
     const kidEnc = enc(state.selectedKid);
-    root.appendChild(renderKidPillBar(() => renderRules()));
+    const pillBar = renderKidPillBar(() => renderRules());
 
     // 1. Daily Schedule & Bedtime
     const wd = current.schedules.find((s) => (s.day_mask & 0b0011111) !== 0) || { daily_limit_mins: 120, allowed_windows: [] };
@@ -908,16 +1025,15 @@
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web Filter", "hot"))
     );
 
-    root.append(schedForm, focusWinCard, appsCard, webCard);
+    mountKeepScroll(root, [pillBar, schedForm, focusWinCard, appsCard, webCard]);
   }
 
   function renderActivity() {
     const root = document.getElementById("tab-activity");
-    clear(root);
     const kids = state.overview.children || [];
-    if (kids.length === 0) { root.appendChild(el("div", { class: "card" }, el("div", { class: "empty" }, "Enroll a child in Setup to view 7-day activity reports."))); return; }
+    if (kids.length === 0) { mountKeepScroll(root, [el("div", { class: "card" }, el("div", { class: "empty" }, "Enroll a child in Setup to view 7-day activity reports."))]); return; }
 
-    root.appendChild(renderKidPillBar((u) => loadReport(u)));
+    const pillBar = renderKidPillBar((u) => loadReport(u));
     const repData = state.reportCache[state.selectedKid];
     const chartCard = el("div", { class: "card" },
       el("div", { class: "card-head" },
@@ -964,72 +1080,124 @@
     }
 
     const audit = state.overview.audit || [];
-    root.append(chartCard, el("div", { class: "card" },
+    mountKeepScroll(root, [pillBar, chartCard, el("div", { class: "card" },
       makeEyebrow("Audit Trail", "Recent Security & Policy Events"),
       ...(audit.length === 0 ? [el("div", { class: "empty" }, "No audit events yet.")]
         : audit.slice(0, 15).map((e) => el("div", { class: "list-row" },
             el("div", null, el("div", { style: "font-size:13px;font-weight:500;" }, `${e.action} · ${e.actor}`), el("div", { class: "kid-sub" }, e.details)),
             makePill(e.severity === "severe" ? "danger" : e.severity === "warn" ? "warn" : "", e.severity)
           )))
-    ));
+    )]);
   }
 
   function renderSettings() {
     const root = document.getElementById("tab-settings");
-    clear(root);
+    const out = [];
     const setup = state.overview.setup || { tailscale: {}, candidate_accounts: [] };
     const ts = setup.tailscale || {}, owner = setup.owner || null, kids = state.overview.children || [];
     const webAccess = setup.web_access || { local_port: 8480, local_url: "http://127.0.0.1:8480", lan_enabled: false, lan_urls: [], ufw_active: false };
     const pwaUrl = ts.serve_url || (webAccess.lan_enabled && webAccess.lan_urls?.[0]) || window.location.origin;
 
-    // 0. Primary Guardian / Owner
-    const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
-    root.appendChild(el("form", { class: owner ? "card" : "card hotp", onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false); } },
-      cardHead("Ownership", "Primary Guardian", owner ? owner.display_name : "Unclaimed Household",
-        owner ? `@${owner.username}${owner.tailscale_login ? ` · ${owner.tailscale_login}` : ""}` : "Claim ownership to bind this machine and Tailscale console to your guardian account.",
-        makePill(owner ? "ok" : "warn", owner ? "Owner" : "Unclaimed"), true),
-      el("div", { class: "inline-form" }, ownerEdit, submitBtn(owner ? "Update Owner Name" : "Claim Ownership", owner ? "" : "hot", { disabled: state.busyTailscale }))
+    const collapsibleCard = (key, eyebrowLead, eyebrowRest, title, summaryRight, defaultOpen, ...bodyNodes) => {
+      const isOpen = state.openSections[key] !== undefined ? state.openSections[key] : Boolean(defaultOpen);
+      return el("div", { class: "card" },
+        el("div", {
+          class: "collapse-head",
+          onClick: () => { state.openSections[key] = !isOpen; renderSettings(); },
+        },
+          el("div", null, makeEyebrow(eyebrowLead, eyebrowRest), el("div", { class: "row-title", style: "font-size:15px;margin-top:2px;" }, title)),
+          el("div", { class: "btn-row gap-6" }, summaryRight, el("span", { class: "collapse-chevron" }, isOpen ? "▾" : "▸"))
+        ),
+        isOpen ? el("div", { class: "divider" }, ...bodyNodes) : null
+      );
+    };
+
+    // 1. Kid's Computers (Multi-Machine Sync & 1-Click Claim — FIRST in Setup!)
+    const sync = state.overview.sync || { role: "standalone", devices: [], unclaimed: [] };
+    const devices = sync.devices || [], unclaimed = sync.unclaimed || [];
+    const defaultKid = kids[0]?.status?.child?.username || "alex";
+    const pairName = el("input", { type: "text", placeholder: "e.g. alex-laptop", value: state.pairingMachineName || "kids-pc" });
+    const pairKid = el("input", { type: "text", placeholder: "e.g. alex (or alex, sam)", value: state.pairingKidName !== undefined ? state.pairingKidName : defaultKid });
+    const buildSpokeOneLiner = (p) => {
+      const targetHub = p.hub_url || p.lan_hub_url || "https://<this-host>.<your-tailnet>.ts.net:8443";
+      const safeName = (pairName.value || "kids-pc").trim().replace(/[^A-Za-z0-9._-]/g, "") || "kids-pc";
+      const kidArgs = (pairKid.value || "").split(/[\s,]+/).map((k) => k.trim().replace(/[^a-z0-9_-]/g, "")).filter((k) => /^[a-z_][a-z0-9_-]{0,31}$/.test(k)).map((k) => ` --kid '${k}'`).join("");
+      return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArgs}`;
+    };
+    const pairCodeEl = state.hubPairing ? el("code", null, buildSpokeOneLiner(state.hubPairing)) : null;
+    const syncPreview = () => {
+      state.pairingMachineName = pairName.value; state.pairingKidName = pairKid.value;
+      if (pairCodeEl && state.hubPairing) pairCodeEl.textContent = buildSpokeOneLiner(state.hubPairing);
+    };
+    pairName.addEventListener("input", syncPreview);
+    pairKid.addEventListener("input", syncPreview);
+
+    out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
+      cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.0"} · ${devices.length} paired`,
+        makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
+      ...(devices.length === 0 ? [] : [
+        el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
+        ...devices.map((d) => el("div", { class: "list-row" },
+          el("div", null, el("div", { class: "row-title" }, d.device_name),
+            el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
+          el("div", { class: "btn-row gap-6" },
+            d.gliff_ready ? makePill("ok", "Gliff") : null,
+            makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
+            btn("Remove", "danger sm", () => { if (confirm(`Remove synced device "${d.device_name}" from this Hub?`)) act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`); })
+          )
+        )),
+      ]),
+      sync.role !== "spoke" ? el("div", { class: devices.length > 0 ? "divider" : "" },
+        el("div", { class: "card-head", style: "margin-bottom:8px;" },
+          el("div", null, el("div", { class: "row-title" }, "Add a Kid's Computer"),
+            el("div", { class: "kid-sub" }, "Install Vesper on the kid's PC (no flags) — click Claim here, then enter the code OR click Accept on the kid's PC.")),
+          btn("Scan", "sm", scanForKidComputers)
+        ),
+        codeLine(INSTALL_CMD, "Install command copied", "Copy", "mb-10"),
+        el("div", { class: "btn-row gap-6 mb-10" },
+          makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
+          makePill(webAccess.lan_enabled ? "ok" : "warn", webAccess.lan_enabled ? "Home Wi-Fi Discovery: ON" : "Home Wi-Fi Discovery: OFF")
+        ),
+        !webAccess.lan_enabled ? el("div", { class: "kid-sub mb-8" },
+          ts.serve_active
+            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) below."
+            : "Enable Tailscale Serve or Home Wi-Fi (LAN) below so kid computers can discover this Hub."
+        ) : null,
+        webAccess.ufw_active ? codeLine(`sudo ufw allow ${webAccess.local_port || 8480}/tcp && sudo ufw allow 8481/udp`, "UFW LAN discovery command copied", "Copy UFW (Home Wi-Fi)", "mb-10") : null,
+        unclaimed.length === 0
+          ? el("div", { class: "empty", style: "margin:6px 0;" }, "Waiting for an unclaimed Vesper computer on Tailscale or Home Wi-Fi…")
+          : el("div", null, ...unclaimed.map((u) => renderUnclaimedRow(u, renderSettings))),
+        el("div", { class: "btn-row mt-10" },
+          btn(state.showManualPairing ? "Hide Manual 1-Line Command" : "Manual 1-Line Command (Advanced)", "sm", () => { state.showManualPairing = !state.showManualPairing; renderSettings(); }),
+          sync.role === "hub" ? btn("Rotate Sync Token", "sm", () => {
+            if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
+            act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
+          }) : null
+        ),
+        state.showManualPairing ? el("div", { class: "divider" },
+          el("form", {
+            onSubmit: (e) => {
+              e.preventDefault();
+              state.pairingMachineName = pairName.value.trim() || "kids-pc";
+              state.pairingKidName = pairKid.value.trim();
+              act("POST", "/api/sync/pairing", {}, "Hub pairing command ready", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; } });
+            },
+          },
+            el("div", { class: "form-grid two" }, field("Kid's machine name", pairName), field("Child Linux username", pairKid)),
+            el("div", { class: "btn-row mt-10" }, submitBtn(state.hubPairing ? "Refresh Pairing Command" : "Generate Manual Spoke Command", "hot sm"))
+          ),
+          state.hubPairing ? el("div", { class: "mt-10" }, el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied")))) : null
+        ) : null
+      ) : null
     ));
 
-    // 1. Local & Home Wi-Fi (LAN)
-    const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:120px;" });
-    root.appendChild(el("div", { class: "card" },
-      cardHead("Local & Home Wi-Fi", "Works Without Tailscale", "Local & LAN Guardian Console",
-        "Always available locally on this machine via one-time admin tickets. Enable Home Wi-Fi (LAN) to open the console from your phone on local Wi-Fi using your Parent PIN (6+ characters recommended).",
-        makePill(webAccess.lan_enabled ? "ok" : "", webAccess.lan_enabled ? "LAN Active" : "Local Only")),
-      urlBox(webAccess.local_url || "http://127.0.0.1:8480", "Local URL copied", "Copy Local"),
-      ...(webAccess.lan_enabled ? (webAccess.lan_urls || []).map((u) => urlBox(u, "LAN URL copied", "Copy LAN URL")) : []),
-      webAccess.lan_enabled && webAccess.ufw_active ? codeLine(`sudo ufw allow ${webAccess.local_port || 8480}/tcp`, "Firewall command copied", "Copy ufw") : null,
-      el("div", { class: "btn-row mt-12" },
-        lanPort,
-        btn(webAccess.lan_enabled ? "Disable LAN (Local Only)" : "Enable Home Wi-Fi (LAN)", webAccess.lan_enabled ? "danger" : "hot", () =>
-          act("POST", "/api/setup/lan", { enabled: !webAccess.lan_enabled, port: Number(lanPort.value) || 8480 },
-            !webAccess.lan_enabled ? "Home Wi-Fi (LAN) console enabled" : "LAN disabled (loopback only)")),
-        state.overview.auth_mode === "cookie" ? btn("Sign Out", "ml-auto", () => act("POST", "/api/auth/logout", {}, null, { refresh: false, onSuccess: () => setAuthGate(true, "Signed out") })) : null
-      )
-    ));
-
-    // 1b. Tailscale Serve
-    const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:130px;" });
-    root.appendChild(el("div", { class: "card" },
-      cardHead("Access Anywhere (Optional)", "Tailscale Serve · Automatic HTTPS + SSO", "Tailscale Remote Console",
-        ts.dns_name ? `${ts.dns_name}${ts.login_name ? ` · ${ts.login_name}` : ""}` : "Optional: install Tailscale for zero open LAN ports, automatic HTTPS, and access away from home.",
-        makePill(ts.serve_active ? "ok" : ts.running ? "warn" : "", ts.serve_active ? "Serve Active" : ts.running ? "Ready" : "Optional"), true),
-      ts.serve_active ? urlBox(pwaUrl, "PWA URL copied") : null,
-      el("div", { class: "btn-row mt-12" },
-        portInput,
-        btn(state.busyTailscale ? "Applying..." : ts.serve_active ? "Update Tailscale Port" : "1-Click Enable Tailscale Serve", "hot",
-          () => configureTailscale(portInput.value, false), { disabled: state.busyTailscale || !ts.installed }),
-        ts.serve_active ? btn("Disable Serve", "danger", () => configureTailscale(ts.serve_port || 8443, true), { disabled: state.busyTailscale }) : null
-      )
-    ));
-
-    // 2. Child Accounts
+    // 2. Household Child Accounts
     const uInput = el("input", { type: "text", placeholder: "Linux username (e.g. alex)", required: "true" });
     const dInput = el("input", { type: "text", placeholder: "Display name (e.g. Alex)" });
-    root.appendChild(el("div", { class: "card" },
-      makeEyebrow("Household Accounts", `${kids.length} enrolled`),
-      ...(kids.length === 0 ? [el("div", { class: "empty" }, "No enrolled child accounts yet.")]
+    out.push(el("div", { class: "card" },
+      makeEyebrow("02 · Household Accounts", `${kids.length} enrolled`),
+      ...(kids.length === 0 ? [el("div", { class: "empty" }, "No enrolled child accounts yet (kids on separate PCs can be auto-enrolled when you Claim their PC above).")]
         : kids.map((k) => {
             const c = k.status.child;
             const confirming = state.confirmRemoveKid === c.username;
@@ -1048,79 +1216,67 @@
         candidateButtons(setup.candidate_accounts || []),
         el("form", {
           onSubmit: async (e) => { e.preventDefault(); if (await enrollChildWithPreset(uInput.value, dInput.value, state.enrollPreset)) { uInput.value = ""; dInput.value = ""; } },
-        }, el("div", { class: "form-grid two" }, field("Linux username", uInput), field("Display name", dInput)), el("div", { class: "btn-row mt-12" }, submitBtn("Enroll Child", "hot")))
+        }, el("div", { class: "form-grid two" }, field("Linux username", uInput), field("Display name", dInput)), el("div", { class: "btn-row mt-12" }, submitBtn("Enroll Child", "hot sm")))
       )
     ));
 
-    // 3. Parent PIN
+    // 3. Combined Access, Ownership & Parent PIN (1 compact card instead of 4!)
+    const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
     const pinInput = pinInputEl("4–32 characters");
-    root.appendChild(el("form", {
-      class: "card",
-      onSubmit: (e) => { e.preventDefault(); const pin = pinInput.value; pinInput.value = ""; act("POST", "/api/settings/pin", { pin }, "Parent PIN updated"); },
-    },
-      cardHead("Security", "Argon2id + 3-Strikes Backoff", "Local Parent PIN", "Used on a child's Linux desktop for instant local unlocks.",
-        makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "Configured" : "Not Set")),
-      el("div", { class: "inline-form" }, pinInput, submitBtn(setup.pin_configured ? "Rotate PIN" : "Set PIN", "hot"))
-    ));
-
-    // 4. Remote Screen Assist (Gliff)
-    const remote = state.overview.remote || { keys: [], children: [] };
-    const remoteReady = Boolean(remote.gliff_server_installed && remote.sshd_active && remote.sshd_config_installed);
-    const remoteHost = remote.tailscale_host || window.location.hostname || "localhost";
-    const keyLabel = el("input", { type: "text", maxlength: "48", placeholder: "Guardian name (e.g. Dad)", required: "true" });
-    const keyPub = el("input", { type: "text", class: "mono", placeholder: "ssh-ed25519 AAAA... guardian@laptop", required: "true" });
-
-    root.appendChild(el("div", { class: "card" },
-      cardHead("Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
-        "Connect from a guardian desktop with gliff over Tailscale SSH. Keys live under /etc/vesper/authorized_keys (tamper-proof), and the guardian's name is visibly shown in the child's bar while viewing.",
-        makePill(remoteReady ? "ok" : "warn", remoteReady ? "Ready" : "Setup Needed")),
-      el("div", { class: "btn-row mb-12 gap-6" },
-        makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
-        makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
-        makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
-      ),
-      !remote.gliff_server_installed ? el("div", { class: "kid-sub mb-12" }, "Gliff ships preinstalled on Omarchy. On other Linux desktops, install gliff on both guardian and child machines.") : null,
-      el("div", { class: "divider" },
-        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Child Remote Access"),
-        ...((remote.children || []).length === 0 ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
-          : remote.children.map((rk) => {
-              const cmd = `gliff ${rk.username}@${remoteHost}`;
-              return el("div", { class: "list-row" },
-                el("div", null, el("div", { class: "row-title" }, rk.display_name),
-                  el("div", { class: "kid-sub mono" }, rk.active_session ? `@${rk.username} · ${rk.active_session.guardian_name} viewing now` : `@${rk.username}`)),
-                el("div", { class: "btn-row gap-6" },
-                  rk.enabled ? btn("Copy Command", "sm", () => copyText(cmd, `Copied: ${cmd}`), { title: `Copy ${cmd}` }) : null,
-                  btn(rk.enabled ? "Disable" : "Enable", rk.enabled ? "danger sm" : "ok sm", () =>
-                    act("POST", `/api/kids/${enc(rk.username)}/remote`, { enabled: !rk.enabled }, `${!rk.enabled ? "Enabled" : "Disabled"} Gliff screen assist for ${rk.display_name}`))
-                )
-              );
-            }))
+    const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
+    const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
+    out.push(el("div", { class: !owner ? "card hotp" : "card" },
+      cardHead("03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale", owner ? owner.display_name : "Unclaimed Household",
+        owner ? `@${owner.username}${owner.tailscale_login ? ` · ${owner.tailscale_login}` : ""}` : "Claim ownership to bind this machine to your guardian account.",
+        el("div", { class: "btn-row gap-6" },
+          makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),
+          makePill(webAccess.lan_enabled ? "ok" : "", webAccess.lan_enabled ? "LAN On" : "Local"),
+          makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale On" : "Tailscale Off")
+        ), true),
+      el("div", { class: "form-grid two" },
+        el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false); } },
+          field("Primary Guardian Name", ownerEdit),
+          el("div", { class: "btn-row mt-8" }, submitBtn(owner ? "Update Owner" : "Claim Ownership", owner ? "sm" : "hot sm", { disabled: state.busyTailscale }))
+        ),
+        el("form", { onSubmit: (e) => { e.preventDefault(); const pin = pinInput.value; pinInput.value = ""; act("POST", "/api/settings/pin", { pin }, "Parent PIN updated"); } },
+          field("Parent PIN (local unlocks & LAN login)", pinInput),
+          el("div", { class: "btn-row mt-8" }, submitBtn(setup.pin_configured ? "Rotate PIN" : "Set PIN", setup.pin_configured ? "sm" : "hot sm"))
+        )
       ),
       el("div", { class: "divider" },
-        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Authorized Guardian SSH Keys (${(remote.keys || []).length})`),
-        ...((remote.keys || []).length === 0 ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet. Add a guardian's SSH public key below to allow gliff connections.")]
-          : remote.keys.map((k) => el("div", { class: "list-row" },
-              el("div", null, el("div", { class: "row-title" }, k.label),
-                el("div", { class: "kid-sub mono" }, k.public_key.length > 56 ? `${k.public_key.slice(0, 32)}…${k.public_key.slice(-18)}` : k.public_key)),
-              btn("Remove", "danger sm", () => act("DELETE", `/api/remote/keys/${enc(k.id)}`, undefined, `Removed guardian key "${k.label}"`))
-            ))),
-        el("form", {
-          class: "mt-12",
-          onSubmit: (e) => {
-            e.preventDefault();
-            act("POST", "/api/remote/keys", { label: keyLabel.value.trim(), public_key: keyPub.value.trim() }, "Guardian SSH key added",
-              { onSuccess: () => { keyLabel.value = ""; keyPub.value = ""; } });
-          },
-        }, el("div", { class: "form-grid two" }, field("Guardian name (shown on child's bar)", keyLabel), field("SSH public key", keyPub)),
-          el("div", { class: "btn-row mt-12" }, submitBtn("Add Guardian Key", "hot")))
+        el("div", { class: "card-head", style: "margin-bottom:6px;" },
+          el("div", null, el("div", { class: "row-title" }, "Home Wi-Fi (LAN) Console & Discovery"),
+            el("div", { class: "kid-sub" }, webAccess.lan_enabled ? (webAccess.lan_urls?.[0] || "Active on LAN") : "Loopback only (127.0.0.1:8480). Enable to reach from phone or pair non-Tailscale PCs.")),
+          el("div", { class: "btn-row gap-6" },
+            lanPort,
+            btn(webAccess.lan_enabled ? "Disable LAN" : "Enable LAN", webAccess.lan_enabled ? "danger sm" : "hot sm", () =>
+              act("POST", "/api/setup/lan", { enabled: !webAccess.lan_enabled, port: Number(lanPort.value) || 8480 },
+                !webAccess.lan_enabled ? "Home Wi-Fi (LAN) enabled" : "LAN disabled (loopback only)")),
+            state.overview.auth_mode === "cookie" ? btn("Sign Out", "sm", () => act("POST", "/api/auth/logout", {}, null, { refresh: false, onSuccess: () => setAuthGate(true, "Signed out") })) : null
+          )
+        )
+      ),
+      el("div", { class: "divider" },
+        el("div", { class: "card-head", style: "margin-bottom:6px;" },
+          el("div", null, el("div", { class: "row-title" }, "Tailscale Serve (Automatic HTTPS + Anywhere Access)"),
+            el("div", { class: "kid-sub mono" }, ts.serve_active ? pwaUrl : (ts.dns_name ? `${ts.dns_name} (ready)` : "Optional: install Tailscale for zero open LAN ports"))),
+          el("div", { class: "btn-row gap-6" },
+            ts.serve_active ? btn("Copy URL", "sm", () => copyText(pwaUrl, "PWA URL copied")) : null,
+            portInput,
+            btn(state.busyTailscale ? "Applying…" : ts.serve_active ? "Update Port" : "Enable Tailscale", "hot sm",
+              () => configureTailscale(portInput.value, false), { disabled: state.busyTailscale || !ts.installed }),
+            ts.serve_active ? btn("Disable", "danger sm", () => configureTailscale(ts.serve_port || 8443, true), { disabled: state.busyTailscale }) : null
+          )
+        )
       )
     ));
 
-    // 5. System Updates & Remote App Installs
+    // 4. Collapsible: System Updates & Remote App Installs
     const maint = state.overview.maint || { devices: [], jobs: [] };
     const maintDevices = maint.devices || [], maintJobs = maint.jobs || [];
     const totalPending = maintDevices.reduce((a, d) => a + (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0), 0);
     const anyReboot = maintDevices.some((d) => d.reboot_required);
+    const anyRunning = maintDevices.some((d) => Boolean(d.active_job_id));
     const devSelect = el("select", null, ...maintDevices.map((d) => el("option", { value: d.device_id }, `${d.device_name}${d.is_local ? " (this host)" : d.online ? " (online)" : " (offline)"}`)));
     const srcSelect = el("select", null, el("option", { value: "system" }, "System package (pacman / apt / dnf)"), el("option", { value: "flatpak" }, "Flatpak (Flathub App ID)"));
     const pkgInput = el("input", { type: "text", class: "mono", placeholder: "e.g. blender, vlc, or org.gimp.GIMP", required: "true" });
@@ -1134,16 +1290,12 @@
       await triggerMaint({ device_id: devSelect.value || maintDevices[0]?.device_id || null, action, source: srcSelect.value, package_name: pkg }, `Queued ${verb} of ${pkg}`);
       pkgInput.value = "";
     };
-
     const hubVerSet = state.overview.version || "";
     const syncList = state.overview.sync?.devices || [];
-    root.appendChild(el("div", { class: "card" },
-      cardHead("System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
-        "Run unattended Omarchy/system updates, install approved packages or Flatpaks, and reboot synced machines inside an isolated systemd maintenance unit.",
-        el("div", { class: "btn-row gap-6" },
-          maintDevices.length > 1 ? btn("Update All Machines", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null,
-          makePill(anyReboot || totalPending > 0 ? "warn" : "ok", anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date")
-        )),
+    out.push(collapsibleCard("maint", "System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
+      makePill(anyReboot || totalPending > 0 ? "warn" : "ok", anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date"),
+      anyRunning || totalPending > 0,
+      maintDevices.length > 1 ? el("div", { class: "btn-row mb-10" }, btn("Update All Machines", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines"))) : null,
       ...maintDevices.map((d) => {
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
         const sd = syncList.find((x) => x.device_id === d.device_id);
@@ -1170,7 +1322,7 @@
         el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Install or Remove Approved Package / Flatpak"),
         el("form", { onSubmit: (e) => { e.preventDefault(); runPkgAction("install_package", "install"); } },
           el("div", { class: "form-grid two" }, field("Target machine", devSelect), field("Package source", srcSelect)),
-          el("div", { class: "inline-form mt-10" }, pkgInput, submitBtn("Install", "hot"), btn("Remove", "danger", () => runPkgAction("remove_package", "removal")))
+          el("div", { class: "inline-form mt-10" }, pkgInput, submitBtn("Install", "hot sm"), btn("Remove", "danger sm", () => runPkgAction("remove_package", "removal")))
         )
       ),
       maintJobs.length > 0 ? el("div", { class: "divider" },
@@ -1189,30 +1341,79 @@
       ) : null
     ));
 
-    // 6. Phone Notifications & Weekly Digest
+    // 5. Collapsible: Remote Screen Assist (Gliff)
+    const remote = state.overview.remote || { keys: [], children: [] };
+    const remoteReady = Boolean(remote.gliff_server_installed && remote.sshd_active && remote.sshd_config_installed);
+    const remoteHost = remote.tailscale_host || window.location.hostname || "localhost";
+    const keyLabel = el("input", { type: "text", maxlength: "48", placeholder: "Guardian name (e.g. Dad)", required: "true" });
+    const keyPub = el("input", { type: "text", class: "mono", placeholder: "ssh-ed25519 AAAA... guardian@laptop", required: "true" });
+    out.push(collapsibleCard("gliff", "Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
+      makePill(remoteReady ? "ok" : "warn", remoteReady ? `${(remote.keys || []).length} Key${(remote.keys || []).length === 1 ? "" : "s"}` : "Setup Needed"),
+      false,
+      el("div", { class: "btn-row mb-12 gap-6" },
+        makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
+        makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
+        makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
+      ),
+      el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Child Remote Access"),
+      ...((remote.children || []).length === 0 ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
+        : remote.children.map((rk) => {
+            const cmd = `gliff ${rk.username}@${remoteHost}`;
+            return el("div", { class: "list-row" },
+              el("div", null, el("div", { class: "row-title" }, rk.display_name),
+                el("div", { class: "kid-sub mono" }, rk.active_session ? `@${rk.username} · ${rk.active_session.guardian_name} viewing now` : `@${rk.username}`)),
+              el("div", { class: "btn-row gap-6" },
+                rk.enabled ? btn("Copy Command", "sm", () => copyText(cmd, `Copied: ${cmd}`), { title: `Copy ${cmd}` }) : null,
+                btn(rk.enabled ? "Disable" : "Enable", rk.enabled ? "danger sm" : "ok sm", () =>
+                  act("POST", `/api/kids/${enc(rk.username)}/remote`, { enabled: !rk.enabled }, `${!rk.enabled ? "Enabled" : "Disabled"} Gliff screen assist for ${rk.display_name}`))
+              )
+            );
+          })),
+      el("div", { class: "divider" },
+        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Authorized Guardian SSH Keys (${(remote.keys || []).length})`),
+        ...((remote.keys || []).length === 0 ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet.")]
+          : remote.keys.map((k) => el("div", { class: "list-row" },
+              el("div", null, el("div", { class: "row-title" }, k.label),
+                el("div", { class: "kid-sub mono" }, k.public_key.length > 56 ? `${k.public_key.slice(0, 32)}…${k.public_key.slice(-18)}` : k.public_key)),
+              btn("Remove", "danger sm", () => act("DELETE", `/api/remote/keys/${enc(k.id)}`, undefined, `Removed guardian key "${k.label}"`))
+            ))),
+        el("form", {
+          class: "mt-10",
+          onSubmit: (e) => {
+            e.preventDefault();
+            act("POST", "/api/remote/keys", { label: keyLabel.value.trim(), public_key: keyPub.value.trim() }, "Guardian SSH key added",
+              { onSuccess: () => { keyLabel.value = ""; keyPub.value = ""; } });
+          },
+        }, el("div", { class: "form-grid two" }, field("Guardian name (shown on child's bar)", keyLabel), field("SSH public key", keyPub)),
+          el("div", { class: "btn-row mt-10" }, submitBtn("Add Guardian Key", "hot sm")))
+      )
+    ));
+
+    // 6. Collapsible: Phone Notifications & Weekly Digest
     const notif = state.overview.notifications || {};
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
     const weeklyDigestBox = makeCheckbox(notif.weekly_digest === true, "Send automated Sunday evening 7-day family summary");
-    root.appendChild(el("form", {
-      class: "card",
-      onSubmit: (e) => {
-        e.preventDefault();
-        act("PUT", "/api/settings/notifications", { webhook_url: hookInput.value.trim(), pwa_url: pwaInput.value.trim(), on_requests: true, on_security_alerts: true, weekly_digest: weeklyDigestBox.input.checked }, "Notification settings saved");
+    out.push(collapsibleCard("alerts", "Alerts", "Phone Push via ntfy / Webhook", "Notifications & Weekly Digest",
+      makePill(notif.webhook_url ? "ok" : "", notif.webhook_url ? "Active" : "Not Set"),
+      false,
+      el("form", {
+        onSubmit: (e) => {
+          e.preventDefault();
+          act("PUT", "/api/settings/notifications", { webhook_url: hookInput.value.trim(), pwa_url: pwaInput.value.trim(), on_requests: true, on_security_alerts: true, weekly_digest: weeklyDigestBox.input.checked }, "Notification settings saved");
+        },
       },
-    },
-      makeEyebrow("Alerts", "Phone Push via ntfy / Webhook"),
-      el("div", { class: "kid-sub" }, "Get instant notifications when a child asks for more time, triggers 3 failed PIN attempts, or weekly Sunday summaries."),
-      el("div", { class: "form-grid" }, field("ntfy or webhook URL", hookInput), field("PWA click-through URL", pwaInput)),
-      el("div", { class: "mt-10" }, weeklyDigestBox.row),
-      el("div", { class: "btn-row mt-14" },
-        submitBtn("Save Alerts", "hot"),
-        btn("Send Test", "", () => act("POST", "/api/settings/notifications/test", undefined, "Test notification sent", { refresh: false })),
-        btn("Send Weekly Summary", "", () => act("POST", "/api/settings/notifications/digest", undefined, "Weekly summary sent", { refresh: false }))
+        el("div", { class: "form-grid" }, field("ntfy or webhook URL", hookInput), field("PWA click-through URL", pwaInput)),
+        el("div", { class: "mt-10" }, weeklyDigestBox.row),
+        el("div", { class: "btn-row mt-12" },
+          submitBtn("Save Alerts", "hot sm"),
+          btn("Send Test", "sm", () => act("POST", "/api/settings/notifications/test", undefined, "Test notification sent", { refresh: false })),
+          btn("Send Weekly Summary", "sm", () => act("POST", "/api/settings/notifications/digest", undefined, "Weekly summary sent", { refresh: false }))
+        )
       )
     ));
 
-    // 6b. Co-Guardians, Reward Presets, PAM & Config Backup
+    // 7. Collapsible: Advanced (Co-Guardians, Rewards, PAM Login Gate & Backup)
     const coGuardians = setup.co_guardians || [];
     const coGuardianInput = el("input", { type: "email", placeholder: "parent2@example.com (Tailscale login)" });
     const currentPresets = setup.reward_presets || [{ label: "Chores", minutes: 30 }, { label: "Reading", minutes: 30 }, { label: "Homework", minutes: 15 }];
@@ -1229,12 +1430,12 @@
         refreshOverview();
       } catch (err) { showToast(`Import failed: ${err.message}`); } finally { importInput.value = ""; }
     });
-
-    root.appendChild(el("div", { class: "card" },
-      makeEyebrow("Household & Security", "Co-Guardians, Rewards & PAM Login Gate"),
+    out.push(collapsibleCard("advanced", "Advanced", "Co-Guardians · Rewards · PAM · Backup", "Household & Security Options",
+      makePill(pamInfo.installed ? "ok" : "", pamInfo.installed ? "PAM Active" : "Optional"),
+      false,
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Co-Guardians (Additional Tailscale Logins)"),
       ...(coGuardians.length === 0
-        ? [el("div", { class: "kid-sub mb-8" }, "Only the Primary Owner can open the Tailscale console right now. Add a second parent's Tailscale login below.")]
+        ? [el("div", { class: "kid-sub mb-8" }, "Only the Primary Owner can open the Tailscale console right now.")]
         : coGuardians.map((cg) => el("div", { class: "list-row" }, el("span", { class: "mono", style: "font-size:13px;" }, cg),
             btn("Remove", "danger sm", () => act("DELETE", `/api/setup/guardians/${enc(cg)}`, undefined, `Removed Co-Guardian ${cg}`))))),
       el("form", {
@@ -1275,125 +1476,7 @@
       )
     ));
 
-    // 7. Multi-Machine Sync, Auto-Discovery & 6-Digit Code Pairing
-    const sync = state.overview.sync || { role: "standalone", devices: [], unclaimed: [] };
-    const devices = sync.devices || [], unclaimed = sync.unclaimed || [];
-    const defaultKid = kids[0]?.status?.child?.username || "alex";
-    const pairName = el("input", { type: "text", placeholder: "e.g. alex-laptop", value: state.pairingMachineName || "kids-pc" });
-    const pairKid = el("input", { type: "text", placeholder: "e.g. alex (or alex, sam)", value: state.pairingKidName !== undefined ? state.pairingKidName : defaultKid });
-    const buildSpokeOneLiner = (p) => {
-      const targetHub = p.hub_url || p.lan_hub_url || "https://<this-host>.<your-tailnet>.ts.net:8443";
-      const safeName = (pairName.value || "kids-pc").trim().replace(/[^A-Za-z0-9._-]/g, "") || "kids-pc";
-      const kidArgs = (pairKid.value || "").split(/[\s,]+/).map((k) => k.trim().replace(/[^a-z0-9_-]/g, "")).filter((k) => /^[a-z_][a-z0-9_-]{0,31}$/.test(k)).map((k) => ` --kid '${k}'`).join("");
-      return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArgs}`;
-    };
-    const pairCodeEl = state.hubPairing ? el("code", null, buildSpokeOneLiner(state.hubPairing)) : null;
-    const syncPreview = () => {
-      state.pairingMachineName = pairName.value; state.pairingKidName = pairKid.value;
-      if (pairCodeEl && state.hubPairing) pairCodeEl.textContent = buildSpokeOneLiner(state.hubPairing);
-    };
-    pairName.addEventListener("input", syncPreview);
-    pairKid.addEventListener("input", syncPreview);
-
-    const renderUnclaimed = (u) => {
-      const expanded = state.connectingDeviceId === u.device_id;
-      const cands = u.candidate_users || [];
-      let form = null;
-      if (expanded) {
-        const codeIn = el("input", { type: "text", class: "mono", placeholder: "482-917", inputmode: "numeric", maxlength: "9" });
-        const nameIn = el("input", { type: "text", value: u.hostname || "kids-pc", placeholder: "e.g. alex-laptop" });
-        const kidBoxes = cands.map((c) => ({ username: c.username, box: makeCheckbox(true, `${c.display_name || c.username} (@${c.username})`) }));
-        form = el("form", {
-          class: "sub-box",
-          onSubmit: (e) => {
-            e.preventDefault();
-            const code = codeIn.value.trim();
-            if (!code) { showToast("Enter the 6-digit code shown on the kid's computer"); return; }
-            const dName = nameIn.value.trim() || u.hostname;
-            act("POST", "/api/pair/approve", {
-              device_id: u.device_id, code, device_name: dName,
-              kids: kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username), prefer_lan: u.transport === "lan",
-            }, `Approved ${dName} — connecting now…`, { onSuccess: () => { state.connectingDeviceId = ""; setTimeout(() => refreshOverview(true), 2500); } });
-          },
-        },
-          el("div", { class: "kid-sub mb-8" }, `A 6-digit confirmation code was popped up on ${u.hostname}'s screen (also shown in its Omarchy bar or terminal) — enter it below to confirm (${u.attempts_remaining || 5} tries left):`),
-          el("div", { class: "form-grid two" }, field("6-digit Pair Code", codeIn), field("Friendly machine name", nameIn)),
-          kidBoxes.length > 0 ? el("div", { class: "mt-10" },
-            el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Auto-enroll detected child account(s) on this computer:"),
-            ...kidBoxes.map((kb) => el("div", { style: "margin-bottom:4px;" }, kb.box.row))
-          ) : null,
-          el("div", { class: "btn-row mt-10" }, submitBtn("Confirm & Pair Machine", "hot sm"), btn("Cancel", "sm", () => { state.connectingDeviceId = ""; renderSettings(); }))
-        );
-      }
-
-      return el("div", { style: "padding:10px 0;border-bottom:1px solid var(--line);" },
-        el("div", { class: "card-head", style: "margin:0;" },
-          el("div", null,
-            el("div", { class: "row-title" }, u.hostname),
-            el("div", { class: "kid-sub mono" }, `${u.is_omarchy ? "Omarchy" : (u.distro || "Linux")} · v${u.version}${u.address ? ` · ${u.address}` : ""}${cands.length ? ` · accounts: ${cands.map((c) => c.username).join(", ")}` : ""}`)
-          ),
-          el("div", { class: "btn-row gap-6" },
-            makePill("plan", u.transport === "tailscale" ? "Tailscale" : u.transport === "lan" ? "Home Wi-Fi" : "Direct"),
-            btn(expanded ? "Close" : "Connect", expanded ? "sm" : "hot sm", async () => {
-              if (expanded) { state.connectingDeviceId = ""; renderSettings(); return; }
-              state.connectingDeviceId = u.device_id;
-              renderSettings();
-              try { await api("POST", "/api/pair/challenge", { device_id: u.device_id }); showToast(`Code popped up on ${u.hostname} — enter it to confirm`); } catch (_) {}
-            })
-          )
-        ),
-        form
-      );
-    };
-
-    root.appendChild(el("div", { class: "card" },
-      cardHead("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.8.1"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
-      ...(devices.length === 0 ? [] : [
-        el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
-        ...devices.map((d) => el("div", { class: "list-row" },
-          el("div", null, el("div", { class: "row-title" }, d.device_name),
-            el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
-          el("div", { class: "btn-row gap-6" },
-            d.gliff_ready ? makePill("ok", "Gliff") : null,
-            makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
-            btn("Remove", "danger sm", () => { if (confirm(`Remove synced device "${d.device_name}" from this Hub?`)) act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`); })
-          )
-        )),
-      ]),
-      sync.role !== "spoke" ? el("div", { class: "divider" },
-        el("div", { class: "card-head", style: "margin-bottom:6px;" },
-          el("div", null, el("div", { class: "row-title" }, "Add a Kid's Computer (Auto-Discovery + 6-Digit Code)"),
-            el("div", { class: "kid-sub" }, "Run the standard install command on your kid's computer — it appears here automatically over Home Wi-Fi or Tailscale.")),
-          btn("Scan", "sm", () => refreshOverview(false))
-        ),
-        codeLine(INSTALL_CMD, "Install command copied", "Copy", "mb-10"),
-        (!ts.serve_active && !webAccess.lan_enabled) ? el("div", { class: "kid-sub mb-8", style: "color:var(--warn);" }, "Enable either Home Wi-Fi (LAN) or Tailscale Serve above so nearby kid computers can discover this Hub.") : null,
-        (webAccess.lan_enabled && webAccess.ufw_active && !ts.serve_active) ? el("div", { class: "kid-sub mono mb-8" }, "Firewall tip (Home Wi-Fi discovery on this Hub): sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp") : null,
-        unclaimed.length === 0 ? el("div", { class: "empty", style: "margin:8px 0;" }, "Waiting for an unclaimed Vesper computer on Home Wi-Fi or Tailscale…") : el("div", null, ...unclaimed.map(renderUnclaimed)),
-        el("div", { class: "btn-row mt-12" },
-          btn(state.showManualPairing ? "Hide Manual 1-Line Command" : "Manual 1-Line Command (Advanced)", "sm", () => { state.showManualPairing = !state.showManualPairing; renderSettings(); }),
-          sync.role === "hub" ? btn("Rotate Sync Token", "sm", () => {
-            if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
-            act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
-          }) : null
-        ),
-        state.showManualPairing ? el("div", { class: "divider" },
-          el("form", {
-            onSubmit: (e) => {
-              e.preventDefault();
-              state.pairingMachineName = pairName.value.trim() || "kids-pc";
-              state.pairingKidName = pairKid.value.trim();
-              act("POST", "/api/sync/pairing", {}, "Hub pairing command ready", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; } });
-            },
-          },
-            el("div", { class: "form-grid two" }, field("Kid's machine name", pairName), field("Child Linux username", pairKid)),
-            el("div", { class: "btn-row mt-10" }, submitBtn(state.hubPairing ? "Refresh Pairing Command" : "Generate Manual Spoke Command", "hot sm"))
-          ),
-          state.hubPairing ? el("div", { class: "mt-10" }, el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied")))) : null
-        ) : null
-      ) : null
-    ));
+    mountKeepScroll(root, out);
   }
 
   function connectSse() {

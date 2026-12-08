@@ -316,6 +316,10 @@ pub struct UnclaimedDevice {
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     pub attempts_remaining: u8,
+    #[serde(default)]
+    pub challenged: bool,
+    #[serde(default)]
+    pub code_ready: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +330,8 @@ pub struct SpokePairCodeInfo {
     #[serde(default)]
     pub discovered_hubs: Vec<String>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub challenge_hub_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,10 +1002,20 @@ pub enum Request {
     },
     /// Admin lists unclaimed Vesper computers discovered on Home Wi-Fi or Tailscale.
     ListUnclaimedDevices,
-    /// Admin sends a pairing challenge so the target unclaimed computer pops up its 6-digit code on screen.
+    /// Admin sends a pairing challenge so the target unclaimed computer generates & shows a fresh 6-digit code on screen.
     ChallengeUnclaimedDevice {
         device_id: String,
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        kids: Vec<String>,
+        #[serde(default)]
+        prefer_lan: bool,
     },
+    /// Admin on an unclaimed kid's PC directly accepts an active Hub pairing request (dual approval).
+    AcceptPairingChallenge,
+    /// Admin on an unclaimed kid's PC declines an active Hub pairing request.
+    RejectPairingChallenge,
     /// Admin confirms pairing an unclaimed computer by entering the 6-digit code displayed on it.
     ApproveUnclaimedDevice {
         device_id: String,
@@ -1178,6 +1194,10 @@ pub enum ResponseData {
     PairingChallenged {
         device_id: String,
     },
+    PairingAccepted {
+        hub_name: String,
+    },
+    PairingRejected,
     PairingApproved {
         device_id: String,
         device_name: String,

@@ -2,6 +2,23 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.9.0] — 2026-12-08
+
+### Added
+- **On-Demand 1-Click Claim & Dual-Approval Pairing**:
+  - Unclaimed kid computers remain continuously discoverable over **Tailscale** and **Home Wi-Fi (LAN)** with no 15-minute upfront code timeout.
+  - Clicking **Claim** on the parent Hub sends an on-demand challenge to the kid's PC, which generates a fresh 6-digit code right then and pops up an interactive Omarchy Overlay & bar prompt (`Accept & Connect` / `Decline`).
+  - Parents can finish pairing **either way**: click **Accept & Connect** directly on the kid's PC (`vesperctl setup pair-accept`, `POST /api/pair/local-accept`) OR enter the 6-digit code on the parent Hub.
+  - Discovered kid computers now appear right at the top of **Overview** as well as the #1 card on **Setup**, with live Tailscale & Home Wi-Fi discovery status pills, always-accurate UFW tips, and clear toast feedback on **Scan**.
+
+### Changed
+- **Decluttered & Reorganized Setup Tab**:
+  - Reordered Setup around what parents use first: **01 · Kid's Computers**, **02 · Household Accounts**, and a compact combined **03 · Access & Security** card (Owner, Parent PIN, Home Wi-Fi LAN, Tailscale Serve).
+  - Made secondary panels (**System Maintenance**, **Remote Screen Assist / Gliff**, **Alerts & Weekly Digest**, and **Advanced: Co-Guardians, Rewards, PAM & Backup**) clean collapsible sections with live status badges so the Setup page is dramatically shorter and easier to scan.
+
+### Fixed
+- **Scroll-jump bug in Guardian Console**: Replaced `clear()` + append with atomic off-DOM `mountKeepScroll()` (`replaceChildren` + scroll position preservation), stopping clicks on `Scan`, toggles, drawers, and background SSE refreshes from jumping back to the top of the page.
+
 ## [0.8.1] — 2026-12-08
 
 ### Fixed

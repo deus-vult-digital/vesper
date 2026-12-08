@@ -174,6 +174,8 @@ enum SetupCliAction {
     Guardian { #[command(subcommand)] action: GuardianCliAction },
     Pam { #[arg(long, conflicts_with = "disable")] enable: bool, #[arg(long, conflicts_with = "enable")] disable: bool },
     PairCode { #[arg(long)] refresh: bool },
+    PairAccept,
+    PairReject,
     Join { hub_url: String },
 }
 
@@ -448,6 +450,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 GuardianCliAction::Remove { login } => Request::RemoveCoGuardian { login },
             },
             SetupCliAction::PairCode { refresh } => Request::GetPairCode { refresh },
+            SetupCliAction::PairAccept => Request::AcceptPairingChallenge,
+            SetupCliAction::PairReject => Request::RejectPairingChallenge,
             SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
             SetupCliAction::Pam { .. } => unreachable!(),
         },
@@ -872,7 +876,9 @@ fn print_human(data: &ResponseData) {
                 println!("  {} ({}) | {} | {} {} | accounts: {users} | approve: vesperctl sync approve {} <6-digit-code>", d.hostname, d.device_id, if d.is_omarchy { "Omarchy" } else { d.distro.as_str() }, d.transport, d.address.as_deref().unwrap_or(""), d.device_id);
             }
         }
-        ResponseData::PairingChallenged { device_id } => println!("Sent pairing challenge to '{device_id}'. Read the 6-digit code shown on its screen to confirm."),
+        ResponseData::PairingChallenged { device_id } => println!("Sent pairing challenge to '{device_id}'. Enter the 6-digit code shown on its screen OR click Accept on that PC."),
+        ResponseData::PairingAccepted { hub_name } => println!("Accepted pairing request from '{hub_name}' — connecting now."),
+        ResponseData::PairingRejected => println!("Declined incoming pairing request."),
         ResponseData::PairingApproved { device_id, device_name } => println!("Approved pairing for '{device_name}' ({device_id}). It will finish connecting within a few seconds."),
         ResponseData::FocusWindow(fw) => println!("Added Focus window {} ({}) [{}] pause_budget={}", fw.label, fw.window.format_range(), fw.id, fw.pause_budget),
         ResponseData::FocusWindows { username, windows } => {

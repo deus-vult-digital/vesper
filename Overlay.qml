@@ -30,6 +30,8 @@ Item {
   property string appLabel: ""
   property string targetUser: ""
   property string message: ""
+  property string pairCode: ""
+  property string hubName: ""
   property bool enforced: false
   property int graceRemaining: 0
   property int selectedMinutes: 30
@@ -51,6 +53,8 @@ Item {
     appLabel = payload.appLabel
     targetUser = payload.targetUser !== "" ? payload.targetUser : (famState.username || "")
     message = payload.message
+    pairCode = payload.pairCode
+    hubName = payload.hubName
     enforced = payload.enforced
     graceRemaining = payload.graceSecs
     showPinForm = (payload.mode === "pin")
@@ -227,6 +231,7 @@ Item {
               width: parent.width
               textFormat: Text.PlainText
               text: {
+                if (root.mode === "pair_request") return strings.t("admin.pairCodeTitle").arg(root.hubName !== "" ? root.hubName : "Vesper Hub")
                 if (root.showPinForm && !root.enforced) return strings.t("pin.section")
                 if (root.mode === "app_blocked") {
                   return strings.t("lock.appBlocked").arg(root.appLabel !== "" ? root.appLabel : strings.t("app.title"))
@@ -244,12 +249,14 @@ Item {
             }
 
             Text {
-              visible: root.message !== "" || root.graceRemaining > 0
+              visible: root.mode === "pair_request" || root.message !== "" || root.graceRemaining > 0
               width: parent.width
               textFormat: Text.PlainText
-              text: root.graceRemaining > 0
-                ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
-                : root.message
+              text: root.mode === "pair_request"
+                ? strings.t("admin.pairCodeHint")
+                : (root.graceRemaining > 0
+                  ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
+                  : root.message)
               wrapMode: Text.WordWrap
               color: Commons.Color.menu.text
               opacity: 0.75
@@ -258,8 +265,63 @@ Item {
             }
           }
 
+          // Incoming Hub Pairing Request (on-demand 6-digit code + 1-click Accept / Decline)
+          Column {
+            visible: root.mode === "pair_request"
+            width: parent.width
+            spacing: Style.space(12)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              horizontalAlignment: Text.AlignHCenter
+              text: root.pairCode
+              color: Commons.Color.accent
+              font.family: Style.font.menuFamily
+              font.pixelSize: Style.font.display
+              font.bold: true
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Ui.Button {
+                width: (parent.width - Style.space(8)) / 2
+                text: strings.t("admin.pairAccept")
+                bordered: true
+                active: true
+                focusable: true
+                enabled: !root.famService || !root.famService.actionBusy
+                foreground: Commons.Color.menu.text
+                fontFamily: Style.font.menuFamily
+                onClicked: {
+                  if (root.famService && root.famService.acceptPairChallenge()) {
+                    root.feedbackOk = true
+                    root.feedbackText = strings.t("admin.pairAccepted")
+                  }
+                }
+              }
+
+              Ui.Button {
+                width: (parent.width - Style.space(8)) / 2
+                text: strings.t("admin.pairDecline")
+                bordered: true
+                focusable: true
+                enabled: !root.famService || !root.famService.actionBusy
+                foreground: Commons.Color.menu.text
+                fontFamily: Style.font.menuFamily
+                onClicked: {
+                  if (root.famService) root.famService.rejectPairChallenge()
+                  root.dismiss()
+                }
+              }
+            }
+          }
+
           // Duration selector (+15m / +30m / +1h)
           Row {
+            visible: root.mode !== "pair_request"
             width: parent.width
             spacing: Style.space(8)
 
@@ -281,7 +343,7 @@ Item {
 
           // Kid request section
           Column {
-            visible: !root.showPinForm
+            visible: root.mode !== "pair_request" && !root.showPinForm
             width: parent.width
             spacing: Style.space(8)
 
@@ -310,7 +372,7 @@ Item {
 
           // Parent PIN section (submitted via stdin, never argv)
           Column {
-            visible: root.showPinForm
+            visible: root.mode !== "pair_request" && root.showPinForm
             width: parent.width
             spacing: Style.space(8)
 
@@ -353,6 +415,7 @@ Item {
 
           // Bottom toggle & dismiss bar
           Row {
+            visible: root.mode !== "pair_request"
             width: parent.width
             spacing: Style.space(8)
 
