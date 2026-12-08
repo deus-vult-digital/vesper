@@ -3,6 +3,9 @@
   "status.offline": "Vesper daemon offline",
   "status.unmanaged": "Account not managed",
   "status.unlimited": "Unlimited",
+  "status.timeLeftToday": "Time left today",
+  "status.usedOf": "%1 of %2",
+  "status.backAt": "Back at",
   "status.remaining": "%1 left",
   "status.used": "Used today",
   "status.budget": "Daily budget",
@@ -72,7 +75,7 @@
   "focus.tooltip": "Vesper: Focus Mode (%1)",
   "focus.banner": "Focus Mode · %1 (games & chat paused)",
   "focus.bannerPaused": "Focus Mode · %1 (play budget paused)",
-  "bank.section": "Earned time bank · %1m saved",
+  "bank.section": "Saved time · %1m",
   "bank.use": "Use %1m",
   "bank.redeemed": "Added +%1m from your time bank"
 }

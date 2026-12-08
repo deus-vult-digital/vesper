@@ -214,6 +214,9 @@ Ui.Panel {
                   if (root.famState.lockReason === "manual_lock") return strings.t("lock.manual")
                   return strings.t("lock.dailyLimit")
                 }
+                if (root.isKidView) {
+                  return root.remainingLabel ? strings.t("status.timeLeftToday") : strings.t("status.unlimited")
+                }
                 return root.remainingLabel ? strings.t("status.remaining").arg(root.remainingLabel) : strings.t("status.unlimited")
               }
             }
@@ -263,21 +266,40 @@ Ui.Panel {
           }
         }
 
-        // Usage breakdown
+        // Usage breakdown (simple 1-line summary for kids; detailed breakdown for parents)
         Column {
           visible: root.famState.daemonReachable && root.famState.managed
           width: parent.width
           spacing: Style.space(4)
 
-          InfoRow { label: strings.t("status.used"); value: Model.formatDurationCompact(root.famState.activeSecsToday) || "0m" }
-          InfoRow { visible: root.famState.dailyLimitSecs > 0; label: strings.t("status.budget"); value: Model.formatDurationCompact(root.famState.dailyLimitSecs) }
-          InfoRow { visible: root.famState.bonusSecsToday > 0; label: strings.t("status.bonus"); value: "+" + Model.formatDurationCompact(root.famState.bonusSecsToday) }
-          InfoRow { visible: root.famState.nextAllowed !== ""; label: strings.t("status.nextAllowed"); value: root.famState.nextAllowed }
+          InfoRow {
+            visible: root.isKidView
+            label: strings.t("status.used")
+            value: {
+              var used = Model.formatDurationCompact(root.famState.activeSecsToday) || "0m"
+              var totalSecs = root.famState.dailyLimitSecs > 0
+                ? (root.famState.dailyLimitSecs + Math.max(0, root.famState.bonusSecsToday))
+                : 0
+              return totalSecs > 0
+                ? strings.t("status.usedOf").arg(used).arg(Model.formatDurationCompact(totalSecs))
+                : used
+            }
+          }
+          InfoRow {
+            visible: root.isKidView && !root.famState.allowed && root.famState.nextAllowed !== ""
+            label: strings.t("status.backAt")
+            value: root.famState.nextAllowed
+          }
+
+          InfoRow { visible: !root.isKidView; label: strings.t("status.used"); value: Model.formatDurationCompact(root.famState.activeSecsToday) || "0m" }
+          InfoRow { visible: !root.isKidView && root.famState.dailyLimitSecs > 0; label: strings.t("status.budget"); value: Model.formatDurationCompact(root.famState.dailyLimitSecs) }
+          InfoRow { visible: !root.isKidView && root.famState.bonusSecsToday > 0; label: strings.t("status.bonus"); value: "+" + Model.formatDurationCompact(root.famState.bonusSecsToday) }
+          InfoRow { visible: !root.isKidView && root.famState.nextAllowed !== ""; label: strings.t("status.nextAllowed"); value: root.famState.nextAllowed }
         }
 
-        // Top apps
+        // Top apps (parent view only)
         Column {
-          visible: root.famState.daemonReachable && root.famState.managed && root.famState.appUsageToday.length > 0
+          visible: !root.isKidView && root.famState.daemonReachable && root.famState.managed && root.famState.appUsageToday.length > 0
           width: parent.width
           spacing: Style.space(4)
 
@@ -487,25 +509,26 @@ Ui.Panel {
           BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
-        // Footer actions (hide Parent unlock behind a discreet link in kid view unless locked)
+        // Footer actions (kid view: only show Parent unlock button when locked; parent view: Parent unlock + Refresh)
         Row {
+          visible: !root.isKidView || (root.famState.daemonReachable && !root.famState.allowed)
           width: parent.width
           spacing: Style.space(8)
 
           ActionBtn {
             visible: root.famState.daemonReachable && root.famState.managed && (!root.isKidView || !root.famState.allowed)
-            width: (parent.width - Style.space(8)) / 2
+            width: root.isKidView ? parent.width : (parent.width - Style.space(8)) / 2
             text: strings.t("pin.open")
             onClicked: root.openParentUnlock()
           }
           ActionBtn {
-            width: (root.famState.daemonReachable && root.famState.managed && (!root.isKidView || !root.famState.allowed))
-              ? (parent.width - Style.space(8)) / 2 : parent.width
+            visible: !root.isKidView
+            width: (root.famState.daemonReachable && root.famState.managed) ? (parent.width - Style.space(8)) / 2 : parent.width
             text: strings.t("action.refresh")
             onClicked: {
               if (root.famService) {
                 root.famService.refresh()
-                if (root.famState.isAdmin && !root.isKidView) root.famService.refreshSetup()
+                if (root.famState.isAdmin) root.famService.refreshSetup()
               }
             }
           }

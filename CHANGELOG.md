@@ -2,6 +2,12 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.6] — 2026-12-08
+
+### Changed
+- **Clean, simple kid bar popout (`Panel.qml`)**:
+  - Simplified the child tray view to a single friendly usage line (`Used today: X of Y`), non-duplicate hero header (`Time left today` + bold readout), optional `Back at` line only when locked, optional `Saved time` bank buttons, `+15m` / `+30m` / `+1h` request row, and a minimal muted footer (`Parent unlock` PIN link + version) — removing the multi-row accounting breakdown, top-apps list, and redundant `Refresh` button from kids' trays.
+
 ## [0.10.5] — 2026-12-08
 
 ### Fixed
