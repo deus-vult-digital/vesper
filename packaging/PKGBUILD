@@ -1,5 +1,5 @@
 pkgname=vesper
-pkgver=0.8.0
+pkgver=0.8.1
 pkgrel=1
 pkgdesc="Self-hosted Linux parental controls, screen-time budgets, Steam/Flatpak limits, and Tailscale Guardian Console"
 arch=('x86_64' 'aarch64')

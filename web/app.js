@@ -1348,7 +1348,7 @@
 
     root.appendChild(el("div", { class: "card" },
       cardHead("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.8.0"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.8.1"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
         ...devices.map((d) => el("div", { class: "list-row" },

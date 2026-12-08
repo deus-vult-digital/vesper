@@ -759,7 +759,9 @@ mod tests {
         hub.maint_dir = hub_tmp.path().to_path_buf();
         hub.sync.role = SyncRole::Hub; hub.sync.device_id = "hub-pc".into(); hub.sync.device_name = "Parent PC".into();
         spoke.maint_dir = spoke_tmp.path().to_path_buf();
-        spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kid-laptop".into(); spoke.sync.device_name = "Kid Laptop".into();
+        spoke.sync.device_id = "kid-laptop".into(); spoke.sync.device_name = "Kid Laptop".into();
+        // Activate dynamically (like 6-digit pairing under ProtectSystem=strict) so effective_sync_role() reads SQLite.
+        spoke.activate_paired_spoke("http://127.0.0.1:8480", "0123456789abcdef0123456789abcdef", "Kid Laptop", &[]).unwrap();
         let (admin, kid, other_kid) = (
             PeerIdentity::synthetic(1000, "parent", true),
             PeerIdentity::synthetic(1001, "alex", false),

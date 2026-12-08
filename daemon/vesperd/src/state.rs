@@ -1549,6 +1549,7 @@ impl DaemonState {
     fn handle_redeem_time_bank(&self, peer: &PeerIdentity, username: Option<&str>, minutes: u32) -> Response {
         let target = username.unwrap_or(&peer.username);
         let now_local = Local::now();
+        let is_spoke = self.effective_sync_role() == SyncRole::Spoke;
         let (child, balance_mins, grant, access) = {
             let store = self.lock_store();
             let child = match require_child(&store, target) { Ok(c) => c, Err(r) => return *r };
@@ -1572,7 +1573,7 @@ impl DaemonState {
                 Ok(g) => g,
                 Err(e) => return db_err(e),
             };
-            if self.effective_sync_role() == SyncRole::Spoke {
+            if is_spoke {
                 let _ = store.record_bank_redemption(&BankRedemption {
                     id: grant.id.clone(),
                     username: child.username.clone(),

@@ -2,6 +2,11 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.8.1] — 2026-12-08
+
+### Fixed
+- **Earned Time Bank redemption deadlock on dynamically paired Spokes**: Fixed a re-entrant `store` mutex lock in `handle_redeem_time_bank` when `effective_sync_role()` checked SQLite dynamic pairing settings on a Spoke paired via the 6-digit Pair Code flow (caught during live 2-VM testing).
+
 ## [0.8.0] — 2026-12-08
 
 ### Added
