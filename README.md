@@ -1,6 +1,6 @@
 # Vesper
 
-Self-hosted, tamper-resistant **Linux family management**: screen-time budgets, bedtime login gates, scheduled & manual Focus/Homework mode, Earned Time Bank chore credits, instant family pause, per-app/Steam/Flatpak limits & time windows, per-UID DNS filtering, zero-flag 6-digit multi-machine Hub/Spoke sync, Gliff remote screen assist, 1-click fleet updates/app installs, and a **local-first Guardian Console PWA** (with opt-in Home Wi-Fi LAN & Tailscale Serve) — built for any systemd Linux desktop, with first-class [Omarchy](https://omarchy.org) integration.
+Self-hosted, tamper-resistant **Linux family management** — built for any systemd Linux desktop, with first-class [Omarchy](https://omarchy.org) integration.
 
 Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
@@ -8,50 +8,46 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
 *Preview uses fictional household accounts and devices.*
 
-## Why Vesper?
+## What It Does
 
-- **Works on any systemd Linux distro** (Arch, Fedora, Ubuntu, Debian, Bazzite, Omarchy) — single monorepo, root-owned Rust daemon (`vesperd`), CLI (`vesperctl`), PAM login gate (`vesper-pam-check`), and an embedded mobile-friendly Guardian Console PWA.
-- **Even better on Omarchy** — ships a native Omarchy 4 Quattro shell plugin (`service`, `bar-widget`, `overlay`) at repo root (`manifest.json`), `Super + Space` launcher entry, 1-click bar onboarding, live automatic syncing with your active Omarchy theme, and tamper-proof **Gliff remote screen assist** with a visible guardian-name indicator on the child's bar.
-- **Works with or without Tailscale** — all enforcement runs 100% offline locally, the Guardian Console opens immediately on `127.0.0.1:8480` via single-use admin tickets, optional **Home Wi-Fi (LAN)** mode lets you manage from your phone with your Parent PIN, and optional **Tailscale Serve** gives you automatic HTTPS, SSO, zero open LAN ports, and access from anywhere.
+- **Screen Time & Schedules** — Idle-aware `systemd-logind` tracking with weekday/weekend budgets, allowed hours, sleep-gap clamping, 15m/5m/1m warnings, grace overlay, `loginctl lock-session`, and PAM bedtime login gates.
+- **Everyday Family Controls** — Instant **Pause All** (e.g. Dinner), scheduled & manual **Focus / Homework Mode**, **Earned Time Bank** (award chore minutes kids self-redeem from their bar), and 1-click **"No School Today"** weekend overrides.
+- **Apps, Steam & Web Filtering** — Per-app, Steam (`SteamAppId`), Flatpak (`FLATPAK_ID`), desktop, and category allow/block/limit rules with allowed day/hour windows, searchable cross-machine installed app discovery, plus per-UID `nftables` DNS redirection + DoT blocking + opt-in browser SafeSearch/domain policies.
+- **1-Click Multi-Machine Hub/Spoke Sync** — Pair kids' computers over **Home Wi-Fi (LAN)** (UFW-safe) or **Tailscale** with zero tokens to copy-paste. Click **Claim** on your parent Hub, approve by clicking **Accept & Connect** on the kid's screen (or entering the on-demand 6-digit code), and Vesper **automatically creates the child profile on both machines** (even when the kid's Linux account doesn't exist on the parent PC) and syncs pooled screen time, rules, Gliff remote assist, and 1-click fleet updates.
+- **Local-First Guardian Console PWA** — Opens immediately on `127.0.0.1:8480` via single-use admin tickets, with opt-in **Home Wi-Fi (LAN)** (Argon2id Parent PIN cookies) and **Tailscale Serve** (automatic HTTPS, SSO, zero open LAN ports, Co-Guardians).
+- **First-Class Omarchy Integration** — Native Omarchy 4 Quattro shell plugin (`service`, `bar-widget`, `overlay`) with live Omarchy theme syncing, pairing approval popup, Time Bank redemption, local Parent PIN unlock, and tamper-proof **Gliff remote screen assist** with a visible guardian-viewing banner.
 
-## Architecture
+## Quick Start
 
-- **`daemon/`** — Privileged Rust system daemon (`vesperd`), CLI (`vesperctl`), and PAM login gate (`vesper-pam-check`).
-  - Root-owned SQLite state (`/var/lib/vesper/state.db`, `0600`) with WAL mode.
-  - Operation-scoped Unix socket IPC (`/run/vesper/ctl.sock`) authenticated via kernel `SO_PEERCRED` (`root`, `wheel`, `sudo`, `vesper-admin` for guardian actions; child UIDs scoped strictly to their own status, time requests, and rate-limited Argon2id Parent PIN verification with 3-strikes escalation).
-  - First-run **Primary Guardian (Owner)** claim (`vesperctl setup claim-owner --enable-tailscale` or 1-click from the Omarchy bar/tray) locking the Tailscale console to the owner and preventing accidental self-enrollment.
-  - Idle-aware `systemd-logind` time tracking with sleep-gap clamping, 15m/5m/1m warnings, grace overlay, and hard `loginctl lock-session` enforcement.
-  - `/proc` process, Flatpak (`FLATPAK_ID`), Steam (`SteamAppId`), desktop ID, and category matcher with multi-PID deduplication, `SIGTERM` → grace → `SIGKILL` enforcement, and automatic installed Steam/Flatpak/Desktop app discovery (`vesperctl app discover` / `GET /api/apps/installed`).
-  - Per-UID `nftables` DNS redirection (`table inet vesper`) + DoT (port 853) blocking + opt-in managed Chromium/Brave/Firefox SafeSearch & domain policies.
-- **`web/` (Local-First + LAN + Tailscale Guardian Console PWA)** — Installable PWA embedded inside `vesperd`: works immediately on `127.0.0.1:8480` via single-use `SO_PEERCRED` admin tickets, optionally over Home Wi-Fi LAN (`0.0.0.0:8480`) with Argon2id Parent PIN cookies, or over `/run/vesper/web.sock` (`0600`) via `tailscale serve` for automatic HTTPS & multi-guardian SSO. Features live Omarchy theme syncing over SSE, Pause All, Scheduled & Manual Focus Mode, Earned Time Bank chore credits, "No School Today" holiday overrides, searchable cross-machine installed Steam/Flatpak app picker with per-app day/hour windows, 1-click Fleet Updates, 7-day charts + CSV export, portable config backup/restore, and ntfy/webhook phone push + weekly digests.
-- **Optional Omarchy Shell Plugin (`manifest.json`, `Service.qml`, `Panel.qml`, `Overlay.qml`)** — Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) showing remaining time, live Focus Mode pill, daily usage & top apps, self-redeemable **Earned Time Bank** buttons, "Ask for more time" requests, local Parent PIN unlock (stdin-only), and 1-click **Set Up as Owner / Open Guardian Console** from the bar or plugin tray.
-- **`packaging/` & `docs/SETUP.md`** — Distro-agnostic `install.sh` (any systemd Linux), Arch `PKGBUILD`, hardened `vesperd.service`, `vesper-console` desktop launcher + crest icon, PAM login gate snippet, and setup guide.
+### 1. Parent PC (Hub) — Omarchy / Arch Linux
 
-## Quick Install
-
-### Omarchy / Arch Linux (Recommended — Single Command, Updates via Pacman)
-
-Installs the signed `[deusvult]` pacman repository, the Vesper daemon/CLI/Gliff/maintenance tools, and links the pacman-managed Omarchy bar plugin so `pacman -Syu` / `omarchy update` updates everything together automatically:
+Installs the signed `[deusvult]` pacman repo, daemon/CLI/PAM/Gliff tools, and the pacman-managed Omarchy bar plugin (updates automatically with `pacman -Syu` / `omarchy update`):
 
 ```bash
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 vesperctl setup claim-owner
 ```
 
-Adding a kid's computer? Just run the **exact same command** on the kid's PC (no flags or tokens needed!). It prints a 6-digit **Pair Code** and automatically appears under **Setup → Multi-Machine Sync** on your parent PC or phone over Home Wi-Fi or Tailscale — click **Connect** and enter the 6-digit code to pair!
-
-### Any systemd Linux Distro (Fedora, Ubuntu, Debian, Bazzite — Verified Single Command)
-
-Downloads the matching `x86_64` or `aarch64` release tarball, verifies `SHA256SUMS`, and installs `vesperd` + `vesperctl` + `vesper-pam-check`:
+*(Any other systemd distro — Fedora, Ubuntu, Debian, Bazzite — installs verified `x86_64`/`aarch64` release binaries via:)*
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 vesperctl setup claim-owner
 ```
 
-*(Or download a tarball manually from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) and run `sudo ./packaging/install.sh`.)*
+### 2. Add a Kid's Computer (Spoke) — No Flags or Tokens
 
-### Build from Source (Fedora, Ubuntu, Debian, Bazzite, Arch)
+Run the **exact same install command** on the kid's PC (no flags needed):
+
+```bash
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+```
+
+1. **Auto-discovery**: The kid's PC automatically finds your Hub over **Home Wi-Fi (LAN)** (UFW-safe outbound TCP `:8480` + UDP `:8481`) or **Tailscale** — zero inbound firewall rules needed on the kid's PC. *(For Home Wi-Fi, enable LAN in **Setup → Access & Security** and allow `8480/tcp` + `8481/udp` on the Hub's firewall if `ufw` is active.)*
+2. **1-Click Claim & Dual Approval**: The kid's PC appears right at the top of **Overview** and **Setup → 01 · Kid's Computers**. Click **Claim** — a fresh 6-digit code & popup appear on the kid's screen. Finish pairing either by clicking **Accept & Connect** directly on the kid's PC **or** entering the 6-digit code on your Hub.
+3. **Automatic Child Setup**: Vesper pulls the kid's hostname & Linux username automatically (including single-user Omarchy laptops), creates the managed child profile on **both** the Hub and Spoke, and starts syncing schedules, app rules, web filters, and updates immediately.
+
+### Build from Source
 
 ```bash
 cargo build --release --locked --manifest-path daemon/Cargo.toml
@@ -61,17 +57,27 @@ vesperctl setup claim-owner --enable-tailscale
 
 *(Prefer building the Arch package manually? Run `cd packaging && makepkg -si`.)*
 
+## Architecture
+
+- **`daemon/`** — Root-owned Rust daemon (`vesperd`), CLI (`vesperctl`), and PAM helper (`vesper-pam-check`). Stores state in `/var/lib/vesper/state.db` (`0600` WAL SQLite), authenticates local IPC (`/run/vesper/ctl.sock`) via kernel `SO_PEERCRED`, and enforces sessions, `/proc` app rules, and per-UID `nftables` DNS locally even when offline.
+- **`web/`** — Installable Guardian Console PWA embedded in `vesperd` (`127.0.0.1:8480`, optional LAN `0.0.0.0:8480`, or root-only `/run/vesper/web.sock` via `tailscale serve`). Includes 7-day activity charts + CSV export, portable JSON config backup/restore, and ntfy/webhook alerts + weekly digests.
+- **Omarchy Plugin (`manifest.json`, `Service.qml`, `Panel.qml`, `Overlay.qml`)** — Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) for remaining-time readout, Focus indicator, Time Bank redemption, time requests, stdin-only Parent PIN unlock, and pairing popups.
+- **`packaging/` & `docs/SETUP.md`** — Distro-agnostic `install.sh`, Arch `PKGBUILD`, hardened `vesperd.service`, launcher entry, and full setup guide.
+
 ## Common CLI Commands
 
 ```bash
+# Setup, pairing & access
 vesperctl setup status
 vesperctl setup claim-owner [--enable-tailscale]
 vesperctl setup lan --enable | --disable
 vesperctl setup tailscale --https-port 8443
 vesperctl setup guardian add <tailscale-login>
 sudo vesperctl setup pam --enable
-vesperctl setup pair-code [--refresh] / join <hub-url>
-vesperctl setup pair-spoke --name alex-laptop --kid alex [--lan]
+vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url>
+vesperctl sync status | unclaimed | approve <id> <code> [--kid <kid>] | remove <id> | rotate-token
+
+# Kids, schedules, focus & time bank
 vesperctl status [--user <kid>] [--json]
 vesperctl kid add <username> --display-name "Alex"
 vesperctl schedule set <kid> --weekday 120 --weekend 240 --window 07:00-20:00
@@ -80,34 +86,32 @@ vesperctl pause [--minutes 60] [--reason "Dinner"] / vesperctl resume
 vesperctl focus <kid> 45 --pause-budget --reason "Homework" / vesperctl focus <kid> --off
 vesperctl focus-window add <kid> "Homework" 15:30-17:00 --days weekdays
 vesperctl bank add <kid> 30 --reason "Chores" / vesperctl bank redeem 15
+vesperctl grant <kid> 30 --reason "Finished homework"
+vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
+vesperctl requests list | approve <id> | deny <id>
+
+# Apps, web filters, remote assist & fleet maintenance
 vesperctl app discover
 vesperctl app limit <kid> category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
 vesperctl app allow <kid> steam:413150 --label "Stardew Valley"
 vesperctl app block <kid> flatpak:com.discordapp.Discord
 vesperctl web set <kid> --dns 1.1.1.3 --block tiktok.com
-vesperctl grant <kid> 30 --reason "Finished homework"
-vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
-vesperctl requests list / approve <id> / deny <id>
 vesperctl pin set
 vesperctl report <kid> --days 7 [--json]
-vesperctl backup export [--output backup.json] / import <file>
-vesperctl sync status / unclaimed / approve <id> <code> [--kid <kid>] / remove <id> / rotate-token
-vesperctl remote key add "Dad" ~/.ssh/id_ed25519.pub
-vesperctl remote enable <kid> / vesperctl remote disable <kid>
-vesperctl remote view <kid> [--host <ssh-host>]
-vesperctl maint status / check / update / update-all / install <pkg> / reboot [--device <machine>]
+vesperctl backup export [--output backup.json] | import <file>
+vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
+vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
+vesperctl maint status | check | update | update-all | install <pkg> | reboot [--device <machine>]
 vesperctl doctor [--json]
 ```
 
 ## Development & Verification
 
-Run the full Rust + Omarchy manifest + QML offscreen test + `qmllint` gate:
-
 ```bash
 ./tests/check.sh
 ```
 
-See [docs/SETUP.md](docs/SETUP.md) for full installation, Tailscale Serve, PAM login gates, and multi-machine Tailnet sync. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md) for responsible vulnerability disclosure.
+See [docs/SETUP.md](docs/SETUP.md) for detailed installation, Tailscale Serve, PAM login gates, and multi-machine sync docs. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contributions and responsible disclosure.
 
 ## License
 

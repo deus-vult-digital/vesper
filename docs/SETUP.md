@@ -122,7 +122,7 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 - Keep `/var/lib/vesper` (`0700 root:root`) and `/run/vesper/web.sock` (`0600 root:root`).
 - Configure an outbound ntfy/webhook URL in **Setup → Alerts** for instant phone notifications on time requests, 3-strikes failed PIN alerts, and optional Sunday evening 7-day summaries.
 
-## 6. Multi-Machine Family Sync (Auto-Discovery + 6-Digit Pair Code)
+## 6. Multi-Machine Family Sync (1-Click Claim & Auto-Enrollment)
 
 Pool daily screen time, sync schedules/app rules/web filters/Scheduled Focus/Earned Time Bank/Holiday overrides/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines — with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**:
 
@@ -131,14 +131,16 @@ Pool daily screen time, sync schedules/app rules/web filters/Scheduled Focus/Ear
    curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
    # (or packaging/install-linux.sh on Fedora/Ubuntu/Debian/Bazzite)
    ```
-   The installer prints a **6-digit Pair Code** (e.g. `482-917`, valid for 15 minutes; also shown in the kid PC's Omarchy bar popout or via `vesperctl setup pair-code --refresh`).
-2. On your **parent Hub** (desktop or phone Guardian Console), open **Setup → Multi-Machine Sync**:
-   - The kid's computer appears automatically under **Add a Kid's Computer** over **Tailscale** or **Home Wi-Fi (LAN)**.
-   - Click **Connect**, type the **6-digit Pair Code** shown on the kid's PC, check the detected child Linux account(s) to enroll, and click **Confirm & Pair Machine**.
+   The unclaimed PC continuously discovers your Hub over **Home Wi-Fi (LAN)** (UFW-safe outbound TCP `:8480` + UDP `:8481`) or **Tailscale** — no upfront code expiry.
+2. On your **parent Hub** (desktop or phone Guardian Console), check **Overview** or **Setup → 01 · Kid's Computers**:
+   - The kid's computer appears automatically with its detected user account(s).
+   - Click **Claim** — the kid's PC generates a fresh **6-digit Pair Code** on demand and pops up an Omarchy Overlay with **Accept & Connect** / **Decline** (also available via `vesperctl setup pair-code` / `pair-accept`).
+   - Finish pairing either by clicking **Accept & Connect** directly on the kid's PC **or** entering the 6-digit code on your Hub.
    - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
-3. *(Home Wi-Fi with `ufw` on the Hub)*: Open `sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp` on the **Hub** only; kid machines connect outbound and need zero inbound firewall rules.
-4. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
-5. Manage paired machines anytime:
+3. **Automatic Child Creation**: On approval, Vesper automatically creates the child account on **both** the Hub (remote-only child accounts don't need to exist in the Hub's `/etc/passwd`) and the kid's Spoke, and starts syncing policies immediately. Any additional unenrolled users on a paired Spoke appear with a 1-click **+ Enroll** button.
+4. *(Home Wi-Fi with `ufw` on the Hub)*: Enable **Home Wi-Fi (LAN)** in **Setup → 03 · Access & Security** and open `sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp` on the **Hub** only; kid machines connect outbound and need zero inbound firewall rules.
+5. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
+6. Manage paired machines anytime:
    ```bash
    vesperctl sync status
    vesperctl sync unclaimed
