@@ -2,6 +2,15 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.3] — 2026-12-08
+
+### Fixed
+- **Extra time grants swallowed by past over-budget usage**:
+  - Stopped `vesperd`'s usage ticker from accruing `active_secs` after a child is already out of time (and capped the final tick cleanly at the exact daily limit), preventing phantom usage debt when a lock overlay or compositor session stays active.
+  - Updated all `ScreenTime` grants (`GrantTime`, approved `MoreTime` requests, local Parent PIN unlocks, and Earned Time Bank redemptions) to automatically cover any pre-existing usage deficit (e.g. from lowering a schedule mid-day) so granting `+15m`/`+30m`/`+1h` **always** gives the full requested minutes of usable time starting immediately.
+- **Omarchy bar tray showing stale version after upgrade**:
+  - Included live `daemon_version` in `ResponseData::Status` and read it in `lib/Model.js` / `Service.qml` so the Omarchy bar popout always reflects the running `vesperd` version immediately after an upgrade without restarting Quickshell.
+
 ## [0.10.2] — 2026-12-08
 
 ### Added

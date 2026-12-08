@@ -1094,12 +1094,13 @@ impl DaemonState {
     fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
         let store = self.lock_store();
         let now_local = Local::now();
+        let ver = Some(env!("CARGO_PKG_VERSION").to_string());
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, children: vec![s] })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s] })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, children: Vec::new() }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new() }),
                 Err(e) => db_err(e),
             };
         }
@@ -1121,7 +1122,7 @@ impl DaemonState {
                 Err(e) => return db_err(e),
             }
         }
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, children: statuses })
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {
@@ -1209,14 +1210,16 @@ impl DaemonState {
 
         let _ = store.clear_pin_failures(child.uid);
         let _ = store.set_manual_lock(child.uid, None);
+        let now_local = Local::now();
         let expires_at = now + ChronoDuration::minutes(i64::from(grant_mins));
-        let end_of_day = end_of_local_day_utc(Local::now());
+        let end_of_day = end_of_local_day_utc(now_local);
+        let effective_mins = self.effective_screen_time_grant_mins(&store, &child, grant_mins, now_local);
         let _ = store.add_grant(NewGrant {
             child_uid: child.uid, kind: GrantKind::DowntimeBypass, delta_mins: grant_mins, target: None,
             granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at,
         });
         let grant = match store.add_grant(NewGrant {
-            child_uid: child.uid, kind: GrantKind::ScreenTime, delta_mins: grant_mins, target: None,
+            child_uid: child.uid, kind: GrantKind::ScreenTime, delta_mins: effective_mins, target: None,
             granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at: end_of_day.max(expires_at),
         }) {
             Ok(g) => g,
@@ -1837,6 +1840,45 @@ impl DaemonState {
         Response::ok(ResponseData::Schedules { username: child.username, schedules: schedules.to_vec() })
     }
 
+    /// When a child's `active_secs_today` already exceeds `daily_limit + bonus` (e.g. after lowering
+    /// a schedule mid-day or an earlier overshoot), top up a ScreenTime grant by the deficit so
+    /// granting `+30m` always gives the child a full 30 minutes of usable time from right now.
+    fn effective_screen_time_grant_mins(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        requested_mins: u32,
+        now_local: DateTime<Local>,
+    ) -> u32 {
+        let today = now_local.date_naive();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let active_secs = store
+            .active_secs_on_date(child.uid, today)
+            .unwrap_or(0)
+            .saturating_add(
+                store
+                    .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                    .unwrap_or(0),
+            );
+        let grants = store.active_grants(child.uid, now_local.to_utc()).unwrap_or_default();
+        let holiday = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let decision = evaluate_access_with_holiday(child, &schedules, active_secs, &grants, now_local, holiday);
+        let deficit_mins = match decision.daily_limit_secs {
+            Some(lim) => {
+                let budget = lim.saturating_add(decision.bonus_secs_today);
+                active_secs.saturating_sub(budget).div_ceil(60).min(u64::from(u32::MAX)) as u32
+            }
+            None => 0,
+        };
+        requested_mins.saturating_add(deficit_mins)
+    }
+
     fn handle_grant_time(&self, peer: &PeerIdentity, username: &str, kind: GrantKind, minutes: u32, target: Option<String>, reason: Option<String>) -> Response {
         if minutes == 0 || minutes > MAX_GRANT_MINUTES {
             return Response::err(ErrorCode::BadRequest, format!("minutes must be between 1 and {MAX_GRANT_MINUTES}"));
@@ -1847,12 +1889,18 @@ impl DaemonState {
         let store = self.lock_store();
         let child = match require_child(&store, username) { Ok(c) => c, Err(r) => return *r };
         let now = Utc::now();
+        let now_local = Local::now();
+        let effective_mins = if kind == GrantKind::ScreenTime {
+            self.effective_screen_time_grant_mins(&store, &child, minutes, now_local)
+        } else {
+            minutes
+        };
         let expires_at = match kind {
-            GrantKind::ScreenTime => end_of_local_day_utc(Local::now()).max(now + ChronoDuration::minutes(i64::from(minutes))),
+            GrantKind::ScreenTime => end_of_local_day_utc(now_local).max(now + ChronoDuration::minutes(i64::from(minutes))),
             _ => now + ChronoDuration::minutes(i64::from(minutes)),
         };
         let grant = match store.add_grant(NewGrant {
-            child_uid: child.uid, kind, delta_mins: minutes, target, granted_by: &peer.username, reason: reason.clone(), expires_at,
+            child_uid: child.uid, kind, delta_mins: effective_mins, target, granted_by: &peer.username, reason: reason.clone(), expires_at,
         }) {
             Ok(g) => g,
             Err(e) => return db_err(e),
@@ -1893,14 +1941,22 @@ impl DaemonState {
         if approve {
             let mins = override_mins.unwrap_or(resolved.requested_mins).clamp(1, MAX_GRANT_MINUTES);
             let now = Utc::now();
+            let now_local = Local::now();
             let dur = ChronoDuration::minutes(i64::from(mins));
             let (kind, expires_at) = match resolved.kind {
-                RequestKind::MoreTime => (GrantKind::ScreenTime, end_of_local_day_utc(Local::now()).max(now + dur)),
+                RequestKind::MoreTime => (GrantKind::ScreenTime, end_of_local_day_utc(now_local).max(now + dur)),
                 RequestKind::DowntimeBypass => (GrantKind::DowntimeBypass, now + dur),
                 RequestKind::UnlockApp => (GrantKind::AppUnlock, now + dur),
             };
+            let effective_mins = if kind == GrantKind::ScreenTime
+                && let Ok(Some(child)) = store.get_child_by_uid(resolved.child_uid)
+            {
+                self.effective_screen_time_grant_mins(&store, &child, mins, now_local)
+            } else {
+                mins
+            };
             let _ = store.add_grant(NewGrant {
-                child_uid: resolved.child_uid, kind, delta_mins: mins, target: resolved.target.clone(),
+                child_uid: resolved.child_uid, kind, delta_mins: effective_mins, target: resolved.target.clone(),
                 granted_by: &peer.username, reason: Some(format!("Approved request {}", resolved.id)), expires_at,
             });
             self.grace_deadlines.lock().expect("grace lock").remove(&resolved.child_uid);
@@ -2002,10 +2058,11 @@ impl DaemonState {
                 .from_local_datetime(&now_local.date_naive().and_hms_opt(23, 59, 59).expect("valid"))
                 .single()
                 .map_or_else(|| Utc::now() + ChronoDuration::hours(12), DateTime::<Utc>::from);
+            let effective_mins = self.effective_screen_time_grant_mins(&store, &child, minutes, now_local);
             let grant = match store.add_grant(NewGrant {
                 child_uid: child.uid,
                 kind: GrantKind::ScreenTime,
-                delta_mins: minutes,
+                delta_mins: effective_mins,
                 target: None,
                 granted_by: "time_bank",
                 reason: Some(format!("Redeemed {minutes}m from earned time bank")),
@@ -2547,16 +2604,24 @@ impl DaemonState {
                 let store = self.lock_store();
                 let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 let focus = effective_focus(&store, child.uid, &now_local, holiday);
+                let schedules = store.get_schedules(child.uid).unwrap_or_default();
+                let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+                let active_before = store.active_secs_on_date(child.uid, today).unwrap_or(0)
+                    .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
                 if delta_secs > 0 && let Some(s) = maybe_session && s.active && !s.locked {
-                    let (act, idl) = if s.idle || (focus.active && focus.pause_budget) { (0, delta_secs) } else { (delta_secs, 0) };
+                    let pre = evaluate_access_with_holiday(child, &schedules, active_before, &grants, now_local.clone(), holiday);
+                    let (act, idl) = if !pre.allowed || s.idle || (focus.active && focus.pause_budget) {
+                        (0, delta_secs)
+                    } else {
+                        let capped = pre.remaining_secs.map_or(delta_secs, |rem| delta_secs.min(rem));
+                        (capped, delta_secs.saturating_sub(capped))
+                    };
                     if let Err(e) = store.record_usage(child.uid, today, act, idl) {
                         warn!("failed to record usage for {}: {e}", child.username);
                     }
                 }
-                let schedules = store.get_schedules(child.uid).unwrap_or_default();
                 let active = store.active_secs_on_date(child.uid, today).unwrap_or(0)
                     .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
-                let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
                 (schedules, active, grants, holiday)
             };
 

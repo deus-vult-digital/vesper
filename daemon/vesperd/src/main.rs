@@ -1106,4 +1106,47 @@ mod tests {
         assert_eq!(spoke.effective_sync_role(), vesper_common::protocol::SyncRole::Standalone);
         assert!(spoke.is_unclaimed_for_pairing());
     }
+
+    #[tokio::test]
+    async fn tick_stops_accruing_at_limit_and_grant_clears_existing_deficit() {
+        let state = Arc::new(make_state(0));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 60);
+
+        let today = Local::now().date_naive();
+        // Simulate 59m50s already used; a 30s tick must cap active usage at 60m00s (3600s),
+        // and a subsequent tick while over/at limit must accrue 0 active seconds.
+        state.lock_store().record_usage(1001, today, 3590, 0).unwrap();
+        let sess = FakeProvider::new(vec![SessionInfo {
+            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false,
+        }]);
+        let procs = FakeProcessProvider::new(vec![]);
+        let now_local = Local::now();
+        state.tick(&sess, &procs, Duration::from_secs(30), now_local);
+        state.tick(&sess, &procs, Duration::from_secs(30), now_local);
+        assert_eq!(state.lock_store().active_secs_on_date(1001, today).unwrap(), 3600);
+
+        // Now simulate a pre-existing 20m overshoot (e.g. schedule lowered mid-day: 80m used vs 60m limit).
+        state.lock_store().record_usage(1001, today, 1200, 0).unwrap();
+        // Granting +30m must cover the 20m deficit AND give Alex a full 30m usable right away!
+        assert!(matches!(
+            state.handle_request(&admin, Request::GrantTime {
+                username: "alex".into(),
+                kind: GrantKind::ScreenTime,
+                minutes: 30,
+                target: None,
+                reason: Some("Extra time".into()),
+            }),
+            Response::Ok { data: ResponseData::Grant(_) }
+        ));
+        match state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { daemon_version, children, .. } } => {
+                assert_eq!(daemon_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+                assert!(children[0].access.allowed, "child must be allowed after +30m grant");
+                assert_eq!(children[0].access.remaining_secs, Some(30 * 60));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }

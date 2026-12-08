@@ -1142,6 +1142,8 @@ pub enum ResponseData {
         is_admin: bool,
         #[serde(default)]
         caller_is_child: bool,
+        #[serde(default)]
+        daemon_version: Option<String>,
         children: Vec<ChildStatus>,
     },
     Login(LoginDecision),
