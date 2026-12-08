@@ -269,6 +269,12 @@
       setAuthGate(false);
       state.overview = data;
       if (data.theme) applyTheme(data.theme);
+      if (data.version) {
+        const ver = `v${data.version}`;
+        const vSide = document.getElementById("appVersion"), vTop = document.getElementById("topVersion");
+        if (vSide) vSide.textContent = ver;
+        if (vTop) vTop.textContent = ver;
+      }
       const owner = data.setup && data.setup.owner;
       document.getElementById("actorLabel").textContent = owner ? `${owner.display_name} · Owner` : (data.actor || "Guardian");
       const kids = data.children || [];
@@ -1221,7 +1227,7 @@
 
     root.appendChild(el("div", { class: "card" },
       cardHead("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.7.0"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.7.1"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
         ...devices.map((d) => el("div", { class: "list-row" },

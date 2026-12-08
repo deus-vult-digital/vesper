@@ -128,6 +128,7 @@ button, input, select { font: inherit; color: inherit; }
   margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--line);
 }
 .eyebrow-mini { color: var(--dim); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; }
+.top-ver { font-size: 10px; color: var(--dim); letter-spacing: 0.02em; text-transform: none; }
 .eyebrow-mini b, .eyebrow b { color: var(--o2); font-weight: 500; white-space: nowrap; }
 .eyebrow-mini .sep { color: var(--line2); }
 .topbar h1 { margin: 0; font-size: clamp(22px, 3vw, 28px); font-weight: 500; letter-spacing: -0.03em; line-height: 1.1; }
@@ -348,7 +349,7 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
 }
 
 @media (min-width: 840px) {
-  .mobile-live { display: none; }
+  .mobile-live, .top-ver { display: none; }
   .kbd { display: inline-block; }
   .nav {
     position: sticky; top: 0; height: 100dvh; width: 244px; flex-direction: column;
@@ -357,7 +358,8 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
   }
   .brand { display: flex; align-items: center; gap: 11px; padding: 4px 6px; }
   .brand-icon { width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0; }
-  .brand-title { font-size: 16px; font-weight: 600; letter-spacing: -0.015em; }
+  .brand-title { display: flex; align-items: baseline; gap: 6px; font-size: 16px; font-weight: 600; letter-spacing: -0.015em; }
+  .brand-ver { font-size: 10.5px; font-weight: 500; color: var(--dim); letter-spacing: 0.02em; }
   .brand-sub { font-size: 11px; color: var(--dim); word-break: break-all; margin-top: 2px; }
   .nav-items { flex-direction: column; gap: 4px; }
   .nav-btn { justify-content: space-between; padding: 10px 12px; font-size: 13.5px; border-radius: 10px; }

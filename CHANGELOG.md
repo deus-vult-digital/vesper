@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.7.1] — 2026-12-07
+
+### Added
+- **Visible Version Indicator**:
+  - Displayed the live daemon version (`vX.Y.Z`) in the Guardian Console desktop sidebar header and mobile topbar eyebrow (sourced from `/api/overview`).
+  - Displayed the plugin version (`Vesper vX.Y.Z`) as a subtle footer caption in the Omarchy bar popout (`Service.qml` + `Panel.qml`).
+
 ## [0.7.0] — 2026-12-07
 
 ### Changed

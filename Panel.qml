@@ -25,6 +25,7 @@ Ui.Panel {
 
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
+  readonly property string pluginVersion: famService && famService.pluginVersion ? String(famService.pluginVersion) : ""
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
@@ -449,6 +450,13 @@ Ui.Panel {
               }
             }
           }
+        }
+
+        BodyLabel {
+          visible: root.pluginVersion !== ""
+          horizontalAlignment: Text.AlignRight
+          opacity: 0.45
+          text: strings.t("app.title") + " v" + root.pluginVersion
         }
       }
     }

@@ -18,6 +18,7 @@ Item {
   property int configuredRefreshSeconds: 30
 
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
+  readonly property string pluginVersion: (manifest && manifest.version) ? String(manifest.version) : ""
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
   readonly property string helperCommand: {
     let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
