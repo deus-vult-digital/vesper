@@ -9,10 +9,11 @@ use uuid::Uuid;
 
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
-    AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity, ChildRecord,
-    DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState, Grant, GrantKind, InstalledApp,
-    MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus,
-    SyncRole, TimeRequest, TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
+    ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity,
+    BankRedemption, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
+    FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
+    PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, TimeRequest, TimeWindow,
+    UsageDay, UsageReport, WebFilterPolicy,
 };
 
 #[derive(Debug, Error)]
@@ -60,6 +61,8 @@ pub struct NewAppRule<'a> {
     pub match_value: &'a str,
     pub action: AppAction,
     pub daily_limit_mins: Option<u32>,
+    pub allowed_day_mask: Option<u8>,
+    pub allowed_window: Option<TimeWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +186,20 @@ impl Store {
                 reboot_required INTEGER NOT NULL DEFAULT 0, last_checked_at TEXT, last_updated_at TEXT,
                 active_job_id TEXT
             );
+            CREATE TABLE IF NOT EXISTS focus_windows (
+                id TEXT PRIMARY KEY,
+                child_uid INTEGER NOT NULL REFERENCES children(uid) ON DELETE CASCADE,
+                label TEXT NOT NULL, day_mask INTEGER NOT NULL,
+                start_time TEXT NOT NULL, end_time TEXT NOT NULL,
+                pause_budget INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS bank_redemptions (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                minutes INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            );
             "#,
         )?;
         for (tbl, col, def) in [
@@ -195,6 +212,9 @@ impl Store {
             ("children", "focus_pause_budget", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "focus_reason", "TEXT"),
             ("children", "holiday_date", "TEXT"),
+            ("children", "time_bank_mins", "INTEGER NOT NULL DEFAULT 0"),
+            ("app_rules", "allowed_day_mask", "INTEGER"),
+            ("app_rules", "allowed_window", "TEXT"),
         ] {
             self.ensure_column(tbl, col, def)?;
         }
@@ -287,7 +307,7 @@ impl Store {
         let Some((until_raw, pause_i, reason)) = row else { return Ok(FocusModeState::default()); };
         let until = until_raw.as_deref().map(parse_dt);
         if until.is_some_and(|dt| dt > now) {
-            Ok(FocusModeState { active: true, until, pause_budget: pause_i != 0, reason })
+            Ok(FocusModeState { active: true, until, pause_budget: pause_i != 0, reason, scheduled: false })
         } else {
             Ok(FocusModeState::default())
         }
@@ -414,12 +434,22 @@ impl Store {
         if r.action == AppAction::Limit && r.daily_limit_mins.unwrap_or(0) == 0 {
             return Err(DbError::Invalid("limit rules require daily_limit_mins > 0".to_string()));
         }
+        if let Some(m) = r.allowed_day_mask
+            && (m == 0 || (m & !ALL_DAYS_MASK) != 0)
+        {
+            return Err(DbError::Invalid(format!("invalid allowed_day_mask: {m}")));
+        }
         let id = Uuid::new_v4().to_string();
+        let win_s = r.allowed_window.as_ref().map(TimeWindow::format_range);
         self.conn.execute(
-            "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, r.child_uid, label, serde_json::to_string(&r.match_type)?, val, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from)],
+            "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, r.child_uid, label, serde_json::to_string(&r.match_type)?, val, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from), r.allowed_day_mask.map(i64::from), win_s],
         )?;
-        Ok(AppRule { id, child_uid: r.child_uid, label: label.to_string(), match_type: r.match_type, match_value: val.to_string(), action: r.action, daily_limit_mins: r.daily_limit_mins })
+        Ok(AppRule {
+            id, child_uid: r.child_uid, label: label.to_string(), match_type: r.match_type,
+            match_value: val.to_string(), action: r.action, daily_limit_mins: r.daily_limit_mins,
+            allowed_day_mask: r.allowed_day_mask, allowed_window: r.allowed_window,
+        })
     }
 
     pub fn remove_app_rule(&self, rule_id: &str) -> DbResult<()> {
@@ -431,18 +461,143 @@ impl Store {
 
     pub fn list_app_rules(&self, child_uid: u32) -> DbResult<Vec<AppRule>> {
         self.query_vec(
-            "SELECT id, child_uid, label, match_type, match_value, action, daily_limit_mins FROM app_rules WHERE child_uid = ?1 ORDER BY label ASC",
+            "SELECT id, child_uid, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window FROM app_rules WHERE child_uid = ?1 ORDER BY label ASC",
             params![child_uid],
-            |r| Ok(AppRule {
+            |r| {
+                let win_raw: Option<String> = r.get(8)?;
+                Ok(AppRule {
+                    id: r.get(0)?,
+                    child_uid: r.get(1)?,
+                    label: r.get(2)?,
+                    match_type: parse_json_col(r, 3)?,
+                    match_value: r.get(4)?,
+                    action: parse_json_col(r, 5)?,
+                    daily_limit_mins: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                    allowed_day_mask: r.get::<_, Option<i64>>(7)?.map(|v| (v & 0x7f) as u8),
+                    allowed_window: win_raw.and_then(|s| TimeWindow::parse(&s).ok()),
+                })
+            },
+        )
+    }
+
+    // --- Scheduled Focus Windows ---
+
+    pub fn add_focus_window(&self, child_uid: u32, label: &str, day_mask: u8, window: &TimeWindow, pause_budget: bool) -> DbResult<FocusWindow> {
+        let label = label.trim();
+        if label.is_empty() || label.len() > 64 {
+            return Err(DbError::Invalid("focus window label must be 1..=64 chars".to_string()));
+        }
+        if day_mask == 0 || (day_mask & !ALL_DAYS_MASK) != 0 {
+            return Err(DbError::Invalid(format!("invalid day_mask: {day_mask}")));
+        }
+        if window.start == window.end {
+            return Err(DbError::Invalid("focus window start and end cannot be equal".to_string()));
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO focus_windows (id, child_uid, label, day_mask, start_time, end_time, pause_budget) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, child_uid, label, i64::from(day_mask), window.start.format("%H:%M").to_string(), window.end.format("%H:%M").to_string(), i64::from(pause_budget)],
+        )?;
+        Ok(FocusWindow { id, child_uid, label: label.to_string(), day_mask, window: window.clone(), pause_budget })
+    }
+
+    pub fn list_focus_windows(&self, child_uid: u32) -> DbResult<Vec<FocusWindow>> {
+        self.query_vec(
+            "SELECT id, child_uid, label, day_mask, start_time, end_time, pause_budget FROM focus_windows WHERE child_uid = ?1 ORDER BY start_time ASC, label ASC",
+            params![child_uid],
+            |r| {
+                let start_s: String = r.get(4)?;
+                let end_s: String = r.get(5)?;
+                let win = TimeWindow::parse(&format!("{start_s}-{end_s}"))
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e))))?;
+                Ok(FocusWindow {
+                    id: r.get(0)?,
+                    child_uid: r.get(1)?,
+                    label: r.get(2)?,
+                    day_mask: (r.get::<_, i64>(3)? & 0x7f) as u8,
+                    window: win,
+                    pause_budget: r.get::<_, i64>(6)? != 0,
+                })
+            },
+        )
+    }
+
+    pub fn remove_focus_window(&self, window_id: &str) -> DbResult<()> {
+        if self.conn.execute("DELETE FROM focus_windows WHERE id = ?1", params![window_id])? == 0 {
+            return Err(DbError::NotFound(format!("focus window '{window_id}' not found")));
+        }
+        Ok(())
+    }
+
+    pub fn replace_focus_windows(&self, child_uid: u32, windows: &[FocusWindow]) -> DbResult<()> {
+        self.conn.execute("DELETE FROM focus_windows WHERE child_uid = ?1", params![child_uid])?;
+        for fw in windows {
+            self.conn.execute(
+                "INSERT INTO focus_windows (id, child_uid, label, day_mask, start_time, end_time, pause_budget) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![fw.id, child_uid, fw.label, i64::from(fw.day_mask), fw.window.start.format("%H:%M").to_string(), fw.window.end.format("%H:%M").to_string(), i64::from(fw.pause_budget)],
+            )?;
+        }
+        Ok(())
+    }
+
+    // --- Earned Time Bank ---
+
+    pub fn get_time_bank_mins(&self, child_uid: u32) -> DbResult<u32> {
+        let v: i64 = self.conn.query_row("SELECT time_bank_mins FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0)).optional()?.unwrap_or(0);
+        Ok(v.max(0) as u32)
+    }
+
+    pub fn set_time_bank_mins(&self, child_uid: u32, mins: u32) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET time_bank_mins = ?1 WHERE uid = ?2", params![i64::from(mins.min(1440)), child_uid])?;
+        Ok(())
+    }
+
+    pub fn adjust_time_bank_mins(&self, child_uid: u32, delta_mins: i32) -> DbResult<u32> {
+        let cur = i64::from(self.get_time_bank_mins(child_uid)?);
+        let next = (cur + i64::from(delta_mins)).clamp(0, 1440) as u32;
+        self.set_time_bank_mins(child_uid, next)?;
+        Ok(next)
+    }
+
+    pub fn redeem_time_bank_mins(&self, child_uid: u32, mins: u32) -> DbResult<u32> {
+        if mins == 0 || mins > 240 {
+            return Err(DbError::Invalid("redeem minutes must be between 1 and 240".to_string()));
+        }
+        let cur = self.get_time_bank_mins(child_uid)?;
+        if cur < mins {
+            return Err(DbError::Invalid(format!("only {cur}m available in earned time bank")));
+        }
+        let next = cur - mins;
+        self.set_time_bank_mins(child_uid, next)?;
+        Ok(next)
+    }
+
+    pub fn record_bank_redemption(&self, r: &BankRedemption, synced: bool) -> DbResult<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO bank_redemptions (id, username, minutes, created_at, synced) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![r.id, r.username, i64::from(r.minutes), r.created_at.to_rfc3339(), i64::from(synced)],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_unsynced_bank_redemptions(&self) -> DbResult<Vec<BankRedemption>> {
+        self.query_vec(
+            "SELECT id, username, minutes, created_at FROM bank_redemptions WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            [],
+            |r| Ok(BankRedemption {
                 id: r.get(0)?,
-                child_uid: r.get(1)?,
-                label: r.get(2)?,
-                match_type: parse_json_col(r, 3)?,
-                match_value: r.get(4)?,
-                action: parse_json_col(r, 5)?,
-                daily_limit_mins: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                username: r.get(1)?,
+                minutes: r.get::<_, i64>(2)?.max(0) as u32,
+                created_at: parse_dt(&r.get::<_, String>(3)?),
             }),
         )
+    }
+
+    pub fn mark_bank_redemptions_synced(&self, ids: &[String]) -> DbResult<()> {
+        for id in ids {
+            self.conn.execute("UPDATE bank_redemptions SET synced = 1 WHERE id = ?1", params![id])?;
+        }
+        Ok(())
     }
 
     pub fn record_app_usage(&self, child_uid: u32, date: NaiveDate, app_key: &str, app_label: &str, category: Option<&str>, active_delta_secs: u64) -> DbResult<()> {
@@ -599,9 +754,10 @@ impl Store {
         self.conn.execute("UPDATE children SET display_name = ?1, enabled = ?2, manual_lock_until = ?3 WHERE uid = ?4", params![display_name, i64::from(enabled), manual_lock_until.map(|d| d.to_rfc3339()), child_uid])?;
         self.conn.execute("DELETE FROM app_rules WHERE child_uid = ?1", params![child_uid])?;
         for r in app_rules {
+            let win_s = r.allowed_window.as_ref().map(TimeWindow::format_range);
             self.conn.execute(
-                "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![r.id, child_uid, r.label, serde_json::to_string(&r.match_type)?, r.match_value, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from)],
+                "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![r.id, child_uid, r.label, serde_json::to_string(&r.match_type)?, r.match_value, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from), r.allowed_day_mask.map(i64::from), win_s],
             )?;
         }
         self.conn.execute("DELETE FROM grants WHERE child_uid = ?1", params![child_uid])?;

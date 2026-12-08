@@ -2,6 +2,21 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.8.0] — 2026-12-08
+
+### Added
+- **Automatic Scheduled Focus Windows**:
+  - Configure recurring Focus/Homework windows per child (e.g. Mon–Fri `15:30–17:00`) via **Rules → Automatic Scheduled Focus Windows** or `vesperctl focus-window add|list|remove`.
+  - Automatically blocks games & chat, optionally pauses daily play-budget burn, syncs Hub → Spokes, exports/imports in config backups, and automatically skips weekday windows when **"No School Today"** is enabled.
+- **Per-App Allowed Days & Time Windows**:
+  - Optionally restrict any `Limit` or `Allow` app/game rule to specific days (`Weekdays only`, `Weekends only`) and/or wall-clock hours (e.g. Discord or games only `17:00–20:00`) via **Rules → Apps, Steam & Flatpak Rules** or `vesperctl app limit|allow ... --days weekends --window 17:00-20:00`.
+- **Earned Time Bank (Chore / Allowance Credits)**:
+  - Parents can award banked minutes (`vesperctl bank add <kid> 30 --reason "Chores"` or Overview **Bank…** drawer).
+  - Children see their saved balance directly in the Omarchy bar popout (`Earned time bank · Xm saved`) and can self-redeem `15m` or `30m` into today's screen time via `SO_PEERCRED` (`vesperctl bank redeem 15`) with instant offline UX and idempotent Spoke → Hub sync.
+- **1-Click Fleet Update Banner ("Update All Machines")**:
+  - Overview automatically detects synced Spokes running an older Vesper version than the Hub or machines with pending system/Flatpak updates and surfaces a 1-click **Update All** button (`POST /api/maint/update-all`, `vesperctl maint update-all [--all]`).
+  - Setup → System Maintenance displays each synced machine's version with an `OUTDATED` indicator and a 1-click **Update All Machines** action.
+
 ## [0.7.1] — 2026-12-07
 
 ### Added

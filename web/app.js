@@ -46,6 +46,7 @@
     expandedMaintJob: "",
     focusPickerKid: "",
     focusPauseBudget: true,
+    bankPickerKid: "",
     connectingDeviceId: "",
     showManualPairing: false,
     hubPairing: null,
@@ -462,6 +463,29 @@
         `font-size:16px;padding-top:4px;color:${setup.tailscale?.serve_active ? "var(--ok)" : "var(--o1)"};`, "clickable", () => setTab("settings"))
     ));
 
+    const hubVer = state.overview.version || "";
+    const syncDevices = state.overview.sync?.devices || [];
+    const maintDevs = state.overview.maint?.devices || [];
+    const outdatedFleet = maintDevs.filter((d) => {
+      if (!d.online || d.active_job_id) return false;
+      const sd = syncDevices.find((x) => x.device_id === d.device_id);
+      const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
+      return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
+    });
+    if (outdatedFleet.length > 0) {
+      root.appendChild(el("div", { class: "card hotp" },
+        el("div", { class: "card-head", style: "margin-bottom:0;" },
+          el("div", null,
+            makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
+            el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
+            el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
+          ),
+          btn(`Update All (${outdatedFleet.length})`, "hot sm", () =>
+            act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
+        )
+      ));
+    }
+
     if (reqs.length > 0) {
       root.appendChild(makeEyebrow("Needs Attention", `${reqs.length} pending`));
       for (const r of reqs) root.appendChild(renderRequestCard(r, true));
@@ -530,8 +554,9 @@
             )
           ),
           el("div", { class: "btn-row gap-6" },
+            st.time_bank_mins > 0 ? makePill("ok", `Bank ${st.time_bank_mins}m`) : null,
             st.holiday_today ? makePill("ok", "No School") : null,
-            focusMode ? makePill("plan", focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode") : null,
+            focusMode ? makePill("plan", `${focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode"}${focusMode.scheduled ? " (Auto)" : ""}`) : null,
             activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
             makePill(pillKind, pillText)
           )
@@ -548,6 +573,10 @@
           btn("+30m", "ok sm", () => doGrant(30)),
           btn("+1h", "sm", () => doGrant(60)),
           ...rewardPresets.slice(0, 3).map((rp) => btn(`${rp.label} +${rp.minutes}m`, "chip sm", () => doGrant(rp.minutes, rp.label), { title: `Grant +${rp.minutes}m (${rp.label})` })),
+          btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => {
+            state.bankPickerKid = state.bankPickerKid === child.username ? "" : child.username;
+            renderOverview();
+          }, { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
           btn(focusMode ? "End Focus" : "Focus…", focusMode ? "hot sm" : "sm", () => {
             if (focusMode) act("POST", `/api/kids/${uEnc}/focus`, { minutes: null, pause_budget: false }, `Ended Focus Mode for ${child.display_name}`);
             else { state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username; renderOverview(); }
@@ -576,6 +605,23 @@
               ),
               focusPauseBox.row
             )
+          : null,
+        state.bankPickerKid === child.username
+          ? (() => {
+              const bankReason = el("input", { type: "text", placeholder: "Reason (e.g. Chores, Reading, Lawn)", style: "flex:1;min-width:160px;" });
+              const awardBank = (delta) => act("POST", `/api/kids/${uEnc}/bank/adjust`, { delta_mins: delta, reason: bankReason.value.trim() || null },
+                `${delta > 0 ? "Awarded" : "Adjusted"} ${delta > 0 ? "+" : ""}${delta}m in ${child.display_name}'s Time Bank`);
+              return el("div", { class: "sub-box" },
+                el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Earned Time Bank · ${st.time_bank_mins || 0}m saved (child can redeem from their Omarchy bar):`),
+                el("div", { class: "btn-row mb-8" }, bankReason),
+                el("div", { class: "btn-row" },
+                  ...[[15, "+15m"], [30, "+30m"], [60, "+1h"]].map(([m, lbl]) => btn(`Award ${lbl}`, "ok sm", () => awardBank(m))),
+                  st.time_bank_mins >= 15 ? btn("Redeem 15m Now", "hot sm", () => act("POST", `/api/kids/${uEnc}/bank/redeem`, { minutes: 15 }, `Redeemed 15m from ${child.display_name}'s bank`)) : null,
+                  st.time_bank_mins >= 15 ? btn("-15m", "danger sm", () => awardBank(-15)) : null,
+                  btn("Close", "sm ml-auto", () => { state.bankPickerKid = ""; renderOverview(); })
+                )
+              );
+            })()
           : null
       ));
     }
@@ -658,6 +704,51 @@
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Schedule", "hot"))
     );
 
+    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : `mask ${m}`;
+    const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
+
+    // 1b. Scheduled Focus Windows
+    const fwLabel = el("input", { type: "text", placeholder: "e.g. Homework Focus", value: "Homework", required: "true" });
+    const fwDays = el("select", null,
+      el("option", { value: String(0b0011111) }, "Weekdays (Mon–Fri)"),
+      el("option", { value: String(0b1100000) }, "Weekends (Sat–Sun)"),
+      el("option", { value: String(0b1111111) }, "Every Day")
+    );
+    const fwStart = el("input", { type: "time", value: "15:30", required: "true" });
+    const fwEnd = el("input", { type: "time", value: "17:00", required: "true" });
+    const fwPause = makeCheckbox(true, "Pause daily play-budget burn during this window");
+    const focusWinCard = el("div", { class: "card" },
+      makeEyebrow("01b", "Automatic Scheduled Focus Windows"),
+      el("div", { class: "kid-sub mb-10" }, "Automatically blocks games & chat during homework or study hours (skipped on \"No School Today\" holidays for weekday windows)."),
+      ...((current.focus_windows || []).length === 0
+        ? [el("div", { class: "empty" }, "No scheduled Focus windows yet. Add a recurring Homework or Study window below.")]
+        : current.focus_windows.map((fw) => el("div", { class: "list-row" },
+            el("div", null,
+              el("div", { class: "row-title" }, fw.label),
+              el("div", { class: "kid-sub mono" }, `${fmtDayMask(fw.day_mask)} · ${fmtWin(fw.window)}${fw.pause_budget ? " · pauses budget" : ""}`)
+            ),
+            btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
+          ))),
+      el("form", {
+        class: "divider",
+        onSubmit: (e) => {
+          e.preventDefault();
+          act("POST", `/api/kids/${kidEnc}/focus-windows`, {
+            label: fwLabel.value.trim(), day_mask: Number(fwDays.value),
+            window: `${fwStart.value}-${fwEnd.value}`, pause_budget: fwPause.input.checked,
+          }, `Added Focus window "${fwLabel.value.trim()}"`);
+        },
+      },
+        el("div", { class: "form-grid two" },
+          field("Window label", fwLabel),
+          field("Days", fwDays),
+          el("div", { class: "field" }, el("span", null, "Focus hours"), el("div", { class: "time-range" }, fwStart, el("span", { class: "time-sep" }, "to"), fwEnd))
+        ),
+        el("div", { class: "mt-10" }, fwPause.row),
+        el("div", { class: "btn-row mt-12" }, submitBtn("Add Focus Window", "hot sm"))
+      )
+    );
+
     // 2. Apps & Games Rules
     const labelInput = el("input", { type: "text", placeholder: "e.g. Stardew Valley or All Games", required: "true" });
     const matchTypeSel = el("select", null,
@@ -668,15 +759,29 @@
       el("option", { value: "desktop_id" }, "Desktop ID")
     );
     const matchValInput = el("input", { type: "text", placeholder: "e.g. games", required: "true" });
-    const actionSel = el("select", null, el("option", { value: "limit" }, "Daily Limit"), el("option", { value: "block" }, "Block"), el("option", { value: "allow" }, "Always Allow (Exception)"));
+    const actionSel = el("select", null, el("option", { value: "limit" }, "Daily Limit"), el("option", { value: "block" }, "Block"), el("option", { value: "allow" }, "Allow (Optional Hours)"));
     const limitInput = el("input", { type: "number", min: "1", max: "1440", value: "60" });
     const limitWrap = field("Daily limit (minutes)", limitInput);
+    const appDaysSel = el("select", null,
+      el("option", { value: "" }, "Any day"),
+      el("option", { value: String(0b0011111) }, "Weekdays only"),
+      el("option", { value: String(0b1100000) }, "Weekends only")
+    );
+    const appWinStart = el("input", { type: "time" });
+    const appWinEnd = el("input", { type: "time" });
+    const appDaysWrap = field("Allowed days (optional)", appDaysSel);
+    const appWinWrap = el("div", { class: "field" }, el("span", null, "Allowed hours (optional, blank = anytime)"), el("div", { class: "time-range" }, appWinStart, el("span", { class: "time-sep" }, "to"), appWinEnd));
     const ph = { category: "games, browsers, chat, or terminals", steam_app_id: "e.g. 413150 (Stardew Valley)", flatpak: "e.g. com.discordapp.Discord", binary: "e.g. firefox", desktop_id: "e.g. org.prismlauncher.PrismLauncher" };
     matchTypeSel.addEventListener("change", () => { matchValInput.placeholder = ph[matchTypeSel.value] || "match value"; });
-    actionSel.addEventListener("change", () => limitWrap.classList.toggle("hidden", actionSel.value !== "limit"));
+    actionSel.addEventListener("change", () => {
+      limitWrap.classList.toggle("hidden", actionSel.value !== "limit");
+      const hideWin = actionSel.value === "block";
+      appDaysWrap.classList.toggle("hidden", hideWin);
+      appWinWrap.classList.toggle("hidden", hideWin);
+    });
 
-    const addRule = (label, match_type, match_value, action, daily_limit_mins, toast) =>
-      act("POST", `/api/kids/${kidEnc}/apps`, { label, match_type, match_value, action, daily_limit_mins },
+    const addRule = (label, match_type, match_value, action, daily_limit_mins, toast, allowed_day_mask = null, allowed_window = null) =>
+      act("POST", `/api/kids/${kidEnc}/apps`, { label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window },
         toast || `${action === "block" ? "Blocked" : action === "allow" ? "Allowed" : `Limited ${daily_limit_mins}m/d:`} ${label}`);
 
     const pickerListEl = el("div", { class: "app-picker-list" });
@@ -732,14 +837,22 @@
       ...(current.app_rules.length === 0
         ? [el("div", { class: "empty" }, "No app rules yet. Click a quick preset above or add a custom Steam/Flatpak rule below.")]
         : current.app_rules.map((r) => el("div", { class: "list-row" },
-            el("div", null, el("div", { style: "font-weight:500;" }, r.label), el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}`)),
+            el("div", null,
+              el("div", { style: "font-weight:500;" }, r.label),
+              el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}${r.allowed_day_mask ? ` · ${fmtDayMask(r.allowed_day_mask)}` : ""}${r.allowed_window ? ` · ${fmtWin(r.allowed_window)}` : ""}`)
+            ),
             btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
           ))),
       el("form", {
         class: "divider",
-        onSubmit: (e) => { e.preventDefault(); addRule(labelInput.value.trim(), matchTypeSel.value, matchValInput.value.trim(), actionSel.value, actionSel.value === "limit" ? Number(limitInput.value) : null, "App rule added"); },
+        onSubmit: (e) => {
+          e.preventDefault();
+          const win = appWinStart.value && appWinEnd.value ? `${appWinStart.value}-${appWinEnd.value}` : null;
+          const dmask = appDaysSel.value ? Number(appDaysSel.value) : null;
+          addRule(labelInput.value.trim(), matchTypeSel.value, matchValInput.value.trim(), actionSel.value, actionSel.value === "limit" ? Number(limitInput.value) : null, "App rule added", dmask, win);
+        },
       },
-        el("div", { class: "form-grid two" }, field("Rule label", labelInput), field("Match type", matchTypeSel), field("Match value", matchValInput), field("Action", actionSel), limitWrap),
+        el("div", { class: "form-grid two" }, field("Rule label", labelInput), field("Match type", matchTypeSel), field("Match value", matchValInput), field("Action", actionSel), limitWrap, appDaysWrap, appWinWrap),
         el("div", { class: "btn-row mt-14" }, submitBtn("Add App Rule", "hot"))
       )
     );
@@ -795,7 +908,7 @@
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web Filter", "hot"))
     );
 
-    root.append(schedForm, appsCard, webCard);
+    root.append(schedForm, focusWinCard, appsCard, webCard);
   }
 
   function renderActivity() {
@@ -1022,16 +1135,24 @@
       pkgInput.value = "";
     };
 
+    const hubVerSet = state.overview.version || "";
+    const syncList = state.overview.sync?.devices || [];
     root.appendChild(el("div", { class: "card" },
       cardHead("System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
         "Run unattended Omarchy/system updates, install approved packages or Flatpaks, and reboot synced machines inside an isolated systemd maintenance unit.",
-        makePill(anyReboot || totalPending > 0 ? "warn" : "ok", anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date")),
+        el("div", { class: "btn-row gap-6" },
+          maintDevices.length > 1 ? btn("Update All Machines", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null,
+          makePill(anyReboot || totalPending > 0 ? "warn" : "ok", anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date")
+        )),
       ...maintDevices.map((d) => {
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
+        const sd = syncList.find((x) => x.device_id === d.device_id);
+        const devVer = d.is_local ? hubVerSet : (sd?.version || "");
+        const isOutdated = !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
           el("div", null,
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
-            el("div", { class: "kid-sub mono" }, `${d.is_omarchy ? "Omarchy" : (d.distro || "Linux")} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""}) · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`)
+            el("div", { class: "kid-sub mono" }, `${d.is_omarchy ? "Omarchy" : (d.distro || "Linux")} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})${devVer ? ` · v${devVer}` : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`)
           ),
           el("div", { class: "btn-row gap-6" },
             btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
@@ -1227,7 +1348,7 @@
 
     root.appendChild(el("div", { class: "card" },
       cardHead("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.7.1"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.8.0"}`, makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
         ...devices.map((d) => el("div", { class: "list-row" },

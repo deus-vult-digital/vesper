@@ -7,8 +7,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use vesper_common::auth::username_is_admin;
 use vesper_common::protocol::{
-    AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource, Request,
-    RequestKind, Response, ResponseData, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
+    ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource,
+    Request, RequestKind, Response, ResponseData, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK,
+    WebFilterPolicy,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 
@@ -65,6 +66,10 @@ enum Commands {
         #[arg(long)] pause_budget: bool,
         #[arg(long)] reason: Option<String>,
     },
+    /// Configure recurring scheduled Focus windows (e.g. automatic weekday Homework Focus).
+    FocusWindow { #[command(subcommand)] action: FocusWindowCliAction },
+    /// Award or redeem earned Time Bank minutes (chores/allowance credits).
+    Bank { #[command(subcommand)] action: BankCliAction },
     /// Toggle "No School Today" (uses weekend schedule for today only) for one child or all children.
     Holiday { username: Option<String>, #[arg(long)] off: bool },
     /// Export or import a portable, secret-free JSON backup of household rules and settings.
@@ -117,10 +122,30 @@ impl From<CliPackageSource> for PackageSource {
 }
 
 #[derive(Debug, Subcommand)]
+enum FocusWindowCliAction {
+    List { username: String },
+    Add {
+        username: String,
+        label: String,
+        window: String,
+        #[arg(long, default_value = "weekdays")] days: String,
+        #[arg(long)] burn_budget: bool,
+    },
+    Remove { window_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum BankCliAction {
+    Add { username: String, #[arg(allow_hyphen_values = true)] minutes: i32, #[arg(long)] reason: Option<String> },
+    Redeem { minutes: u32, #[arg(long)] user: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
 enum MaintCliAction {
     Status,
     Check { #[arg(long)] device: Option<String> },
     Update { #[arg(long)] device: Option<String> },
+    UpdateAll { #[arg(long)] all: bool },
     Install { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Remove { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Reboot { #[arg(long)] device: Option<String> },
@@ -199,8 +224,18 @@ enum TailscaleAction {
 #[derive(Debug, Subcommand)]
 enum AppCliAction {
     Block { username: String, target: String, #[arg(long)] label: Option<String> },
-    Limit { username: String, target: String, minutes: u32, #[arg(long)] label: Option<String> },
-    Allow { username: String, target: String, #[arg(long)] label: Option<String> },
+    Limit {
+        username: String, target: String, minutes: u32,
+        #[arg(long)] label: Option<String>,
+        #[arg(long)] window: Option<String>,
+        #[arg(long)] days: Option<String>,
+    },
+    Allow {
+        username: String, target: String,
+        #[arg(long)] label: Option<String>,
+        #[arg(long)] window: Option<String>,
+        #[arg(long)] days: Option<String>,
+    },
     List { username: String },
     Remove { rule_id: String },
     Usage { username: String, #[arg(long, default_value_t = 7)] days: u32 },
@@ -288,9 +323,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let mut pair_spoke_opts: Option<(String, Vec<String>, bool)> = None;
     let mut backup_export_output: Option<PathBuf> = None;
 
-    let add_app = |username: String, target: String, label: Option<String>, action: AppAction, daily_limit_mins: Option<u32>| {
+    let add_app = |username: String, target: String, label: Option<String>, action: AppAction, daily_limit_mins: Option<u32>, window: Option<String>, days: Option<String>| -> Result<Request, String> {
         let (match_type, match_value, def_label) = parse_app_target(&target);
-        Request::AddAppRule { username, label: label.unwrap_or(def_label), match_type, match_value, action, daily_limit_mins }
+        let allowed_window = window.as_deref().map(TimeWindow::parse).transpose()?;
+        let allowed_day_mask = days.as_deref().map(parse_day_mask).transpose()?;
+        Ok(Request::AddAppRule { username, label: label.unwrap_or(def_label), match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window })
     };
 
     let req = match cli.command {
@@ -326,6 +363,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Request::SetFocusMode { username, minutes: (!off).then_some(minutes).flatten(), pause_budget, reason }
         }
+        Commands::FocusWindow { action } => match action {
+            FocusWindowCliAction::List { username } => Request::ListFocusWindows { username },
+            FocusWindowCliAction::Add { username, label, window, days, burn_budget } => Request::AddFocusWindow {
+                username, label, day_mask: parse_day_mask(&days)?, window: TimeWindow::parse(&window)?, pause_budget: !burn_budget,
+            },
+            FocusWindowCliAction::Remove { window_id } => Request::RemoveFocusWindow { window_id },
+        },
+        Commands::Bank { action } => match action {
+            BankCliAction::Add { username, minutes, reason } => Request::AdjustTimeBank { username, delta_mins: minutes, reason },
+            BankCliAction::Redeem { minutes, user } => Request::RedeemTimeBank { minutes, username: user },
+        },
         Commands::Holiday { username, off } => Request::SetHolidayToday { username, enabled: !off },
         Commands::Backup { action } => match action {
             BackupCliAction::Export { output } => { backup_export_output = output; Request::ExportConfig }
@@ -348,9 +396,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Report { username, days } => Request::GetReport { username, days },
         Commands::Audit { limit } => Request::GetAudit { limit },
         Commands::App { action } => match action {
-            AppCliAction::Block { username, target, label } => add_app(username, target, label, AppAction::Block, None),
-            AppCliAction::Limit { username, target, minutes, label } => add_app(username, target, label, AppAction::Limit, Some(minutes)),
-            AppCliAction::Allow { username, target, label } => add_app(username, target, label, AppAction::Allow, None),
+            AppCliAction::Block { username, target, label } => add_app(username, target, label, AppAction::Block, None, None, None)?,
+            AppCliAction::Limit { username, target, minutes, label, window, days } => add_app(username, target, label, AppAction::Limit, Some(minutes), window, days)?,
+            AppCliAction::Allow { username, target, label, window, days } => add_app(username, target, label, AppAction::Allow, None, window, days)?,
             AppCliAction::List { username } => Request::ListAppRules { username },
             AppCliAction::Remove { rule_id } => Request::RemoveAppRule { rule_id },
             AppCliAction::Usage { username, days } => Request::GetAppUsage { username, days },
@@ -419,6 +467,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Status => Request::GetMaintStatus,
             MaintCliAction::Check { device } => Request::RunMaintJob { device_id: device, action: MaintAction::CheckUpdates, source: None, package_name: None },
             MaintCliAction::Update { device } => Request::RunMaintJob { device_id: device, action: MaintAction::SystemUpdate, source: None, package_name: None },
+            MaintCliAction::UpdateAll { all } => Request::UpdateAllDevices { only_outdated: !all },
             MaintCliAction::Install { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::InstallPackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Remove { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::RemovePackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Reboot { device } => Request::RunMaintJob { device_id: device, action: MaintAction::Reboot, source: None, package_name: None },
@@ -514,6 +563,25 @@ fn parse_app_target(target: &str) -> (AppMatchType, String, String) {
 }
 
 fn parse_windows(specs: &[String]) -> Result<Vec<TimeWindow>, String> { specs.iter().map(|s| TimeWindow::parse(s)).collect() }
+
+fn parse_day_mask(spec: &str) -> Result<u8, String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "weekdays" | "weekday" | "mon-fri" => Ok(WEEKDAY_MASK),
+        "weekends" | "weekend" | "sat-sun" => Ok(WEEKEND_MASK),
+        "all" | "daily" | "everyday" => Ok(ALL_DAYS_MASK),
+        other => {
+            let mut mask = 0u8;
+            for tok in other.split(',') {
+                mask |= match tok.trim() {
+                    "mon" => 1 << 0, "tue" => 1 << 1, "wed" => 1 << 2, "thu" => 1 << 3,
+                    "fri" => 1 << 4, "sat" => 1 << 5, "sun" => 1 << 6,
+                    bad => return Err(format!("unknown day '{bad}' (use weekdays, weekends, all, or mon,tue,...)")),
+                };
+            }
+            if mask == 0 { Err("day specification cannot be empty".to_string()) } else { Ok(mask) }
+        }
+    }
+}
 
 fn read_pin_from_stdin(prompt: &str) -> Result<String, String> {
     if std::io::IsTerminal::is_terminal(&io::stdin()) { eprint!("{prompt}"); let _ = io::stderr().flush(); }
@@ -806,6 +874,28 @@ fn print_human(data: &ResponseData) {
         }
         ResponseData::PairingChallenged { device_id } => println!("Sent pairing challenge to '{device_id}'. Read the 6-digit code shown on its screen to confirm."),
         ResponseData::PairingApproved { device_id, device_name } => println!("Approved pairing for '{device_name}' ({device_id}). It will finish connecting within a few seconds."),
+        ResponseData::FocusWindow(fw) => println!("Added Focus window {} ({}) [{}] pause_budget={}", fw.label, fw.window.format_range(), fw.id, fw.pause_budget),
+        ResponseData::FocusWindows { username, windows } => {
+            println!("Scheduled Focus windows for {username} ({}):", windows.len());
+            for fw in windows {
+                println!("  {} | {} | mask=0b{:07b} | pause_budget={} | {}", fw.id, fw.label, fw.day_mask, fw.pause_budget, fw.window.format_range());
+            }
+        }
+        ResponseData::FocusWindowRemoved { window_id } => println!("Removed Focus window {window_id}"),
+        ResponseData::TimeBank { username, balance_mins, grant } => {
+            if let Some(g) = grant {
+                println!("Redeemed {}m from {username}'s earned time bank (balance now {balance_mins}m, grant {})", g.delta_mins, g.id);
+            } else {
+                println!("Updated {username}'s earned time bank balance to {balance_mins}m");
+            }
+        }
+        ResponseData::MaintBatch { jobs } => {
+            if jobs.is_empty() { println!("All machines are already up to date (0 jobs queued)."); }
+            else {
+                println!("Queued system updates on {} machine(s):", jobs.len());
+                for j in jobs { println!("  {} ({}) -> {:?}", j.device_name, j.id, j.status); }
+            }
+        }
     }
 }
 

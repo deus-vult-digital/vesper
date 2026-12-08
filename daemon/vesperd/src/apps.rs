@@ -685,6 +685,8 @@ mod tests {
                 match_value: "games".to_string(),
                 action: AppAction::Limit,
                 daily_limit_mins: Some(60),
+                allowed_day_mask: None,
+                allowed_window: None,
             },
             AppRule {
                 id: "r-stardew".to_string(),
@@ -694,6 +696,8 @@ mod tests {
                 match_value: "413150".to_string(),
                 action: AppAction::Allow,
                 daily_limit_mins: None,
+                allowed_day_mask: None,
+                allowed_window: None,
             },
         ];
 

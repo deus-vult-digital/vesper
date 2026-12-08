@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::protocol::{
     AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppRule, ChildRecord, DaySchedule,
-    Grant, GrantKind, LockReason, TimeWindow, WarningLevel, WEEKDAY_MASK, WEEKEND_MASK,
+    FocusWindow, Grant, GrantKind, LockReason, TimeWindow, WarningLevel, WEEKDAY_MASK, WEEKEND_MASK,
 };
 
 /// Default schedules assigned when a child is enrolled:
@@ -294,6 +294,25 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
     }
 }
 
+/// Finds an active recurring FocusWindow for `now_local` (if any).
+/// On a "No School Today" holiday, weekday-only school/homework focus windows are skipped.
+pub fn active_focus_window<'a, Tz: TimeZone>(
+    windows: &'a [FocusWindow],
+    now_local: &DateTime<Tz>,
+    holiday_today: bool,
+) -> Option<&'a FocusWindow> {
+    let day = if holiday_today { Weekday::Sat } else { now_local.weekday() };
+    let bit = weekday_bit(day);
+    let now_time = now_local.time();
+    windows.iter().find(|fw| (fw.day_mask & bit) != 0 && fw.window.contains(now_time))
+}
+
+/// Computes the UTC end time of a `TimeWindow` containing `now_local`.
+pub fn window_end_utc<Tz: TimeZone>(now_local: &DateTime<Tz>, window: &TimeWindow) -> DateTime<Utc> {
+    let secs = secs_until_window_end(now_local.time(), std::slice::from_ref(window)).unwrap_or(0);
+    now_local.to_utc() + chrono::Duration::seconds(secs as i64)
+}
+
 /// Evaluates a matched per-app rule against today's usage and active app grants.
 pub fn evaluate_app_rule(
     rule: &AppRule,
@@ -302,6 +321,19 @@ pub fn evaluate_app_rule(
     active_grants: &[Grant],
     now_utc: DateTime<Utc>,
 ) -> AppDecision {
+    evaluate_app_rule_at(rule, app_key, used_secs_today, active_grants, now_utc.with_timezone(&Local), false)
+}
+
+/// Evaluates a matched per-app rule including optional per-app allowed days/time window.
+pub fn evaluate_app_rule_at<Tz: TimeZone>(
+    rule: &AppRule,
+    app_key: &str,
+    used_secs_today: u64,
+    active_grants: &[Grant],
+    now_local: DateTime<Tz>,
+    holiday_today: bool,
+) -> AppDecision {
+    let now_utc = now_local.to_utc();
     let matches_target = |g: &Grant| -> bool {
         match g.target.as_deref() {
             Some(t) => t.eq_ignore_ascii_case(app_key) || t == rule.id || t.eq_ignore_ascii_case(&rule.match_value),
@@ -321,11 +353,38 @@ pub fn evaluate_app_rule(
         .map(|g| u64::from(g.delta_mins) * 60)
         .sum();
 
+    let mut window_rem: Option<u64> = None;
+    if rule.action != AppAction::Block && unlocked_until.is_none() {
+        if let Some(mask) = rule.allowed_day_mask {
+            let eff_day = if holiday_today { Weekday::Sat } else { now_local.weekday() };
+            if (mask & weekday_bit(eff_day)) == 0 {
+                return AppDecision {
+                    allowed: false,
+                    remaining_secs: Some(0),
+                    warning_level: WarningLevel::None,
+                    reason: Some(format!("{} is not allowed on this day.", rule.label)),
+                };
+            }
+        }
+        if let Some(win) = &rule.allowed_window {
+            if let Some(rem) = secs_until_window_end(now_local.time(), std::slice::from_ref(win)) {
+                window_rem = Some(rem);
+            } else {
+                return AppDecision {
+                    allowed: false,
+                    remaining_secs: Some(0),
+                    warning_level: WarningLevel::None,
+                    reason: Some(format!("{} is only allowed during {}.", rule.label, win.format_range())),
+                };
+            }
+        }
+    }
+
     match rule.action {
         AppAction::Allow => AppDecision {
             allowed: true,
-            remaining_secs: None,
-            warning_level: WarningLevel::None,
+            remaining_secs: window_rem,
+            warning_level: warning_level_for(window_rem),
             reason: None,
         },
         AppAction::Block => {
@@ -353,7 +412,10 @@ pub fn evaluate_app_rule(
                 .unwrap_or(0);
             let total_budget = base_secs.saturating_add(bonus_app_secs);
             let budget_rem = total_budget.saturating_sub(used_secs_today);
-            let effective_rem = budget_rem.max(unlock_secs);
+            let mut effective_rem = budget_rem.max(unlock_secs);
+            if let Some(wr) = window_rem {
+                effective_rem = effective_rem.min(wr);
+            }
             if effective_rem == 0 {
                 AppDecision {
                     allowed: false,

@@ -266,6 +266,27 @@ pub struct FocusModeState {
     pub until: Option<DateTime<Utc>>,
     pub pause_budget: bool,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub scheduled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusWindow {
+    pub id: String,
+    pub child_uid: u32,
+    pub label: String,
+    pub day_mask: u8,
+    pub window: TimeWindow,
+    #[serde(default = "default_true_flag")]
+    pub pause_budget: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankRedemption {
+    pub id: String,
+    pub username: String,
+    pub minutes: u32,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +361,12 @@ pub struct ChildPolicyBundle {
     /// Optional YYYY-MM-DD holiday / "No School Today" override synced from Hub to Spokes.
     #[serde(default)]
     pub holiday_date: Option<String>,
+    /// Recurring scheduled Focus windows synced from Hub to Spokes.
+    #[serde(default)]
+    pub focus_windows: Vec<FocusWindow>,
+    /// Earned Time Bank balance (minutes) synced from Hub to Spokes.
+    #[serde(default)]
+    pub time_bank_mins: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +391,8 @@ pub struct SyncHeartbeatRequest {
     pub gliff_ready: bool,
     #[serde(default)]
     pub installed_apps: Vec<InstalledApp>,
+    #[serde(default)]
+    pub bank_redemptions: Vec<BankRedemption>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +443,10 @@ pub struct AppRule {
     pub match_value: String,
     pub action: AppAction,
     pub daily_limit_mins: Option<u32>,
+    #[serde(default)]
+    pub allowed_day_mask: Option<u8>,
+    #[serde(default)]
+    pub allowed_window: Option<TimeWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +612,8 @@ pub struct ChildStatus {
     pub focus_mode: Option<FocusModeState>,
     #[serde(default)]
     pub holiday_today: bool,
+    #[serde(default)]
+    pub time_bank_mins: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +626,10 @@ pub struct ChildBackupEntry {
     pub web_policy: WebFilterPolicy,
     #[serde(default)]
     pub remote_enabled: bool,
+    #[serde(default)]
+    pub focus_windows: Vec<FocusWindow>,
+    #[serde(default)]
+    pub time_bank_mins: u32,
 }
 
 /// Portable, secret-free household configuration snapshot for backup & migration.
@@ -808,6 +847,10 @@ pub enum Request {
         match_value: String,
         action: AppAction,
         daily_limit_mins: Option<u32>,
+        #[serde(default)]
+        allowed_day_mask: Option<u8>,
+        #[serde(default)]
+        allowed_window: Option<TimeWindow>,
     },
     RemoveAppRule {
         rule_id: String,
@@ -967,6 +1010,39 @@ pub enum Request {
         #[serde(default)]
         prefer_lan: bool,
     },
+
+    // --- v0.8.0: Scheduled Focus Windows, Earned Time Bank, and Fleet Update All ---
+    ListFocusWindows {
+        username: String,
+    },
+    AddFocusWindow {
+        username: String,
+        label: String,
+        day_mask: u8,
+        window: TimeWindow,
+        #[serde(default = "default_true_flag")]
+        pause_budget: bool,
+    },
+    RemoveFocusWindow {
+        window_id: String,
+    },
+    /// Admin awards or adjusts a child's earned time-bank balance (minutes).
+    AdjustTimeBank {
+        username: String,
+        delta_mins: i32,
+        reason: Option<String>,
+    },
+    /// Child (for themselves via SO_PEERCRED) or admin redeems banked minutes into screen time today.
+    RedeemTimeBank {
+        minutes: u32,
+        #[serde(default)]
+        username: Option<String>,
+    },
+    /// Admin queues system updates across all online machines (or only outdated/pending ones).
+    UpdateAllDevices {
+        #[serde(default)]
+        only_outdated: bool,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -1105,6 +1181,22 @@ pub enum ResponseData {
     PairingApproved {
         device_id: String,
         device_name: String,
+    },
+    FocusWindow(FocusWindow),
+    FocusWindows {
+        username: String,
+        windows: Vec<FocusWindow>,
+    },
+    FocusWindowRemoved {
+        window_id: String,
+    },
+    TimeBank {
+        username: String,
+        balance_mins: u32,
+        grant: Option<Grant>,
+    },
+    MaintBatch {
+        jobs: Vec<MaintJob>,
     },
 }
 

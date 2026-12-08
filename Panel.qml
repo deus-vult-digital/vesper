@@ -293,6 +293,39 @@ Ui.Panel {
 
         Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed; foreground: root.barForeground }
 
+        // Earned Time Bank self-redemption (child accounts with saved chore minutes)
+        Column {
+          visible: root.famState.daemonReachable && root.famState.managed && root.famState.timeBankMins > 0
+          width: parent.width
+          spacing: Style.space(8)
+
+          Ui.PanelSectionHeader {
+            text: strings.t("bank.section").arg(root.famState.timeBankMins)
+            foreground: root.barForeground
+            fontFamily: root.uiFont
+          }
+
+          Row {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Repeater {
+              model: [15, 30]
+              delegate: ActionBtn {
+                required property int modelData
+                width: (parent.width - Style.space(6)) / 2
+                text: strings.t("bank.use").arg(modelData)
+                enabled: root.famState.timeBankMins >= modelData && (!root.famService || !root.famService.actionBusy)
+                onClicked: {
+                  if (root.famService && root.famService.redeemTimeBank(modelData)) {
+                    root.localFeedback = strings.t("bank.redeemed").arg(modelData)
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Quick request / grant buttons
         Column {
           visible: root.famState.daemonReachable && root.famState.managed

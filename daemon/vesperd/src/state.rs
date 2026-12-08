@@ -12,14 +12,17 @@ use vesper_common::auth::{
     PeerIdentity, authorize, hash_pin, uid_for_username, username_is_admin, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
-use vesper_common::policy::{clamp_tick_delta, evaluate_access_with_holiday, evaluate_app_rule};
+use vesper_common::policy::{
+    active_focus_window, clamp_tick_delta, evaluate_access_with_holiday, evaluate_app_rule_at,
+    window_end_utc,
+};
 use vesper_common::protocol::{
-    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, ChildBackupEntry,
-    ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus, ErrorCode, Event, GrantKind,
-    InstalledApp, LockReason, LoginDecision, MaintAction, MaintJob, MaintJobStatus, MaintOverview,
-    OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess, RemoteStatus, Request,
-    RequestKind, Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SyncRole,
-    UnclaimedDevice, WarningLevel, WebAccessStatus,
+    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, BankRedemption,
+    ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus, ErrorCode, Event,
+    FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision, MaintAction, MaintJob,
+    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
+    RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset, SetupStatus,
+    SpokePairCodeInfo, SyncRole, TimeWindow, UnclaimedDevice, WarningLevel, WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
@@ -697,8 +700,8 @@ impl DaemonState {
             Request::GetAudit { limit } => {
                 self.lock_store().recent_audit(limit).map_or_else(db_err, |entries| Response::ok(ResponseData::Audit { entries }))
             }
-            Request::AddAppRule { username, label, match_type, match_value, action, daily_limit_mins } => {
-                self.handle_add_app_rule(peer, &username, &label, match_type, &match_value, action, daily_limit_mins)
+            Request::AddAppRule { username, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window } => {
+                self.handle_add_app_rule(peer, &username, &label, match_type, &match_value, action, daily_limit_mins, allowed_day_mask, allowed_window)
             }
             Request::RemoveAppRule { rule_id } => {
                 let store = self.lock_store();
@@ -786,6 +789,29 @@ impl DaemonState {
             Request::ApproveUnclaimedDevice { device_id, code, device_name, kids, prefer_lan } => {
                 self.handle_approve_unclaimed_device(peer, &device_id, &code, device_name.as_deref(), kids, prefer_lan)
             }
+            Request::ListFocusWindows { username } => self.with_child(&username, |store, c| {
+                store.list_focus_windows(c.uid).map(|windows| ResponseData::FocusWindows { username: c.username, windows })
+            }),
+            Request::AddFocusWindow { username, label, day_mask, window, pause_budget } => {
+                self.handle_add_focus_window(peer, &username, &label, day_mask, &window, pause_budget)
+            }
+            Request::RemoveFocusWindow { window_id } => {
+                let store = self.lock_store();
+                match store.remove_focus_window(&window_id) {
+                    Ok(()) => {
+                        let _ = store.append_audit(AuditSeverity::Info, &peer.username, "focus_window_removed", &format!("removed focus window {window_id}"));
+                        Response::ok(ResponseData::FocusWindowRemoved { window_id })
+                    }
+                    Err(e) => db_err(e),
+                }
+            }
+            Request::AdjustTimeBank { username, delta_mins, reason } => {
+                self.handle_adjust_time_bank(peer, &username, delta_mins, reason)
+            }
+            Request::RedeemTimeBank { minutes, username } => {
+                self.handle_redeem_time_bank(peer, username.as_deref(), minutes)
+            }
+            Request::UpdateAllDevices { only_outdated } => self.handle_update_all_devices(peer, only_outdated),
         }
     }
 
@@ -866,8 +892,9 @@ impl DaemonState {
         let snap = self.sessions.lock().expect("sessions lock").get(&child.uid).cloned().unwrap_or_default();
         let remote_enabled = store.is_child_remote_enabled(child.uid).unwrap_or(false);
         let active_remote_session = self.remote_sessions.lock().expect("remote sessions lock").get(&child.uid).cloned();
-        let focus_state = store.get_child_focus(child.uid, now_utc).unwrap_or_default();
+        let focus_state = effective_focus(store, child.uid, &now_local, holiday_today);
         let focus_mode = focus_state.active.then_some(focus_state);
+        let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
 
         let (mut online, mut active_device_name, mut active_ssh_host) = (snap.online, None, None);
         if snap.online && !snap.locked {
@@ -896,6 +923,7 @@ impl DaemonState {
             active_ssh_host,
             focus_mode,
             holiday_today,
+            time_bank_mins,
         })
     }
 
@@ -1459,6 +1487,8 @@ impl DaemonState {
         match_value: &str,
         action: AppAction,
         daily_limit_mins: Option<u32>,
+        allowed_day_mask: Option<u8>,
+        allowed_window: Option<TimeWindow>,
     ) -> Response {
         if label.len() > MAX_TEXT_LEN || match_value.len() > MAX_TEXT_LEN {
             return Response::err(ErrorCode::BadRequest, "app rule fields exceed length limit");
@@ -1468,13 +1498,117 @@ impl DaemonState {
         }
         let store = self.lock_store();
         let child = match require_child(&store, username) { Ok(c) => c, Err(r) => return *r };
-        match store.add_app_rule(NewAppRule { child_uid: child.uid, label, match_type, match_value, action, daily_limit_mins }) {
+        match store.add_app_rule(NewAppRule {
+            child_uid: child.uid, label, match_type, match_value, action, daily_limit_mins,
+            allowed_day_mask, allowed_window,
+        }) {
             Ok(rule) => {
                 let _ = store.append_audit(AuditSeverity::Info, &peer.username, "app_rule_added", &format!("{:?} {:?}:{} ({}) for {}", rule.action, rule.match_type, rule.match_value, rule.label, child.username));
                 Response::ok(ResponseData::AppRule(rule))
             }
             Err(e) => db_err(e),
         }
+    }
+
+    fn handle_add_focus_window(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        label: &str,
+        day_mask: u8,
+        window: &TimeWindow,
+        pause_budget: bool,
+    ) -> Response {
+        let store = self.lock_store();
+        let child = match require_child(&store, username) { Ok(c) => c, Err(r) => return *r };
+        match store.add_focus_window(child.uid, label, day_mask, window, pause_budget) {
+            Ok(fw) => {
+                let _ = store.append_audit(AuditSeverity::Info, &peer.username, "focus_window_added", &format!("{} ({}) for {}", fw.label, fw.window.format_range(), child.username));
+                Response::ok(ResponseData::FocusWindow(fw))
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_adjust_time_bank(&self, peer: &PeerIdentity, username: &str, delta_mins: i32, reason: Option<String>) -> Response {
+        if delta_mins == 0 || delta_mins.abs() > 480 {
+            return Response::err(ErrorCode::BadRequest, "delta_mins must be non-zero and within ±480 minutes");
+        }
+        let store = self.lock_store();
+        let child = match require_child(&store, username) { Ok(c) => c, Err(r) => return *r };
+        match store.adjust_time_bank_mins(child.uid, delta_mins) {
+            Ok(balance_mins) => {
+                let r = reason.as_deref().unwrap_or("guardian adjustment");
+                let _ = store.append_audit(AuditSeverity::Info, &peer.username, "time_bank_adjusted", &format!("{delta_mins:+}m for {} -> {balance_mins}m ({r})", child.username));
+                Response::ok(ResponseData::TimeBank { username: child.username, balance_mins, grant: None })
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_redeem_time_bank(&self, peer: &PeerIdentity, username: Option<&str>, minutes: u32) -> Response {
+        let target = username.unwrap_or(&peer.username);
+        let now_local = Local::now();
+        let (child, balance_mins, grant, access) = {
+            let store = self.lock_store();
+            let child = match require_child(&store, target) { Ok(c) => c, Err(r) => return *r };
+            let balance_mins = match store.redeem_time_bank_mins(child.uid, minutes) {
+                Ok(b) => b,
+                Err(e) => return db_err(e),
+            };
+            let end_of_day = Local
+                .from_local_datetime(&now_local.date_naive().and_hms_opt(23, 59, 59).expect("valid"))
+                .single()
+                .map_or_else(|| Utc::now() + ChronoDuration::hours(12), DateTime::<Utc>::from);
+            let grant = match store.add_grant(NewGrant {
+                child_uid: child.uid,
+                kind: GrantKind::ScreenTime,
+                delta_mins: minutes,
+                target: None,
+                granted_by: "time_bank",
+                reason: Some(format!("Redeemed {minutes}m from earned time bank")),
+                expires_at: end_of_day,
+            }) {
+                Ok(g) => g,
+                Err(e) => return db_err(e),
+            };
+            if self.effective_sync_role() == SyncRole::Spoke {
+                let _ = store.record_bank_redemption(&BankRedemption {
+                    id: grant.id.clone(),
+                    username: child.username.clone(),
+                    minutes,
+                    created_at: Utc::now(),
+                }, false);
+            }
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "time_bank_redeemed", &format!("redeemed {minutes}m for {} ({balance_mins}m left in bank)", child.username));
+            let access = self.build_child_status(&store, &child, now_local).map(|s| s.access).ok();
+            (child, balance_mins, grant, access)
+        };
+        if let Some(access) = access {
+            self.emit(Event::StatusChanged { child_uid: child.uid, username: child.username.clone(), access });
+        }
+        self.wake_spoke_sync();
+        Response::ok(ResponseData::TimeBank { username: child.username, balance_mins, grant: Some(grant) })
+    }
+
+    fn handle_update_all_devices(&self, peer: &PeerIdentity, only_outdated: bool) -> Response {
+        let hub_ver = env!("CARGO_PKG_VERSION");
+        let overview = self.build_maint_overview();
+        let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+        let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
+
+        let mut queued = Vec::new();
+        for dev in overview.devices {
+            if !dev.online || dev.active_job_id.is_some() { continue; }
+            let version_behind = !dev.is_local && ver_by_id.get(&dev.device_id).is_some_and(|v| v != hub_ver);
+            let has_pending = dev.pending_system_updates > 0 || dev.pending_flatpak_updates > 0;
+            if only_outdated && !version_behind && !has_pending { continue; }
+            let target = if dev.is_local { None } else { Some(dev.device_id) };
+            if let Response::Ok { data: ResponseData::MaintJob(job) } = self.handle_run_maint_job(peer, target, MaintAction::SystemUpdate, None, None) {
+                queued.push(*job);
+            }
+        }
+        Response::ok(ResponseData::MaintBatch { jobs: queued })
     }
 
     fn handle_set_pin(&self, peer: &PeerIdentity, pin: &str) -> Response {
@@ -1735,6 +1869,8 @@ impl DaemonState {
                     app_rules: store.list_app_rules(kid.uid).unwrap_or_default(),
                     web_policy: store.get_web_policy(kid.uid).unwrap_or_default(),
                     remote_enabled: store.is_child_remote_enabled(kid.uid).unwrap_or(false),
+                    focus_windows: store.list_focus_windows(kid.uid).unwrap_or_default(),
+                    time_bank_mins: store.get_time_bank_mins(kid.uid).unwrap_or(0),
                 })
                 .collect();
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "config_exported", &format!("exported household config backup ({} children)", out.len()));
@@ -1783,6 +1919,8 @@ impl DaemonState {
                 );
                 let _ = store.set_web_policy(child.uid, &entry.web_policy);
                 let _ = store.set_child_remote_enabled(child.uid, entry.remote_enabled);
+                let _ = store.replace_focus_windows(child.uid, &entry.focus_windows);
+                let _ = store.set_time_bank_mins(child.uid, entry.time_bank_mins);
                 children_updated += 1;
             }
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "config_imported", &format!("imported household config backup ({children_updated} updated, {children_skipped} skipped)"));
@@ -1897,7 +2035,8 @@ impl DaemonState {
 
             let (schedules, active_secs, grants, holiday_today) = {
                 let store = self.lock_store();
-                let focus = store.get_child_focus(child.uid, now_utc).unwrap_or_default();
+                let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
+                let focus = effective_focus(&store, child.uid, &now_local, holiday);
                 if delta_secs > 0 && let Some(s) = maybe_session && s.active && !s.locked {
                     let (act, idl) = if s.idle || (focus.active && focus.pause_budget) { (0, delta_secs) } else { (delta_secs, 0) };
                     if let Err(e) = store.record_usage(child.uid, today, act, idl) {
@@ -1908,7 +2047,6 @@ impl DaemonState {
                 let active = store.active_secs_on_date(child.uid, today).unwrap_or(0)
                     .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
                 let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
-                let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 (schedules, active, grants, holiday)
             };
 
@@ -1948,21 +2086,23 @@ impl DaemonState {
             }
         }
 
-        self.tick_apps(&children, &by_uid, proc_provider, delta_secs, today, now_utc, now_mono);
+        self.tick_apps(&children, &by_uid, proc_provider, delta_secs, today, now_local, now_mono);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tick_apps(
+    fn tick_apps<Tz: TimeZone>(
         &self,
         children: &[ChildRecord],
         sessions_by_uid: &HashMap<u32, SessionInfo>,
         proc_provider: &dyn ProcessProvider,
         delta_secs: u64,
         today: chrono::NaiveDate,
-        now_utc: DateTime<Utc>,
+        now_local: DateTime<Tz>,
         now_mono: Instant,
     ) {
         if children.is_empty() { return; }
+        let now_utc = now_local.to_utc();
+        let today_s = today.format("%Y-%m-%d").to_string();
         let child_by_uid: HashMap<u32, &ChildRecord> = children.iter().map(|c| (c.uid, c)).collect();
         let uids: Vec<u32> = children.iter().map(|c| c.uid).collect();
         let running = proc_provider.list_user_apps(&uids);
@@ -1980,13 +2120,15 @@ impl DaemonState {
             let rep = &instances[0];
             let session_active = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked && !s.idle);
 
-            let (rules, grants, used_before, focus) = {
+            let (rules, grants, used_before, holiday_today, focus) = {
                 let store = self.lock_store();
+                let holiday = store.get_child_holiday_date(uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 (
                     store.list_app_rules(uid).unwrap_or_default(),
                     store.active_grants(uid, now_utc).unwrap_or_default(),
                     store.app_active_secs_on_date(uid, today, &app_key).unwrap_or(0),
-                    store.get_child_focus(uid, now_utc).unwrap_or_default(),
+                    holiday,
+                    effective_focus(&store, uid, &now_local, holiday),
                 )
             };
 
@@ -2005,7 +2147,7 @@ impl DaemonState {
                     )),
                 })
             } else {
-                matched_rule.map(|r| evaluate_app_rule(r, &app_key, used_before, &grants, now_utc))
+                matched_rule.map(|r| evaluate_app_rule_at(r, &app_key, used_before, &grants, now_local.clone(), holiday_today))
             };
 
             let used_after = if delta_secs > 0 && session_active && decision_before.as_ref().is_none_or(|d| d.allowed) {
@@ -2020,7 +2162,7 @@ impl DaemonState {
             let decision = if focus_blocks {
                 decision_before.expect("focus decision")
             } else if let Some(rule) = matched_rule {
-                evaluate_app_rule(rule, &app_key, used_after, &grants, now_utc)
+                evaluate_app_rule_at(rule, &app_key, used_after, &grants, now_local.clone(), holiday_today)
             } else {
                 continue;
             };
@@ -2106,6 +2248,29 @@ fn capitalize_first(s: &str) -> String {
 fn sanitize_remote_peer(raw: Option<String>) -> Option<String> {
     raw.map(|p| p.trim().chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(64).collect::<String>())
         .filter(|p| !p.is_empty())
+}
+
+fn effective_focus<Tz: TimeZone>(
+    store: &Store,
+    child_uid: u32,
+    now_local: &DateTime<Tz>,
+    holiday_today: bool,
+) -> FocusModeState {
+    let manual = store.get_child_focus(child_uid, now_local.to_utc()).unwrap_or_default();
+    if manual.active {
+        return manual;
+    }
+    let windows = store.list_focus_windows(child_uid).unwrap_or_default();
+    if let Some(fw) = active_focus_window(&windows, now_local, holiday_today) {
+        return FocusModeState {
+            active: true,
+            until: Some(window_end_utc(now_local, &fw.window)),
+            pause_budget: fw.pause_budget,
+            reason: Some(fw.label.clone()),
+            scheduled: true,
+        };
+    }
+    FocusModeState::default()
 }
 
 fn end_of_local_day_utc(now_local: DateTime<Local>) -> DateTime<Utc> {

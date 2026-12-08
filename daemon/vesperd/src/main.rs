@@ -350,8 +350,8 @@ mod tests {
         enroll(&state, &admin, "alex", 1001, "Alex");
         set_daily_limit(&state, &admin, "alex", 240);
 
-        assert!(matches!(state.handle_request(&kid, Request::AddAppRule { username: "alex".into(), label: "Game".into(), match_type: AppMatchType::SteamAppId, match_value: "1091500".into(), action: AppAction::Allow, daily_limit_mins: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
-        assert!(matches!(state.handle_request(&admin, Request::AddAppRule { username: "alex".into(), label: "Space Adventure".into(), match_type: AppMatchType::SteamAppId, match_value: "1091500".into(), action: AppAction::Limit, daily_limit_mins: Some(1) }), Response::Ok { data: ResponseData::AppRule(_) }));
+        assert!(matches!(state.handle_request(&kid, Request::AddAppRule { username: "alex".into(), label: "Game".into(), match_type: AppMatchType::SteamAppId, match_value: "1091500".into(), action: AppAction::Allow, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
+        assert!(matches!(state.handle_request(&admin, Request::AddAppRule { username: "alex".into(), label: "Space Adventure".into(), match_type: AppMatchType::SteamAppId, match_value: "1091500".into(), action: AppAction::Limit, daily_limit_mins: Some(1), allowed_day_mask: None, allowed_window: None }), Response::Ok { data: ResponseData::AppRule(_) }));
 
         let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
         let procs = FakeProcessProvider::new(vec![
@@ -574,6 +574,7 @@ mod tests {
             ssh_host: Some("alex-laptop.example.ts.net".into()), lan_ip: Some("192.168.1.55".into()),
             active_users: vec!["alex".into()], gliff_ready: true,
             installed_apps: vec![InstalledApp { label: "Hades II".into(), match_type: AppMatchType::SteamAppId, match_value: "1145350".into(), source: "steam".into(), category: Some("games".into()), device_name: None }],
+            bank_redemptions: vec![],
         }).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -662,7 +663,7 @@ mod tests {
                 DaySchedule { day_mask: WEEKEND_MASK, daily_limit_mins: Some(180), allowed_windows: vec![] },
             ],
         }), Response::Ok { .. }));
-        assert!(matches!(hub.handle_request(&admin, Request::AddAppRule { username: "alex".into(), label: "All Games".into(), match_type: AppMatchType::Category, match_value: "games".into(), action: AppAction::Limit, daily_limit_mins: Some(45) }), Response::Ok { .. }));
+        assert!(matches!(hub.handle_request(&admin, Request::AddAppRule { username: "alex".into(), label: "All Games".into(), match_type: AppMatchType::Category, match_value: "games".into(), action: AppAction::Limit, daily_limit_mins: Some(45), allowed_day_mask: None, allowed_window: None }), Response::Ok { .. }));
         assert!(matches!(hub.handle_request(&admin, Request::SetWebPolicy { username: "alex".into(), policy: WebFilterPolicy { enabled: true, dns_server: Some("1.1.1.3".into()), blocked_domains: vec!["tiktok.com".into()], ..WebFilterPolicy::default() } }), Response::Ok { .. }));
         assert!(matches!(hub.handle_request(&admin, Request::AddCoGuardian { login: "parent2@example.com".into() }), Response::Ok { .. }));
         assert!(matches!(hub.handle_request(&admin, Request::SetRewardPresets { presets: vec![RewardPreset { label: "Dishes".into(), minutes: 25 }] }), Response::Ok { .. }));
@@ -749,5 +750,101 @@ mod tests {
         assert_eq!((spoke.effective_sync_role(), spoke.effective_device_name().as_str()), (SyncRole::Spoke, "Alex Laptop"));
         assert!(!spoke.is_unclaimed_for_pairing() && !spoke.get_pair_code_info(true).eligible);
         srv.abort();
+    }
+
+    #[test]
+    fn v0_8_scheduled_focus_app_windows_time_bank_and_fleet_update() {
+        let (hub_tmp, spoke_tmp) = (tempdir().unwrap(), tempdir().unwrap());
+        let (mut hub, mut spoke) = (make_state(15), make_state(15));
+        hub.maint_dir = hub_tmp.path().to_path_buf();
+        hub.sync.role = SyncRole::Hub; hub.sync.device_id = "hub-pc".into(); hub.sync.device_name = "Parent PC".into();
+        spoke.maint_dir = spoke_tmp.path().to_path_buf();
+        spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kid-laptop".into(); spoke.sync.device_name = "Kid Laptop".into();
+        let (admin, kid, other_kid) = (
+            PeerIdentity::synthetic(1000, "parent", true),
+            PeerIdentity::synthetic(1001, "alex", false),
+            PeerIdentity::synthetic(1002, "sam", false),
+        );
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&hub, &admin, "alex", 60);
+
+        // 1. Scheduled Focus Window (Mon-Fri 15:30-17:00) auto-blocks games and pauses budget
+        let fw_id = match hub.handle_request(&admin, Request::AddFocusWindow {
+            username: "alex".into(),
+            label: "Homework".into(),
+            day_mask: WEEKDAY_MASK,
+            window: vesper_common::protocol::TimeWindow::parse("15:30-17:00").unwrap(),
+            pause_budget: true,
+        }) {
+            Response::Ok { data: ResponseData::FocusWindow(fw) } => fw.id,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let game_procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(6001, 1001, "hl2_linux".into(), "hl2_linux".into(), None, Some("440".into()), None),
+        ]);
+        // Thu 2026-12-03 16:00 (inside weekday Focus window)
+        let thu_16 = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 3, 16, 0, 0).unwrap();
+        hub.tick(&sess, &game_procs, Duration::from_secs(30), thu_16);
+        assert_eq!(*game_procs.signals.lock().unwrap(), vec![(6001, false)]);
+        assert_eq!(hub.lock_store().active_secs_on_date(1001, thu_16.date_naive()).unwrap(), 0, "scheduled focus paused daily budget");
+
+        // 2. Per-App Allowed Time Window (Discord only allowed 17:00-20:00)
+        assert!(matches!(hub.handle_request(&admin, Request::AddAppRule {
+            username: "alex".into(),
+            label: "Discord".into(),
+            match_type: AppMatchType::Flatpak,
+            match_value: "com.discordapp.Discord".into(),
+            action: AppAction::Allow,
+            daily_limit_mins: None,
+            allowed_day_mask: None,
+            allowed_window: Some(vesper_common::protocol::TimeWindow::parse("17:00-20:00").unwrap()),
+        }), Response::Ok { .. }));
+        let disc_procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(7001, 1001, "Discord".into(), "Discord".into(), Some("com.discordapp.Discord".into()), None, None),
+        ]);
+        // Thu 14:00 (outside both Focus and Discord 17:00-20:00 window) -> blocked!
+        let thu_14 = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 3, 14, 0, 0).unwrap();
+        hub.tick(&sess, &disc_procs, Duration::from_secs(10), thu_14);
+        assert_eq!(*disc_procs.signals.lock().unwrap(), vec![(7001, false)]);
+        // Thu 18:00 (inside Discord 17:00-20:00 window) -> allowed!
+        disc_procs.signals.lock().unwrap().clear();
+        let thu_18 = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap();
+        hub.tick(&sess, &disc_procs, Duration::from_secs(10), thu_18);
+        assert!(disc_procs.signals.lock().unwrap().is_empty());
+
+        // 3. Earned Time Bank: admin awards +45m, child cannot award, other child cannot redeem alex's bank
+        assert!(matches!(hub.handle_request(&kid, Request::AdjustTimeBank { username: "alex".into(), delta_mins: 30, reason: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
+        assert!(matches!(hub.handle_request(&admin, Request::AdjustTimeBank { username: "alex".into(), delta_mins: 45, reason: Some("Mowed lawn".into()) }), Response::Ok { data: ResponseData::TimeBank { balance_mins: 45, grant: None, .. } }));
+
+        // Sync Hub -> Spoke: focus_windows & 45m time_bank_mins arrive on Spoke
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        assert!(matches!(spoke.handle_request(&kid, Request::ListFocusWindows { username: "alex".into() }), Response::Ok { data: ResponseData::FocusWindows { windows, .. } } if windows.len() == 1 && windows[0].id == fw_id));
+        assert!(matches!(spoke.handle_request(&other_kid, Request::RedeemTimeBank { minutes: 15, username: Some("alex".into()) }), Response::Error { code: ErrorCode::Forbidden, .. }));
+
+        // Kid self-redeems 15m from bank on Spoke -> balance drops 45 -> 30 and grant created locally
+        assert!(matches!(spoke.handle_request(&kid, Request::RedeemTimeBank { minutes: 15, username: None }), Response::Ok { data: ResponseData::TimeBank { balance_mins: 30, grant: Some(g), .. } } if g.delta_mins == 15));
+        assert!(matches!(spoke.handle_request(&kid, Request::RedeemTimeBank { minutes: 90, username: None }), Response::Error { code: ErrorCode::BadRequest, .. }));
+
+        // Spoke heartbeat syncs redemption back to Hub idempotently -> Hub balance drops 45 -> 30
+        let hb = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb.bank_redemptions.len(), 1);
+        let resp_after = handle_hub_heartbeat(&hub, hb).unwrap();
+        assert_eq!(resp_after.children[0].time_bank_mins, 30);
+
+        // 4. Fleet Update All Outdated Devices: mark spoke as running an older version "0.6.0" -> UpdateAllDevices queues update for it
+        let mut old_hb = build_spoke_heartbeat(&spoke);
+        old_hb.version = "0.6.0".into();
+        let _ = handle_hub_heartbeat(&hub, old_hb).unwrap();
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert!(jobs.iter().any(|j| j.device_id == "kid-laptop" && j.action == MaintAction::SystemUpdate));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Remove focus window cleanly
+        assert!(matches!(hub.handle_request(&admin, Request::RemoveFocusWindow { window_id: fw_id }), Response::Ok { data: ResponseData::FocusWindowRemoved { .. } }));
     }
 }

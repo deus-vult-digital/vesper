@@ -153,6 +153,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         Request::GetStatus { username: None } => Ok(()),
         Request::GetStatus { username: Some(u) }
         | Request::ListAppRules { username: u }
+        | Request::ListFocusWindows { username: u }
         | Request::GetAppUsage { username: u, .. }
         | Request::GetWebPolicy { username: u } => {
             if peer.is_admin || u == &peer.username {
@@ -164,10 +165,10 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         Request::SubmitRequest { .. }
         | Request::RemoteSessionStart { .. }
         | Request::RemoteSessionEnd { .. } => Ok(()),
-        Request::VerifyPinUnlock { username: None, .. } => Ok(()),
-        Request::VerifyPinUnlock {
-            username: Some(u), ..
-        } => {
+        Request::VerifyPinUnlock { username: None, .. }
+        | Request::RedeemTimeBank { username: None, .. } => Ok(()),
+        Request::VerifyPinUnlock { username: Some(u), .. }
+        | Request::RedeemTimeBank { username: Some(u), .. } => {
             if peer.is_admin || u == &peer.username {
                 Ok(())
             } else {
@@ -227,7 +228,11 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::JoinHubManual { .. }
         | Request::ListUnclaimedDevices
         | Request::ChallengeUnclaimedDevice { .. }
-        | Request::ApproveUnclaimedDevice { .. } => {
+        | Request::ApproveUnclaimedDevice { .. }
+        | Request::AddFocusWindow { .. }
+        | Request::RemoveFocusWindow { .. }
+        | Request::AdjustTimeBank { .. }
+        | Request::UpdateAllDevices { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

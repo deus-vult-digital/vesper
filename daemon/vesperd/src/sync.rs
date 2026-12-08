@@ -1,7 +1,8 @@
 use chrono::{Local, Utc};
+use vesper_common::db::NewGrant;
 use vesper_common::protocol::{
-    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, MaintJobStatus, SyncHeartbeatRequest,
-    SyncHeartbeatResponse, SyncRole,
+    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, GrantKind, MaintJobStatus,
+    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
 };
 use std::fs;
 use std::path::Path;
@@ -200,6 +201,30 @@ pub fn handle_hub_heartbeat(
             }
         }
 
+        // Idempotently apply earned time-bank redemptions made on the spoke.
+        for red in &req.bank_redemptions {
+            if let Ok(Some(child)) = store.get_child_by_username(&red.username)
+                && store.record_bank_redemption(red, true).unwrap_or(false)
+            {
+                let _ = store.adjust_time_bank_mins(child.uid, -(red.minutes as i32));
+                let _ = store.add_grant(NewGrant {
+                    child_uid: child.uid,
+                    kind: GrantKind::ScreenTime,
+                    delta_mins: red.minutes,
+                    target: None,
+                    granted_by: "time_bank",
+                    reason: Some(format!("Redeemed {}m on {}", red.minutes, req.device_name)),
+                    expires_at: now + chrono::Duration::hours(12),
+                });
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &red.username,
+                    "time_bank_synced",
+                    &format!("synced {}m bank redemption from {}", red.minutes, req.device_name),
+                );
+            }
+        }
+
         let children = store.list_children().map_err(|e| e.to_string())?;
         let mut bundles = Vec::with_capacity(children.len());
         for child in children {
@@ -216,6 +241,8 @@ pub fn handle_hub_heartbeat(
             let other_devices_active_secs = hub_local.saturating_add(other_spokes);
 
             let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
+            let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
+            let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
             bundles.push(ChildPolicyBundle {
                 username: child.username,
                 display_name: child.display_name,
@@ -231,6 +258,8 @@ pub fn handle_hub_heartbeat(
                 focus_pause_budget: focus.active && focus.pause_budget,
                 focus_reason: if focus.active { focus.reason } else { None },
                 holiday_date: store.get_child_holiday_date(child.uid).ok().flatten(),
+                focus_windows,
+                time_bank_mins,
             });
         }
 
@@ -299,6 +328,8 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 bundle.focus_reason.as_deref(),
             );
             let _ = store.set_child_holiday_date(local_child.uid, bundle.holiday_date.as_deref());
+            let _ = store.replace_focus_windows(local_child.uid, &bundle.focus_windows);
+            let _ = store.set_time_bank_mins(local_child.uid, bundle.time_bank_mins);
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",
@@ -334,7 +365,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (usage_today, pending_requests, maint_status, maint_job_updates) = {
+    let (usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
         let store = state.lock_store();
 
         let children = store.list_children().unwrap_or_default();
@@ -366,7 +397,8 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         let maint_job_updates = store
             .list_maint_jobs_for_device(&state.sync.device_id, 15)
             .unwrap_or_default();
-        (usage_today, pending_requests, maint_status, maint_job_updates)
+        let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
+        (usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions)
     };
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
@@ -387,6 +419,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         active_users,
         gliff_ready,
         installed_apps,
+        bank_redemptions,
     }
 }
 
@@ -417,8 +450,12 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
             let payload = build_spoke_heartbeat(&state);
             let token = state.effective_sync_token();
+            let sent_redemption_ids: Vec<String> = payload.bank_redemptions.iter().map(|r| r.id.clone()).collect();
             match post_heartbeat(&hub_url, token.as_deref(), &payload).await {
                 Ok(resp) => {
+                    if !sent_redemption_ids.is_empty() {
+                        let _ = state.lock_store().mark_bank_redemptions_synced(&sent_redemption_ids);
+                    }
                     if let Err(e) = apply_spoke_bundle(&state, resp) {
                         warn!("failed to apply hub sync bundle: {e}");
                     } else {

@@ -12,8 +12,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    ConfigBackup, DaySchedule, ErrorCode, GrantKind, Request, Response, ResponseData,
-    SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
+    ConfigBackup, DaySchedule, ErrorCode, FocusWindow, GrantKind, Request, Response, ResponseData,
+    SyncHeartbeatRequest, SyncRole, TimeWindow, WebFilterPolicy,
 };
 
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
@@ -464,6 +464,7 @@ struct OverviewChild {
     schedules: Vec<DaySchedule>,
     app_rules: Vec<vesper_common::protocol::AppRule>,
     web_policy: WebFilterPolicy,
+    focus_windows: Vec<FocusWindow>,
 }
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -569,6 +570,11 @@ async fn route_api(
         }
         ("POST", ["api", "kids", u, "apps"]) => {
             let v = json_body!();
+            let win_str: Option<String> = opt!(v, "allowed_window");
+            let allowed_window = match win_str.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => match TimeWindow::parse(s) { Ok(w) => Some(w), Err(e) => return bad(e) },
+                None => None,
+            };
             run(Request::AddAppRule {
                 username: (*u).to_string(),
                 label: field!(v, "label"),
@@ -576,6 +582,8 @@ async fn route_api(
                 match_value: field!(v, "match_value"),
                 action: field!(v, "action"),
                 daily_limit_mins: opt!(v, "daily_limit_mins"),
+                allowed_day_mask: opt!(v, "allowed_day_mask"),
+                allowed_window,
             })
         }
         ("DELETE", ["api", "apps", id]) => run(Request::RemoveAppRule { rule_id: (*id).to_string() }),
@@ -667,6 +675,10 @@ async fn route_api(
                 package_name: opt!(v, "package_name"),
             })
         }
+        ("POST", ["api", "maint", "update-all"]) => {
+            let v = json_body!();
+            run(Request::UpdateAllDevices { only_outdated: def!(v, "only_outdated", true) })
+        }
         ("GET", ["api", "maint", "jobs", id]) => run(Request::GetMaintJobLog { job_id: (*id).to_string() }),
         ("POST", ["api", "sync", "pairing"]) => run(Request::PrepareHubPairing),
         ("POST", ["api", "sync", "rotate-token"]) => run(Request::RotateSyncToken),
@@ -684,6 +696,34 @@ async fn route_api(
                 minutes: opt!(v, "minutes"),
                 pause_budget: def!(v, "pause_budget", false),
                 reason: opt!(v, "reason"),
+            })
+        }
+        ("POST", ["api", "kids", u, "focus-windows"]) => {
+            let v = json_body!();
+            let win_str: String = field!(v, "window");
+            let window = match TimeWindow::parse(&win_str) { Ok(w) => w, Err(e) => return bad(e) };
+            run(Request::AddFocusWindow {
+                username: (*u).to_string(),
+                label: field!(v, "label"),
+                day_mask: def!(v, "day_mask", 0b001_1111),
+                window,
+                pause_budget: def!(v, "pause_budget", true),
+            })
+        }
+        ("DELETE", ["api", "focus-windows", id]) => run(Request::RemoveFocusWindow { window_id: (*id).to_string() }),
+        ("POST", ["api", "kids", u, "bank", "adjust"]) => {
+            let v = json_body!();
+            run(Request::AdjustTimeBank {
+                username: (*u).to_string(),
+                delta_mins: field!(v, "delta_mins"),
+                reason: opt!(v, "reason"),
+            })
+        }
+        ("POST", ["api", "kids", u, "bank", "redeem"]) => {
+            let v = json_body!();
+            run(Request::RedeemTimeBank {
+                minutes: field!(v, "minutes"),
+                username: Some((*u).to_string()),
             })
         }
         ("POST", ["api", "setup", "guardians"]) => {
@@ -747,7 +787,11 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
                 Response::Ok { data: ResponseData::WebPolicy { policy, .. } } => policy,
                 _ => WebFilterPolicy::default(),
             };
-            OverviewChild { status: st, schedules, app_rules, web_policy }
+            let focus_windows = match state.handle_request(admin, Request::ListFocusWindows { username: u.clone() }) {
+                Response::Ok { data: ResponseData::FocusWindows { windows, .. } } => windows,
+                _ => Vec::new(),
+            };
+            OverviewChild { status: st, schedules, app_rules, web_policy, focus_windows }
         })
         .collect();
 

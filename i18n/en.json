@@ -66,5 +66,8 @@
   "focus.defaultReason": "Homework",
   "focus.tooltip": "Vesper: Focus Mode (%1)",
   "focus.banner": "Focus Mode · %1 (games & chat paused)",
-  "focus.bannerPaused": "Focus Mode · %1 (play budget paused)"
+  "focus.bannerPaused": "Focus Mode · %1 (play budget paused)",
+  "bank.section": "Earned time bank · %1m saved",
+  "bank.use": "Use %1m",
+  "bank.redeemed": "Added +%1m from your time bank"
 }

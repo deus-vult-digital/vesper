@@ -180,6 +180,10 @@ Item {
     return runAction("grant", ["grant", safeUser, String(Model.clampMinutes(minutes)), "--kind", safeKind, "--reason", "Granted from Omarchy bar"])
   }
 
+  function redeemTimeBank(minutes) {
+    return runAction("redeem", ["bank", "redeem", String(Model.clampMinutes(minutes))])
+  }
+
   function pauseFamily(minutes, reason) {
     var args = ["pause"]
     var mins = Math.round(Number(minutes) || 0)
@@ -316,7 +320,7 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", pause: "All kids paused", resume: "All kids resumed" }
+            const okMsgs = { grant: "Time granted", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank" }
             msg = okMsgs[actionProc.actionKind] || "Request sent"
           } else if (parsed && parsed.message) {
             msg = Model.sanitizePlainText(parsed.message, 160)
