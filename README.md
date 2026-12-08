@@ -74,7 +74,7 @@ vesperctl setup lan --enable | --disable
 vesperctl setup tailscale --https-port 8443
 vesperctl setup guardian add <tailscale-login>
 sudo vesperctl setup pam --enable
-vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url>
+vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url> | unpair [--keep-children]
 vesperctl sync status | unclaimed | approve <id> <code> [--kid <kid>] | remove <id> | rotate-token
 
 # Kids, schedules, focus & time bank

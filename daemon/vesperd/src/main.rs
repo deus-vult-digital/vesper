@@ -1072,4 +1072,38 @@ mod tests {
         // Second call for the same version must NOT retry-loop!
         assert!(hub.maybe_trigger_auto_update().is_empty());
     }
+
+    #[tokio::test]
+    async fn spoke_unpair_restores_unclaimed_pairing_mode() {
+        let spoke = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        assert!(spoke.is_unclaimed_for_pairing());
+        spoke
+            .activate_paired_spoke(
+                "http://192.168.1.10:8480",
+                "0123456789abcdef0123456789abcdef",
+                "alex-laptop",
+                &[],
+            )
+            .expect("pair spoke");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+        assert_eq!(spoke.effective_sync_role(), vesper_common::protocol::SyncRole::Spoke);
+        assert!(!spoke.is_unclaimed_for_pairing());
+
+        // Non-admin cannot unpair.
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::UnpairSpoke { keep_children: false }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+
+        // Admin unpairs -> clears spoke config + synced children -> unclaimed again!
+        assert!(matches!(
+            spoke.handle_request(&admin, Request::UnpairSpoke { keep_children: false }),
+            Response::Ok { data: ResponseData::SpokeUnpaired { children_cleared: 1 } }
+        ));
+        assert_eq!(spoke.effective_sync_role(), vesper_common::protocol::SyncRole::Standalone);
+        assert!(spoke.is_unclaimed_for_pairing());
+    }
 }

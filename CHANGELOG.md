@@ -2,6 +2,18 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.2] — 2026-12-08
+
+### Added
+- **Spoke Unpair / Reset Command (`vesperctl setup unpair`, `POST /api/setup/unpair`)**:
+  - Cleanly unpairs a dynamically paired Spoke from its parent Hub, clears synced child accounts & nftables policies (or preserves them with `--keep-children`), and immediately returns the machine to unclaimed auto-discovery mode.
+- **Verified Non-Arch Vesper Self-Update**:
+  - On non-pacman systemd distros (Ubuntu, Debian, Fedora, Bazzite), `vesper-maint-runner`'s `system_update` now checks for newer official Vesper GitHub Releases, verifies `SHA256SUMS`, stages & installs the new binaries via `install.sh`, and restarts `vesperd.service`.
+- **Arch `PKGBUILD` systemd lifecycle hook (`packaging/vesper.install`)**:
+  - Automatically enables/starts `vesperd.service` on install, cleanly restarts it on `post_upgrade`, and disables/stops it on `pre_remove` for `makepkg -si` users.
+- **Refreshed `preview.png`**:
+  - Updated README showcase screenshot with `v0.10.2` fictional household data (version pill, Earned Time Bank, Focus Mode, remote `@user · on laptop` badge, and cleaned-up Overview spacing).
+
 ## [0.10.1] — 2026-12-08
 
 ### Fixed

@@ -203,6 +203,44 @@ case "$ACTION" in
       flatpak update -y --noninteractive --system || true
     fi
 
+    # On non-pacman distros (installed via install-linux.sh tarball), also verify & apply
+    # any newer official Vesper GitHub Release using SHA256SUMS verification.
+    if [[ "$PKG_MGR" != "pacman" ]] && command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+      VESPER_BIN="$(command -v vesperd || true)"
+      if [[ -n "$VESPER_BIN" ]]; then
+        CUR_VER="$("$VESPER_BIN" --version 2>/dev/null | awk '{print $2}' || true)"
+        LATEST_TAG="$(curl -fsSL --max-time 10 -H 'User-Agent: vesper-maint-runner' \
+          'https://api.github.com/repos/deus-vult-digital/vesper/releases/latest' 2>/dev/null \
+          | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        LATEST_VER="${LATEST_TAG#v}"
+        if [[ -n "$LATEST_VER" && "$LATEST_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$LATEST_VER" != "$CUR_VER" ]]; then
+          case "$(uname -m)" in
+            x86_64)  ARCH_TRIPLE="x86_64-unknown-linux-gnu" ;;
+            aarch64|arm64) ARCH_TRIPLE="aarch64-unknown-linux-gnu" ;;
+            *) ARCH_TRIPLE="" ;;
+          esac
+          if [[ -n "$ARCH_TRIPLE" ]]; then
+            echo "==> Updating Vesper binaries from GitHub Release v${LATEST_VER} (verified SHA256SUMS)"
+            STAGE="$(mktemp -d)"
+            TARBALL="vesper-v${LATEST_VER}-${ARCH_TRIPLE}.tar.gz"
+            BASE_URL="https://github.com/deus-vult-digital/vesper/releases/download/v${LATEST_VER}"
+            if curl -fsSL --max-time 60 -o "$STAGE/$TARBALL" "$BASE_URL/$TARBALL" \
+              && curl -fsSL --max-time 20 -o "$STAGE/SHA256SUMS" "$BASE_URL/SHA256SUMS" \
+              && (cd "$STAGE" && grep -F "  $TARBALL" SHA256SUMS | sha256sum -c -); then
+              tar -xzf "$STAGE/$TARBALL" -C "$STAGE"
+              PREFIX_DIR="$(dirname "$(dirname "$VESPER_BIN")")"
+              if [[ -x "$STAGE/vesper-v${LATEST_VER}-${ARCH_TRIPLE}/packaging/install.sh" ]]; then
+                "$STAGE/vesper-v${LATEST_VER}-${ARCH_TRIPLE}/packaging/install.sh" --prefix="$PREFIX_DIR"
+              fi
+            else
+              echo "WARNING: Skipped Vesper tarball self-update (download or SHA256 verification failed)" >&2
+            fi
+            rm -rf "$STAGE"
+          fi
+        fi
+      fi
+    fi
+
     SUMMARY="System update completed"
     ;;
 

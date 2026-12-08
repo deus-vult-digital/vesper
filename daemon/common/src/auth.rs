@@ -236,7 +236,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::AdjustTimeBank { .. }
         | Request::UpdateAllDevices { .. }
         | Request::SetAutoUpdate { .. }
-        | Request::CheckVesperRelease => {
+        | Request::CheckVesperRelease
+        | Request::UnpairSpoke { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

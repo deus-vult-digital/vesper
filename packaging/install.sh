@@ -107,7 +107,8 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
-  systemctl enable --now vesperd.service
+  systemctl enable vesperd.service
+  systemctl restart vesperd.service
 fi
 
 echo "Vesper installed to $PREFIX and vesperd.service started."

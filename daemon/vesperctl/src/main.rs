@@ -188,6 +188,7 @@ enum SetupCliAction {
     PairAccept,
     PairReject,
     Join { hub_url: String },
+    Unpair { #[arg(long)] keep_children: bool },
 }
 
 #[derive(Debug, Subcommand)]
@@ -464,6 +465,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::PairAccept => Request::AcceptPairingChallenge,
             SetupCliAction::PairReject => Request::RejectPairingChallenge,
             SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
+            SetupCliAction::Unpair { keep_children } => Request::UnpairSpoke { keep_children },
             SetupCliAction::Pam { .. } => unreachable!(),
         },
         Commands::Remote { action } => match action {
@@ -934,6 +936,9 @@ fn print_human(data: &ResponseData) {
                 r.auto_update.only_when_idle,
                 r.auto_update.include_spokes,
             );
+        }
+        ResponseData::SpokeUnpaired { children_cleared } => {
+            println!("Spoke unpaired from Hub (cleared {children_cleared} synced child account(s)). This machine is now discoverable for fresh pairing.");
         }
     }
 }

@@ -1114,6 +1114,11 @@ pub enum Request {
     },
     /// Admin triggers an immediate read-only upstream Vesper release check.
     CheckVesperRelease,
+    /// Admin unpairs a dynamically paired Spoke machine back to unclaimed (or standalone) mode.
+    UnpairSpoke {
+        #[serde(default)]
+        keep_children: bool,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -1274,6 +1279,9 @@ pub enum ResponseData {
         jobs: Vec<MaintJob>,
     },
     ReleaseInfo(Box<VesperReleaseInfo>),
+    SpokeUnpaired {
+        children_cleared: usize,
+    },
 }
 
 /// Daemon -> Subscribed clients real-time event frame.

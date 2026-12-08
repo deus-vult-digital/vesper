@@ -770,6 +770,10 @@ async fn route_api(
             }
             run(Request::CheckVesperRelease)
         }
+        ("POST", ["api", "setup", "unpair"]) => {
+            let v = json_body!();
+            run(Request::UnpairSpoke { keep_children: def!(v, "keep_children", false) })
+        }
         ("GET", ["api", "pair", "unclaimed"]) => run(Request::ListUnclaimedDevices),
         ("POST", ["api", "pair", "challenge"]) => {
             let v = json_body!();

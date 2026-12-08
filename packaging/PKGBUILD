@@ -1,10 +1,11 @@
 pkgname=vesper
-pkgver=0.10.1
+pkgver=0.10.2
 pkgrel=1
 pkgdesc="Self-hosted Linux parental controls, screen-time budgets, Steam/Flatpak limits, and Tailscale Guardian Console"
 arch=('x86_64' 'aarch64')
 url="https://github.com/deus-vult-digital/vesper"
 license=('MIT')
+install=vesper.install
 depends=('systemd' 'curl')
 optdepends=(
   'tailscale: expose the Guardian Console PWA securely over Tailscale Serve'

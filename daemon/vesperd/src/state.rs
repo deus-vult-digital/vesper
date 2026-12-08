@@ -975,6 +975,7 @@ impl DaemonState {
                 self.handle_set_auto_update(peer, AutoUpdatePolicy { enabled, only_when_idle, include_spokes })
             }
             Request::CheckVesperRelease => self.handle_check_vesper_release(),
+            Request::UnpairSpoke { keep_children } => self.handle_unpair_spoke(peer, keep_children),
         }
     }
 
@@ -1693,6 +1694,52 @@ impl DaemonState {
         }
         self.wake_release_check();
         Response::ok(ResponseData::ReleaseInfo(Box::new(self.get_release_info())))
+    }
+
+    fn handle_unpair_spoke(&self, peer: &PeerIdentity, keep_children: bool) -> Response {
+        if self.sync.role == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Spoke mode is pinned via CLI flags / /etc/vesper/vesperd.env — edit vesperd.env and restart vesperd to unpair.",
+            );
+        }
+        if self.effective_sync_role() != SyncRole::Spoke {
+            return Response::err(ErrorCode::BadRequest, "This machine is not currently paired as a Spoke.");
+        }
+        let children_cleared = {
+            let store = self.lock_store();
+            for k in [
+                SETTING_SPOKE_ENABLED,
+                SETTING_SPOKE_HUB_URL,
+                SETTING_SPOKE_TOKEN,
+                SETTING_SPOKE_DEVICE_NAME,
+            ] {
+                if let Err(e) = store.delete_setting(k) {
+                    return db_err(e);
+                }
+            }
+            let mut cleared = 0usize;
+            if !keep_children {
+                for c in store.list_children().unwrap_or_default() {
+                    if store.remove_child(&c.username).is_ok() {
+                        cleared += 1;
+                    }
+                }
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Warn,
+                &peer.username,
+                "spoke_unpaired",
+                &format!("unpaired Spoke from parent Hub (children_cleared={cleared}, keep_children={keep_children})"),
+            );
+            cleared
+        };
+        *self.local_pair.lock().expect("local pair lock") = LocalPairSession::fresh();
+        self.sync_web_policies();
+        self.sync_remote_authorized_keys();
+        self.wake_pair_loop();
+        info!(children_cleared, keep_children, "unpaired Spoke machine");
+        Response::ok(ResponseData::SpokeUnpaired { children_cleared })
     }
 
     fn handle_run_maint_job(

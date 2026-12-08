@@ -829,6 +829,11 @@ impl Store {
         self.conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional().map_err(Into::into)
     }
 
+    pub fn delete_setting(&self, key: &str) -> DbResult<()> {
+        self.conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn pin_cooldown_remaining_secs(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<u64> {
         let cutoff = (now - Duration::seconds(PIN_ESCALATION_WINDOW_SECS)).to_rfc3339();
         let timestamps: Vec<DateTime<Utc>> = self.query_vec(
