@@ -83,13 +83,21 @@ vesperctl pin set
 vesperctl pause --minutes 60 --reason "Dinner"
 vesperctl resume
 
-# Homework / Focus Mode (blocks games & chat while pausing daily play-budget burn)
+# Homework / Focus Mode (manual toggle or automatic recurring weekday window)
 vesperctl focus alex 45 --pause-budget --reason "Homework"
 vesperctl focus alex --off
+vesperctl focus-window add alex "Homework" 15:30-17:00 --days weekdays
+
+# Earned Time Bank (award chore credits; child self-redeems from Omarchy bar or CLI)
+vesperctl bank add alex 30 --reason "Mowed lawn"
+vesperctl bank redeem 15
+
+# "No School Today" holiday override (uses weekend schedule for today only)
+vesperctl holiday alex
 
 # Discover installed Steam, Flatpak, and desktop apps (including on paired kid Spokes!)
 vesperctl app discover
-vesperctl app limit alex category:games 60 --label "All Games"
+vesperctl app limit alex category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
 vesperctl app allow alex steam:413150 --label "Stardew Valley"
 vesperctl app block alex flatpak:com.discordapp.Discord --label "Discord"
 ```
@@ -116,7 +124,7 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 
 ## 6. Multi-Machine Family Sync (Auto-Discovery + 6-Digit Pair Code)
 
-Pool daily screen time, sync schedules/app rules/web filters/Focus Mode/Holiday overrides/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines — with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**:
+Pool daily screen time, sync schedules/app rules/web filters/Scheduled Focus/Earned Time Bank/Holiday overrides/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines — with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**:
 
 1. On the **kid's computer**, run the standard 1-liner with **no flags**:
    ```bash
@@ -166,6 +174,7 @@ Guardians can check for updates, run unattended Omarchy/system + Flatpak updates
 vesperctl maint status
 vesperctl maint check [--device alex-laptop]
 vesperctl maint update [--device alex-laptop]
+vesperctl maint update-all [--all]
 vesperctl maint install blender [--device alex-laptop]
 vesperctl maint install org.gimp.GIMP --source flatpak [--device alex-laptop]
 vesperctl maint remove blender [--device alex-laptop]
