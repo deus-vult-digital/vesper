@@ -221,11 +221,15 @@ fn launch_maint_unit(job_id: &str) -> Result<(), String> {
 
 fn maint_unit_is_active(job_id: &str) -> bool {
     let unit = format!("vesper-maint@{job_id}.service");
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", &unit])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Ok(out) = Command::new("systemctl")
+        .args(["is-active", &unit])
+        .output()
+    else {
+        return false;
+    };
+    let state = String::from_utf8_lossy(&out.stdout);
+    // `Type=oneshot` units remain in `activating` (exit code 3) for the entire duration of ExecStart.
+    matches!(state.trim(), "active" | "activating" | "reloading")
 }
 
 pub fn read_log_tail(dir: &Path, job_id: &str) -> String {
@@ -441,6 +445,11 @@ pub fn poll_local_maint_jobs(state: &DaemonState) {
                 .map(|s| (Utc::now() - s).num_seconds())
                 .unwrap_or(0);
             if started_age > 5 && !maint_unit_is_active(&job.id) && !state.dry_run {
+                // Re-check exit file once in case the runner finished right between the two checks.
+                if parse_exit_file(&maint_dir, &job.id).is_some() {
+                    still_running = true;
+                    continue;
+                }
                 let now = Utc::now();
                 let summary = "Maintenance unit exited unexpectedly without writing status";
                 let updated = {

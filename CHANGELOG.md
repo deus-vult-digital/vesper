@@ -2,6 +2,12 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.4] — 2026-12-08
+
+### Fixed
+- **Maintenance jobs falsely marked Failed after 5 seconds**:
+  - `vesper-maint@.service` uses `Type=oneshot`, which stays in systemd state `activating` (exit code `3` from `systemctl is-active --quiet`) for the entire duration of `pacman -Syu`. Updated `maint_unit_is_active()` to treat `activating` and `reloading` as running, re-check the `.exit` file on transition, write the `.exit` status before final log flush, and set `Environment=HOME=/root` in `vesper-maint@.service` so `omarchy-i18n` logs cleanly.
+
 ## [0.10.3] — 2026-12-08
 
 ### Fixed

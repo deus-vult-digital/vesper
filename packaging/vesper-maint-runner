@@ -331,4 +331,5 @@ case "$ACTION" in
     ;;
 esac
 
+write_exit 0 "${SUMMARY:-completed}"
 echo "==> Done: ${SUMMARY:-completed}"
