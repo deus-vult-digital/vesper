@@ -584,8 +584,8 @@
       const onlineReady = maintDevs.filter((d) => d.online && !d.active_job_id);
       const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
       out.push(el("div", { class: "card hotp" },
-        el("div", { class: "card-head", style: "margin-bottom:0;" },
-          el("div", null,
+        el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
+          el("div", { style: "min-width:0;flex:1 1 260px;" },
             makeEyebrow("Vesper Update Available", `v${release.latest_version}`),
             el("div", { class: "row-title", style: "margin-top:4px;" }, `Vesper v${release.latest_version} is ready`),
             el("div", { class: "kid-sub" }, `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`)
@@ -606,8 +606,8 @@
       });
       if (outdatedFleet.length > 0) {
         out.push(el("div", { class: "card hotp" },
-          el("div", { class: "card-head", style: "margin-bottom:0;" },
-            el("div", null,
+          el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
+            el("div", { style: "min-width:0;flex:1 1 260px;" },
               makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
               el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
               el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
@@ -691,7 +691,7 @@
     const doPause = (minutes, reason) => act("POST", "/api/family/pause", { minutes, reason },
       reason ? `Paused all kids (${reason})` : minutes ? `Paused all kids for ${minutes}m` : "Paused all kids");
 
-    out.push(el("div", { class: "card-head mb-10" },
+    out.push(el("div", { class: "section-head" },
       makeEyebrow("Household", `${kids.length} enrolled`),
       el("div", { class: "btn-row gap-6" },
         btn(allHoliday ? "No School: ON" : "No School Today", allHoliday ? "ok sm" : "sm",
@@ -1207,7 +1207,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.0"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.1"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),

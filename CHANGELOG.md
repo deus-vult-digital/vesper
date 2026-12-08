@@ -2,6 +2,11 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.1] — 2026-12-08
+
+### Fixed
+- **Overview layout spacing & alignment**: Added vertical separation between top banner cards (Fleet Updates / Vesper Update Available) and the Household header below them, vertically centered the `Household` eyebrow with its action buttons (`section-head`), and made banner headers wrap cleanly without overlap.
+
 ## [0.10.0] — 2026-12-08
 
 ### Added

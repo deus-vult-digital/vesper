@@ -163,9 +163,11 @@ button, input, select { font: inherit; color: inherit; }
   transition: background-color 240ms var(--ease), border-color 200ms var(--ease);
 }
 .card.hotp { border-color: rgba(var(--o2-rgb), 0.55); box-shadow: 0 0 48px -22px rgba(var(--o2-rgb), 0.5), inset 0 1px var(--inset-hi); }
-.card + .card { margin-top: 14px; }
+.card + .card, .card + .card-head, .card + .eyebrow, .card + .grid { margin-top: 16px; }
 .grid .card + .card { margin-top: 0; }
 .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; margin: 18px 0 12px; }
+.section-head .eyebrow { margin: 0; flex: 1 1 180px; }
 .kid-id { display: flex; align-items: center; gap: 12px; }
 
 .avatar {
