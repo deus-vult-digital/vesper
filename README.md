@@ -38,12 +38,7 @@ curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 vesperctl setup claim-owner
 ```
 
-Adding a kid's Omarchy/Arch machine (Spoke paired to your Hub)? Generate a 1-line command in **Setup → Multi-Machine Sync** or run `vesperctl setup pair-spoke`:
-
-```bash
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
-  --spoke --hub <hub-url> --token <sync-token> --name kids-pc --kid alex
-```
+Adding a kid's computer? Just run the **exact same command** on the kid's PC (no flags or tokens needed!). It prints a 6-digit **Pair Code** and automatically appears under **Setup → Multi-Machine Sync** on your parent PC or phone over Home Wi-Fi or Tailscale — click **Connect** and enter the 6-digit code to pair!
 
 ### Any systemd Linux Distro (Fedora, Ubuntu, Debian, Bazzite — Verified Single Command)
 

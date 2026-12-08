@@ -8,13 +8,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 authors = ["Deus Vult Digital"]
 
 [workspace.dependencies]
 argon2 = { version = "0.5", features = ["std"] }
+blake2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"

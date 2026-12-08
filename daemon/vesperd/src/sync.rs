@@ -336,6 +336,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
 pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
+    let dev_name = state.effective_device_name();
     let (usage_today, pending_requests, maint_status, maint_job_updates) = {
         let store = state.lock_store();
 
@@ -361,7 +362,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             .and_then(|v| v.into_iter().next().map(|j| j.id));
         let maint_status = Some(probe_local_maint_status(
             &state.sync.device_id,
-            &state.sync.device_name,
+            &dev_name,
             existing_maint.as_ref(),
             running_job_id,
         ));
@@ -378,7 +379,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
 
     SyncHeartbeatRequest {
         device_id: state.sync.device_id.clone(),
-        device_name: state.sync.device_name.clone(),
+        device_name: state.effective_device_name(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         usage_today,
         pending_requests,
@@ -392,24 +393,34 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     }
 }
 
-/// Spawns the periodic spoke -> hub Tailscale sync task when `role == SyncRole::Spoke`.
+/// Spawns the periodic spoke -> hub sync task.
+/// Runs dormant when standalone/hub and wakes up immediately when dynamic pairing activates Spoke mode.
 pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
-    if state.sync.role != SyncRole::Spoke {
-        return;
-    }
-    let Some(hub_url) = state.sync.hub_url.clone() else {
-        warn!("sync-role is spoke but --sync-hub-url is not set; sync disabled");
-        return;
-    };
     let interval_secs = state.sync.interval_secs.max(10);
-    info!(hub = %hub_url, interval_secs, "starting spoke sync loop");
-
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        let mut wakeup = state.subscribe_spoke_sync_wakeup();
+        let mut announced = false;
         loop {
-            ticker.tick().await;
+            if state.effective_sync_role() != SyncRole::Spoke {
+                if wakeup.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let Some(hub_url) = state.effective_sync_hub_url() else {
+                warn!("sync-role is spoke but hub_url is not set; waiting for configuration");
+                if wakeup.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            if !announced {
+                info!(hub = %hub_url, interval_secs, "starting spoke sync loop");
+                announced = true;
+            }
             let payload = build_spoke_heartbeat(&state);
-            match post_heartbeat(&hub_url, state.sync.sync_token.as_deref(), &payload).await {
+            let token = state.effective_sync_token();
+            match post_heartbeat(&hub_url, token.as_deref(), &payload).await {
                 Ok(resp) => {
                     if let Err(e) = apply_spoke_bundle(&state, resp) {
                         warn!("failed to apply hub sync bundle: {e}");
@@ -419,6 +430,14 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 }
                 Err(e) => {
                     warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                res = wakeup.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
                 }
             }
         }

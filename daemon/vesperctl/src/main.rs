@@ -366,6 +366,17 @@ enum SetupCliAction {
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
     },
+    /// Show (or refresh) this unclaimed computer's 6-digit pairing code to connect it to a parent Hub.
+    PairCode {
+        /// Generate a fresh 6-digit pairing code and reset the 15-minute pairing window.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Manually announce this unclaimed computer to a parent Hub URL (fallback when LAN UDP / Tailscale discovery isn't available).
+    Join {
+        /// Parent Hub URL (e.g. http://192.168.1.10:8480 or https://hub.your-tailnet.ts.net:8443).
+        hub_url: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -428,6 +439,24 @@ enum WebCliAction {
 enum SyncCliAction {
     /// Print sync role, device identity, and connected machines.
     Status,
+    /// List unclaimed Vesper computers discovered on Home Wi-Fi or Tailscale.
+    Unclaimed,
+    /// Confirm and pair a discovered unclaimed computer using the 6-digit code shown on it.
+    Approve {
+        /// Device ID shown by `vesperctl sync unclaimed`.
+        device_id: String,
+        /// 6-digit pair code shown on the kid's computer (e.g. 482-917 or 482917).
+        code: String,
+        /// Optional friendly machine name (defaults to the computer's hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Child Linux username(s) on that computer to auto-enroll (repeatable).
+        #[arg(long = "kid")]
+        kids: Vec<String>,
+        /// Prefer Home Wi-Fi (LAN) Hub URL over Tailscale when both are enabled.
+        #[arg(long)]
+        lan: bool,
+    },
     /// Remove/unpair a stale Spoke device record from this Hub.
     Remove { device_id: String },
     /// Rotate the Hub sync token (invalidates old tokens and prints a fresh Spoke pairing command).
@@ -877,6 +906,20 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Sync { action } => match action {
             SyncCliAction::Status => Request::SyncStatus,
+            SyncCliAction::Unclaimed => Request::ListUnclaimedDevices,
+            SyncCliAction::Approve {
+                device_id,
+                code,
+                name,
+                kids,
+                lan,
+            } => Request::ApproveUnclaimedDevice {
+                device_id,
+                code,
+                device_name: name,
+                kids,
+                prefer_lan: lan,
+            },
             SyncCliAction::Remove { device_id } => Request::RemoveSyncDevice { device_id },
             SyncCliAction::RotateToken => Request::RotateSyncToken,
         },
@@ -928,6 +971,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 GuardianCliAction::Add { login } => Request::AddCoGuardian { login },
                 GuardianCliAction::Remove { login } => Request::RemoveCoGuardian { login },
             },
+            SetupCliAction::PairCode { refresh } => Request::GetPairCode { refresh },
+            SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
             SetupCliAction::Pam { .. } => unreachable!(),
         },
         Commands::Remote { action } => match action {
@@ -1981,6 +2026,71 @@ fn print_human(data: &ResponseData) {
         } => {
             println!(
                 "Imported Vesper config backup ({children_updated} child account(s) updated, {children_skipped} skipped)."
+            );
+        }
+        ResponseData::PairCode(info) => {
+            if !info.eligible {
+                println!(
+                    "Pairing not active: {}",
+                    info.reason.as_deref().unwrap_or("already configured")
+                );
+            } else if let Some(code) = &info.code {
+                let mins = info.expires_in_secs.div_ceil(60);
+                println!("Pair Code: {code}  (expires in ~{mins}m)");
+                if info.discovered_hubs.is_empty() {
+                    println!("Discovered Hubs: searching Home Wi-Fi & Tailscale...");
+                    println!("Tip: If your Hub is on another subnet, run `vesperctl setup join <hub-url>`.");
+                } else {
+                    println!("Announcing to Hub(s): {}", info.discovered_hubs.join(", "));
+                }
+                println!("Open Vesper on your parent PC or phone -> Setup -> Multi-Machine Sync -> Connect.");
+            } else {
+                println!(
+                    "{}",
+                    info.reason
+                        .as_deref()
+                        .unwrap_or("Pair code expired — run `vesperctl setup pair-code --refresh`.")
+                );
+            }
+        }
+        ResponseData::UnclaimedDevices { devices } => {
+            if devices.is_empty() {
+                println!("No unclaimed Vesper computers discovered right now.");
+            } else {
+                println!("Discovered unclaimed computers ({}):", devices.len());
+                for d in devices {
+                    let os = if d.is_omarchy { "Omarchy" } else { d.distro.as_str() };
+                    let users: Vec<&str> =
+                        d.candidate_users.iter().map(|u| u.username.as_str()).collect();
+                    let users_s = if users.is_empty() {
+                        "none".to_string()
+                    } else {
+                        users.join(", ")
+                    };
+                    println!(
+                        "  {} ({}) | {} | {} {} | accounts: {} | approve: vesperctl sync approve {} <6-digit-code>",
+                        d.hostname,
+                        d.device_id,
+                        os,
+                        d.transport,
+                        d.address.as_deref().unwrap_or(""),
+                        users_s,
+                        d.device_id
+                    );
+                }
+            }
+        }
+        ResponseData::PairingChallenged { device_id } => {
+            println!(
+                "Sent pairing challenge to '{device_id}'. Read the 6-digit code shown on its screen to confirm."
+            );
+        }
+        ResponseData::PairingApproved {
+            device_id,
+            device_name,
+        } => {
+            println!(
+                "Approved pairing for '{device_name}' ({device_id}). It will finish connecting within a few seconds."
             );
         }
     }

@@ -114,23 +114,26 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 - Keep `/var/lib/vesper` (`0700 root:root`) and `/run/vesper/web.sock` (`0600 root:root`).
 - Configure an outbound ntfy/webhook URL in **Setup → Alerts** for instant phone notifications on time requests, 3-strikes failed PIN alerts, and optional Sunday evening 7-day summaries.
 
-## 6. Multi-Machine Family Sync (1-Line Kid Machine Spoke Pairing)
+## 6. Multi-Machine Family Sync (Auto-Discovery + 6-Digit Pair Code)
 
-Pool daily screen time, sync schedules/app rules/web filters/Focus Mode/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines:
+Pool daily screen time, sync schedules/app rules/web filters/Focus Mode/Holiday overrides/Gliff keys, browse apps installed on kid PCs, and dispatch remote updates across all household Linux machines — with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**:
 
-1. On your **Hub** (guardian PC), open **Setup → Multi-Machine Sync** and click **+ Generate 1-Line Kid Machine Command**, or run:
+1. On the **kid's computer**, run the standard 1-liner with **no flags**:
    ```bash
-   vesperctl setup pair-spoke --name alex-laptop --kid alex
-   # Pass --lan to prefer Home Wi-Fi LAN over Tailscale when both are enabled
+   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+   # (or packaging/install-linux.sh on Fedora/Ubuntu/Debian/Bazzite)
    ```
-2. Paste the generated command on the kid's Omarchy/Arch machine (or swap `https://pkg.deusvult.dev/vesper.sh` with `install-linux.sh` on Fedora/Ubuntu/Debian/Bazzite):
-   ```bash
-   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
-     --spoke --hub 'http://<hub-ip>:8480' --token '<sync-token>' --name 'alex-laptop' --kid 'alex'
-   ```
-3. Manage paired machines anytime:
+   The installer prints a **6-digit Pair Code** (e.g. `482-917`, valid for 15 minutes; also shown in the kid PC's Omarchy bar popout or via `vesperctl setup pair-code --refresh`).
+2. On your **parent Hub** (desktop or phone Guardian Console), open **Setup → Multi-Machine Sync**:
+   - The kid's computer appears automatically under **Add a Kid's Computer** over **Tailscale** or **Home Wi-Fi (LAN)**.
+   - Click **Connect**, type the **6-digit Pair Code** shown on the kid's PC, check the detected child Linux account(s) to enroll, and click **Confirm & Pair Machine**.
+   - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
+3. *(Home Wi-Fi with `ufw` on the Hub)*: Open `sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp` on the **Hub** only; kid machines connect outbound and need zero inbound firewall rules.
+4. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
+5. Manage paired machines anytime:
    ```bash
    vesperctl sync status
+   vesperctl sync unclaimed
    vesperctl sync remove <stale-device-id>
    vesperctl sync rotate-token
    ```

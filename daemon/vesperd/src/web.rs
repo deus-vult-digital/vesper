@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 use crate::notify::{
     NotificationConfig, dispatch_test_notification, dispatch_weekly_digest,
 };
+use crate::pair::PairAnnounceBody;
 use crate::state::DaemonState;
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
@@ -189,6 +190,14 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // Machine-to-machine spoke sync heartbeat (uses constant-time Bearer token auth).
     if req.method == "POST" && req.path == "/api/sync/heartbeat" {
         let (status, payload) = handle_sync_http(&req, &state);
+        let _ = write_json_response(&mut write_half, status, &payload, None).await;
+        return;
+    }
+
+    // Machine-to-machine unclaimed Spoke discovery & 6-digit code pairing endpoints.
+    if req.path == "/api/pair/hub" || req.path == "/api/pair/announce" || req.path == "/api/pair/poll"
+    {
+        let (status, payload) = handle_pair_public_http(&req, &state);
         let _ = write_json_response(&mut write_half, status, &payload, None).await;
         return;
     }
@@ -738,6 +747,22 @@ struct HolidayBody {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct ApproveUnclaimedBody {
+    device_id: String,
+    code: String,
+    device_name: Option<String>,
+    #[serde(default)]
+    kids: Vec<String>,
+    #[serde(default)]
+    prefer_lan: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChallengeUnclaimedBody {
+    device_id: String,
+}
+
 fn default_https_port() -> u16 {
     8443
 }
@@ -832,7 +857,7 @@ async fn route_api(
                 _ => Vec::new(),
             };
             let notifications = state.get_notification_config();
-            let sync_info = match state.handle_request(admin, Request::SyncStatus) {
+            let mut sync_info = match state.handle_request(admin, Request::SyncStatus) {
                 Response::Ok {
                     data:
                         ResponseData::SyncStatus {
@@ -851,6 +876,12 @@ async fn route_api(
                 }),
                 _ => json!({ "role": "standalone", "devices": [] }),
             };
+            if let Some(obj) = sync_info.as_object_mut() {
+                obj.insert(
+                    "unclaimed".to_string(),
+                    json!(state.list_unclaimed_devices()),
+                );
+            }
             let setup_info = state.build_setup_status();
             let remote_info = state.build_remote_status();
             let maint_info = state.build_maint_overview();
@@ -1348,7 +1379,90 @@ async fn route_api(
             )
         }
 
+        ("GET", ["api", "pair", "unclaimed"]) => response_to_http(
+            state.handle_request(admin, Request::ListUnclaimedDevices),
+        ),
+
+        ("POST", ["api", "pair", "challenge"]) => {
+            let body: ChallengeUnclaimedBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::ChallengeUnclaimedDevice {
+                    device_id: body.device_id,
+                },
+            ))
+        }
+
+        ("POST", ["api", "pair", "approve"]) => {
+            let body: ApproveUnclaimedBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::ApproveUnclaimedDevice {
+                    device_id: body.device_id,
+                    code: body.code,
+                    device_name: body.device_name,
+                    kids: body.kids,
+                    prefer_lan: body.prefer_lan,
+                },
+            ))
+        }
+
         _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/pair/hub") => {
+            if !state.can_accept_spoke_pairing() {
+                return (404, json!({ "vesper_hub": false }));
+            }
+            let ts = crate::setup::probe_tailscale(&state.web_socket_path);
+            let web = state.get_web_access_status();
+            let hub_url = ts.serve_url.or_else(|| {
+                if web.lan_enabled {
+                    web.lan_urls.first().cloned()
+                } else {
+                    None
+                }
+            });
+            (
+                200,
+                json!({
+                    "vesper_hub": true,
+                    "device_name": state.effective_device_name(),
+                    "hub_url": hub_url,
+                }),
+            )
+        }
+        ("POST", "/api/pair/announce") => {
+            if !state.can_accept_spoke_pairing() {
+                return (403, json!({ "error": "hub pairing not available on this host" }));
+            }
+            let body: PairAnnounceBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            match state.record_unclaimed_announcement(body) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("GET", "/api/pair/poll") => {
+            let device_id = req.query.get("device_id").map(String::as_str).unwrap_or("");
+            let nonce = req.query.get("nonce").map(String::as_str).unwrap_or("");
+            if device_id.is_empty() || nonce.is_empty() {
+                return (400, json!({ "error": "missing device_id or nonce" }));
+            }
+            (200, json!(state.poll_unclaimed_grant(device_id, nonce)))
+        }
+        _ => (405, json!({ "error": "method not allowed" })),
     }
 }
 

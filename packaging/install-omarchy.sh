@@ -271,12 +271,32 @@ if (( SPOKE_MODE == 1 )); then
     will sync automatically every 30 seconds, and future Vesper upgrades arrive via pacman.
 EOF
 else
+  PAIR_CODE=""
+  for _ in 1 2 3 4 5 6; do
+    vesperctl ping >/dev/null 2>&1 && break
+    sleep 0.4
+  done
+  if command -v vesperctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    PAIR_CODE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get("data",{}).get("payload",{}); print(p.get("code","") if p.get("eligible") else "")' 2>/dev/null || true)"
+  fi
   cat <<'EOF'
 
 ==> Vesper is installed and configured to update automatically via `pacman -Syu` / `omarchy update`!
 
-Next step (on your guardian account):
+Setting up as your main Parent Hub?
   Launch Vesper from your app launcher (Super + Space), click the shield icon in your Omarchy bar,
   or run: vesperctl setup claim-owner
 EOF
+  if [[ -n "$PAIR_CODE" ]]; then
+    cat <<EOF
+
+Setting up as a Kid's Computer? (No flags or tokens needed!)
+  ┌──────────────────────────────────────────────────────────┐
+  │  Pair Code:  ${PAIR_CODE}   (valid for 15 minutes)           │
+  └──────────────────────────────────────────────────────────┘
+  Open Vesper on your parent PC or phone -> Setup -> Multi-Machine Sync -> Connect,
+  then enter this code to pair automatically over Home Wi-Fi or Tailscale.
+  (Need a new code later? Run: vesperctl setup pair-code --refresh)
+EOF
+  fi
 fi

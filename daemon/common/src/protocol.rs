@@ -282,6 +282,32 @@ pub struct PamStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnclaimedDevice {
+    pub device_id: String,
+    pub hostname: String,
+    pub version: String,
+    pub distro: String,
+    pub is_omarchy: bool,
+    pub transport: String,
+    pub address: Option<String>,
+    #[serde(default)]
+    pub candidate_users: Vec<CandidateAccount>,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub attempts_remaining: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpokePairCodeInfo {
+    pub eligible: bool,
+    pub code: Option<String>,
+    pub expires_in_secs: u64,
+    #[serde(default)]
+    pub discovered_hubs: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildSyncUsage {
     pub username: String,
     pub date: String,
@@ -681,6 +707,8 @@ pub struct SetupStatus {
     pub pam: PamStatus,
     #[serde(default)]
     pub reward_presets: Vec<RewardPreset>,
+    #[serde(default)]
+    pub pair_code: Option<SpokePairCodeInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,6 +940,33 @@ pub enum Request {
     ImportConfig {
         backup: Box<ConfigBackup>,
     },
+
+    // --- Auto-discovery & 6-digit code Spoke pairing ---
+    /// Admin inspects (or refreshes) this unclaimed machine's 6-digit pairing code.
+    GetPairCode {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Admin tells an unclaimed machine to announce itself to a specific Hub URL (fallback when LAN UDP/Tailscale discovery isn't available).
+    JoinHubManual {
+        hub_url: String,
+    },
+    /// Admin lists unclaimed Vesper computers discovered on Home Wi-Fi or Tailscale.
+    ListUnclaimedDevices,
+    /// Admin sends a pairing challenge so the target unclaimed computer pops up its 6-digit code on screen.
+    ChallengeUnclaimedDevice {
+        device_id: String,
+    },
+    /// Admin confirms pairing an unclaimed computer by entering the 6-digit code displayed on it.
+    ApproveUnclaimedDevice {
+        device_id: String,
+        code: String,
+        device_name: Option<String>,
+        #[serde(default)]
+        kids: Vec<String>,
+        #[serde(default)]
+        prefer_lan: bool,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -1040,6 +1095,17 @@ pub enum ResponseData {
         children_updated: usize,
         children_skipped: usize,
     },
+    PairCode(SpokePairCodeInfo),
+    UnclaimedDevices {
+        devices: Vec<UnclaimedDevice>,
+    },
+    PairingChallenged {
+        device_id: String,
+    },
+    PairingApproved {
+        device_id: String,
+        device_name: String,
+    },
 }
 
 /// Daemon -> Subscribed clients real-time event frame.
@@ -1106,6 +1172,14 @@ pub enum Event {
     },
     MaintJobUpdated {
         job: Box<MaintJob>,
+    },
+    UnclaimedDevicesChanged {
+        count: usize,
+    },
+    PairCodeRequested {
+        code: String,
+        hub_name: String,
+        expires_in_secs: u64,
     },
 }
 

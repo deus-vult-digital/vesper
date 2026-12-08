@@ -2,6 +2,16 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.6.0] — 2026-12-07
+
+### Added
+- **Zero-Flag Kid Computer Auto-Discovery & 6-Digit Code Pairing**:
+  - Install Vesper on any kid's computer with the standard 1-liner (`curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash` or `install-linux.sh`) — no tokens, URLs, or flags to copy-paste.
+  - Fresh unclaimed machines automatically generate a 15-minute **6-digit Pair Code** (printed at the end of install, shown in the Omarchy bar popout, and available via `vesperctl setup pair-code [--refresh]`), discover the parent Hub automatically over **Home Wi-Fi (LAN UDP `8481`)** and **Tailscale**, and announce themselves outbound (requiring **zero inbound firewall ports** on the kid's computer).
+  - Parents see discovered unclaimed computers live over SSE under **Setup → Multi-Machine Sync** (or `vesperctl sync unclaimed`), click **Connect** (which pops up a critical confirmation notification with the 6-digit code directly on the target computer's screen to prevent accidental takeovers), enter the code, optionally rename the machine and check detected local child accounts to auto-enroll, and click **Confirm & Pair Machine**.
+  - **Cryptographic pairing security**: The unclaimed machine sends only an Argon2id memory-hard salted commitment (never the plaintext code). The Hub verifies the 6-digit code (max 5 tries), encrypts and MAC-authenticates the sync token grant with Argon2id-derived ephemeral keys, and delivers it once on poll. The kid's machine switches dynamically into Spoke mode in SQLite (zero daemon restart, works under `ProtectSystem=strict`), enrolls selected child accounts, and permanently disables pairing once claimed.
+  - Added `vesperctl setup join <hub-url>` fallback for segmented networks without LAN broadcast or Tailscale, while keeping the manual 1-line `--spoke` command under an expandable advanced section.
+
 ## [0.5.1] — 2026-12-07
 
 ### Added

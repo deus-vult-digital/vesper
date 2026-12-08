@@ -500,6 +500,56 @@ Ui.Panel {
             }
           }
 
+          Rectangle {
+            visible: root.setupState.loaded && !root.setupState.ownerClaimed && root.setupState.pairEligible && root.setupState.pairCode !== ""
+            width: parent.width
+            implicitHeight: pairCodeCol.implicitHeight + Style.space(12)
+            radius: Style.cornerRadius
+            color: Qt.alpha(Commons.Color.accent, 0.12)
+            border.width: 1
+            border.color: Qt.alpha(Commons.Color.accent, 0.4)
+
+            Column {
+              id: pairCodeCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.margins: Style.space(8)
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("admin.pairCodeTitle")
+                color: root.barForeground
+                opacity: 0.78
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.setupState.pairCode
+                color: root.barForeground
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("admin.pairCodeHint")
+                wrapMode: Text.WordWrap
+                color: root.barForeground
+                opacity: 0.72
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
           InfoRow {
             visible: root.setupState.loaded && root.setupState.ownerClaimed
             label: strings.t("admin.owner")

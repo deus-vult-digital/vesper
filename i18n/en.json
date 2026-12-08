@@ -42,6 +42,8 @@
   "admin.owner": "Owner",
   "admin.children": "Enrolled kids",
   "admin.claimOwner": "Set Up as Primary Guardian",
+  "admin.pairCodeTitle": "Or pair as a Kid's PC — Pair Code:",
+  "admin.pairCodeHint": "Enter this code on your parent Hub (Setup -> Multi-Machine Sync).",
   "admin.pauseDinner": "Dinner (1h)",
   "admin.resumeAll": "Resume All",
   "admin.settingUp": "Setting up…",

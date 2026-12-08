@@ -9,6 +9,8 @@ name = "vesperd"
 path = "src/main.rs"
 
 [dependencies]
+argon2.workspace = true
+blake2.workspace = true
 chrono.workspace = true
 clap.workspace = true
 vesper-common = { path = "../common" }

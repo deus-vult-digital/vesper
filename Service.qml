@@ -365,6 +365,13 @@ Item {
         : guardian + " stopped viewing your screen"
       sendNotification("Vesper", note, "normal")
       refresh()
+    } else if (evt.event === "pair_code_requested") {
+      let hub = evt.hubName !== "" ? evt.hubName : "Vesper Hub"
+      let code = evt.pairCode !== "" ? evt.pairCode : ""
+      if (code !== "") {
+        sendNotification("Vesper Pairing Request", hub + " wants to connect — Pair Code: " + code, "critical")
+      }
+      refreshSetup()
     }
   }
 

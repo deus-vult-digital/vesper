@@ -44,6 +44,8 @@
     expandedMaintJob: "",
     focusPickerKid: "",
     focusPauseBudget: true,
+    connectingDeviceId: "",
+    showManualPairing: false,
     hubPairing: null,
     pairingMachineName: "kids-pc",
     pairingKidName: "",
@@ -2397,9 +2399,11 @@
       )
     );
 
-    // 7. Multi-Machine Sync & 1-Line Kid Machine (Spoke) Installer
-    const sync = state.overview.sync || { role: "standalone", devices: [] };
+    // 7. Multi-Machine Sync, Auto-Discovery & 6-Digit Code Pairing
+    const sync = state.overview.sync || { role: "standalone", devices: [], unclaimed: [] };
     const devices = sync.devices || [];
+    const unclaimed = sync.unclaimed || [];
+    const syncWebAccess = (setup && setup.web_access) || {};
     const defaultKid = (kids[0] && kids[0].status && kids[0].status.child && kids[0].status.child.username) || "alex";
     const pairNameInput = el("input", {
       type: "text",
@@ -2432,98 +2436,245 @@
     pairNameInput.addEventListener("input", syncPairPreview);
     pairKidInput.addEventListener("input", syncPairPreview);
 
+    const renderUnclaimedItem = (u) => {
+      const expanded = state.connectingDeviceId === u.device_id;
+      const osLabel = u.is_omarchy ? "Omarchy" : (u.distro || "Linux");
+      const transportLabel = u.transport === "tailscale" ? "Tailscale" : u.transport === "lan" ? "Home Wi-Fi" : "Direct";
+      const cands = u.candidate_users || [];
+      const candNames = cands.map((c) => c.username).join(", ");
+
+      let connectForm = null;
+      if (expanded) {
+        const codeInput = el("input", {
+          type: "text",
+          class: "mono",
+          placeholder: "482-917",
+          inputmode: "numeric",
+          maxlength: "9",
+        });
+        const nameInput = el("input", {
+          type: "text",
+          value: u.hostname || "kids-pc",
+          placeholder: "e.g. alex-laptop",
+        });
+        const kidBoxes = cands.map((c) => ({
+          username: c.username,
+          box: makeCheckbox(true, `${c.display_name || c.username} (@${c.username})`),
+        }));
+        connectForm = el("form", {
+          style: "margin-top:10px;padding:12px;border:1px solid var(--line2);border-radius:10px;background:rgba(255,255,255,0.02);",
+          onSubmit: async (e) => {
+            e.preventDefault();
+            const code = codeInput.value.trim();
+            if (!code) {
+              showToast("Enter the 6-digit code shown on the kid's computer");
+              return;
+            }
+            const selectedKids = kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username);
+            try {
+              await api("POST", "/api/pair/approve", {
+                device_id: u.device_id,
+                code,
+                device_name: nameInput.value.trim() || u.hostname,
+                kids: selectedKids,
+                prefer_lan: u.transport === "lan",
+              });
+              state.connectingDeviceId = "";
+              showToast(`Approved ${nameInput.value.trim() || u.hostname} — connecting now…`);
+              refreshOverview();
+              setTimeout(() => refreshOverview(true), 2500);
+            } catch (err) {
+              showToast(err.message);
+            }
+          },
+        },
+          el("div", { class: "kid-sub", style: "margin-bottom:8px;" }, `A 6-digit confirmation code was popped up on ${u.hostname}'s screen (also shown in its Omarchy bar or terminal) — enter it below to confirm (${u.attempts_remaining || 5} tries left):`),
+          el("div", { class: "form-grid two" },
+            el("label", { class: "field" }, "6-digit Pair Code", codeInput),
+            el("label", { class: "field" }, "Friendly machine name", nameInput)
+          ),
+          kidBoxes.length > 0
+            ? el("div", { style: "margin-top:10px;" },
+                el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Auto-enroll detected child account(s) on this computer:"),
+                ...kidBoxes.map((kb) => el("div", { style: "margin-bottom:4px;" }, kb.box.el))
+              )
+            : null,
+          el("div", { class: "btn-row", style: "margin-top:10px;" },
+            el("button", { class: "btn hot sm", type: "submit" }, "Confirm & Pair Machine"),
+            el("button", {
+              class: "btn sm",
+              type: "button",
+              onClick: () => { state.connectingDeviceId = ""; renderSetup(); },
+            }, "Cancel")
+          )
+        );
+      }
+
+      return el("div", { style: "padding:10px 0;border-bottom:1px solid var(--line);" },
+        el("div", { class: "card-head", style: "margin:0;" },
+          el("div", null,
+            el("div", { style: "font-weight:500;font-size:13.5px;" }, u.hostname),
+            el("div", { class: "kid-sub mono" }, `${osLabel} · v${u.version}${u.address ? ` · ${u.address}` : ""}${candNames ? ` · accounts: ${candNames}` : ""}`)
+          ),
+          el("div", { class: "btn-row", style: "gap:6px;" },
+            makePill("plan", transportLabel),
+            el("button", {
+              class: expanded ? "btn sm" : "btn hot sm",
+              type: "button",
+              onClick: async () => {
+                if (expanded) {
+                  state.connectingDeviceId = "";
+                  renderSetup();
+                  return;
+                }
+                state.connectingDeviceId = u.device_id;
+                renderSetup();
+                try {
+                  await api("POST", "/api/pair/challenge", { device_id: u.device_id });
+                  showToast(`Code popped up on ${u.hostname} — enter it to confirm`);
+                } catch (_) {}
+              },
+            }, expanded ? "Close" : "Connect")
+          )
+        ),
+        connectForm
+      );
+    };
+
     root.appendChild(
       el("div", { class: "card" },
         el("div", { class: "card-head" },
           el("div", null,
             makeEyebrow("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates"),
             el("div", { class: "kid-name" }, sync.device_name || "This Host"),
-            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.5.1"}`)
+            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.6.0"}`)
           ),
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone")
         ),
         ...(devices.length === 0
-          ? [el("div", { class: "empty" }, "No synced kids' machines yet. Generate a 1-line installer below to pair a kid's Omarchy/Arch PC over Tailscale or Home Wi-Fi (LAN).")]
-          : devices.map((d) => {
-              const hostInfo = d.ssh_host || d.lan_ip || "";
-              const activeInfo = (d.active_users && d.active_users.length > 0)
-                ? ` · active: ${d.active_users.join(", ")}`
-                : "";
-              return el("div", { class: "list-row" },
-                el("div", null,
-                  el("div", { style: "font-weight:500;font-size:13.5px;" }, d.device_name),
-                  el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${hostInfo ? ` · ${hostInfo}` : ""}${activeInfo}`)
-                ),
-                el("div", { class: "btn-row", style: "gap:6px;" },
-                  d.gliff_ready ? makePill("ok", "Gliff") : null,
-                  makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
-                  el("button", {
-                    class: "btn danger sm",
-                    type: "button",
-                    onClick: async () => {
-                      if (!confirm(`Remove synced device "${d.device_name}" from this Hub?`)) return;
-                      try {
-                        await api("DELETE", `/api/sync/devices/${encodeURIComponent(d.device_id)}`);
-                        showToast(`Removed ${d.device_name}`);
-                        refreshOverview();
-                      } catch (err) { showToast(err.message); }
-                    },
-                  }, "Remove")
-                )
-              );
-            })),
+          ? []
+          : [
+              el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
+              ...devices.map((d) => {
+                const hostInfo = d.ssh_host || d.lan_ip || "";
+                const activeInfo = (d.active_users && d.active_users.length > 0)
+                  ? ` · active: ${d.active_users.join(", ")}`
+                  : "";
+                return el("div", { class: "list-row" },
+                  el("div", null,
+                    el("div", { style: "font-weight:500;font-size:13.5px;" }, d.device_name),
+                    el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${hostInfo ? ` · ${hostInfo}` : ""}${activeInfo}`)
+                  ),
+                  el("div", { class: "btn-row", style: "gap:6px;" },
+                    d.gliff_ready ? makePill("ok", "Gliff") : null,
+                    makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
+                    el("button", {
+                      class: "btn danger sm",
+                      type: "button",
+                      onClick: async () => {
+                        if (!confirm(`Remove synced device "${d.device_name}" from this Hub?`)) return;
+                        try {
+                          await api("DELETE", `/api/sync/devices/${encodeURIComponent(d.device_id)}`);
+                          showToast(`Removed ${d.device_name}`);
+                          refreshOverview();
+                        } catch (err) { showToast(err.message); }
+                      },
+                    }, "Remove")
+                  )
+                );
+              }),
+            ]),
         sync.role !== "spoke"
           ? el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
-              el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Pair a Kid's Machine (1-Line Omarchy / Arch Command)"),
-              el("form", {
-                onSubmit: async (e) => {
-                  e.preventDefault();
-                  state.pairingMachineName = pairNameInput.value.trim() || "kids-pc";
-                  state.pairingKidName = pairKidInput.value.trim();
-                  try {
-                    const res = await api("POST", "/api/sync/pairing", {});
-                    state.hubPairing = (res.data && res.data.payload) || null;
-                    showToast("Hub pairing command ready");
-                    refreshOverview();
-                  } catch (err) { showToast(err.message); }
-                },
-              },
-                el("div", { class: "form-grid two" },
-                  el("label", { class: "field" }, "Kid's machine name", pairNameInput),
-                  el("label", { class: "field" }, "Child Linux username", pairKidInput)
+              el("div", { class: "card-head", style: "margin-bottom:6px;" },
+                el("div", null,
+                  el("div", { style: "font-weight:500;font-size:13.5px;" }, "Add a Kid's Computer (Auto-Discovery + 6-Digit Code)"),
+                  el("div", { class: "kid-sub" }, "Run the standard install command on your kid's computer — it appears here automatically over Home Wi-Fi or Tailscale.")
                 ),
-                el("div", { class: "btn-row", style: "margin-top:10px;" },
-                  el("button", { class: "btn hot", type: "submit" }, state.hubPairing ? "Refresh Pairing Command" : "+ Generate 1-Line Kid Machine Command"),
-                  sync.role === "hub"
-                    ? el("button", {
-                        class: "btn sm",
-                        type: "button",
-                        onClick: async () => {
-                          if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
-                          try {
-                            const res = await api("POST", "/api/sync/rotate-token", {});
-                            state.hubPairing = (res.data && res.data.payload) || null;
-                            showToast("Hub sync token rotated");
-                            refreshOverview();
-                          } catch (err) { showToast(err.message); }
-                        },
-                      }, "Rotate Sync Token")
-                    : null
-                )
+                el("button", {
+                  class: "btn sm",
+                  type: "button",
+                  onClick: () => refreshOverview(false),
+                }, "Scan")
               ),
-              state.hubPairing
-                ? el("div", { style: "margin-top:10px;" },
-                    (!state.hubPairing.hub_url && !state.hubPairing.lan_hub_url)
-                      ? el("div", { class: "kid-sub", style: "color:var(--warn);margin-bottom:6px;" }, "Enable either Home Wi-Fi (LAN) or Tailscale Serve above so the kid's machine can reach this Hub.")
-                      : null,
-                    el("div", { class: "code-line" },
-                      pairCodeEl,
-                      el("button", {
-                        class: "btn sm",
-                        type: "button",
-                        onClick: () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"),
-                      }, "Copy")
-                    )
+              el("div", { class: "code-line", style: "margin-bottom:10px;" },
+                el("code", null, "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash"),
+                el("button", {
+                  class: "btn sm",
+                  type: "button",
+                  onClick: () => copyText("curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash", "Install command copied"),
+                }, "Copy")
+              ),
+              (!ts.serve_active && !syncWebAccess.lan_enabled)
+                ? el("div", { class: "kid-sub", style: "color:var(--warn);margin-bottom:8px;" }, "Enable either Home Wi-Fi (LAN) or Tailscale Serve above so nearby kid computers can discover this Hub.")
+                : null,
+              (syncWebAccess.lan_enabled && syncWebAccess.ufw_active && !ts.serve_active)
+                ? el("div", { class: "kid-sub mono", style: "margin-bottom:8px;" }, "Firewall tip (Home Wi-Fi discovery on this Hub): sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp")
+                : null,
+              unclaimed.length === 0
+                ? el("div", { class: "empty", style: "margin:8px 0;" }, "Waiting for an unclaimed Vesper computer on Home Wi-Fi or Tailscale…")
+                : el("div", null, ...unclaimed.map(renderUnclaimedItem)),
+              el("div", { class: "btn-row", style: "margin-top:12px;" },
+                el("button", {
+                  class: "btn sm",
+                  type: "button",
+                  onClick: () => {
+                    state.showManualPairing = !state.showManualPairing;
+                    renderSetup();
+                  },
+                }, state.showManualPairing ? "Hide Manual 1-Line Command" : "Manual 1-Line Command (Advanced)"),
+                sync.role === "hub"
+                  ? el("button", {
+                      class: "btn sm",
+                      type: "button",
+                      onClick: async () => {
+                        if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
+                        try {
+                          const res = await api("POST", "/api/sync/rotate-token", {});
+                          state.hubPairing = (res.data && res.data.payload) || null;
+                          state.showManualPairing = true;
+                          showToast("Hub sync token rotated");
+                          refreshOverview();
+                        } catch (err) { showToast(err.message); }
+                      },
+                    }, "Rotate Sync Token")
+                  : null
+              ),
+              state.showManualPairing
+                ? el("div", { style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--line);" },
+                    el("form", {
+                      onSubmit: async (e) => {
+                        e.preventDefault();
+                        state.pairingMachineName = pairNameInput.value.trim() || "kids-pc";
+                        state.pairingKidName = pairKidInput.value.trim();
+                        try {
+                          const res = await api("POST", "/api/sync/pairing", {});
+                          state.hubPairing = (res.data && res.data.payload) || null;
+                          showToast("Hub pairing command ready");
+                          refreshOverview();
+                        } catch (err) { showToast(err.message); }
+                      },
+                    },
+                      el("div", { class: "form-grid two" },
+                        el("label", { class: "field" }, "Kid's machine name", pairNameInput),
+                        el("label", { class: "field" }, "Child Linux username", pairKidInput)
+                      ),
+                      el("div", { class: "btn-row", style: "margin-top:10px;" },
+                        el("button", { class: "btn hot sm", type: "submit" }, state.hubPairing ? "Refresh Pairing Command" : "Generate Manual Spoke Command")
+                      )
+                    ),
+                    state.hubPairing
+                      ? el("div", { style: "margin-top:10px;" },
+                          el("div", { class: "code-line" },
+                            pairCodeEl,
+                            el("button", {
+                              class: "btn sm",
+                              type: "button",
+                              onClick: () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"),
+                            }, "Copy")
+                          )
+                        )
+                      : null
                   )
                 : null
             )
@@ -2571,6 +2722,8 @@
           if (j.status === "succeeded" || j.status === "failed") {
             showToast(`${j.device_name}: ${j.summary || j.status}`);
           }
+        } else if (parsed.event === "unclaimed_devices_changed" && parsed.count > 0) {
+          showToast("New unclaimed Vesper computer found — open Setup to connect");
         }
       } catch (_) {}
       refreshOverview(true);

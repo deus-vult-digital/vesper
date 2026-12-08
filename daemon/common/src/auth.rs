@@ -222,7 +222,12 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetRewardPresets { .. }
         | Request::SetHolidayToday { .. }
         | Request::ExportConfig
-        | Request::ImportConfig { .. } => {
+        | Request::ImportConfig { .. }
+        | Request::GetPairCode { .. }
+        | Request::JoinHubManual { .. }
+        | Request::ListUnclaimedDevices
+        | Request::ChallengeUnclaimedDevice { .. }
+        | Request::ApproveUnclaimedDevice { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

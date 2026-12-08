@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
 use vesper_common::auth::{
-    PeerIdentity, authorize, hash_pin, uid_for_username, verify_pin,
+    PeerIdentity, authorize, hash_pin, uid_for_username, username_is_admin, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{clamp_tick_delta, evaluate_access_with_holiday, evaluate_app_rule};
@@ -9,7 +9,8 @@ use vesper_common::protocol::{
     ChildRecord, ChildStatus, ConfigBackup, ErrorCode, Event, GrantKind, InstalledApp,
     LoginDecision, MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord,
     PackageSource, RemoteChildAccess, RemoteStatus, Request, RequestKind, Response, ResponseData,
-    RewardPreset, SetupStatus, SyncRole, WarningLevel, WebAccessStatus,
+    RewardPreset, SetupStatus, SpokePairCodeInfo, SyncRole, UnclaimedDevice, WarningLevel,
+    WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use rand_core::{OsRng, RngCore};
@@ -26,6 +27,9 @@ use crate::maint::{
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
+use crate::pair::{
+    HubPairingRegistry, LocalPairSession, PairAnnounceBody, PairPollResponse, PairingGrantPayload,
+};
 use crate::remote::{
     DEFAULT_REMOTE_KEYS_DIR, REMOTE_GLIFF_HELPER, probe_remote_environment,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
@@ -45,6 +49,10 @@ const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
 const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
 const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
+const SETTING_SPOKE_ENABLED: &str = "sync_spoke_enabled";
+const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
+const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
+const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 
@@ -100,6 +108,10 @@ pub struct DaemonState {
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, Vec<InstalledApp>)>>,
+    hub_pairing: Mutex<HubPairingRegistry>,
+    local_pair: Mutex<LocalPairSession>,
+    pair_wakeup: watch::Sender<u64>,
+    spoke_sync_wakeup: watch::Sender<u64>,
 }
 
 impl DaemonState {
@@ -119,6 +131,8 @@ impl DaemonState {
             .filter(|&p| p >= 1024 || p == 80)
             .unwrap_or(DEFAULT_LOCAL_WEB_PORT);
         let (tcp_web_reload, _) = watch::channel((initial_lan, initial_port));
+        let (pair_wakeup, _) = watch::channel(0u64);
+        let (spoke_sync_wakeup, _) = watch::channel(0u64);
         Self {
             store: Mutex::new(store),
             started_at: Instant::now(),
@@ -142,6 +156,10 @@ impl DaemonState {
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
+            hub_pairing: Mutex::new(HubPairingRegistry::default()),
+            local_pair: Mutex::new(LocalPairSession::fresh()),
+            pair_wakeup,
+            spoke_sync_wakeup,
         }
     }
 
@@ -165,9 +183,41 @@ impl DaemonState {
             .is_some_and(|v| v == "true")
         {
             SyncRole::Hub
+        } else if store
+            .get_setting(SETTING_SPOKE_ENABLED)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+        {
+            SyncRole::Spoke
         } else {
             SyncRole::Standalone
         }
+    }
+
+    pub fn effective_sync_hub_url(&self) -> Option<String> {
+        if let Some(ref u) = self.sync.hub_url {
+            return Some(u.clone());
+        }
+        let store = self.store.lock().expect("store lock");
+        store
+            .get_setting(SETTING_SPOKE_HUB_URL)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn effective_device_name(&self) -> String {
+        let store = self.store.lock().expect("store lock");
+        if let Some(custom) = store
+            .get_setting(SETTING_SPOKE_DEVICE_NAME)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return custom;
+        }
+        self.sync.device_name.clone()
     }
 
     pub fn effective_sync_token(&self) -> Option<String> {
@@ -179,7 +229,184 @@ impl DaemonState {
             .get_setting(SETTING_HUB_SYNC_TOKEN)
             .ok()
             .flatten()
+            .or_else(|| store.get_setting(SETTING_SPOKE_TOKEN).ok().flatten())
             .filter(|s| s.len() >= 16)
+    }
+
+    /// True only on a fresh, unclaimed computer (no owner, no children, not Hub/Spoke).
+    pub fn is_unclaimed_for_pairing(&self) -> bool {
+        if self.effective_sync_role() != SyncRole::Standalone {
+            return false;
+        }
+        let store = self.store.lock().expect("store lock");
+        let has_owner = store
+            .get_setting(SETTING_OWNER_RECORD)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_owner {
+            return false;
+        }
+        store.list_children().map(|v| v.is_empty()).unwrap_or(false)
+    }
+
+    /// True if this machine can answer Hub discovery probes and accept unclaimed Spoke announcements.
+    pub fn can_accept_spoke_pairing(&self) -> bool {
+        let role = self.effective_sync_role();
+        if role == SyncRole::Spoke {
+            return false;
+        }
+        role == SyncRole::Hub || self.get_owner().is_some()
+    }
+
+    pub fn subscribe_pair_wakeup(&self) -> watch::Receiver<u64> {
+        self.pair_wakeup.subscribe()
+    }
+
+    pub fn subscribe_spoke_sync_wakeup(&self) -> watch::Receiver<u64> {
+        self.spoke_sync_wakeup.subscribe()
+    }
+
+    fn wake_pair_loop(&self) {
+        let next = self.pair_wakeup.borrow().wrapping_add(1);
+        self.pair_wakeup.send_replace(next);
+    }
+
+    fn wake_spoke_sync(&self) {
+        let next = self.spoke_sync_wakeup.borrow().wrapping_add(1);
+        self.spoke_sync_wakeup.send_replace(next);
+    }
+
+    pub fn active_local_pair_params(&self) -> Option<(String, String, Vec<String>)> {
+        let guard = self.local_pair.lock().expect("local pair lock");
+        if guard.is_active() {
+            Some((
+                guard.code_digits.clone(),
+                guard.nonce.clone(),
+                guard.manual_hub_urls.clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn update_discovered_hubs(&self, hubs: Vec<String>) {
+        let mut guard = self.local_pair.lock().expect("local pair lock");
+        guard.discovered_hubs = hubs;
+    }
+
+    pub fn get_pair_code_info(&self, refresh: bool) -> SpokePairCodeInfo {
+        if !self.is_unclaimed_for_pairing() {
+            let reason = match self.effective_sync_role() {
+                SyncRole::Spoke => "Already paired as a kid's Spoke machine".to_string(),
+                SyncRole::Hub => "This machine is configured as a Sync Hub".to_string(),
+                SyncRole::Standalone => "Primary Guardian owner or child accounts are already configured".to_string(),
+            };
+            let guard = self.local_pair.lock().expect("local pair lock");
+            return guard.to_info(false, Some(reason));
+        }
+        let mut guard = self.local_pair.lock().expect("local pair lock");
+        if refresh || !guard.is_active() {
+            let prev_manual = guard.manual_hub_urls.clone();
+            *guard = LocalPairSession::fresh();
+            guard.manual_hub_urls = prev_manual;
+            drop(guard);
+            self.wake_pair_loop();
+            let guard2 = self.local_pair.lock().expect("local pair lock");
+            return guard2.to_info(true, None);
+        }
+        guard.to_info(true, None)
+    }
+
+    pub fn record_unclaimed_announcement(&self, body: PairAnnounceBody) -> Result<(), String> {
+        if !self.can_accept_spoke_pairing() {
+            return Err("this machine is not accepting spoke pairing".to_string());
+        }
+        let (is_new, count) = {
+            let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+            reg.record_announcement(body)?
+        };
+        if is_new {
+            self.emit(Event::UnclaimedDevicesChanged { count });
+        }
+        Ok(())
+    }
+
+    pub fn poll_unclaimed_grant(&self, device_id: &str, nonce: &str) -> PairPollResponse {
+        let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+        reg.poll(device_id, nonce)
+    }
+
+    pub fn list_unclaimed_devices(&self) -> Vec<UnclaimedDevice> {
+        let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+        reg.list_unclaimed()
+    }
+
+    pub fn activate_paired_spoke(
+        &self,
+        hub_url: &str,
+        sync_token: &str,
+        device_name: &str,
+        kids: &[String],
+    ) -> Result<(), String> {
+        if !self.is_unclaimed_for_pairing() {
+            return Err("machine is no longer unclaimed".to_string());
+        }
+        let clean_url = hub_url.trim().trim_end_matches('/');
+        if !(clean_url.starts_with("https://") || clean_url.starts_with("http://")) {
+            return Err("invalid hub_url in pairing grant".to_string());
+        }
+        if sync_token.trim().len() < 16 {
+            return Err("invalid sync_token in pairing grant".to_string());
+        }
+        let clean_name = if device_name.trim().is_empty() {
+            self.sync.device_name.clone()
+        } else {
+            device_name.trim().to_string()
+        };
+
+        {
+            let store = self.store.lock().expect("store lock");
+            store
+                .set_setting(SETTING_SPOKE_HUB_URL, clean_url)
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting(SETTING_SPOKE_TOKEN, sync_token.trim())
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting(SETTING_SPOKE_DEVICE_NAME, &clean_name)
+                .map_err(|e| e.to_string())?;
+            store
+                .set_setting(SETTING_SPOKE_ENABLED, "true")
+                .map_err(|e| e.to_string())?;
+
+            for kid in kids {
+                let k = kid.trim();
+                if k.is_empty() || username_is_admin(k).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(uid) = uid_for_username(k)
+                    && store.get_child_by_username(k).ok().flatten().is_none()
+                {
+                    let display = k
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>() + &k[c.len_utf8()..])
+                        .unwrap_or_else(|| k.to_string());
+                    let _ = store.add_child(uid, k, &display);
+                }
+            }
+
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                "pairing",
+                "spoke_paired_to_hub",
+                &format!("paired as Spoke '{clean_name}' to Hub {clean_url}"),
+            );
+        }
+
+        self.wake_spoke_sync();
+        Ok(())
     }
 
     pub fn get_web_access_status(&self) -> WebAccessStatus {
@@ -489,6 +716,11 @@ impl DaemonState {
         let co_guardians = self.get_co_guardians();
         let pam = probe_pam_status();
         let reward_presets = self.get_reward_presets();
+        let pair_code = if self.is_unclaimed_for_pairing() {
+            Some(self.get_pair_code_info(false))
+        } else {
+            None
+        };
         SetupStatus {
             owner,
             current_user: current_user.map(ToOwned::to_owned),
@@ -501,6 +733,7 @@ impl DaemonState {
             co_guardians,
             pam,
             reward_presets,
+            pair_code,
         }
     }
 
@@ -888,13 +1121,15 @@ impl DaemonState {
 
             Request::SyncStatus => {
                 let role = self.effective_sync_role();
+                let hub_url = self.effective_sync_hub_url();
+                let device_name = self.effective_device_name();
                 let store = self.store.lock().expect("store lock");
                 let devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
                 Response::ok(ResponseData::SyncStatus {
                     role,
                     device_id: self.sync.device_id.clone(),
-                    device_name: self.sync.device_name.clone(),
-                    hub_url: self.sync.hub_url.clone(),
+                    device_name,
+                    hub_url,
                     devices,
                 })
             }
@@ -1011,6 +1246,39 @@ impl DaemonState {
             }
             Request::ExportConfig => self.handle_export_config(peer),
             Request::ImportConfig { backup } => self.handle_import_config(peer, *backup),
+            Request::GetPairCode { refresh } => {
+                Response::ok(ResponseData::PairCode(self.get_pair_code_info(refresh)))
+            }
+            Request::JoinHubManual { hub_url } => self.handle_join_hub_manual(&hub_url),
+            Request::ListUnclaimedDevices => Response::ok(ResponseData::UnclaimedDevices {
+                devices: self.list_unclaimed_devices(),
+            }),
+            Request::ChallengeUnclaimedDevice { device_id } => {
+                let hub_name = self.effective_device_name();
+                let res = {
+                    let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+                    reg.challenge(&device_id, &hub_name)
+                };
+                match res {
+                    Ok(()) => Response::ok(ResponseData::PairingChallenged { device_id }),
+                    Err((404, msg)) => Response::err(ErrorCode::NotFound, msg),
+                    Err((_, msg)) => Response::err(ErrorCode::BadRequest, msg),
+                }
+            }
+            Request::ApproveUnclaimedDevice {
+                device_id,
+                code,
+                device_name,
+                kids,
+                prefer_lan,
+            } => self.handle_approve_unclaimed_device(
+                peer,
+                &device_id,
+                &code,
+                device_name.as_deref(),
+                kids,
+                prefer_lan,
+            ),
         }
     }
 
@@ -3012,6 +3280,158 @@ impl DaemonState {
             children_updated,
             children_skipped,
         })
+    }
+
+    fn handle_join_hub_manual(&self, raw_url: &str) -> Response {
+        if !self.is_unclaimed_for_pairing() {
+            return Response::err(
+                ErrorCode::Conflict,
+                "This machine is already claimed or paired.",
+            );
+        }
+        let clean = raw_url.trim().trim_end_matches('/');
+        if !(clean.starts_with("https://") || clean.starts_with("http://"))
+            || clean.len() > 256
+            || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "invalid Hub URL (expected http(s)://<hub-host>:<port>)",
+            );
+        }
+        {
+            let mut guard = self.local_pair.lock().expect("local pair lock");
+            if !guard.is_active() {
+                let prev = guard.manual_hub_urls.clone();
+                *guard = LocalPairSession::fresh();
+                guard.manual_hub_urls = prev;
+            }
+            if !guard.manual_hub_urls.iter().any(|u| u == clean) {
+                guard.manual_hub_urls.push(clean.to_string());
+            }
+        }
+        self.wake_pair_loop();
+        Response::ok(ResponseData::PairCode(self.get_pair_code_info(false)))
+    }
+
+    fn handle_approve_unclaimed_device(
+        &self,
+        peer: &PeerIdentity,
+        device_id: &str,
+        code: &str,
+        device_name: Option<&str>,
+        kids: Vec<String>,
+        prefer_lan: bool,
+    ) -> Response {
+        if self.effective_sync_role() == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "This machine is a Spoke. Approve kid computers from your Hub.",
+            );
+        }
+
+        // Ensure Hub mode & sync token exist automatically!
+        let sync_token = if let Some(existing) = self.effective_sync_token() {
+            existing
+        } else {
+            let fresh = generate_random_hex(24);
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_HUB_SYNC_TOKEN, &fresh) {
+                return db_err(e);
+            }
+            fresh
+        };
+        {
+            let store = self.store.lock().expect("store lock");
+            if let Err(e) = store.set_setting(SETTING_HUB_ENABLED, "true") {
+                return db_err(e);
+            }
+        }
+
+        let ts = probe_tailscale(&self.web_socket_path);
+        let web = self.get_web_access_status();
+        let lan_url = if web.lan_enabled {
+            web.lan_urls.first().cloned()
+        } else {
+            None
+        };
+
+        // Pick the best reachable Hub URL matching the device's transport (or caller preference).
+        let (default_name, dev_transport) = {
+            let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+            let found = reg
+                .list_unclaimed()
+                .into_iter()
+                .find(|d| d.device_id == device_id.trim());
+            match found {
+                Some(d) => (d.hostname, d.transport),
+                None => (device_id.trim().to_string(), "lan".to_string()),
+            }
+        };
+
+        let hub_url = if prefer_lan || dev_transport == "lan" {
+            lan_url.or(ts.serve_url)
+        } else {
+            ts.serve_url.or(lan_url)
+        };
+        let Some(hub_url) = hub_url else {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Enable Home Wi-Fi (LAN) or Tailscale Serve on this Hub before pairing kid computers.",
+            );
+        };
+
+        let final_name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .unwrap_or(&default_name)
+            .to_string();
+
+        // Also ensure any selected kids exist on the Hub so policies sync immediately.
+        let clean_kids: Vec<String> = kids
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && k.len() <= 32)
+            .collect();
+
+        let payload = PairingGrantPayload {
+            hub_url: hub_url.clone(),
+            sync_token,
+            device_name: final_name.clone(),
+            kids: clean_kids.clone(),
+        };
+
+        let approve_res = {
+            let mut reg = self.hub_pairing.lock().expect("hub pairing lock");
+            reg.approve(device_id, code, payload)
+        };
+
+        match approve_res {
+            Ok((approved_name, remaining_unclaimed)) => {
+                {
+                    let store = self.store.lock().expect("store lock");
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "spoke_pairing_approved",
+                        &format!(
+                            "approved unclaimed computer '{approved_name}' ({device_id}) via 6-digit pair code (kids: {:?})",
+                            clean_kids
+                        ),
+                    );
+                }
+                self.emit(Event::UnclaimedDevicesChanged {
+                    count: remaining_unclaimed,
+                });
+                Response::ok(ResponseData::PairingApproved {
+                    device_id: device_id.trim().to_string(),
+                    device_name: approved_name,
+                })
+            }
+            Err((404, msg)) => Response::err(ErrorCode::NotFound, msg),
+            Err((429, msg)) => Response::err(ErrorCode::RateLimited, msg),
+            Err((_, msg)) => Response::err(ErrorCode::BadRequest, msg),
+        }
     }
 
     /// Periodic enforcement & screen-time accounting tick.

@@ -202,6 +202,11 @@ TestCase {
           },
           pam: {
             installed: true
+          },
+          pair_code: {
+            eligible: true,
+            code: "482-917",
+            expires_in_secs: 840
           }
         }
       }
@@ -218,6 +223,8 @@ TestCase {
     compare(st.serveUrl, "https://family-host.example.ts.net:8443")
     verify(st.lanEnabled)
     verify(st.pamInstalled)
+    verify(st.pairEligible)
+    compare(st.pairCode, "482-917")
   }
 
   function test_focus_mode_and_family_lock_parsing() {

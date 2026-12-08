@@ -1,6 +1,7 @@
 mod apps;
 mod maint;
 mod notify;
+mod pair;
 mod remote;
 mod server;
 mod sessions;
@@ -187,6 +188,10 @@ async fn main() {
     spawn_notification_dispatcher(Arc::clone(&state));
     state.sync_remote_authorized_keys();
     spawn_maint_monitor(Arc::clone(&state));
+    if !args.no_web {
+        pair::spawn_hub_udp_responder(Arc::clone(&state));
+        pair::spawn_unclaimed_pairing_loop(Arc::clone(&state));
+    }
 
     // Poll Omarchy active theme every 2s so theme switches propagate live over SSE.
     let theme_state = Arc::clone(&state);
@@ -2022,5 +2027,213 @@ mod tests {
             }
             other => panic!("unexpected rules after import: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn unclaimed_spoke_discovers_hub_and_pairs_with_six_digit_code() {
+        use crate::pair::{
+            PairAnnounceBody, PairPollResponse, compute_commitment, open_pairing_grant,
+        };
+        use crate::web::serve_tcp_listener;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use vesper_common::protocol::CandidateAccount;
+
+        // 1. Setup Hub with an Owner, PIN, and LAN enabled on an ephemeral TCP port.
+        let mut hub_state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        hub_state.dry_run = true;
+        let hub = Arc::new(hub_state);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ClaimOwner {
+                    display_name: Some("Jordan".to_string()),
+                    tailscale_login: Some("jordan@example.com".to_string()),
+                    pin: Some("482910".to_string()),
+                    enable_tailscale: false,
+                    https_port: 8443,
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetLanWeb {
+                    enabled: true,
+                    port: Some(8480),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(WebConfig {
+            allowed_parents: vec![],
+            allow_dev_unauth: false,
+        });
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&hub), cfg));
+
+        async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        }
+
+        // 2. Fresh unclaimed Spoke generates its 6-digit code & nonce.
+        let mut spoke_state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        spoke_state.dry_run = true;
+        spoke_state.sync.device_id = "alex-laptop-id".to_string();
+        spoke_state.sync.device_name = "alex-laptop".to_string();
+        assert!(spoke_state.is_unclaimed_for_pairing());
+        let pair_info = spoke_state.get_pair_code_info(false);
+        assert!(pair_info.eligible);
+        let display_code = pair_info.code.expect("6-digit code");
+        let (code_digits, nonce, _) = spoke_state.active_local_pair_params().expect("active params");
+
+        // 3. Unclaimed Spoke probes GET /api/pair/hub and announces commitment over HTTP (no plaintext code!).
+        let r_hub = raw_http(addr, "GET /api/pair/hub HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(r_hub.starts_with("HTTP/1.1 200 OK"), "got: {r_hub}");
+        assert!(r_hub.contains("\"vesper_hub\":true"));
+
+        let announce_body = serde_json::to_string(&PairAnnounceBody {
+            device_id: "alex-laptop-id".to_string(),
+            hostname: "alex-laptop".to_string(),
+            version: "0.6.0".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            transport: "lan".to_string(),
+            address: Some("192.168.1.42".to_string()),
+            candidate_users: vec![CandidateAccount {
+                username: "alex".to_string(),
+                uid: 1001,
+                display_name: "Alex".to_string(),
+            }],
+            nonce: nonce.clone(),
+            commitment: compute_commitment(&nonce, &code_digits),
+        })
+        .unwrap();
+        let r_ann = raw_http(
+            addr,
+            &format!(
+                "POST /api/pair/announce HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{announce_body}",
+                announce_body.len()
+            ),
+        )
+        .await;
+        assert!(r_ann.starts_with("HTTP/1.1 200 OK"), "got: {r_ann}");
+
+        // 4. Hub lists the newly discovered unclaimed computer.
+        match hub.handle_request(&admin, Request::ListUnclaimedDevices) {
+            Response::Ok {
+                data: ResponseData::UnclaimedDevices { devices },
+            } => {
+                assert_eq!(devices.len(), 1);
+                assert_eq!(devices[0].device_id, "alex-laptop-id");
+                assert_eq!(devices[0].candidate_users[0].username, "alex");
+            }
+            other => panic!("unexpected unclaimed list: {other:?}"),
+        }
+
+        // 4b. Clicking Connect on Hub sends a pairing challenge so the target computer pops up its 6-digit code on screen.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ChallengeUnclaimedDevice {
+                    device_id: "alex-laptop-id".to_string(),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::PairingChallenged { .. }
+            }
+        ));
+        let r_chal = raw_http(
+            addr,
+            &format!(
+                "GET /api/pair/poll?device_id=alex-laptop-id&nonce={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_chal.starts_with("HTTP/1.1 200 OK"), "got: {r_chal}");
+        let chal_resp: PairPollResponse =
+            serde_json::from_str(r_chal.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(chal_resp.status, "challenge");
+        assert!(chal_resp.hub_name.is_some());
+
+        // 5. Wrong 6-digit code is rejected on Hub.
+        let wrong_code = if code_digits == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ApproveUnclaimedDevice {
+                    device_id: "alex-laptop-id".to_string(),
+                    code: wrong_code.to_string(),
+                    device_name: Some("Alex's Laptop".to_string()),
+                    kids: vec!["alex".to_string()],
+                    prefer_lan: true,
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+
+        // 6. Correct 6-digit code succeeds, enables Hub mode, and seals grant for Spoke poll.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ApproveUnclaimedDevice {
+                    device_id: "alex-laptop-id".to_string(),
+                    code: display_code,
+                    device_name: Some("Alex Laptop".to_string()),
+                    kids: vec!["alex".to_string()],
+                    prefer_lan: true,
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::PairingApproved { .. }
+            }
+        ));
+        assert_eq!(hub.effective_sync_role(), SyncRole::Hub);
+
+        // 7. Spoke polls /api/pair/poll, receives sealed grant, decrypts with local 6-digit code, and activates Spoke mode!
+        let r_poll = raw_http(
+            addr,
+            &format!(
+                "GET /api/pair/poll?device_id=alex-laptop-id&nonce={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_poll.starts_with("HTTP/1.1 200 OK"), "got: {r_poll}");
+        let body_json = r_poll.split("\r\n\r\n").nth(1).unwrap();
+        let poll_resp: PairPollResponse = serde_json::from_str(body_json).unwrap();
+        assert_eq!(poll_resp.status, "approved");
+
+        let grant = open_pairing_grant(&nonce, &code_digits, &poll_resp.grant.unwrap())
+            .expect("decrypt pairing grant");
+        assert_eq!(grant.device_name, "Alex Laptop");
+        assert_eq!(grant.sync_token, hub.effective_sync_token().unwrap());
+
+        spoke_state
+            .activate_paired_spoke(&grant.hub_url, &grant.sync_token, &grant.device_name, &grant.kids)
+            .expect("activate spoke");
+
+        // 8. Spoke is now dynamically in Spoke mode and refuses re-claiming forever!
+        assert_eq!(spoke_state.effective_sync_role(), SyncRole::Spoke);
+        assert_eq!(spoke_state.effective_device_name(), "Alex Laptop");
+        assert!(!spoke_state.is_unclaimed_for_pairing());
+        assert!(!spoke_state.get_pair_code_info(true).eligible);
+
+        srv.abort();
     }
 }
