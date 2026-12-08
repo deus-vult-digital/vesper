@@ -1,13 +1,15 @@
 use chrono::Utc;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use vesper_common::protocol::{
     AuditSeverity, DeviceMaintStatus, Event, MaintAction, MaintJob, MaintJobStatus, PackageSource,
+    SyncRole,
 };
 
 use crate::state::DaemonState;
@@ -622,6 +624,170 @@ pub fn spawn_maint_monitor(state: Arc<DaemonState>) {
     });
 }
 
+/// Parses a `major.minor.patch` tuple (tolerating a leading `v` or trailing `-pkgrel`/`-pre`).
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// True when `candidate` is strictly newer than `current` by semantic version.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+/// Extracts the highest `vesper-<ver>-<pkgrel>/...` version from a pacman repo `.db.tar.gz` listing.
+pub fn parse_deusvult_db_vesper_version(tar_listing: &str) -> Option<String> {
+    let mut best: Option<((u64, u64, u64), String)> = None;
+    for line in tar_listing.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("vesper-") else {
+            continue;
+        };
+        let entry_dir = rest.split('/').next().unwrap_or("");
+        // Strip trailing `-<pkgrel>` (e.g. `0.10.0-1` -> `0.10.0`).
+        let ver = entry_dir.rsplit_once('-').map_or(entry_dir, |(v, _)| v);
+        if let Some(triple) = parse_semver_triple(ver)
+            && best.as_ref().is_none_or(|(b, _)| triple > *b)
+        {
+            best = Some((triple, ver.to_string()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Read-only upstream check for the latest published Vesper release.
+/// On Arch/Omarchy (`pacman`), queries `pkg.deusvult.dev/<arch>/deusvult.db.tar.gz` first
+/// (without touching `/var/lib/pacman/sync`) so updates are only advertised once the signed
+/// pacman package is actually live. Falls back to GitHub Releases on other distros.
+pub fn fetch_latest_vesper_release() -> Option<(String, String, String)> {
+    if command_exists("pacman")
+        && let Some(ver) = fetch_pacman_repo_vesper_version()
+    {
+        let url = format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}");
+        return Some((ver, url, "pkg.deusvult.dev".to_string()));
+    }
+    fetch_github_latest_release()
+}
+
+fn fetch_pacman_repo_vesper_version() -> Option<String> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => return None,
+    };
+    let db_url = format!("https://pkg.deusvult.dev/{arch}/deusvult.db.tar.gz");
+    let mut curl = Command::new("curl")
+        .args(["-fsSL", "--max-time", "8", &db_url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    if let Some(out) = curl.stdout.take() {
+        let _ = out.take(1024 * 1024).read_to_end(&mut bytes);
+    }
+    let status = curl.wait().ok()?;
+    if !status.success() || bytes.is_empty() {
+        return None;
+    }
+
+    let mut tar = Command::new("tar")
+        .args(["-tzf", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = tar.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&bytes);
+    }
+    let out = tar.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    parse_deusvult_db_vesper_version(&listing)
+}
+
+fn fetch_github_latest_release() -> Option<(String, String, String)> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "User-Agent: vesperd",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "https://api.github.com/repos/deus-vult-digital/vesper/releases/latest",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = val.get("tag_name")?.as_str()?.trim();
+    let ver = tag.trim_start_matches('v').trim_start_matches('V');
+    parse_semver_triple(ver)?;
+    let url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}"));
+    Some((ver.to_string(), url, "github".to_string()))
+}
+
+/// Spawns the periodic read-only release check & safe opt-in auto-update loop (every 30m).
+pub fn spawn_release_check_loop(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        let mut wakeup = state.subscribe_release_wakeup();
+        // Wait briefly after startup before the first check (or wake immediately on manual request).
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(25)) => {}
+            res = wakeup.changed() => {
+                if res.is_err() { return; }
+            }
+        }
+        loop {
+            if !state.dry_run && state.effective_sync_role() != SyncRole::Spoke {
+                match tokio::task::spawn_blocking(fetch_latest_vesper_release).await {
+                    Ok(Some((ver, url, src))) => {
+                        let info = state.record_release_check(Some(ver), Some(url), Some(src));
+                        if info.update_available {
+                            debug!(
+                                current = %info.current_version,
+                                latest = ?info.latest_version,
+                                "newer Vesper release detected"
+                            );
+                            let _ = state.maybe_trigger_auto_update();
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("upstream Vesper release check returned no result (offline or unreachable)");
+                    }
+                    Err(e) => warn!("release check task failed: {e}"),
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30 * 60)) => {}
+                res = wakeup.changed() => {
+                    if res.is_err() { return; }
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +857,17 @@ mod tests {
         assert!(text.contains("ACTION=install_package\n"));
         assert!(text.contains("SOURCE=system\n"));
         assert!(text.contains("PACKAGE=blender\n"));
+    }
+
+    #[test]
+    fn compares_semvers_and_parses_deusvult_db_listing() {
+        assert!(is_newer_semver("0.10.0", "0.9.2"));
+        assert!(is_newer_semver("v1.0.0", "0.10.9"));
+        assert!(!is_newer_semver("0.9.2", "0.9.2"));
+        assert!(!is_newer_semver("0.9.1", "0.10.0"));
+
+        let listing = "other-pkg-1.0.0-1/\nother-pkg-1.0.0-1/desc\nvesper-0.9.2-1/\nvesper-0.10.0-1/\nvesper-0.10.0-1/desc\n";
+        assert_eq!(parse_deusvult_db_vesper_version(listing).as_deref(), Some("0.10.0"));
+        assert_eq!(parse_deusvult_db_vesper_version("other-1.0-1/desc\n"), None);
     }
 }

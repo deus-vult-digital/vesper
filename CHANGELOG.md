@@ -2,6 +2,17 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.0] — 2026-12-08
+
+### Added
+- **Read-Only Upstream Release Detection (`pkg.deusvult.dev` + GitHub fallback)**:
+  - `vesperd` checks `https://pkg.deusvult.dev/<arch>/deusvult.db.tar.gz` (strictly read-only, never touching `/var/lib/pacman/sync`) on Arch/Omarchy — and GitHub Releases on other distros — every 30 minutes or on demand (`vesperctl maint check-release` / `POST /api/maint/check-release`), only advertising an update once the signed package is actually live.
+  - Surfaces a single top-of-Overview **Vesper Update Available** banner with 1-click **Update Now / Update All** (updating Spokes first, then Hub, via full GPG-verified `pacman -Syu` + Omarchy Btrfs snapshot in the isolated `vesper-maint@` systemd unit).
+- **Safe Opt-In Auto-Updates (`vesperctl maint auto-update` / Setup → System Maintenance)**:
+  - Opt-in auto-update toggle (`enabled`, `only_when_idle` default `true`, `include_spokes` default `true`) that automatically defers while any child is actively using a computer, records `last_auto_attempted_version` before dispatching so a failed upgrade never retry-loops, and updates Spokes before the Hub.
+- **Seamless Guardian Console Auto-Reload**:
+  - When `vesperd` restarts onto a newer version after an upgrade, SSE reconnects, detects `data.version !== loadedVersion`, clears stale Service Worker caches, and reloads the console cleanly without manual hard-refreshes.
+
 ## [0.9.2] — 2026-12-08
 
 ### Fixed

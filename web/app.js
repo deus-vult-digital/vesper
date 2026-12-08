@@ -54,6 +54,9 @@
     pairingMachineName: "kids-pc",
     pairingKidName: "",
     sseConnected: false,
+    sseDisconnectedOnce: false,
+    loadedVersion: "",
+    reloadingForVersion: false,
     busyTailscale: false,
     showPhoneGuide: false,
     toastTimer: null,
@@ -277,6 +280,16 @@
       state.overview = data;
       if (data.theme) applyTheme(data.theme);
       if (data.version) {
+        if (!state.loadedVersion) {
+          state.loadedVersion = data.version;
+        } else if (data.version !== state.loadedVersion && !state.reloadingForVersion) {
+          state.reloadingForVersion = true;
+          showToast(`Updated to Vesper v${data.version} — reloading console…`);
+          Promise.resolve()
+            .then(() => ("caches" in window) ? caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k)))) : null)
+            .catch(() => {})
+            .finally(() => setTimeout(() => window.location.reload(), 1200));
+        }
         const ver = `v${data.version}`;
         const vSide = document.getElementById("appVersion"), vTop = document.getElementById("topVersion");
         if (vSide) vSide.textContent = ver;
@@ -565,24 +578,45 @@
     const hubVer = state.overview.version || "";
     const syncDevices = state.overview.sync?.devices || [];
     const maintDevs = state.overview.maint?.devices || [];
-    const outdatedFleet = maintDevs.filter((d) => {
-      if (!d.online || d.active_job_id) return false;
-      const sd = syncDevices.find((x) => x.device_id === d.device_id);
-      const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
-      return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
-    });
-    if (outdatedFleet.length > 0) {
+    const release = state.overview.maint?.release || null;
+    const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
+    if (release && release.update_available && release.latest_version) {
+      const onlineReady = maintDevs.filter((d) => d.online && !d.active_job_id);
+      const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:0;" },
           el("div", null,
-            makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
-            el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
-            el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
+            makeEyebrow("Vesper Update Available", `v${release.latest_version}`),
+            el("div", { class: "row-title", style: "margin-top:4px;" }, `Vesper v${release.latest_version} is ready`),
+            el("div", { class: "kid-sub" }, `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`)
           ),
-          btn(`Update All (${outdatedFleet.length})`, "hot sm", () =>
-            act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
+          el("div", { class: "btn-row gap-6" },
+            anyMaintRunning
+              ? btn("Updating…", "sm", () => { state.openSections.maint = true; setTab("settings"); })
+              : btn(label, "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${release.latest_version} update`))
+          )
         )
       ));
+    } else {
+      const outdatedFleet = maintDevs.filter((d) => {
+        if (!d.online || d.active_job_id) return false;
+        const sd = syncDevices.find((x) => x.device_id === d.device_id);
+        const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
+        return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
+      });
+      if (outdatedFleet.length > 0) {
+        out.push(el("div", { class: "card hotp" },
+          el("div", { class: "card-head", style: "margin-bottom:0;" },
+            el("div", null,
+              makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
+              el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
+              el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
+            ),
+            btn(`Update All (${outdatedFleet.length})`, "hot sm", () =>
+              act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
+          )
+        ));
+      }
     }
 
     if (reqs.length > 0) {
@@ -1173,7 +1207,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.2"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.0"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
@@ -1337,9 +1371,45 @@
     };
     const hubVerSet = state.overview.version || "";
     const syncList = state.overview.sync?.devices || [];
+    const relInfo = maint.release || { current_version: hubVerSet, latest_version: null, update_available: false, auto_update: { enabled: false, only_when_idle: true, include_spokes: true } };
+    const autoPol = relInfo.auto_update || { enabled: false, only_when_idle: true, include_spokes: true };
+    const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper & system when a new signed release is published");
+    const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
+    const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
+    const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
+      : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date";
     out.push(collapsibleCard("maint", "System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
-      makePill(anyReboot || totalPending > 0 ? "warn" : "ok", anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date"),
-      anyRunning || totalPending > 0,
+      makePill(relInfo.update_available || anyReboot || totalPending > 0 ? "warn" : "ok", maintBadgeText),
+      anyRunning || totalPending > 0 || relInfo.update_available,
+      el("div", { class: "sub-box mb-10" },
+        el("div", { class: "card-head", style: "margin-bottom:8px;" },
+          el("div", null,
+            el("div", { class: "row-title" }, "Vesper Releases & Safe Auto-Update"),
+            el("div", { class: "kid-sub mono" }, `Installed: v${relInfo.current_version || hubVerSet} · Latest: ${relInfo.latest_version ? `v${relInfo.latest_version}` : "not checked yet"}${relInfo.update_available ? " · UPDATE AVAILABLE" : ""}${relInfo.source ? ` (${relInfo.source})` : ""}`)
+          ),
+          el("div", { class: "btn-row gap-6" },
+            btn("Check Release", "sm", () => act("POST", "/api/maint/check-release", {}, (res) => {
+              const r = res?.data?.payload;
+              return r?.update_available ? `Vesper v${r.latest_version} is available!` : `Up to date (v${r?.current_version || hubVerSet})`;
+            })),
+            relInfo.update_available ? btn("Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`)) : null
+          )
+        ),
+        el("form", {
+          class: "form-grid",
+          onSubmit: (e) => {
+            e.preventDefault();
+            act("POST", "/api/maint/auto-update", {
+              enabled: autoEn.input.checked,
+              only_when_idle: autoIdle.input.checked,
+              include_spokes: autoSpokes.input.checked,
+            }, autoEn.input.checked ? "Safe auto-updates enabled" : "Auto-updates disabled");
+          },
+        },
+          autoEn.row, autoIdle.row, autoSpokes.row,
+          el("div", { class: "btn-row" }, submitBtn("Save Auto-Update", "sm"))
+        )
+      ),
       maintDevices.length > 1 ? el("div", { class: "btn-row mb-10" }, btn("Update All Machines", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines"))) : null,
       ...maintDevices.map((d) => {
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
@@ -1530,8 +1600,11 @@
     const dot = document.getElementById("sseDot"), label = document.getElementById("sseLabel");
     const mPill = document.getElementById("mobileLivePill"), mLabel = document.getElementById("mobileSseLabel");
     const es = new EventSource("/api/events");
-    es.onopen = () => { dot.classList.add("live"); label.textContent = "Live"; mPill.className = "pill ok mobile-live"; mLabel.textContent = "Live"; };
-    es.onerror = () => { dot.classList.remove("live"); label.textContent = "Reconnecting"; mPill.className = "pill warn mobile-live"; mLabel.textContent = "Syncing"; };
+    es.onopen = () => {
+      dot.classList.add("live"); label.textContent = "Live"; mPill.className = "pill ok mobile-live"; mLabel.textContent = "Live";
+      if (state.sseDisconnectedOnce) { state.sseDisconnectedOnce = false; refreshOverview(true); }
+    };
+    es.onerror = () => { state.sseDisconnectedOnce = true; dot.classList.remove("live"); label.textContent = "Reconnecting"; mPill.className = "pill warn mobile-live"; mLabel.textContent = "Syncing"; };
     es.addEventListener("vesper", (ev) => {
       try {
         const p = JSON.parse(ev.data);
@@ -1541,6 +1614,7 @@
         else if (p.event === "remote_session_changed") showToast(`${p.guardian_name || "Guardian"} ${p.active ? "started" : "stopped"} viewing ${p.username}`);
         else if (p.event === "maint_job_updated" && p.job && (p.job.status === "succeeded" || p.job.status === "failed")) showToast(`${p.job.device_name}: ${p.job.summary || p.job.status}`);
         else if (p.event === "unclaimed_devices_changed" && p.count > 0) showToast("New unclaimed Vesper computer found — open Setup to connect");
+        else if (p.event === "release_checked" && p.update_available && p.latest_version) showToast(`Vesper v${p.latest_version} is available!`);
       } catch (_) {}
       refreshOverview(true);
     });

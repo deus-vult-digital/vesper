@@ -146,6 +146,17 @@ enum MaintCliAction {
     Check { #[arg(long)] device: Option<String> },
     Update { #[arg(long)] device: Option<String> },
     UpdateAll { #[arg(long)] all: bool },
+    CheckRelease,
+    AutoUpdate {
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        #[arg(long)]
+        allow_active: bool,
+        #[arg(long)]
+        hub_only: bool,
+    },
     Install { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Remove { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Reboot { #[arg(long)] device: Option<String> },
@@ -472,6 +483,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Check { device } => Request::RunMaintJob { device_id: device, action: MaintAction::CheckUpdates, source: None, package_name: None },
             MaintCliAction::Update { device } => Request::RunMaintJob { device_id: device, action: MaintAction::SystemUpdate, source: None, package_name: None },
             MaintCliAction::UpdateAll { all } => Request::UpdateAllDevices { only_outdated: !all },
+            MaintCliAction::CheckRelease => Request::CheckVesperRelease,
+            MaintCliAction::AutoUpdate { enable, disable, allow_active, hub_only } => {
+                if !enable && !disable {
+                    return Err("pass --enable or --disable".to_string());
+                }
+                Request::SetAutoUpdate {
+                    enabled: enable,
+                    only_when_idle: !allow_active,
+                    include_spokes: !hub_only,
+                }
+            }
             MaintCliAction::Install { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::InstallPackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Remove { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::RemovePackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Reboot { device } => Request::RunMaintJob { device_id: device, action: MaintAction::Reboot, source: None, package_name: None },
@@ -901,6 +923,17 @@ fn print_human(data: &ResponseData) {
                 println!("Queued system updates on {} machine(s):", jobs.len());
                 for j in jobs { println!("  {} ({}) -> {:?}", j.device_name, j.id, j.status); }
             }
+        }
+        ResponseData::ReleaseInfo(r) => {
+            println!(
+                "Vesper: v{} | Latest: {} | Update available: {} | Auto-update: {} (idle-only={}, spokes={})",
+                r.current_version,
+                r.latest_version.as_deref().unwrap_or("unknown"),
+                r.update_available,
+                if r.auto_update.enabled { "ON" } else { "OFF" },
+                r.auto_update.only_when_idle,
+                r.auto_update.include_spokes,
+            );
         }
     }
 }

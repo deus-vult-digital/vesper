@@ -130,7 +130,8 @@ fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
         }
         Event::SecurityAlert { .. }
         | Event::MaintJobUpdated { .. }
-        | Event::UnclaimedDevicesChanged { .. } => false,
+        | Event::UnclaimedDevicesChanged { .. }
+        | Event::ReleaseChecked { .. } => false,
         Event::ThemeChanged { .. } | Event::PairCodeRequested { .. } => true,
     }
 }

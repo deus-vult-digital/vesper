@@ -101,7 +101,7 @@ vesperctl report <kid> --days 7 [--json]
 vesperctl backup export [--output backup.json] | import <file>
 vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
 vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
-vesperctl maint status | check | update | update-all | install <pkg> | reboot [--device <machine>]
+vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot [--device <machine>]
 vesperctl doctor [--json]
 ```
 

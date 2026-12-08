@@ -594,9 +594,50 @@ pub struct DeviceMaintStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoUpdatePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub only_when_idle: bool,
+    #[serde(default = "default_true_flag")]
+    pub include_spokes: bool,
+}
+
+impl Default for AutoUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            only_when_idle: true,
+            include_spokes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VesperReleaseInfo {
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub auto_update: AutoUpdatePolicy,
+    #[serde(default)]
+    pub last_auto_attempted_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintOverview {
     pub devices: Vec<DeviceMaintStatus>,
     pub jobs: Vec<MaintJob>,
+    #[serde(default)]
+    pub release: Option<VesperReleaseInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1063,6 +1104,16 @@ pub enum Request {
         #[serde(default)]
         only_outdated: bool,
     },
+    /// Admin configures safe opt-in auto-updates when a new signed Vesper release is published.
+    SetAutoUpdate {
+        enabled: bool,
+        #[serde(default = "default_true_flag")]
+        only_when_idle: bool,
+        #[serde(default = "default_true_flag")]
+        include_spokes: bool,
+    },
+    /// Admin triggers an immediate read-only upstream Vesper release check.
+    CheckVesperRelease,
 }
 
 /// Daemon -> Client response enum.
@@ -1222,6 +1273,7 @@ pub enum ResponseData {
     MaintBatch {
         jobs: Vec<MaintJob>,
     },
+    ReleaseInfo(Box<VesperReleaseInfo>),
 }
 
 /// Daemon -> Subscribed clients real-time event frame.
@@ -1296,6 +1348,10 @@ pub enum Event {
         code: String,
         hub_name: String,
         expires_in_secs: u64,
+    },
+    ReleaseChecked {
+        latest_version: Option<String>,
+        update_available: bool,
     },
 }
 

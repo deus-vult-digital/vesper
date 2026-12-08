@@ -17,19 +17,20 @@ use vesper_common::policy::{
     window_end_utc,
 };
 use vesper_common::protocol::{
-    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, BankRedemption,
-    ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus, ErrorCode, Event,
-    FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision, MaintAction, MaintJob,
-    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
-    RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset, SetupStatus,
-    SpokePairCodeInfo, SyncRole, TimeWindow, UnclaimedDevice, WarningLevel, WebAccessStatus,
+    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, AutoUpdatePolicy,
+    BankRedemption, ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus,
+    ErrorCode, Event, FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision,
+    MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
+    RemoteChildAccess, RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset,
+    SetupStatus, SpokePairCodeInfo, SyncRole, TimeWindow, UnclaimedDevice, VesperReleaseInfo,
+    WarningLevel, WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
 use crate::apps::{ProcessProvider, RunningApp, discover_installed_apps, find_matching_rule};
 use crate::maint::{
-    DEFAULT_MAINT_DIR, describe_job_action, poll_local_maint_jobs, probe_local_maint_status,
-    read_log_tail, validate_package_name,
+    DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release, is_newer_semver,
+    poll_local_maint_jobs, probe_local_maint_status, read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::pair::{
@@ -61,6 +62,8 @@ const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
 const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
+const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
+const SETTING_LAST_AUTO_UPDATE_VER: &str = "auto_update_last_attempted_version";
 
 pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
 /// Synthetic UID range used on a Hub for child accounts that live on remote Spoke computers
@@ -102,6 +105,14 @@ pub struct SessionSnapshot {
     pub idle: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CachedRelease {
+    latest_version: Option<String>,
+    release_url: Option<String>,
+    source: Option<String>,
+    checked_at: DateTime<Utc>,
+}
+
 pub struct DaemonState {
     store: Mutex<Store>,
     started_at: Instant,
@@ -129,6 +140,8 @@ pub struct DaemonState {
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
     spoke_sync_wakeup: watch::Sender<u64>,
+    release_cache: Mutex<Option<CachedRelease>>,
+    release_wakeup: watch::Sender<u64>,
 }
 
 impl DaemonState {
@@ -146,6 +159,7 @@ impl DaemonState {
         let (tcp_web_reload, _) = watch::channel((initial_lan, initial_port));
         let (pair_wakeup, _) = watch::channel(0u64);
         let (spoke_sync_wakeup, _) = watch::channel(0u64);
+        let (release_wakeup, _) = watch::channel(0u64);
         Self {
             store: Mutex::new(store),
             started_at: Instant::now(),
@@ -173,6 +187,8 @@ impl DaemonState {
             local_pair: Mutex::new(LocalPairSession::fresh()),
             pair_wakeup,
             spoke_sync_wakeup,
+            release_cache: Mutex::new(None),
+            release_wakeup,
         }
     }
 
@@ -184,8 +200,10 @@ impl DaemonState {
     pub fn tcp_web_binding(&self) -> (bool, u16) { *self.tcp_web_reload.borrow() }
     pub fn subscribe_pair_wakeup(&self) -> watch::Receiver<u64> { self.pair_wakeup.subscribe() }
     pub fn subscribe_spoke_sync_wakeup(&self) -> watch::Receiver<u64> { self.spoke_sync_wakeup.subscribe() }
+    pub fn subscribe_release_wakeup(&self) -> watch::Receiver<u64> { self.release_wakeup.subscribe() }
     fn wake_pair_loop(&self) { self.pair_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
     fn wake_spoke_sync(&self) { self.spoke_sync_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
+    pub fn wake_release_check(&self) { self.release_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
 
     fn get_setting_str(&self, key: &str) -> Option<String> {
         self.lock_store().get_setting(key).ok().flatten()
@@ -953,6 +971,10 @@ impl DaemonState {
                 self.handle_redeem_time_bank(peer, username.as_deref(), minutes)
             }
             Request::UpdateAllDevices { only_outdated } => self.handle_update_all_devices(peer, only_outdated),
+            Request::SetAutoUpdate { enabled, only_when_idle, include_spokes } => {
+                self.handle_set_auto_update(peer, AutoUpdatePolicy { enabled, only_when_idle, include_spokes })
+            }
+            Request::CheckVesperRelease => self.handle_check_vesper_release(),
         }
     }
 
@@ -1484,7 +1506,193 @@ impl DaemonState {
                 });
             }
         }
-        MaintOverview { devices, jobs: store.list_maint_jobs(30).unwrap_or_default() }
+        let release = self.build_release_info(&store);
+        MaintOverview { devices, jobs: store.list_maint_jobs(30).unwrap_or_default(), release: Some(release) }
+    }
+
+    fn build_release_info(&self, store: &Store) -> VesperReleaseInfo {
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let auto_update = store
+            .get_setting(SETTING_AUTO_UPDATE_POLICY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AutoUpdatePolicy>(&raw).ok())
+            .unwrap_or_default();
+        let last_auto_attempted_version = store
+            .get_setting(SETTING_LAST_AUTO_UPDATE_VER)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let cached = self.release_cache.lock().expect("release cache lock").clone();
+        let (latest_version, release_url, source, checked_at) = match cached {
+            Some(c) => (c.latest_version, c.release_url, c.source, Some(c.checked_at)),
+            None => (None, None, None, None),
+        };
+        let update_available = latest_version
+            .as_deref()
+            .is_some_and(|latest| is_newer_semver(latest, &current_version));
+        VesperReleaseInfo {
+            current_version,
+            latest_version,
+            update_available,
+            release_url,
+            source,
+            checked_at,
+            auto_update,
+            last_auto_attempted_version,
+        }
+    }
+
+    pub fn get_release_info(&self) -> VesperReleaseInfo {
+        let store = self.lock_store();
+        self.build_release_info(&store)
+    }
+
+    pub fn record_release_check(
+        &self,
+        latest_version: Option<String>,
+        release_url: Option<String>,
+        source: Option<String>,
+    ) -> VesperReleaseInfo {
+        *self.release_cache.lock().expect("release cache lock") = Some(CachedRelease {
+            latest_version,
+            release_url,
+            source,
+            checked_at: Utc::now(),
+        });
+        let info = self.get_release_info();
+        self.emit(Event::ReleaseChecked {
+            latest_version: info.latest_version.clone(),
+            update_available: info.update_available,
+        });
+        info
+    }
+
+    pub fn any_child_actively_using_pc(&self) -> bool {
+        let store = self.lock_store();
+        let local_kids = store.list_children().unwrap_or_default();
+        {
+            let sessions = self.sessions.lock().expect("sessions lock");
+            if local_kids.iter().any(|c| {
+                sessions
+                    .get(&c.uid)
+                    .is_some_and(|s| s.online && !s.locked && !s.idle)
+            }) {
+                return true;
+            }
+        }
+        store
+            .list_sync_devices(Utc::now())
+            .unwrap_or_default()
+            .into_iter()
+            .any(|d| d.online && !d.active_users.is_empty())
+    }
+
+    /// Evaluates opt-in auto-update policy & guardrails and dispatches safe updates when eligible.
+    pub fn maybe_trigger_auto_update(&self) -> Vec<MaintJob> {
+        if self.effective_sync_role() == SyncRole::Spoke {
+            return Vec::new();
+        }
+        let info = self.get_release_info();
+        if !info.auto_update.enabled || !info.update_available {
+            return Vec::new();
+        }
+        let Some(latest) = info.latest_version.as_deref() else {
+            return Vec::new();
+        };
+        if info.last_auto_attempted_version.as_deref() == Some(latest) {
+            return Vec::new();
+        }
+        if info.auto_update.only_when_idle && self.any_child_actively_using_pc() {
+            info!(version = %latest, "deferring auto-update while a child is actively using a computer");
+            return Vec::new();
+        }
+
+        // Persist attempted version BEFORE queueing jobs so a failed upgrade never retry-loops.
+        {
+            let store = self.lock_store();
+            let _ = store.set_setting(SETTING_LAST_AUTO_UPDATE_VER, latest);
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                "auto-update",
+                "auto_update_triggered",
+                &format!(
+                    "auto-update triggered for Vesper v{latest} (include_spokes={})",
+                    info.auto_update.include_spokes
+                ),
+            );
+        }
+
+        let actor = PeerIdentity::synthetic(0, "auto-update", true);
+        let overview = self.build_maint_overview();
+        let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+        let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
+
+        // Dispatch Spokes first so the Hub queues their updates before restarting itself.
+        let mut targets: Vec<DeviceMaintStatus> = overview.devices;
+        targets.sort_by_key(|d| i32::from(d.is_local));
+
+        let mut queued = Vec::new();
+        for dev in targets {
+            if !dev.online || dev.active_job_id.is_some() {
+                continue;
+            }
+            if !dev.is_local && !info.auto_update.include_spokes {
+                continue;
+            }
+            let needs_update = if dev.is_local {
+                true
+            } else {
+                ver_by_id
+                    .get(&dev.device_id)
+                    .is_none_or(|v| is_newer_semver(latest, v))
+            };
+            if !needs_update {
+                continue;
+            }
+            let target = if dev.is_local { None } else { Some(dev.device_id) };
+            if let Response::Ok { data: ResponseData::MaintJob(job) } =
+                self.handle_run_maint_job(&actor, target, MaintAction::SystemUpdate, None, None)
+            {
+                queued.push(*job);
+            }
+        }
+        queued
+    }
+
+    fn handle_set_auto_update(&self, peer: &PeerIdentity, policy: AutoUpdatePolicy) -> Response {
+        let detail = format!(
+            "{} automatic Vesper updates (only_when_idle={}, include_spokes={})",
+            if policy.enabled { "enabled" } else { "disabled" },
+            policy.only_when_idle,
+            policy.include_spokes
+        );
+        if let Err(resp) = self.save_json_setting(
+            SETTING_AUTO_UPDATE_POLICY,
+            &policy,
+            &peer.username,
+            "auto_update_policy_updated",
+            &detail,
+        ) {
+            return resp;
+        }
+        if policy.enabled {
+            let _ = self.maybe_trigger_auto_update();
+            self.wake_release_check();
+        }
+        Response::ok(ResponseData::ReleaseInfo(Box::new(self.get_release_info())))
+    }
+
+    fn handle_check_vesper_release(&self) -> Response {
+        if !self.dry_run
+            && let Some((ver, url, src)) = fetch_latest_vesper_release()
+        {
+            let info = self.record_release_check(Some(ver), Some(url), Some(src));
+            let _ = self.maybe_trigger_auto_update();
+            return Response::ok(ResponseData::ReleaseInfo(Box::new(info)));
+        }
+        self.wake_release_check();
+        Response::ok(ResponseData::ReleaseInfo(Box::new(self.get_release_info())))
     }
 
     fn handle_run_maint_job(
@@ -1781,13 +1989,28 @@ impl DaemonState {
     fn handle_update_all_devices(&self, peer: &PeerIdentity, only_outdated: bool) -> Response {
         let hub_ver = env!("CARGO_PKG_VERSION");
         let overview = self.build_maint_overview();
+        let release = overview.release.clone();
+        let latest_ver = release
+            .as_ref()
+            .filter(|r| r.update_available)
+            .and_then(|r| r.latest_version.as_deref());
         let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
         let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
 
+        // Update Spokes first, Hub last so Spoke jobs are queued cleanly before the Hub restarts.
+        let mut devices = overview.devices;
+        devices.sort_by_key(|d| i32::from(d.is_local));
+
         let mut queued = Vec::new();
-        for dev in overview.devices {
+        for dev in devices {
             if !dev.online || dev.active_job_id.is_some() { continue; }
-            let version_behind = !dev.is_local && ver_by_id.get(&dev.device_id).is_some_and(|v| v != hub_ver);
+            let version_behind = if dev.is_local {
+                latest_ver.is_some()
+            } else {
+                ver_by_id.get(&dev.device_id).is_some_and(|v| {
+                    v != hub_ver || latest_ver.is_some_and(|lv| is_newer_semver(lv, v))
+                })
+            };
             let has_pending = dev.pending_system_updates > 0 || dev.pending_flatpak_updates > 0;
             if only_outdated && !version_behind && !has_pending { continue; }
             let target = if dev.is_local { None } else { Some(dev.device_id) };

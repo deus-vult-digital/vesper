@@ -234,7 +234,9 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::AddFocusWindow { .. }
         | Request::RemoveFocusWindow { .. }
         | Request::AdjustTimeBank { .. }
-        | Request::UpdateAllDevices { .. } => {
+        | Request::UpdateAllDevices { .. }
+        | Request::SetAutoUpdate { .. }
+        | Request::CheckVesperRelease => {
             if peer.is_admin {
                 Ok(())
             } else {

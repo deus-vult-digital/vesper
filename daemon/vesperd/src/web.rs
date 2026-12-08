@@ -751,6 +751,25 @@ async fn route_api(
             Ok(b) => run(Request::ImportConfig { backup: Box::new(b) }),
             Err(e) => bad(e),
         },
+        ("POST", ["api", "maint", "auto-update"]) => {
+            let v = json_body!();
+            run(Request::SetAutoUpdate {
+                enabled: field!(v, "enabled"),
+                only_when_idle: def!(v, "only_when_idle", true),
+                include_spokes: def!(v, "include_spokes", true),
+            })
+        }
+        ("POST", ["api", "maint", "check-release"]) => {
+            if !state.dry_run
+                && let Ok(Some((ver, url, src))) =
+                    tokio::task::spawn_blocking(crate::maint::fetch_latest_vesper_release).await
+            {
+                let info = state.record_release_check(Some(ver), Some(url), Some(src));
+                let _ = state.maybe_trigger_auto_update();
+                return (200, json!({ "ok": true, "data": { "kind": "release_info", "payload": info } }));
+            }
+            run(Request::CheckVesperRelease)
+        }
         ("GET", ["api", "pair", "unclaimed"]) => run(Request::ListUnclaimedDevices),
         ("POST", ["api", "pair", "challenge"]) => {
             let v = json_body!();

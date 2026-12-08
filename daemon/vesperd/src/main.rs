@@ -116,6 +116,7 @@ async fn main() {
     spawn_notification_dispatcher(Arc::clone(&state));
     state.sync_remote_authorized_keys();
     spawn_maint_monitor(Arc::clone(&state));
+    maint::spawn_release_check_loop(Arc::clone(&state));
     if !args.no_web {
         pair::spawn_hub_udp_responder(Arc::clone(&state));
         pair::spawn_unclaimed_pairing_loop(Arc::clone(&state));
@@ -1019,5 +1020,56 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn release_check_idle_guardrail_and_safe_auto_update() {
+        let hub = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+
+        // Non-admin cannot configure auto-update.
+        assert!(matches!(
+            hub.handle_request(&kid, Request::SetAutoUpdate { enabled: true, only_when_idle: true, include_spokes: true }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+
+        // Simulate a paired online Spoke with an active child session.
+        let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "kid-pc".into(), device_name: "Kid PC".into(), version: "0.9.0".into(),
+            usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
+            ssh_host: None, lan_ip: Some("192.168.1.50".into()),
+            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
+            installed_apps: vec![], bank_redemptions: vec![],
+        }).unwrap();
+
+        // Upstream publishes v99.0.0.
+        let rel = hub.record_release_check(Some("99.0.0".into()), Some("https://example.invalid/v99".into()), Some("pkg.deusvult.dev".into()));
+        assert!(rel.update_available);
+        assert_eq!(hub.build_maint_overview().release.unwrap().latest_version.as_deref(), Some("99.0.0"));
+
+        // Enable idle-safe auto-update -> must defer while child is active on kid-pc!
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetAutoUpdate { enabled: true, only_when_idle: true, include_spokes: true }),
+            Response::Ok { data: ResponseData::ReleaseInfo(r) } if r.auto_update.enabled && r.last_auto_attempted_version.is_none()
+        ));
+        assert!(hub.maybe_trigger_auto_update().is_empty(), "must defer while child is active");
+
+        // Child logs out / becomes idle on Spoke -> auto-update triggers ONCE (Spoke first, Hub last)!
+        let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "kid-pc".into(), device_name: "Kid PC".into(), version: "0.9.0".into(),
+            usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
+            ssh_host: None, lan_ip: Some("192.168.1.50".into()),
+            active_users: vec![], local_users: vec![], gliff_ready: false,
+            installed_apps: vec![], bank_redemptions: vec![],
+        }).unwrap();
+        let jobs = hub.maybe_trigger_auto_update();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].device_id, "kid-pc", "Spoke should be queued before Hub");
+        assert_eq!(hub.get_release_info().last_auto_attempted_version.as_deref(), Some("99.0.0"));
+
+        // Second call for the same version must NOT retry-loop!
+        assert!(hub.maybe_trigger_auto_update().is_empty());
     }
 }
