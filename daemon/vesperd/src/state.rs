@@ -809,6 +809,19 @@ impl DaemonState {
     }
 
     pub fn handle_request(&self, peer: &PeerIdentity, req: Request) -> Response {
+        // On a paired Spoke, a non-root account enrolled as a managed child (e.g. a single-user
+        // Omarchy laptop where the initial user is in `wheel`) is scoped to child privileges so
+        // the kid sees a clean kid-only tray and cannot bypass controls without `sudo` or PIN.
+        let effective_peer = if peer.is_admin
+            && peer.uid != 0
+            && self.effective_sync_role() == SyncRole::Spoke
+            && self.lock_store().get_child_by_uid(peer.uid).ok().flatten().is_some()
+        {
+            PeerIdentity { is_admin: false, ..peer.clone() }
+        } else {
+            peer.clone()
+        };
+        let peer = &effective_peer;
         if let Err(msg) = authorize(peer, &req) {
             warn!(uid = peer.uid, user = %peer.username, "denied unauthorized IPC request: {msg}");
             return Response::err(ErrorCode::Forbidden, msg);

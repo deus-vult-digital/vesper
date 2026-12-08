@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.5] — 2026-12-08
+
+### Fixed
+- **Clean, locked-down kid tray on single-user Spoke PCs**:
+  - Scoped non-root enrolled child sessions on paired Spokes (including single-user Omarchy laptops where the initial user is in `wheel`) strictly to child privileges in `vesperd` so kids cannot open the Guardian Console, grant themselves time, or unpair without `sudo` (`uid 0`) or the Parent PIN.
+  - Hid the entire **Guardian console / onboarding** section from child sessions in `Panel.qml` and tucked `Parent unlock` into a discreet muted footer link (opening the PIN-gated overlay) whenever the kid isn't locked out, keeping the kid's bar popout clean and minimal.
+
 ## [0.10.4] — 2026-12-08
 
 ### Fixed

@@ -285,7 +285,7 @@ Item {
         let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
         root.familyState = next
         root.statusUpdated(next)
-        if (next.daemonReachable && next.isAdmin && !root.setupState.loaded) root.refreshSetup()
+        if (next.daemonReachable && next.isAdmin && !next.callerIsChild && !root.setupState.loaded) root.refreshSetup()
         if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
           let label = next.focusReason ? (" (" + next.focusReason + ")") : ""
           let suffix = next.focusPauseBudget ? " — daily play budget paused" : ""

@@ -1149,4 +1149,57 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn spoke_enrolled_wheel_child_is_scoped_to_child_privileges() {
+        let spoke = Arc::new(make_state(15));
+        let root = PeerIdentity::synthetic(0, "root", true);
+        let wheel_kid = PeerIdentity::synthetic(1000, "alex", true);
+
+        spoke
+            .activate_paired_spoke(
+                "http://192.168.1.10:8480",
+                "0123456789abcdef0123456789abcdef",
+                "alex-laptop",
+                &[],
+            )
+            .expect("pair spoke");
+        enroll(&spoke, &root, "alex", 1000, "Alex");
+
+        // Wheel-enrolled child on a Spoke gets non-admin kid view in GetStatus.
+        match spoke.handle_request(&wheel_kid, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { is_admin, caller_is_child, managed, .. } } => {
+                assert!(managed && caller_is_child && !is_admin);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Admin actions are blocked for the child's non-root session, while root still succeeds.
+        assert!(matches!(
+            spoke.handle_request(&wheel_kid, Request::GrantTime {
+                username: "alex".into(), kind: GrantKind::ScreenTime, minutes: 60, target: None, reason: None,
+            }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        assert!(matches!(
+            spoke.handle_request(&wheel_kid, Request::IssueWebTicket),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        assert!(matches!(
+            spoke.handle_request(&wheel_kid, Request::UnpairSpoke { keep_children: false }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        // Kid can still submit a time request for themselves.
+        assert!(matches!(
+            spoke.handle_request(&wheel_kid, Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::MoreTime, target: None, requested_mins: 15, note: None,
+            }),
+            Response::Ok { .. }
+        ));
+        // Root (`sudo`) still retains full admin control.
+        assert!(matches!(
+            spoke.handle_request(&root, Request::ListChildren),
+            Response::Ok { .. }
+        ));
+    }
 }

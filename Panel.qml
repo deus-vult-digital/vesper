@@ -26,6 +26,7 @@ Ui.Panel {
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
   readonly property string pluginVersion: famService && famService.pluginVersion ? String(famService.pluginVersion) : ""
+  readonly property bool isKidView: famState.managed && (famState.callerIsChild || !famState.isAdmin)
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
@@ -357,9 +358,9 @@ Ui.Panel {
           BodyLabel { visible: root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
-        // Guardian console & onboarding (admin sessions)
+        // Guardian console & onboarding (parent/admin sessions only; hidden from kids)
         Column {
-          visible: root.famState.daemonReachable && root.famState.isAdmin
+          visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView
           width: parent.width
           spacing: Style.space(8)
 
@@ -486,34 +487,68 @@ Ui.Panel {
           BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
-        // Footer actions
+        // Footer actions (hide Parent unlock behind a discreet link in kid view unless locked)
         Row {
           width: parent.width
           spacing: Style.space(8)
 
           ActionBtn {
-            visible: root.famState.daemonReachable && root.famState.managed
+            visible: root.famState.daemonReachable && root.famState.managed && (!root.isKidView || !root.famState.allowed)
             width: (parent.width - Style.space(8)) / 2
             text: strings.t("pin.open")
             onClicked: root.openParentUnlock()
           }
           ActionBtn {
-            width: (root.famState.daemonReachable && root.famState.managed) ? (parent.width - Style.space(8)) / 2 : parent.width
+            width: (root.famState.daemonReachable && root.famState.managed && (!root.isKidView || !root.famState.allowed))
+              ? (parent.width - Style.space(8)) / 2 : parent.width
             text: strings.t("action.refresh")
             onClicked: {
               if (root.famService) {
                 root.famService.refresh()
-                if (root.famState.isAdmin) root.famService.refreshSetup()
+                if (root.famState.isAdmin && !root.isKidView) root.famService.refreshSetup()
               }
             }
           }
         }
 
-        BodyLabel {
-          visible: root.pluginVersion !== ""
-          horizontalAlignment: Text.AlignRight
-          opacity: 0.45
-          text: strings.t("app.title") + " v" + root.pluginVersion
+        Item {
+          visible: root.pluginVersion !== "" || (root.isKidView && root.famState.daemonReachable && root.famState.allowed)
+          width: parent.width
+          implicitHeight: Math.max(parentUnlockLink.implicitHeight, versionFooterText.implicitHeight)
+
+          Text {
+            id: parentUnlockLink
+            visible: root.isKidView && root.famState.daemonReachable && root.famState.allowed
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: strings.t("pin.open")
+            color: root.barForeground
+            opacity: parentUnlockArea.containsMouse ? 0.85 : 0.45
+            font.family: root.uiFont
+            font.pixelSize: Style.font.bodySmall
+
+            MouseArea {
+              id: parentUnlockArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.openParentUnlock()
+            }
+          }
+
+          Text {
+            id: versionFooterText
+            visible: root.pluginVersion !== ""
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            opacity: 0.45
+            color: root.barForeground
+            font.family: root.uiFont
+            font.pixelSize: Style.font.bodySmall
+            text: strings.t("app.title") + " v" + root.pluginVersion
+          }
         }
       }
     }
