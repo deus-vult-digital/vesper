@@ -185,12 +185,12 @@ Item {
       Rectangle {
         id: card
         anchors.centerIn: parent
-        width: Math.min(Style.space(420), parent.width - Style.gapsOut * 2)
-        implicitHeight: cardColumn.implicitHeight + Style.spacing.panelPadding * 2
+        width: Math.min(Style.space(root.mode === "pair_request" ? 440 : 420), parent.width - Style.gapsOut * 2)
+        implicitHeight: cardColumn.implicitHeight + Style.space(44)
         height: Math.min(implicitHeight, parent.height - Style.gapsOut * 2)
         radius: Style.cornerRadius
         color: Commons.Color.menu.background
-        border.color: Commons.Color.menu.border
+        border.color: root.mode === "pair_request" ? Qt.alpha(Commons.Color.accent, 0.45) : Commons.Color.menu.border
         border.width: Math.max(1, Style.space(1))
         scale: root.opened ? 1 : 0.96
         opacity: root.opened ? 1 : 0
@@ -219,75 +219,152 @@ Item {
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: parent.top
-          anchors.margins: Style.spacing.panelPadding
-          spacing: Style.space(14)
+          anchors.margins: Style.space(22)
+          spacing: Style.space(16)
 
           // Header
-          Column {
+          Row {
             width: parent.width
-            spacing: Style.space(4)
+            spacing: Style.space(14)
 
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: {
-                if (root.mode === "pair_request") return strings.t("admin.pairCodeTitle").arg(root.hubName !== "" ? root.hubName : "Vesper Hub")
-                if (root.showPinForm && !root.enforced) return strings.t("pin.section")
-                if (root.mode === "app_blocked") {
-                  return strings.t("lock.appBlocked").arg(root.appLabel !== "" ? root.appLabel : strings.t("app.title"))
-                }
-                if (root.reason === "outside_allowed_hours") return strings.t("lock.downtime")
-                if (root.reason === "manual_lock") return strings.t("lock.manual")
-                if (root.reason === "disabled") return strings.t("lock.disabled")
-                return strings.t("lock.dailyLimit")
+            Rectangle {
+              visible: root.mode === "pair_request"
+              width: Style.space(40)
+              height: Style.space(40)
+              radius: Style.cornerRadius
+              color: Qt.alpha(Commons.Color.accent, 0.14)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.accent, 0.45)
+              anchors.top: parent.top
+
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "\u{F0498}"
+                color: Commons.Color.accent
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.title
               }
-              wrapMode: Text.WordWrap
-              color: Commons.Color.menu.text
-              font.family: Style.font.menuFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
             }
 
-            Text {
-              visible: root.mode === "pair_request" || root.message !== "" || root.graceRemaining > 0
-              width: parent.width
-              textFormat: Text.PlainText
-              text: root.mode === "pair_request"
-                ? strings.t("admin.pairCodeHint")
-                : (root.graceRemaining > 0
-                  ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
-                  : root.message)
-              wrapMode: Text.WordWrap
-              color: Commons.Color.menu.text
-              opacity: 0.75
-              font.family: Style.font.menuFamily
-              font.pixelSize: Style.font.bodySmall
+            Column {
+              width: root.mode === "pair_request" ? (parent.width - Style.space(54)) : parent.width
+              spacing: Style.space(4)
+
+              Text {
+                visible: root.mode === "pair_request"
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("admin.pairEyebrow")
+                color: Commons.Color.accent
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                font.letterSpacing: Style.space(1)
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: {
+                  if (root.mode === "pair_request") return strings.t("admin.pairCodeTitle").arg(root.hubName !== "" ? root.hubName : "Vesper Hub")
+                  if (root.showPinForm && !root.enforced) return strings.t("pin.section")
+                  if (root.mode === "app_blocked") {
+                    return strings.t("lock.appBlocked").arg(root.appLabel !== "" ? root.appLabel : strings.t("app.title"))
+                  }
+                  if (root.reason === "outside_allowed_hours") return strings.t("lock.downtime")
+                  if (root.reason === "manual_lock") return strings.t("lock.manual")
+                  if (root.reason === "disabled") return strings.t("lock.disabled")
+                  return strings.t("lock.dailyLimit")
+                }
+                wrapMode: Text.WordWrap
+                color: Commons.Color.menu.text
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+
+              Text {
+                visible: root.mode === "pair_request" || root.message !== "" || root.graceRemaining > 0
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.mode === "pair_request"
+                  ? strings.t("admin.pairCodeHint")
+                  : (root.graceRemaining > 0
+                    ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
+                    : root.message)
+                wrapMode: Text.WordWrap
+                color: Commons.Color.menu.text
+                opacity: 0.72
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.bodySmall
+              }
             }
           }
 
-          // Incoming Hub Pairing Request (on-demand 6-digit code + 1-click Accept / Decline)
+          // Incoming Hub Pairing Request (framed 6-digit code card + balanced Accept / Decline)
           Column {
             visible: root.mode === "pair_request"
             width: parent.width
-            spacing: Style.space(12)
+            spacing: Style.space(16)
 
-            Text {
+            Rectangle {
               width: parent.width
-              textFormat: Text.PlainText
-              horizontalAlignment: Text.AlignHCenter
-              text: root.pairCode
-              color: Commons.Color.accent
-              font.family: Style.font.menuFamily
-              font.pixelSize: Style.font.display
-              font.bold: true
+              implicitHeight: codeBoxCol.implicitHeight + Style.space(28)
+              radius: Style.cornerRadius
+              color: Qt.alpha(Commons.Color.accent, 0.10)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.accent, 0.42)
+
+              Column {
+                id: codeBoxCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(16)
+                anchors.rightMargin: Style.space(16)
+                spacing: Style.space(6)
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  horizontalAlignment: Text.AlignHCenter
+                  text: strings.t("admin.pairCodeLabel")
+                  color: Commons.Color.menu.text
+                  opacity: 0.58
+                  font.family: Style.font.menuFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                  font.letterSpacing: Style.space(1)
+                }
+
+                Text {
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  horizontalAlignment: Text.AlignHCenter
+                  text: root.pairCode
+                  color: Commons.Color.menu.text
+                  font.family: Style.font.menuFamily
+                  font.pixelSize: Math.max(Style.font.display + 6, Style.space(32))
+                  font.bold: true
+                  font.letterSpacing: Style.space(4)
+                }
+              }
+            }
+
+            Rectangle {
+              width: parent.width
+              height: 1
+              color: Commons.Color.menu.border
+              opacity: 0.55
             }
 
             Row {
               width: parent.width
-              spacing: Style.space(8)
+              spacing: Style.space(10)
 
               Ui.Button {
-                width: (parent.width - Style.space(8)) / 2
+                width: Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairAccept")
                 bordered: true
                 active: true
@@ -304,7 +381,7 @@ Item {
               }
 
               Ui.Button {
-                width: (parent.width - Style.space(8)) / 2
+                width: parent.width - Style.space(10) - Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairDecline")
                 bordered: true
                 focusable: true

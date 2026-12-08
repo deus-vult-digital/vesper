@@ -572,7 +572,7 @@ mod tests {
             device_id: "alex-laptop".into(), device_name: "Alex Laptop".into(), version: "0.5.0".into(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: Some("alex-laptop.example.ts.net".into()), lan_ip: Some("192.168.1.55".into()),
-            active_users: vec!["alex".into()], gliff_ready: true,
+            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: true,
             installed_apps: vec![InstalledApp { label: "Hades II".into(), match_type: AppMatchType::SteamAppId, match_value: "1145350".into(), source: "steam".into(), category: Some("games".into()), device_name: None }],
             bank_redemptions: vec![],
         }).unwrap();
@@ -884,5 +884,140 @@ mod tests {
 
         // Remove focus window cleanly
         assert!(matches!(hub.handle_request(&admin, Request::RemoveFocusWindow { window_id: fw_id }), Response::Ok { data: ResponseData::FocusWindowRemoved { .. } }));
+    }
+
+    #[tokio::test]
+    async fn pairing_auto_enrolls_remote_kid_on_hub_and_surfaces_spoke_users() {
+        use crate::pair::{PairAnnounceBody, PairLocalDecisionBody, compute_commitment, open_pairing_grant};
+        use crate::state::REMOTE_UID_BASE;
+        use vesper_common::protocol::CandidateAccount;
+
+        let hub = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        // Claim owner and enable LAN web access so Hub can accept spoke pairing.
+        assert!(matches!(
+            hub.handle_request(&admin, Request::ClaimOwner {
+                display_name: Some("Parent".into()),
+                tailscale_login: None,
+                pin: Some("1234".into()),
+                enable_tailscale: false,
+                https_port: 8443,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }),
+            Response::Ok { .. }
+        ));
+
+        // 1. Unclaimed kid laptop announces itself with candidate user 'kid_remote_test' (not in Hub /etc/passwd).
+        let nonce = "0123456789abcdef0123456789abcdef".to_string();
+        hub.record_unclaimed_announcement(PairAnnounceBody {
+            device_id: "kid-laptop-auto".into(),
+            hostname: "kid-laptop".into(),
+            version: "0.9.1".into(),
+            distro: "Arch Linux".into(),
+            is_omarchy: true,
+            transport: "lan".into(),
+            address: Some("192.168.1.77".into()),
+            candidate_users: vec![CandidateAccount {
+                username: "kid_remote_test".into(),
+                uid: 1000,
+                display_name: "Kid Remote".into(),
+            }],
+            nonce: nonce.clone(),
+            commitment: String::new(),
+        })
+        .expect("announce");
+
+        // Hub clicks Claim (challenge), kid PC generates code and accepts locally.
+        assert!(matches!(
+            hub.handle_request(&admin, Request::ChallengeUnclaimedDevice {
+                device_id: "kid-laptop-auto".into(),
+                device_name: Some("Kid Laptop".into()),
+                kids: vec![],
+                prefer_lan: true,
+            }),
+            Response::Ok { .. }
+        ));
+        let code = "482917";
+        hub.record_unclaimed_announcement(PairAnnounceBody {
+            device_id: "kid-laptop-auto".into(),
+            hostname: "kid-laptop".into(),
+            version: "0.9.1".into(),
+            distro: "Arch Linux".into(),
+            is_omarchy: true,
+            transport: "lan".into(),
+            address: Some("192.168.1.77".into()),
+            candidate_users: vec![CandidateAccount {
+                username: "kid_remote_test".into(),
+                uid: 1000,
+                display_name: "Kid Remote".into(),
+            }],
+            nonce: nonce.clone(),
+            commitment: compute_commitment(&nonce, code),
+        })
+        .expect("announce commit");
+
+        let poll_resp = hub
+            .handle_pair_local_accept(PairLocalDecisionBody {
+                device_id: "kid-laptop-auto".into(),
+                nonce: nonce.clone(),
+                code: Some(code.into()),
+            })
+            .expect("local accept");
+        assert_eq!(poll_resp.status, "approved");
+        let grant = open_pairing_grant(&nonce, code, &poll_resp.grant.unwrap()).expect("open grant");
+        assert_eq!(grant.kids, vec!["kid_remote_test".to_string()]);
+
+        // Verify the Hub automatically created 'kid_remote_test' as a managed remote child!
+        match hub.handle_request(&admin, Request::ListChildren) {
+            Response::Ok { data: ResponseData::Children { children: kids } } => {
+                let c = kids.iter().find(|k| k.username == "kid_remote_test").expect("auto-enrolled child on Hub");
+                assert_eq!(c.display_name, "Kid Remote");
+                assert!(c.uid >= REMOTE_UID_BASE, "expected synthetic remote UID >= {REMOTE_UID_BASE}, got {}", c.uid);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 2. Paired Spoke heartbeats an additional unenrolled local user 'sibling_remote_test' -> surfaces in SetupStatus & can be 1-click enrolled on Hub.
+        let hb_resp = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "kid-laptop-auto".into(),
+            device_name: "Kid Laptop".into(),
+            version: "0.9.1".into(),
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: None,
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: Some("192.168.1.77".into()),
+            active_users: vec!["kid_remote_test".into()],
+            local_users: vec![
+                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into() },
+                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into() },
+            ],
+            gliff_ready: false,
+            installed_apps: vec![],
+            bank_redemptions: vec![],
+        })
+        .expect("heartbeat");
+        assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
+
+        let setup = hub.build_setup_status();
+        assert!(setup.candidate_accounts.iter().any(|c| c.username == "sibling_remote_test"));
+        assert!(!setup.candidate_accounts.iter().any(|c| c.username == "kid_remote_test"));
+
+        // 1-click AddChild for remote-only user succeeds on Hub with synthetic remote UID.
+        match hub.handle_request(&admin, Request::AddChild {
+            username: "sibling_remote_test".into(),
+            uid: None,
+            display_name: Some("Sibling".into()),
+        }) {
+            Response::Ok { data: ResponseData::Child(c) } => {
+                assert_eq!(c.username, "sibling_remote_test");
+                assert!(c.uid >= REMOTE_UID_BASE);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

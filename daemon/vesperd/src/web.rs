@@ -849,8 +849,9 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
             }
             let ts = crate::setup::probe_tailscale(&state.web_socket_path);
             let web = state.get_web_access_status();
-            let hub_url = ts.serve_url.or_else(|| web.lan_enabled.then(|| web.lan_urls.first().cloned()).flatten());
-            (200, json!({ "vesper_hub": true, "device_name": state.effective_device_name(), "hub_url": hub_url }))
+            let lan_url = web.lan_enabled.then(|| web.lan_urls.first().cloned()).flatten();
+            let hub_url = ts.serve_url.or_else(|| lan_url.clone());
+            (200, json!({ "vesper_hub": true, "device_name": state.effective_device_name(), "hub_url": hub_url, "lan_url": lan_url }))
         }
         ("POST", "/api/pair/announce") => {
             if !state.can_accept_spoke_pairing() {

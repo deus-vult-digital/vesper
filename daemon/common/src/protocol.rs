@@ -257,6 +257,8 @@ pub struct DeviceRecord {
     #[serde(default)]
     pub active_users: Vec<String>,
     #[serde(default)]
+    pub local_users: Vec<CandidateAccount>,
+    #[serde(default)]
     pub gliff_ready: bool,
 }
 
@@ -393,6 +395,8 @@ pub struct SyncHeartbeatRequest {
     pub lan_ip: Option<String>,
     #[serde(default)]
     pub active_users: Vec<String>,
+    #[serde(default)]
+    pub local_users: Vec<CandidateAccount>,
     #[serde(default)]
     pub gliff_ready: bool,
     #[serde(default)]

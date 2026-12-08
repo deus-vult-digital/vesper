@@ -250,6 +250,13 @@ Item {
         summonOverlay({ mode: "pair_request", pairCode: evt.pairCode, hubName: hub, enforced: false })
       }
       refreshSetup()
+    } else if (evt.event === "unclaimed_devices_changed") {
+      if (root.setupState && root.setupState.pairEligible && !root.setupState.ownerClaimed) {
+        hideOverlay()
+        sendNotification("Vesper", "Connected to parent Hub — policies syncing now", "normal")
+      }
+      refresh()
+      refreshSetup()
     }
   }
 

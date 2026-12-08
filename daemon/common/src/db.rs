@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity,
-    BankRedemption, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
+    BankRedemption, CandidateAccount, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
     FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
     PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, TimeRequest, TimeWindow,
     UsageDay, UsageReport, WebFilterPolicy,
@@ -206,6 +206,7 @@ impl Store {
             ("sync_devices", "ssh_host", "TEXT"),
             ("sync_devices", "lan_ip", "TEXT"),
             ("sync_devices", "active_users_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("sync_devices", "local_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "gliff_ready", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "installed_apps_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("children", "focus_until", "TEXT"),
@@ -673,12 +674,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert_sync_device_meta(&self, device_id: &str, ssh_host: Option<&str>, lan_ip: Option<&str>, active_users: &[String], gliff_ready: bool, installed_apps: Option<&[InstalledApp]>) -> DbResult<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_sync_device_meta(
+        &self,
+        device_id: &str,
+        ssh_host: Option<&str>,
+        lan_ip: Option<&str>,
+        active_users: &[String],
+        local_users: Option<&[CandidateAccount]>,
+        gliff_ready: bool,
+        installed_apps: Option<&[InstalledApp]>,
+    ) -> DbResult<()> {
         let users_json = serde_json::to_string(active_users)?;
+        let local_users_json = local_users.map(serde_json::to_string).transpose()?;
         let apps_json = installed_apps.map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, gliff_ready = ?5, installed_apps_json = COALESCE(?6, installed_apps_json) WHERE device_id = ?1",
-            params![device_id, ssh_host, lan_ip, users_json, i64::from(gliff_ready), apps_json],
+            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, local_users_json = COALESCE(?5, local_users_json), gliff_ready = ?6, installed_apps_json = COALESCE(?7, installed_apps_json) WHERE device_id = ?1",
+            params![device_id, ssh_host, lan_ip, users_json, local_users_json, i64::from(gliff_ready), apps_json],
         )?;
         Ok(())
     }
@@ -704,7 +716,7 @@ impl Store {
 
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         self.query_vec(
-            "SELECT device_id, device_name, role, version, last_seen, ssh_host, lan_ip, active_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
+            "SELECT device_id, device_name, role, version, last_seen, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
                 let last_seen = parse_dt(&r.get::<_, String>(4)?);
@@ -718,7 +730,8 @@ impl Store {
                     ssh_host: r.get(5)?,
                     lan_ip: r.get(6)?,
                     active_users: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    gliff_ready: r.get::<_, i64>(8)? != 0,
+                    local_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+                    gliff_ready: r.get::<_, i64>(9)? != 0,
                 })
             },
         )

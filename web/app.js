@@ -474,7 +474,7 @@
           : `Requesting a fresh 6-digit code on ${u.hostname}'s screen (takes ~2s)… Once it appears, enter it below or click Accept directly on ${u.hostname}.`),
         el("div", { class: "form-grid two" }, field("6-digit Pair Code", codeIn), field("Friendly machine name", nameIn)),
         kidBoxes.length > 0 ? el("div", { class: "mt-10" },
-          el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Auto-enroll detected child account(s) on this computer:"),
+          el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Will auto-create child account(s) on this Hub and start managing immediately:"),
           ...kidBoxes.map((kb) => el("div", { style: "margin-bottom:4px;" }, kb.box.row))
         ) : null,
         el("div", { class: "btn-row mt-10" },
@@ -590,7 +590,45 @@
       for (const r of reqs) out.push(renderRequestCard(r, true));
       out.push(el("div", { style: "height:14px;" }));
     }
-    if (kids.length === 0 && unclaimed.length === 0) {
+    const fmtChildMeta = (child, activeDevName) => {
+      const devices = state.overview.sync?.devices || [];
+      const devMatch = activeDevName || devices.find((d) =>
+        (d.local_users || []).some((u) => u.username === child.username)
+        || (d.active_users || []).includes(child.username)
+      )?.device_name;
+      if (child.uid >= 1000000) {
+        return `@${child.username} · ${devMatch ? `on ${devMatch}` : "remote device"}`;
+      }
+      return `@${child.username} · uid ${child.uid}${activeDevName ? ` · on ${activeDevName}` : ""}`;
+    };
+
+    const enrolledSet = new Set(kids.map((k) => k.status.child.username));
+    const ownerUser = setup.owner?.username || "";
+    const pairedUnenrolled = (state.overview.sync?.devices || []).flatMap((d) =>
+      (d.local_users || [])
+        .filter((u) => u.username && !enrolledSet.has(u.username) && u.username.toLowerCase() !== ownerUser.toLowerCase())
+        .map((u) => ({ device: d, user: u }))
+    );
+    if (kids.length === 0 && pairedUnenrolled.length > 0) {
+      out.push(el("div", { class: "card hotp" },
+        el("div", { class: "card-head", style: "margin-bottom:8px;" },
+          el("div", null,
+            makeEyebrow("Paired Computer Ready", `${pairedUnenrolled.length} account${pairedUnenrolled.length === 1 ? "" : "s"} detected`),
+            el("div", { class: "kid-name" }, "Enroll Your Kid's Account"),
+            el("div", { class: "kid-sub" }, "Click once to create the child profile on this Hub and sync schedules to their computer automatically.")
+          )
+        ),
+        presetChips(renderOverview),
+        el("div", { class: "btn-row mt-10" },
+          ...pairedUnenrolled.map(({ device, user }) =>
+            btn(`+ Enroll ${user.display_name || user.username} (@${user.username} on ${device.device_name})`, "hot sm", () =>
+              enrollChildWithPreset(user.username, user.display_name || user.username, state.enrollPreset))
+          )
+        )
+      ));
+    }
+
+    if (kids.length === 0 && unclaimed.length === 0 && pairedUnenrolled.length === 0) {
       const lanOn = Boolean(setup.web_access?.lan_enabled);
       const tsOn = Boolean(setup.tailscale?.serve_active);
       out.push(el("div", { class: "card" },
@@ -669,7 +707,7 @@
             el("div", { class: "avatar" }, initials(child.display_name)),
             el("div", null,
               el("div", { class: "kid-name" }, child.display_name),
-              el("div", { class: "kid-sub mono" }, `@${child.username} · uid ${child.uid}${st.active_device_name ? ` · on ${st.active_device_name}` : ""}`)
+              el("div", { class: "kid-sub mono" }, fmtChildMeta(child, st.active_device_name))
             )
           ),
           el("div", { class: "btn-row gap-6" },
@@ -1134,19 +1172,25 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.0"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.1"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
-        ...devices.map((d) => el("div", { class: "list-row" },
-          el("div", null, el("div", { class: "row-title" }, d.device_name),
-            el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
-          el("div", { class: "btn-row gap-6" },
-            d.gliff_ready ? makePill("ok", "Gliff") : null,
-            makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
-            btn("Remove", "danger sm", () => { if (confirm(`Remove synced device "${d.device_name}" from this Hub?`)) act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`); })
-          )
-        )),
+        ...devices.map((d) => {
+          const enrolledNames = new Set(kids.map((k) => k.status.child.username));
+          const ownerU = (owner?.username || "").toLowerCase();
+          const newUsers = (d.local_users || []).filter((u) => u.username && !enrolledNames.has(u.username) && u.username.toLowerCase() !== ownerU);
+          return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
+            el("div", null, el("div", { class: "row-title" }, d.device_name),
+              el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
+            el("div", { class: "btn-row gap-6" },
+              ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset))),
+              d.gliff_ready ? makePill("ok", "Gliff") : null,
+              makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
+              btn("Remove", "danger sm", () => { if (confirm(`Remove synced device "${d.device_name}" from this Hub?`)) act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`); })
+            )
+          );
+        }),
       ]),
       sync.role !== "spoke" ? el("div", { class: devices.length > 0 ? "divider" : "" },
         el("div", { class: "card-head", style: "margin-bottom:8px;" },
@@ -1203,7 +1247,7 @@
             const confirming = state.confirmRemoveKid === c.username;
             return el("div", { class: "list-row" },
               el("div", { class: "kid-id" }, el("div", { class: "avatar sm" }, initials(c.display_name)),
-                el("div", null, el("div", { style: "font-weight:500;" }, c.display_name), el("div", { class: "kid-sub mono" }, `@${c.username} · uid ${c.uid}`))),
+                el("div", null, el("div", { style: "font-weight:500;" }, c.display_name), el("div", { class: "kid-sub mono" }, c.uid >= 1000000 ? `@${c.username} · remote device` : `@${c.username} · uid ${c.uid}`))),
               confirming ? el("div", { class: "btn-row" },
                 btn("Confirm Remove", "danger sm", () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined, `Unenrolled ${c.display_name}`, { onSuccess: () => { state.confirmRemoveKid = ""; } })),
                 btn("Cancel", "sm", () => { state.confirmRemoveKid = ""; renderSettings(); })

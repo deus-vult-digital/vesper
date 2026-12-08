@@ -9,14 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 use vesper_common::protocol::{CandidateAccount, Event, SpokePairCodeInfo, UnclaimedDevice};
 
 use crate::maint::probe_local_maint_status;
-use crate::setup::discover_candidate_accounts;
-use crate::state::DaemonState;
+use crate::setup::discover_spoke_accounts;
+use crate::state::{DEFAULT_LOCAL_WEB_PORT, DaemonState};
 use crate::sync::constant_time_eq;
 
 pub const DISCOVERY_UDP_PORT: u16 = 8481;
@@ -769,6 +770,8 @@ pub fn spawn_hub_udp_responder(state: Arc<DaemonState>) {
 pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
     tokio::spawn(async move {
         let mut wakeup = state.subscribe_pair_wakeup();
+        let mut cached_lan_sweep: (Instant, Vec<(String, String)>) =
+            (Instant::now() - Duration::from_secs(600), Vec::new());
         let mut cached_ts_hubs: (Instant, Vec<(String, String)>) =
             (Instant::now() - Duration::from_secs(600), Vec::new());
         let mut cached_commit: Option<(String, String, String)> = None;
@@ -851,8 +854,18 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                 }
             }
 
-            // 1. LAN UDP broadcast discovery (passes outbound through ufw!)
-            for (hub_url, hub_name) in discover_lan_hubs().await {
+            // 1. Home Wi-Fi (LAN) discovery: UDP broadcast (fast when no client UFW) + UFW-safe outbound TCP :8480 probe.
+            let mut lan_hubs = discover_lan_hubs_udp().await;
+            if lan_hubs.is_empty() {
+                if cached_lan_sweep.0.elapsed() >= Duration::from_secs(20) {
+                    let found = discover_lan_hubs_tcp(DEFAULT_LOCAL_WEB_PORT).await;
+                    cached_lan_sweep = (Instant::now(), found);
+                }
+                lan_hubs = cached_lan_sweep.1.clone();
+            } else {
+                cached_lan_sweep = (Instant::now(), lan_hubs.clone());
+            }
+            for (hub_url, hub_name) in lan_hubs {
                 let clean = hub_url.trim_end_matches('/').to_string();
                 if seen_urls.insert(clean.clone()) {
                     targets.push((
@@ -890,7 +903,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                     None,
                 );
                 let empty_set = HashSet::new();
-                let candidates = discover_candidate_accounts(&empty_set);
+                let candidates = discover_spoke_accounts(&empty_set);
                 let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
                 let mut active_code = code_digits_opt;
                 let mut commitment = match (&active_code, cached_commit.as_ref()) {
@@ -999,7 +1012,8 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                     if res.is_err() {
                         return;
                     }
-                    // Force fresh Tailscale scan on explicit wakeup
+                    // Force fresh LAN TCP sweep & Tailscale scan on explicit wakeup
+                    cached_lan_sweep.0 = Instant::now() - Duration::from_secs(600);
                     cached_ts_hubs.0 = Instant::now() - Duration::from_secs(600);
                 }
             }
@@ -1007,7 +1021,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
     });
 }
 
-async fn discover_lan_hubs() -> Vec<(String, String)> {
+async fn discover_lan_hubs_udp() -> Vec<(String, String)> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return Vec::new();
     };
@@ -1015,12 +1029,23 @@ async fn discover_lan_hubs() -> Vec<(String, String)> {
         return Vec::new();
     }
     let probe = br#"{"vesper_discover":1}"#;
-    let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_UDP_PORT));
-    let _ = sock.send_to(probe, target).await;
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    for (_, bcast) in local_lan_ipv4_subnets().await {
+        if let Some(b) = bcast
+            && !targets.contains(&b)
+        {
+            targets.push(b);
+        }
+    }
+    for addr in targets {
+        let _ = sock
+            .send_to(probe, SocketAddr::V4(SocketAddrV4::new(addr, DISCOVERY_UDP_PORT)))
+            .await;
+    }
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_millis(350);
     let mut buf = [0u8; 512];
     while Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -1041,6 +1066,164 @@ async fn discover_lan_hubs() -> Vec<(String, String)> {
                 }
             }
             _ => break,
+        }
+    }
+    out
+}
+
+fn is_rfc1918_lan(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn is_ignored_lan_iface(iface: &str) -> bool {
+    iface == "lo"
+        || iface.starts_with("tailscale")
+        || iface.starts_with("docker")
+        || iface.starts_with("br-")
+        || iface.starts_with("virbr")
+        || iface.starts_with("veth")
+        || iface.starts_with("cni")
+        || iface.starts_with("podman")
+        || iface.starts_with("wg")
+}
+
+/// Returns `(local_ip, optional_broadcast_ip)` for each global RFC1918 LAN interface.
+async fn local_lan_ipv4_subnets() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
+    let Ok(output) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 || is_ignored_lan_iface(cols[1]) {
+            continue;
+        }
+        let Some(cidr) = cols.get(3) else { continue };
+        let Some((ip_s, _prefix_s)) = cidr.split_once('/') else { continue };
+        let Ok(ip) = ip_s.parse::<Ipv4Addr>() else { continue };
+        if !is_rfc1918_lan(ip) {
+            continue;
+        }
+        let bcast = cols
+            .iter()
+            .position(|&tok| tok == "brd")
+            .and_then(|idx| cols.get(idx + 1))
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        out.push((ip, bcast));
+    }
+    out
+}
+
+/// Outbound TCP discovery for Home Wi-Fi Hubs (`:8480/api/pair/hub`).
+/// Unlike UDP broadcast, outbound TCP is tracked as ESTABLISHED by Linux `nf_conntrack`
+/// and passes cleanly through Omarchy's default `ufw` firewall on the kid's computer.
+async fn discover_lan_hubs_tcp(port: u16) -> Vec<(String, String)> {
+    let local_subnets = local_lan_ipv4_subnets().await;
+    let self_ips: HashSet<Ipv4Addr> = local_subnets.iter().map(|(ip, _)| *ip).collect();
+
+    // Pass 1: Fast probe of active ARP/neighbor table entries (~100ms).
+    let mut neigh_ips = Vec::new();
+    if let Ok(output) = Command::new("ip").args(["-4", "neigh", "show"]).output().await
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let Some(ip_s) = cols.first() else { continue };
+            if cols.last().is_some_and(|s| *s == "FAILED") {
+                continue;
+            }
+            if let Some(dev_idx) = cols.iter().position(|&t| t == "dev")
+                && cols.get(dev_idx + 1).is_some_and(|i| is_ignored_lan_iface(i))
+            {
+                continue;
+            }
+            if let Ok(ip) = ip_s.parse::<Ipv4Addr>()
+                && is_rfc1918_lan(ip)
+                && !self_ips.contains(&ip)
+                && !neigh_ips.contains(&ip)
+            {
+                neigh_ips.push(ip);
+            }
+        }
+    }
+
+    let found = probe_lan_tcp_candidates(&neigh_ips, port).await;
+    if !found.is_empty() {
+        return found;
+    }
+
+    // Pass 2: Parallel /24 RFC1918 subnet sweep (capped at 2 unique /24s, ~0.8s total).
+    let mut seen_prefixes = HashSet::new();
+    let mut sweep_ips = Vec::new();
+    let neigh_set: HashSet<Ipv4Addr> = neigh_ips.into_iter().collect();
+    for (local_ip, _) in &local_subnets {
+        let [a, b, c, _] = local_ip.octets();
+        if !seen_prefixes.insert((a, b, c)) {
+            continue;
+        }
+        for host in 1u8..=254u8 {
+            let candidate = Ipv4Addr::new(a, b, c, host);
+            if !self_ips.contains(&candidate) && !neigh_set.contains(&candidate) {
+                sweep_ips.push(candidate);
+            }
+        }
+        if seen_prefixes.len() >= 2 {
+            break;
+        }
+    }
+
+    probe_lan_tcp_candidates(&sweep_ips, port).await
+}
+
+async fn probe_lan_tcp_candidates(ips: &[Ipv4Addr], port: u16) -> Vec<(String, String)> {
+    if ips.is_empty() {
+        return Vec::new();
+    }
+    let sem = Arc::new(Semaphore::new(64));
+    let mut handles = Vec::with_capacity(ips.len());
+    for &ip in ips {
+        let permit_sem = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire().await.ok()?;
+            let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+            let stream = tokio::time::timeout(Duration::from_millis(220), TcpStream::connect(addr))
+                .await
+                .ok()?
+                .ok()?;
+            drop(stream);
+            let base = format!("http://{ip}:{port}");
+            let info = crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 2)
+                .await
+                .ok()?;
+            if info.get("vesper_hub").and_then(Value::as_bool) == Some(true) {
+                let name = info
+                    .get("device_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Vesper Hub")
+                    .to_string();
+                Some((base, name))
+            } else {
+                None
+            }
+        }));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for h in handles {
+        if let Ok(Some((url, name))) = h.await
+            && seen.insert(url.clone())
+        {
+            out.push((url, name));
         }
     }
     out

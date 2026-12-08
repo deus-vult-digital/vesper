@@ -2,6 +2,21 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.9.1] — 2026-12-08
+
+### Added
+- **Automatic Child Creation on Pairing & Remote-Only Hub Children**:
+  - Pairing a kid's computer (via either **Accept & Connect** on the kid's PC or entering the 6-digit code on the Hub) now automatically discovers the kid's Linux account (including single-user Omarchy laptops) and creates the child profile on **both** the parent Hub and the kid's Spoke immediately.
+  - Parent Hubs now support remote-only child accounts (Linux accounts that live on a kid's separate PC rather than in the parent Hub's `/etc/passwd`) using deterministic synthetic UIDs (`>= 1_000_000`) while safely skipping local `nftables` and local SSH key entries for remote-only children.
+  - Paired Spokes now report `local_users` in heartbeats and auto-enroll Hub-managed children whose local Linux accounts exist on that Spoke; already-paired Spokes surface 1-click **+ Enroll** buttons right on **Overview** and **Setup → 01 · Kid's Computers**.
+
+### Fixed
+- **Home Wi-Fi (LAN) auto-discovery through Omarchy's default `ufw` firewall**:
+  - Added UFW-safe outbound TCP discovery on port `8480` (`GET /api/pair/hub`) via active ARP/neighbor table probing plus a fast bounded parallel `/24` RFC1918 subnet sweep alongside per-interface directed UDP broadcast (`8481`), fixing LAN discovery when `ufw` drops unsolicited UDP broadcast replies on the kid's PC.
+  - Kept LAN-discovered Hubs pinned to their reachable `http://<lan-ip>:8480` URL instead of redirecting non-Tailscale kid PCs to a Hub's Tailscale Serve URL.
+- **Omarchy Pairing Popup (`Overlay.qml`) UI Polish**:
+  - Redesigned the incoming pairing dialog with a shield badge header, accent eyebrow (`VESPER · PAIRING REQUEST`), a dedicated framed 6-digit code card with wide letter-spacing, a clean divider, balanced `Accept & Connect` / `Decline` buttons, and automatic dismissal once pairing completes.
+
 ## [0.9.0] — 2026-12-08
 
 ### Added

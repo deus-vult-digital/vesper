@@ -138,6 +138,22 @@ pub fn discover_candidate_accounts(enrolled_usernames: &HashSet<String>) -> Vec<
     })
 }
 
+/// Discovers human login accounts on a kid's Spoke computer for pairing & Hub enrollment.
+/// Prefers non-admin accounts, but falls back to all regular human login accounts (UID 1000..65534)
+/// when a single-user Omarchy/Linux laptop only has an initial `wheel` user.
+pub fn discover_spoke_accounts(enrolled_usernames: &HashSet<String>) -> Vec<CandidateAccount> {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let non_admin = parse_passwd_candidates(&passwd, enrolled_usernames, |user| {
+        username_is_admin(user).unwrap_or(false)
+    });
+    if !non_admin.is_empty() {
+        return non_admin;
+    }
+    parse_passwd_candidates(&passwd, enrolled_usernames, |_| false)
+}
+
 fn parse_tailscale_status_json(val: &Value, info: &mut TailscaleInfo) {
     let backend = val
         .get("BackendState")

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 use vesper_common::auth::{
-    PeerIdentity, authorize, hash_pin, uid_for_username, username_is_admin, verify_pin,
+    PeerIdentity, authorize, hash_pin, uid_for_username, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{
@@ -63,6 +63,26 @@ const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 
 pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
+/// Synthetic UID range used on a Hub for child accounts that live on remote Spoke computers
+/// rather than in this Hub's local `/etc/passwd`.
+pub const REMOTE_UID_BASE: u32 = 1_000_000;
+
+pub fn synthetic_remote_uid(username: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in username.trim().as_bytes() {
+        hash ^= u32::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    REMOTE_UID_BASE + (hash % 500_000)
+}
+
+fn next_remote_uid(store: &Store, username: &str) -> u32 {
+    let mut uid = synthetic_remote_uid(username);
+    while store.get_child_by_uid(uid).ok().flatten().is_some() {
+        uid = uid.saturating_add(1);
+    }
+    uid
+}
 const WEB_TICKET_TTL_SECS: u64 = 30;
 const WEB_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 const WEB_AUTH_RATE_LIMIT_UID: u32 = 0;
@@ -373,12 +393,27 @@ impl DaemonState {
             .lock()
             .expect("hub pairing lock")
             .accept_local(&body.device_id, &body.nonce, code, payload)?;
-        let _ = self.lock_store().append_audit(
-            AuditSeverity::Info,
-            "local-accept",
-            "spoke_pairing_approved",
-            &format!("kid's computer '{approved_name}' ({}) accepted Hub pairing request directly (kids: {kids:?})", body.device_id),
-        );
+        let owner_user = self.get_owner().map(|o| o.username);
+        let auto_enrolled = {
+            let store = self.lock_store();
+            let added = self.enroll_hub_children_from_pairing(
+                &store,
+                &kids,
+                &dev.candidate_users,
+                owner_user.as_deref(),
+                "local-accept",
+            );
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                "local-accept",
+                "spoke_pairing_approved",
+                &format!("kid's computer '{approved_name}' ({}) accepted Hub pairing request directly (kids: {kids:?}, auto_enrolled: {added:?})", body.device_id),
+            );
+            added
+        };
+        if !auto_enrolled.is_empty() {
+            info!(device = %approved_name, enrolled = ?auto_enrolled, "auto-enrolled remote kid account(s) on Hub");
+        }
         self.emit(Event::UnclaimedDevicesChanged { count: remaining });
         Ok(PairPollResponse { status: "approved".to_string(), grant: Some(sealed), hub_name: None })
     }
@@ -432,10 +467,11 @@ impl DaemonState {
             }
             for kid in kids {
                 let k = kid.trim();
-                if k.is_empty() || username_is_admin(k).unwrap_or(false) {
+                if k.is_empty() || k == "root" {
                     continue;
                 }
                 if let Some(uid) = uid_for_username(k)
+                    && uid > 0
                     && store.get_child_by_username(k).ok().flatten().is_none()
                 {
                     let _ = store.add_child(uid, k, &capitalize_first(k));
@@ -637,13 +673,35 @@ impl DaemonState {
     pub fn build_setup_status(&self) -> SetupStatus { self.build_setup_status_for(None) }
 
     pub fn build_setup_status_for(&self, current_user: Option<&str>) -> SetupStatus {
-        let (owner, pin_configured, enrolled) = {
+        let (owner, pin_configured, enrolled, remote_users) = {
             let store = self.lock_store();
-            let owner = store.get_setting(SETTING_OWNER_RECORD).ok().flatten().and_then(|r| serde_json::from_str(&r).ok());
+            let owner = store.get_setting(SETTING_OWNER_RECORD).ok().flatten().and_then(|r| serde_json::from_str::<OwnerRecord>(&r).ok());
             let pin = store.get_setting(SETTING_PARENT_PIN_HASH).ok().flatten().is_some_and(|v| !v.trim().is_empty());
             let names: HashSet<String> = store.list_children().unwrap_or_default().into_iter().map(|c| c.username).collect();
-            (owner, pin, names)
+            let remote: Vec<vesper_common::protocol::CandidateAccount> = store
+                .list_sync_devices(Utc::now())
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|d| d.local_users)
+                .collect();
+            (owner, pin, names, remote)
         };
+        let owner_user = owner.as_ref().map(|o| o.username.as_str());
+        let mut candidate_accounts = discover_candidate_accounts(&enrolled);
+        let mut seen: HashSet<String> = candidate_accounts.iter().map(|c| c.username.clone()).collect();
+        for cand in remote_users {
+            if cand.username.trim().is_empty()
+                || cand.username == "root"
+                || enrolled.contains(&cand.username)
+                || owner_user.is_some_and(|o| o.eq_ignore_ascii_case(&cand.username))
+            {
+                continue;
+            }
+            if seen.insert(cand.username.clone()) {
+                candidate_accounts.push(cand);
+            }
+        }
+        candidate_accounts.sort_by(|a, b| a.username.cmp(&b.username));
         SetupStatus {
             owner,
             current_user: current_user.map(ToOwned::to_owned),
@@ -651,7 +709,7 @@ impl DaemonState {
             child_count: enrolled.len(),
             tailscale: probe_tailscale(&self.web_socket_path),
             web_access: self.get_web_access_status(),
-            candidate_accounts: discover_candidate_accounts(&enrolled),
+            candidate_accounts,
             dry_run: self.dry_run,
             co_guardians: self.get_co_guardians(),
             pam: probe_pam_status(),
@@ -661,7 +719,13 @@ impl DaemonState {
     }
 
     pub fn sync_web_policies(&self) {
-        let policies = self.lock_store().list_all_web_policies().unwrap_or_default();
+        let policies: Vec<_> = self
+            .lock_store()
+            .list_all_web_policies()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(uid, _)| *uid < REMOTE_UID_BASE)
+            .collect();
         apply_web_policies(&policies, self.dry_run);
     }
 
@@ -675,6 +739,7 @@ impl DaemonState {
                 .list_children()
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|c| c.uid < REMOTE_UID_BASE)
                 .map(|c| {
                     let en = store.is_child_remote_enabled(c.uid).unwrap_or(false);
                     (c.username, en)
@@ -1210,6 +1275,49 @@ impl DaemonState {
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
 
+    fn enroll_hub_children_from_pairing(
+        &self,
+        store: &Store,
+        kids: &[String],
+        candidates: &[vesper_common::protocol::CandidateAccount],
+        owner_username: Option<&str>,
+        actor: &str,
+    ) -> Vec<String> {
+        let mut added = Vec::new();
+        for raw_kid in kids {
+            let username = raw_kid.trim();
+            if username.is_empty()
+                || username.len() > 64
+                || username == "root"
+                || owner_username.is_some_and(|o| o.eq_ignore_ascii_case(username))
+            {
+                continue;
+            }
+            if store.get_child_by_username(username).ok().flatten().is_some() {
+                continue;
+            }
+            let uid = uid_for_username(username)
+                .filter(|&u| u > 0)
+                .unwrap_or_else(|| next_remote_uid(store, username));
+            let display = candidates
+                .iter()
+                .find(|c| c.username == username)
+                .map(|c| c.display_name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| capitalize_first(username));
+            if store.add_child(uid, username, &display).is_ok() {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    actor,
+                    "child_added",
+                    &format!("auto-enrolled {username} (uid {uid}) from paired computer"),
+                );
+                added.push(username.to_string());
+            }
+        }
+        added
+    }
+
     fn handle_add_child(&self, peer: &PeerIdentity, username: &str, explicit_uid: Option<u32>, display_name: Option<String>) -> Response {
         let username = username.trim();
         if username.is_empty() || username.len() > 64 || username == "root" {
@@ -1218,11 +1326,13 @@ impl DaemonState {
         if self.get_owner().is_some_and(|o| o.username.eq_ignore_ascii_case(username)) {
             return Response::err(ErrorCode::BadRequest, format!("cannot enroll the household owner '{username}' as a child account"));
         }
-        let Some(uid) = explicit_uid.or_else(|| uid_for_username(username)).filter(|&u| u > 0) else {
+        let is_hub = self.effective_sync_role() == SyncRole::Hub;
+        let local_uid = explicit_uid.or_else(|| uid_for_username(username)).filter(|&u| u > 0);
+        let display = display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| capitalize_first(username));
+        let store = self.lock_store();
+        let Some(uid) = local_uid.or_else(|| is_hub.then(|| next_remote_uid(&store, username))) else {
             return Response::err(ErrorCode::NotFound, format!("Linux user '{username}' not found (create the user account first or pass --uid for testing)"));
         };
-        let display = display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| username.to_string());
-        let store = self.lock_store();
         match store.add_child(uid, username, &display) {
             Ok(child) => {
                 let _ = store.append_audit(AuditSeverity::Info, &peer.username, "child_added", &format!("enrolled {username} (uid {uid})"));
@@ -1976,13 +2086,17 @@ impl DaemonState {
         for cg in &backup.co_guardians {
             let _ = self.handle_add_co_guardian(peer, cg);
         }
+        let is_hub = self.effective_sync_role() == SyncRole::Hub;
         let (mut children_updated, mut children_skipped) = (0usize, 0usize);
         {
             let store = self.lock_store();
             for entry in &backup.children {
                 let child = match store.get_child_by_username(&entry.username).ok().flatten() {
                     Some(c) => c,
-                    None => match uid_for_username(&entry.username).and_then(|uid| store.add_child(uid, &entry.username, &entry.display_name).ok()) {
+                    None => match uid_for_username(&entry.username)
+                        .or_else(|| is_hub.then(|| next_remote_uid(&store, &entry.username)))
+                        .and_then(|uid| store.add_child(uid, &entry.username, &entry.display_name).ok())
+                    {
                         Some(added) => added,
                         None => { children_skipped += 1; continue; }
                     },
@@ -2073,11 +2187,14 @@ impl DaemonState {
         let sync_token = match self.ensure_hub_token_and_enable() { Ok(t) => t, Err(r) => return r };
         let (ts_url, lan_url) = self.probe_hub_urls();
 
-        let (default_name, dev_transport) = self
+        let dev_opt = self
             .list_unclaimed_devices()
             .into_iter()
-            .find(|d| d.device_id == device_id.trim())
-            .map_or_else(|| (device_id.trim().to_string(), "lan".to_string()), |d| (d.hostname, d.transport));
+            .find(|d| d.device_id == device_id.trim());
+        let (default_name, dev_transport, dev_candidates) = dev_opt.map_or_else(
+            || (device_id.trim().to_string(), "lan".to_string(), Vec::new()),
+            |d| (d.hostname, d.transport, d.candidate_users),
+        );
 
         let hub_url = if prefer_lan || dev_transport == "lan" { lan_url.or(ts_url) } else { ts_url.or(lan_url) };
         let Some(hub_url) = hub_url else {
@@ -2085,17 +2202,35 @@ impl DaemonState {
         };
 
         let final_name = device_name.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or(&default_name).to_string();
-        let clean_kids: Vec<String> = kids.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.len() <= 32).collect();
+        let mut clean_kids: Vec<String> = kids.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.len() <= 32).collect();
+        if clean_kids.is_empty() {
+            clean_kids = dev_candidates.iter().map(|c| c.username.clone()).collect();
+        }
         let payload = PairingGrantPayload { hub_url, sync_token, device_name: final_name, kids: clean_kids.clone() };
 
         match self.hub_pairing.lock().expect("hub pairing lock").approve(device_id, code, payload) {
             Ok((approved_name, remaining)) => {
-                let _ = self.lock_store().append_audit(
-                    AuditSeverity::Info,
-                    &peer.username,
-                    "spoke_pairing_approved",
-                    &format!("approved unclaimed computer '{approved_name}' ({device_id}) via 6-digit pair code (kids: {clean_kids:?})"),
-                );
+                let owner_user = self.get_owner().map(|o| o.username);
+                let auto_enrolled = {
+                    let store = self.lock_store();
+                    let added = self.enroll_hub_children_from_pairing(
+                        &store,
+                        &clean_kids,
+                        &dev_candidates,
+                        owner_user.as_deref(),
+                        &peer.username,
+                    );
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &peer.username,
+                        "spoke_pairing_approved",
+                        &format!("approved unclaimed computer '{approved_name}' ({device_id}) via 6-digit pair code (kids: {clean_kids:?}, auto_enrolled: {added:?})"),
+                    );
+                    added
+                };
+                if !auto_enrolled.is_empty() {
+                    info!(device = %approved_name, enrolled = ?auto_enrolled, "auto-enrolled remote kid account(s) on Hub");
+                }
                 self.emit(Event::UnclaimedDevicesChanged { count: remaining });
                 Response::ok(ResponseData::PairingApproved { device_id: device_id.trim().to_string(), device_name: approved_name })
             }

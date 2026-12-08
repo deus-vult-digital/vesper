@@ -4,13 +4,16 @@ use vesper_common::protocol::{
     AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, GrantKind, MaintJobStatus,
     SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
+use vesper_common::auth::uid_for_username;
 
 use crate::maint::{describe_job_action, probe_local_maint_status};
+use crate::setup::discover_spoke_accounts;
 use crate::state::DaemonState;
 
 #[derive(Debug, Clone)]
@@ -99,11 +102,17 @@ pub fn handle_hub_heartbeat(
         } else {
             Some(req.installed_apps.as_slice())
         };
+        let local_users_opt = if req.local_users.is_empty() {
+            None
+        } else {
+            Some(req.local_users.as_slice())
+        };
         let _ = store.upsert_sync_device_meta(
             req.device_id.trim(),
             req.ssh_host.as_deref(),
             req.lan_ip.as_deref(),
             &req.active_users,
+            local_users_opt,
             req.gliff_ready,
             apps_opt,
         );
@@ -299,13 +308,31 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
         }
 
         for bundle in &resp.children {
-            let Some(local_child) = store
-                .get_child_by_username(&bundle.username)
-                .ok()
-                .flatten()
-            else {
-                // Only sync children whose Linux accounts are enrolled on this spoke.
-                continue;
+            let local_child = match store.get_child_by_username(&bundle.username).ok().flatten() {
+                Some(c) => c,
+                None => {
+                    // Auto-enroll if this Hub-managed child's Linux account exists locally on this Spoke.
+                    let Some(uid) = (bundle.username != "root")
+                        .then(|| uid_for_username(&bundle.username))
+                        .flatten()
+                        .filter(|&u| u > 0)
+                    else {
+                        continue;
+                    };
+                    match store.add_child(uid, &bundle.username, &bundle.display_name) {
+                        Ok(added) => {
+                            let _ = store.append_audit(
+                                AuditSeverity::Info,
+                                "sync",
+                                "child_added",
+                                &format!("auto-enrolled {} (uid {uid}) from Hub policy sync", added.username),
+                            );
+                            info!(username = %added.username, uid = added.uid, "auto-enrolled local child from Hub policy sync");
+                            added
+                        }
+                        Err(_) => continue,
+                    }
+                }
             };
 
             let _ = store.apply_synced_child_fields(
@@ -403,6 +430,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();
+    let local_users = discover_spoke_accounts(&HashSet::new());
     let gliff_ready = state.local_gliff_ready();
     let installed_apps = state.cached_local_installed_apps();
 
@@ -417,6 +445,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         ssh_host,
         lan_ip,
         active_users,
+        local_users,
         gliff_ready,
         installed_apps,
         bank_redemptions,
