@@ -355,7 +355,7 @@
     ? el("div", { class: "btn-row mb-10" }, ...candidates.map((c) => btn(`+ 1-Click Enroll ${c.display_name} (@${c.username})`, "hot sm", () => enrollChildWithPreset(c.username, c.display_name, state.enrollPreset))))
     : null;
 
-  function renderSetupWizardCard(compact) {
+  function renderSetupWizardCard(compact, hideEnrollStep = false) {
     const setup = state.overview.setup || { tailscale: {}, candidate_accounts: [] };
     const ts = setup.tailscale || {};
     const owner = setup.owner || null;
@@ -389,7 +389,7 @@
           ) : null
         ) : null,
 
-        stepBox("2", prog.tsDone, "Tailscale Private HTTPS & Phone PWA",
+        (!compact || !prog.tsDone) ? stepBox("2", prog.tsDone, "Tailscale Private HTTPS & Phone PWA",
           makePill(prog.tsDone ? "ok" : ts.running ? "warn" : "danger", prog.tsDone ? `Active :${ts.serve_port || 8443}` : ts.running ? "Not Exposed" : "Tailscale Offline"),
           ts.serve_active ? "Served strictly over root-only Unix socket on your Tailnet (zero open TCP ports)."
             : ts.running ? `Tailscale is connected (${ts.dns_name || "host"}). Click once to enable private HTTPS on :8443.`
@@ -401,7 +401,7 @@
               ))
             : el("div", { class: "btn-row mt-10" }, btn(state.busyTailscale ? "Enabling Tailscale Serve..." : "1-Click Enable Tailscale Serve (:8443)", "hot", () => configureTailscale(8443, false), { disabled: state.busyTailscale || !ts.installed })),
           state.showPhoneGuide ? el("div", { class: "hint" }, "On iPhone/Android (connected to Tailscale): open ", el("span", { class: "mono", style: "color:var(--fg);" }, pwaUrl), " in Safari/Chrome → Share / Menu → Add to Home Screen.") : null
-        ),
+        ) : null,
 
         (!compact || !prog.pinDone) ? stepBox("3", prog.pinDone, "Parent Unlock PIN",
           makePill(prog.pinDone ? "ok" : "warn", prog.pinDone ? "Configured" : "Not Set"),
@@ -412,7 +412,7 @@
           }, pinInput, submitBtn("Save PIN", "hot")) : null
         ) : null,
 
-        (!compact || !prog.kidDone) ? stepBox("4", prog.kidDone, "Enroll Child Linux Account",
+        (!hideEnrollStep && (!compact || !prog.kidDone)) ? stepBox("4", prog.kidDone, "Enroll Child Linux Account",
           makePill(prog.kidDone ? "ok" : "warn", prog.kidDone ? `${setup.child_count} Enrolled` : "Action Needed"),
           "Pick a starter preset, then click a detected non-admin Linux account (or enter a username below).",
           presetChips(renderCurrentTab),
@@ -648,7 +648,8 @@
         )
       ));
     }
-    if (!prog.allDone) out.push(renderSetupWizardCard(true));
+    const needsCoreSetup = !prog.ownerDone || !prog.pinDone || (!prog.tsDone && !setup.web_access?.lan_enabled);
+    if (needsCoreSetup) out.push(renderSetupWizardCard(true, kids.length === 0));
     if (kids.length === 0) { mountKeepScroll(root, out); return; }
 
     const anyLocked = kids.some((k) => k.status?.access?.lock_reason === "manual_lock");
@@ -1172,7 +1173,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.1"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.9.2"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),

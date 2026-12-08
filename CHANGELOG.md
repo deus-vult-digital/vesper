@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.9.2] — 2026-12-08
+
+### Fixed
+- **Duplicate enrollment & completed onboarding cards on Overview**:
+  - Hid already-completed Tailscale setup (Step 2) in the compact Guardian Onboarding card on Overview.
+  - Stopped showing the redundant Guardian Onboarding enrollment form alongside the 1-click **Paired Computer Ready** / **Connect a Kid's Computer** card on Overview once Owner, Tailscale, and Parent PIN are configured.
+
 ## [0.9.1] — 2026-12-08
 
 ### Added
