@@ -8,10 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
-authors = ["Deus Vult Digital"]
 
 [workspace.dependencies]
 argon2 = { version = "0.5", features = ["std"] }

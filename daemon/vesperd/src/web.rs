@@ -1,10 +1,5 @@
-use vesper_common::auth::PeerIdentity;
-use vesper_common::protocol::{
-    AppAction, AppMatchType, ConfigBackup, DaySchedule, ErrorCode, GrantKind, MaintAction,
-    PackageSource, Request, Response, ResponseData, RewardPreset, SyncHeartbeatRequest, SyncRole,
-    WebFilterPolicy,
-};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -15,16 +10,20 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
-
-use crate::notify::{
-    NotificationConfig, dispatch_test_notification, dispatch_weekly_digest,
+use vesper_common::auth::PeerIdentity;
+use vesper_common::protocol::{
+    ConfigBackup, DaySchedule, ErrorCode, GrantKind, Request, Response, ResponseData,
+    SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
 };
+
+use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
 use crate::pair::PairAnnounceBody;
 use crate::state::DaemonState;
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const SESSION_COOKIE_NAME: &str = "vesper_session";
 
 const ASSET_INDEX_HTML: &str = include_str!("../../../web/index.html");
 const ASSET_APP_CSS: &str = include_str!("../../../web/app.css");
@@ -41,6 +40,12 @@ pub struct WebConfig {
     pub allow_dev_unauth: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebTransport {
+    UnixSocket,
+    Tcp,
+}
+
 pub async fn bind_web_socket(path: &Path) -> std::io::Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -51,31 +56,26 @@ pub async fn bind_web_socket(path: &Path) -> std::io::Result<UnixListener> {
         let _ = fs::remove_file(path);
     }
     let listener = UnixListener::bind(path)?;
-    // Strictly owner-only (0600): when vesperd runs as root alongside tailscaled (root),
-    // local non-root users (kids) are blocked by the kernel at connect(2).
+    // Strictly owner-only (0600): local non-root users (kids) are blocked by the kernel at connect(2).
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     info!(socket = %path.display(), "listening on Tailscale-only web Unix socket (mode 0600)");
     Ok(listener)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebTransport {
-    UnixSocket,
-    Tcp,
+fn spawn_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    transport: WebTransport,
+    state: &Arc<DaemonState>,
+    config: &Arc<WebConfig>,
+) {
+    let (st, cfg) = (Arc::clone(state), Arc::clone(config));
+    tokio::spawn(async move { handle_http_connection(stream, transport, st, cfg).await });
 }
-
-const SESSION_COOKIE_NAME: &str = "vesper_session";
 
 pub async fn serve_web(listener: UnixListener, state: Arc<DaemonState>, config: Arc<WebConfig>) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
-                let state = Arc::clone(&state);
-                let config = Arc::clone(&config);
-                tokio::spawn(async move {
-                    handle_http_connection(stream, WebTransport::UnixSocket, state, config).await;
-                });
-            }
+            Ok((stream, _)) => spawn_conn(stream, WebTransport::UnixSocket, &state, &config),
             Err(e) => warn!("web socket accept error: {e}"),
         }
     }
@@ -89,13 +89,7 @@ pub async fn serve_tcp_listener(
 ) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
-                let state = Arc::clone(&state);
-                let config = Arc::clone(&config);
-                tokio::spawn(async move {
-                    handle_http_connection(stream, WebTransport::Tcp, state, config).await;
-                });
-            }
+            Ok((stream, _)) => spawn_conn(stream, WebTransport::Tcp, &state, &config),
             Err(e) => warn!("TCP web accept error: {e}"),
         }
     }
@@ -107,29 +101,16 @@ pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
     let mut reload_rx = state.subscribe_tcp_web_reload();
     loop {
         let (lan_enabled, port) = *reload_rx.borrow_and_update();
-        let bind_addr = if lan_enabled {
-            format!("0.0.0.0:{port}")
-        } else {
-            format!("127.0.0.1:{port}")
-        };
+        let bind_addr = format!("{}:{port}", if lan_enabled { "0.0.0.0" } else { "127.0.0.1" });
         let listener = match TcpListener::bind(&bind_addr).await {
             Ok(l) => {
-                info!(
-                    addr = %bind_addr,
-                    lan_enabled,
-                    "listening on Guardian Console TCP endpoint"
-                );
+                info!(addr = %bind_addr, lan_enabled, "listening on Guardian Console TCP endpoint");
                 l
             }
             Err(e) => {
                 warn!(addr = %bind_addr, "failed to bind TCP Guardian Console: {e}");
                 tokio::select! {
-                    res = reload_rx.changed() => {
-                        if res.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
+                    res = reload_rx.changed() => if res.is_err() { return; } else { continue; },
                     _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => continue,
                 }
             }
@@ -137,18 +118,10 @@ pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
 
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _)) => {
-                            let st = Arc::clone(&state);
-                            let cfg = Arc::clone(&config);
-                            tokio::spawn(async move {
-                                handle_http_connection(stream, WebTransport::Tcp, st, cfg).await;
-                            });
-                        }
-                        Err(e) => warn!("TCP web accept error: {e}"),
-                    }
-                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => spawn_conn(stream, WebTransport::Tcp, &state, &config),
+                    Err(e) => warn!("TCP web accept error: {e}"),
+                },
                 changed = reload_rx.changed() => {
                     if changed.is_err() {
                         return;
@@ -182,214 +155,167 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err((status, msg)) => {
-            let _ = write_json_response(&mut write_half, status, &json!({ "error": msg }), None).await;
+            let _ = write_json(&mut write_half, status, &json!({ "error": msg }), None).await;
             return;
         }
     };
 
-    // Machine-to-machine spoke sync heartbeat (uses constant-time Bearer token auth).
+    // Machine-to-machine spoke sync heartbeat (constant-time Bearer token auth).
     if req.method == "POST" && req.path == "/api/sync/heartbeat" {
         let (status, payload) = handle_sync_http(&req, &state);
-        let _ = write_json_response(&mut write_half, status, &payload, None).await;
+        let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
 
     // Machine-to-machine unclaimed Spoke discovery & 6-digit code pairing endpoints.
-    if req.path == "/api/pair/hub" || req.path == "/api/pair/announce" || req.path == "/api/pair/poll"
-    {
+    if matches!(
+        req.path.as_str(),
+        "/api/pair/hub" | "/api/pair/announce" | "/api/pair/poll"
+    ) {
         let (status, payload) = handle_pair_public_http(&req, &state);
-        let _ = write_json_response(&mut write_half, status, &payload, None).await;
+        let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
 
     // On TCP transport, serve static PWA assets before auth so the Sign-In gate renders cleanly.
     if transport == WebTransport::Tcp
-        && (req.method == "GET" || req.method == "HEAD")
+        && matches!(req.method.as_str(), "GET" | "HEAD")
         && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
     {
         return;
     }
 
-    // Local/LAN session auth endpoints (only active on TCP; Tailscale Serve uses SSO headers).
     if req.path.starts_with("/api/auth/") {
         handle_auth_endpoint(&mut write_half, &req, transport, &state, &config).await;
         return;
     }
 
-    // Authenticate caller based on transport.
-    let (parent_actor, admin_prefix) = match transport {
-        WebTransport::UnixSocket => {
-            let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
-            let co_guardians = state.get_co_guardians();
-            match authenticate_tailscale_parent(
-                &req.headers,
-                &config,
-                owner_login.as_deref(),
-                &co_guardians,
-            ) {
-                Ok(actor) => (actor, "tailscale"),
-                Err(msg) => {
-                    let _ =
-                        write_json_response(&mut write_half, 403, &json!({ "error": msg }), None)
-                            .await;
-                    return;
-                }
-            }
-        }
-        WebTransport::Tcp => {
-            if let Some(cookie) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
-                && let Some(actor) = state.validate_web_session(&cookie)
-            {
-                (actor, "local")
-            } else if config.allow_dev_unauth {
-                ("local-dev".to_string(), "local")
-            } else {
-                let _ = write_json_response(
-                    &mut write_half,
-                    401,
-                    &json!({ "error": "Sign in required", "auth_required": true }),
-                    None,
-                )
-                .await;
-                return;
-            }
+    let (parent_actor, admin_prefix, auth_mode) = match authenticate_request(&req, transport, &state, &config) {
+        Ok(v) => v,
+        Err((status, payload)) => {
+            let _ = write_json(&mut write_half, status, &payload, None).await;
+            return;
         }
     };
 
     debug!(method = %req.method, path = %req.path, actor = %parent_actor, "web request");
 
-    // SSE live event stream
     if req.method == "GET" && req.path == "/api/events" {
         handle_sse(&mut write_half, state).await;
         return;
     }
 
-    // Static embedded PWA assets on Tailscale Unix socket (after Tailscale identity verified)
     if transport == WebTransport::UnixSocket
-        && (req.method == "GET" || req.method == "HEAD")
+        && matches!(req.method.as_str(), "GET" | "HEAD")
         && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
     {
         return;
     }
 
-    // CSV report export (authenticated guardian only)
-    if req.method == "GET" && req.path.starts_with("/api/kids/") && req.path.ends_with("/report.csv") {
-        let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
-        if segs.len() == 4 && segs[0] == "api" && segs[1] == "kids" && segs[3] == "report.csv" {
-            let username = segs[2];
-            let days = req
-                .query
-                .get("days")
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(7)
-                .clamp(1, 90);
-            let admin_peer =
-                PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
-            match state.handle_request(
-                &admin_peer,
-                Request::GetReport {
-                    username: username.to_string(),
-                    days,
-                },
-            ) {
-                Response::Ok {
-                    data: ResponseData::Report(report),
-                } => {
-                    let mut csv = String::from("date,active_minutes,idle_minutes,bonus_minutes\n");
-                    for d in &report.days {
-                        csv.push_str(&format!(
-                            "{},{},{},{}\n",
-                            d.date,
-                            d.active_secs / 60,
-                            d.idle_secs / 60,
-                            d.bonus_mins
-                        ));
-                    }
-                    let safe_name: String = username
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                        .collect();
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"vesper-{safe_name}-{days}d.csv\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                        csv.len()
-                    );
-                    let _ = write_half.write_all(head.as_bytes()).await;
-                    let _ = write_half.write_all(csv.as_bytes()).await;
-                    let _ = write_half.flush().await;
-                    return;
-                }
-                other => {
-                    let (st, payload) = response_to_http(other);
-                    let _ = write_json_response(&mut write_half, st, &payload, None).await;
-                    return;
-                }
+    let admin = PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
+
+    // Download endpoints (CSV report & JSON config backup).
+    if req.method == "GET" && try_handle_download(&mut write_half, &req, &state, &admin).await {
+        return;
+    }
+
+    let (status, payload) = route_api(&req, &state, &admin, &parent_actor, auth_mode).await;
+    let _ = write_json(&mut write_half, status, &payload, None).await;
+}
+
+fn authenticate_request(
+    req: &HttpRequest,
+    transport: WebTransport,
+    state: &DaemonState,
+    config: &WebConfig,
+) -> Result<(String, &'static str, &'static str), (u16, Value)> {
+    match transport {
+        WebTransport::UnixSocket => {
+            let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
+            let co_guardians = state.get_co_guardians();
+            authenticate_tailscale_parent(&req.headers, config, owner_login.as_deref(), &co_guardians)
+                .map(|actor| (actor, "tailscale", "tailscale"))
+                .map_err(|msg| (403, json!({ "error": msg })))
+        }
+        WebTransport::Tcp => {
+            if let Some(cookie) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
+                && let Some(actor) = state.validate_web_session(&cookie)
+            {
+                Ok((actor, "local", "cookie"))
+            } else if config.allow_dev_unauth {
+                Ok(("local-dev".to_string(), "local", "cookie"))
+            } else {
+                Err((401, json!({ "error": "Sign in required", "auth_required": true })))
             }
         }
     }
+}
 
-    // JSON Config Backup download (authenticated guardian only)
-    if req.method == "GET" && req.path == "/api/backup/export" {
-        let admin_peer =
-            PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
-        match state.handle_request(&admin_peer, Request::ExportConfig) {
-            Response::Ok {
-                data: ResponseData::ConfigExport(backup),
-            } => {
+async fn try_handle_download<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    req: &HttpRequest,
+    state: &DaemonState,
+    admin: &PeerIdentity,
+) -> bool {
+    if req.path == "/api/backup/export" {
+        match state.handle_request(admin, Request::ExportConfig) {
+            Response::Ok { data: ResponseData::ConfigExport(backup) } => {
                 if let Ok(body) = serde_json::to_string_pretty(&backup) {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Disposition: attachment; filename=\"vesper-backup.json\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = write_half.write_all(head.as_bytes()).await;
-                    let _ = write_half.write_all(body.as_bytes()).await;
-                    let _ = write_half.flush().await;
-                    return;
+                    let _ = write_download(w, "application/json; charset=utf-8", "vesper-backup.json", body.as_bytes()).await;
+                    return true;
                 }
             }
             other => {
                 let (st, payload) = response_to_http(other);
-                let _ = write_json_response(&mut write_half, st, &payload, None).await;
-                return;
+                let _ = write_json(w, st, &payload, None).await;
+                return true;
             }
         }
     }
 
-    // API endpoints
-    let admin_peer = PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
-    let auth_mode = if transport == WebTransport::UnixSocket {
-        "tailscale"
-    } else {
-        "cookie"
-    };
-    let (status, payload) = route_api(&req, &state, &admin_peer, &parent_actor, auth_mode).await;
-    let _ = write_json_response(&mut write_half, status, &payload, None).await;
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    if let ["api", "kids", username, "report.csv"] = segs.as_slice() {
+        let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
+        match state.handle_request(admin, Request::GetReport { username: (*username).to_string(), days }) {
+            Response::Ok { data: ResponseData::Report(report) } => {
+                let mut csv = String::from("date,active_minutes,idle_minutes,bonus_minutes\n");
+                for d in &report.days {
+                    csv.push_str(&format!("{},{},{},{}\n", d.date, d.active_secs / 60, d.idle_secs / 60, d.bonus_mins));
+                }
+                let safe: String = username.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+                let filename = format!("vesper-{safe}-{days}d.csv");
+                let _ = write_download(w, "text/csv; charset=utf-8", &filename, csv.as_bytes()).await;
+            }
+            other => {
+                let (st, payload) = response_to_http(other);
+                let _ = write_json(w, st, &payload, None).await;
+            }
+        }
+        return true;
+    }
+    false
 }
 
-async fn try_serve_static<W: AsyncWrite + Unpin>(
-    write_half: &mut W,
-    path: &str,
-    head_only: bool,
-) -> bool {
+async fn try_serve_static<W: AsyncWrite + Unpin>(w: &mut W, path: &str, head_only: bool) -> bool {
     let asset: Option<(&str, &[u8])> = match path {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", ASSET_INDEX_HTML.as_bytes())),
         "/app.css" => Some(("text/css; charset=utf-8", ASSET_APP_CSS.as_bytes())),
-        "/app.js" => Some((
-            "application/javascript; charset=utf-8",
-            ASSET_APP_JS.as_bytes(),
-        )),
-        "/manifest.webmanifest" => Some((
-            "application/manifest+json; charset=utf-8",
-            ASSET_MANIFEST.as_bytes(),
-        )),
-        "/sw.js" => Some((
-            "application/javascript; charset=utf-8",
-            ASSET_SW_JS.as_bytes(),
-        )),
+        "/app.js" => Some(("application/javascript; charset=utf-8", ASSET_APP_JS.as_bytes())),
+        "/manifest.webmanifest" => Some(("application/manifest+json; charset=utf-8", ASSET_MANIFEST.as_bytes())),
+        "/sw.js" => Some(("application/javascript; charset=utf-8", ASSET_SW_JS.as_bytes())),
         "/icon.svg" => Some(("image/svg+xml", ASSET_ICON_SVG.as_bytes())),
         _ => None,
     };
     if let Some((ct, body)) = asset {
-        let _ = write_static_response(write_half, ct, body, head_only).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = w.write_all(head.as_bytes()).await;
+        if !head_only {
+            let _ = w.write_all(body).await;
+        }
+        let _ = w.flush().await;
         true
     } else {
         false
@@ -397,109 +323,61 @@ async fn try_serve_static<W: AsyncWrite + Unpin>(
 }
 
 async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
-    write_half: &mut W,
+    w: &mut W,
     req: &HttpRequest,
     transport: WebTransport,
     state: &DaemonState,
     config: &WebConfig,
 ) {
+    let cookie_hdr = |val: &str, max_age: u32| {
+        format!("{SESSION_COOKIE_NAME}={val}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}")
+    };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/auth/status") => {
             let setup = state.build_setup_status();
-            let (authenticated, actor, mode) = match transport {
-                WebTransport::UnixSocket => {
-                    let owner_login = setup.owner.as_ref().and_then(|o| o.tailscale_login.as_deref());
-                    match authenticate_tailscale_parent(
-                        &req.headers,
-                        config,
-                        owner_login,
-                        &setup.co_guardians,
-                    ) {
-                        Ok(a) => (true, Some(a), "tailscale"),
-                        Err(_) => (false, None, "tailscale"),
-                    }
-                }
-                WebTransport::Tcp => {
-                    if let Some(c) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
-                        && let Some(a) = state.validate_web_session(&c)
-                    {
-                        (true, Some(a), "cookie")
-                    } else if config.allow_dev_unauth {
-                        (true, Some("local-dev".to_string()), "cookie")
-                    } else {
-                        (false, None, "cookie")
-                    }
-                }
-            };
-            let _ = write_json_response(
-                write_half,
+            let mode = if transport == WebTransport::UnixSocket { "tailscale" } else { "cookie" };
+            let actor = authenticate_request(req, transport, state, config).ok().map(|(a, _, _)| a);
+            let _ = write_json(
+                w,
                 200,
-                &json!({
-                    "authenticated": authenticated,
-                    "auth_mode": mode,
-                    "actor": actor,
-                    "pin_configured": setup.pin_configured,
-                }),
+                &json!({ "authenticated": actor.is_some(), "auth_mode": mode, "actor": actor, "pin_configured": setup.pin_configured }),
                 None,
             )
             .await;
         }
         ("POST", "/api/auth/ticket") => {
-            let body: TicketExchangeBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = write_json_response(write_half, 400, &json!({ "error": e }), None).await;
-                    return;
-                }
+            let v = match parse_value(&req.body) {
+                Ok(v) => v,
+                Err(e) => { let _ = write_json(w, 400, &json!({ "error": e }), None).await; return; }
             };
-            match state.consume_web_ticket(&body.ticket) {
+            let ticket = match req_field::<String>(&v, "ticket") {
+                Ok(t) => t,
+                Err(e) => { let _ = write_json(w, 400, &json!({ "error": e }), None).await; return; }
+            };
+            match state.consume_web_ticket(&ticket) {
                 Some((session, actor)) => {
-                    let cookie = format!(
-                        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-                    );
-                    let _ = write_json_response(
-                        write_half,
-                        200,
-                        &json!({ "ok": true, "actor": actor }),
-                        Some(&cookie),
-                    )
-                    .await;
+                    let _ = write_json(w, 200, &json!({ "ok": true, "actor": actor }), Some(&cookie_hdr(&session, 86400))).await;
                 }
                 None => {
-                    let _ = write_json_response(
-                        write_half,
-                        401,
-                        &json!({ "error": "Invalid or expired launch ticket" }),
-                        None,
-                    )
-                    .await;
+                    let _ = write_json(w, 401, &json!({ "error": "Invalid or expired launch ticket" }), None).await;
                 }
             }
         }
         ("POST", "/api/auth/login") => {
-            let body: PinBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = write_json_response(write_half, 400, &json!({ "error": e }), None).await;
-                    return;
-                }
+            let v = match parse_value(&req.body) {
+                Ok(v) => v,
+                Err(e) => { let _ = write_json(w, 400, &json!({ "error": e }), None).await; return; }
             };
-            match state.verify_web_pin_login(&body.pin) {
+            let pin = match req_field::<String>(&v, "pin") {
+                Ok(p) => p,
+                Err(e) => { let _ = write_json(w, 400, &json!({ "error": e }), None).await; return; }
+            };
+            match state.verify_web_pin_login(&pin) {
                 Ok((session, actor)) => {
-                    let cookie = format!(
-                        "{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-                    );
-                    let _ = write_json_response(
-                        write_half,
-                        200,
-                        &json!({ "ok": true, "actor": actor }),
-                        Some(&cookie),
-                    )
-                    .await;
+                    let _ = write_json(w, 200, &json!({ "ok": true, "actor": actor }), Some(&cookie_hdr(&session, 86400))).await;
                 }
                 Err((code, msg)) => {
-                    let _ = write_json_response(write_half, code, &json!({ "error": msg }), None)
-                        .await;
+                    let _ = write_json(w, code, &json!({ "error": msg }), None).await;
                 }
             }
         }
@@ -507,37 +385,20 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
             if let Some(c) = extract_cookie(&req.headers, SESSION_COOKIE_NAME) {
                 state.revoke_web_session(&c);
             }
-            let clear_cookie =
-                format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
-            let _ = write_json_response(
-                write_half,
-                200,
-                &json!({ "ok": true }),
-                Some(&clear_cookie),
-            )
-            .await;
+            let _ = write_json(w, 200, &json!({ "ok": true }), Some(&cookie_hdr("", 0))).await;
         }
         _ => {
-            let _ = write_json_response(write_half, 404, &json!({ "error": "not found" }), None)
-                .await;
+            let _ = write_json(w, 404, &json!({ "error": "not found" }), None).await;
         }
     }
 }
 
 fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<String> {
-    let raw = headers.get("cookie")?;
-    for part in raw.split(';') {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=')
-            && k.trim() == name
-        {
-            let val = v.trim();
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    headers.get("cookie")?.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        let val = v.trim();
+        (k.trim() == name && !val.is_empty()).then(|| val.to_string())
+    })
 }
 
 fn authenticate_tailscale_parent(
@@ -553,218 +414,48 @@ fn authenticate_tailscale_parent(
 
     match login {
         Some(user) => {
-            let has_explicit = !config.allowed_parents.is_empty();
-            let in_explicit = config
-                .allowed_parents
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(&user));
-            let matches_owner = owner_login.is_some_and(|o| o.eq_ignore_ascii_case(&user));
-            let matches_co = co_guardians
-                .iter()
-                .any(|cg| cg.eq_ignore_ascii_case(&user));
-            if (has_explicit || owner_login.is_some() || !co_guardians.is_empty())
-                && !in_explicit
-                && !matches_owner
-                && !matches_co
-            {
-                return Err(format!(
-                    "Tailscale user '{user}' is not an authorized household guardian"
-                ));
+            let restricted = !config.allowed_parents.is_empty() || owner_login.is_some() || !co_guardians.is_empty();
+            let allowed = config.allowed_parents.iter().any(|a| a.eq_ignore_ascii_case(&user))
+                || owner_login.is_some_and(|o| o.eq_ignore_ascii_case(&user))
+                || co_guardians.iter().any(|cg| cg.eq_ignore_ascii_case(&user));
+            if restricted && !allowed {
+                return Err(format!("Tailscale user '{user}' is not an authorized household guardian"));
             }
             Ok(user)
         }
         None if config.allow_dev_unauth => Ok("local-dev".to_string()),
-        None => Err(
-            "Tailscale identity header missing; access must come through tailscale serve"
-                .to_string(),
-        ),
+        None => Err("Tailscale identity header missing; access must come through tailscale serve".to_string()),
     }
 }
 
-async fn handle_sse<W: AsyncWrite + Unpin>(write_half: &mut W, state: Arc<DaemonState>) {
+async fn handle_sse<W: AsyncWrite + Unpin>(w: &mut W, state: Arc<DaemonState>) {
     let headers = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: keep-alive\r\n",
-        "X-Accel-Buffering: no\r\n\r\n",
-        ": connected\n\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n",
+        "Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
     );
-    if write_half.write_all(headers.as_bytes()).await.is_err() {
+    if w.write_all(headers.as_bytes()).await.is_err() {
         return;
     }
-    let _ = write_half.flush().await;
+    let _ = w.flush().await;
 
     let mut rx = state.subscribe();
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(25));
     loop {
         tokio::select! {
-            recv = rx.recv() => {
-                match recv {
-                    Ok(evt) => {
-                        if let Ok(json_str) = serde_json::to_string(&evt) {
-                            let frame = format!("event: vesper\ndata: {json_str}\n\n");
-                            if write_half.write_all(frame.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            let _ = write_half.flush().await;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
-                }
-            }
+            recv = rx.recv() => match recv {
+                Ok(evt) => if let Ok(s) = serde_json::to_string(&evt) {
+                    if w.write_all(format!("event: vesper\ndata: {s}\n\n").as_bytes()).await.is_err() { break; }
+                    let _ = w.flush().await;
+                },
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
             _ = keepalive.tick() => {
-                if write_half.write_all(b": ping\n\n").await.is_err() {
-                    break;
-                }
-                let _ = write_half.flush().await;
+                if w.write_all(b": ping\n\n").await.is_err() { break; }
+                let _ = w.flush().await;
             }
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct AddChildBody {
-    username: String,
-    display_name: Option<String>,
-    uid: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GrantBody {
-    minutes: u32,
-    kind: Option<GrantKind>,
-    target: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LockBody {
-    minutes: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScheduleBody {
-    schedules: Vec<DaySchedule>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AddAppRuleBody {
-    label: String,
-    match_type: AppMatchType,
-    match_value: String,
-    action: AppAction,
-    daily_limit_mins: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResolveRequestBody {
-    approve: bool,
-    override_mins: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PinBody {
-    pin: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TailscaleSetupBody {
-    #[serde(default = "default_https_port")]
-    https_port: u16,
-    #[serde(default)]
-    disable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ClaimOwnerBody {
-    display_name: Option<String>,
-    tailscale_login: Option<String>,
-    pin: Option<String>,
-    #[serde(default)]
-    enable_tailscale: bool,
-    #[serde(default = "default_https_port")]
-    https_port: u16,
-}
-
-#[derive(Debug, Deserialize)]
-struct AddRemoteKeyBody {
-    label: String,
-    public_key: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SetChildRemoteBody {
-    enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct RunMaintJobBody {
-    device_id: Option<String>,
-    action: MaintAction,
-    source: Option<PackageSource>,
-    package_name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TicketExchangeBody {
-    ticket: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct LanWebBody {
-    enabled: bool,
-    port: Option<u16>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FamilyPauseBody {
-    minutes: Option<u32>,
-    reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FocusModeBody {
-    minutes: Option<u32>,
-    #[serde(default)]
-    pause_budget: bool,
-    reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CoGuardianBody {
-    login: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RewardPresetsBody {
-    presets: Vec<RewardPreset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HolidayBody {
-    enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApproveUnclaimedBody {
-    device_id: String,
-    code: String,
-    device_name: Option<String>,
-    #[serde(default)]
-    kids: Vec<String>,
-    #[serde(default)]
-    prefer_lan: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChallengeUnclaimedBody {
-    device_id: String,
-}
-
-fn default_https_port() -> u16 {
-    8443
 }
 
 #[derive(Debug, Serialize)]
@@ -775,6 +466,36 @@ struct OverviewChild {
     web_policy: WebFilterPolicy,
 }
 
+fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))
+}
+
+fn parse_value(body: &[u8]) -> Result<Value, String> {
+    if body.is_empty() {
+        Ok(Value::Object(Default::default()))
+    } else {
+        parse_json(body)
+    }
+}
+
+fn req_field<T: DeserializeOwned>(v: &Value, key: &str) -> Result<T, String> {
+    let val = v.get(key).ok_or_else(|| format!("invalid JSON body: missing field `{key}`"))?;
+    serde_json::from_value(val.clone()).map_err(|e| format!("invalid field `{key}`: {e}"))
+}
+
+fn opt_field<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Option<T>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => serde_json::from_value(val.clone())
+            .map(Some)
+            .map_err(|e| format!("invalid field `{key}`: {e}")),
+    }
+}
+
+fn def_field<T: DeserializeOwned>(v: &Value, key: &str, default: T) -> Result<T, String> {
+    Ok(opt_field(v, key)?.unwrap_or(default))
+}
+
 async fn route_api(
     req: &HttpRequest,
     state: &DaemonState,
@@ -782,639 +503,289 @@ async fn route_api(
     actor: &str,
     auth_mode: &str,
 ) -> (u16, Value) {
-    let segs: Vec<&str> = req
-        .path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let run = |r: Request| response_to_http(state.handle_request(admin, r));
+    let bad = |e: String| (400, json!({ "error": e }));
+
+    macro_rules! json_body {
+        () => {
+            match parse_value(&req.body) {
+                Ok(v) => v,
+                Err(e) => return bad(e),
+            }
+        };
+    }
+    macro_rules! field {
+        ($v:expr, $k:expr) => {
+            match req_field(&$v, $k) {
+                Ok(val) => val,
+                Err(e) => return bad(e),
+            }
+        };
+    }
+    macro_rules! opt {
+        ($v:expr, $k:expr) => {
+            match opt_field(&$v, $k) {
+                Ok(val) => val,
+                Err(e) => return bad(e),
+            }
+        };
+    }
+    macro_rules! def {
+        ($v:expr, $k:expr, $d:expr) => {
+            match def_field(&$v, $k, $d) {
+                Ok(val) => val,
+                Err(e) => return bad(e),
+            }
+        };
+    }
 
     match (req.method.as_str(), segs.as_slice()) {
-        ("GET", ["api", "overview"]) => {
-            let children_status = match state.handle_request(admin, Request::GetStatus { username: None }) {
-                Response::Ok {
-                    data: ResponseData::Status { children, .. },
-                } => children,
-                other => return response_to_http(other),
-            };
-            let mut enriched = Vec::with_capacity(children_status.len());
-            for st in children_status {
-                let schedules = match state.handle_request(
-                    admin,
-                    Request::GetSchedule {
-                        username: st.child.username.clone(),
-                    },
-                ) {
-                    Response::Ok {
-                        data: ResponseData::Schedules { schedules, .. },
-                    } => schedules,
-                    _ => Vec::new(),
-                };
-                let app_rules = match state.handle_request(
-                    admin,
-                    Request::ListAppRules {
-                        username: st.child.username.clone(),
-                    },
-                ) {
-                    Response::Ok {
-                        data: ResponseData::AppRules { rules, .. },
-                    } => rules,
-                    _ => Vec::new(),
-                };
-                let web_policy = match state.handle_request(
-                    admin,
-                    Request::GetWebPolicy {
-                        username: st.child.username.clone(),
-                    },
-                ) {
-                    Response::Ok {
-                        data: ResponseData::WebPolicy { policy, .. },
-                    } => policy,
-                    _ => WebFilterPolicy::default(),
-                };
-                enriched.push(OverviewChild {
-                    status: st,
-                    schedules,
-                    app_rules,
-                    web_policy,
-                });
-            }
-            let requests = match state.handle_request(
-                admin,
-                Request::ListRequests {
-                    include_resolved: false,
-                },
-            ) {
-                Response::Ok {
-                    data: ResponseData::Requests { requests },
-                } => requests,
-                _ => Vec::new(),
-            };
-            let audit = match state.handle_request(admin, Request::GetAudit { limit: 25 }) {
-                Response::Ok {
-                    data: ResponseData::Audit { entries },
-                } => entries,
-                _ => Vec::new(),
-            };
-            let notifications = state.get_notification_config();
-            let mut sync_info = match state.handle_request(admin, Request::SyncStatus) {
-                Response::Ok {
-                    data:
-                        ResponseData::SyncStatus {
-                            role,
-                            device_id,
-                            device_name,
-                            hub_url,
-                            devices,
-                        },
-                } => json!({
-                    "role": role,
-                    "device_id": device_id,
-                    "device_name": device_name,
-                    "hub_url": hub_url,
-                    "devices": devices,
-                }),
-                _ => json!({ "role": "standalone", "devices": [] }),
-            };
-            if let Some(obj) = sync_info.as_object_mut() {
-                obj.insert(
-                    "unclaimed".to_string(),
-                    json!(state.list_unclaimed_devices()),
-                );
-            }
-            let setup_info = state.build_setup_status();
-            let remote_info = state.build_remote_status();
-            let maint_info = state.build_maint_overview();
-            let theme_info = state.get_theme();
-            (
-                200,
-                json!({
-                    "actor": actor,
-                    "auth_mode": auth_mode,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "children": enriched,
-                    "pending_requests": requests,
-                    "audit": audit,
-                    "notifications": notifications,
-                    "sync": sync_info,
-                    "setup": setup_info,
-                    "remote": remote_info,
-                    "maint": maint_info,
-                    "theme": theme_info,
-                }),
-            )
-        }
+        ("GET", ["api", "overview"]) => build_overview_json(state, admin, actor, auth_mode),
 
         ("POST", ["api", "kids"]) => {
-            let body: AddChildBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::AddChild {
-                    username: body.username,
-                    uid: body.uid,
-                    display_name: body.display_name,
-                },
-            ))
+            let v = json_body!();
+            run(Request::AddChild { username: field!(v, "username"), uid: opt!(v, "uid"), display_name: opt!(v, "display_name") })
         }
-
-        ("DELETE", ["api", "kids", username]) => response_to_http(state.handle_request(
-            admin,
-            Request::RemoveChild {
-                username: (*username).to_string(),
-            },
-        )),
-
-        ("POST", ["api", "kids", username, "grant"]) => {
-            let body: GrantBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::GrantTime {
-                    username: (*username).to_string(),
-                    kind: body.kind.unwrap_or(GrantKind::ScreenTime),
-                    minutes: body.minutes,
-                    target: body.target,
-                    reason: body.reason,
-                },
-            ))
+        ("DELETE", ["api", "kids", u]) => run(Request::RemoveChild { username: (*u).to_string() }),
+        ("POST", ["api", "kids", u, "grant"]) => {
+            let v = json_body!();
+            run(Request::GrantTime {
+                username: (*u).to_string(),
+                kind: def!(v, "kind", GrantKind::ScreenTime),
+                minutes: field!(v, "minutes"),
+                target: opt!(v, "target"),
+                reason: opt!(v, "reason"),
+            })
         }
-
-        ("POST", ["api", "kids", username, "lock"]) => {
-            let body: LockBody = if req.body.is_empty() {
-                LockBody { minutes: None }
-            } else {
-                match parse_json_body(&req.body) {
-                    Ok(b) => b,
-                    Err(e) => return (400, json!({ "error": e })),
-                }
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::LockChild {
-                    username: (*username).to_string(),
-                    minutes: body.minutes,
-                },
-            ))
+        ("POST", ["api", "kids", u, "lock"]) => {
+            let v = json_body!();
+            run(Request::LockChild { username: (*u).to_string(), minutes: opt!(v, "minutes") })
         }
-
-        ("POST", ["api", "kids", username, "unlock"]) => response_to_http(state.handle_request(
-            admin,
-            Request::UnlockChild {
-                username: (*username).to_string(),
-            },
-        )),
-
-        ("PUT", ["api", "kids", username, "schedule"]) => {
-            let body: ScheduleBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetSchedule {
-                    username: (*username).to_string(),
-                    schedules: body.schedules,
-                },
-            ))
+        ("POST", ["api", "kids", u, "unlock"]) => run(Request::UnlockChild { username: (*u).to_string() }),
+        ("PUT", ["api", "kids", u, "schedule"]) => {
+            let v = json_body!();
+            run(Request::SetSchedule { username: (*u).to_string(), schedules: field!(v, "schedules") })
         }
-
-        ("POST", ["api", "kids", username, "apps"]) => {
-            let body: AddAppRuleBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::AddAppRule {
-                    username: (*username).to_string(),
-                    label: body.label,
-                    match_type: body.match_type,
-                    match_value: body.match_value,
-                    action: body.action,
-                    daily_limit_mins: body.daily_limit_mins,
-                },
-            ))
+        ("POST", ["api", "kids", u, "apps"]) => {
+            let v = json_body!();
+            run(Request::AddAppRule {
+                username: (*u).to_string(),
+                label: field!(v, "label"),
+                match_type: field!(v, "match_type"),
+                match_value: field!(v, "match_value"),
+                action: field!(v, "action"),
+                daily_limit_mins: opt!(v, "daily_limit_mins"),
+            })
         }
-
-        ("DELETE", ["api", "apps", rule_id]) => response_to_http(state.handle_request(
-            admin,
-            Request::RemoveAppRule {
-                rule_id: (*rule_id).to_string(),
-            },
-        )),
-
-        ("GET", ["api", "kids", username, "web-filter"]) => response_to_http(state.handle_request(
-            admin,
-            Request::GetWebPolicy {
-                username: (*username).to_string(),
-            },
-        )),
-
-        ("PUT", ["api", "kids", username, "web-filter"]) => {
-            let policy: WebFilterPolicy = match parse_json_body(&req.body) {
-                Ok(p) => p,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetWebPolicy {
-                    username: (*username).to_string(),
-                    policy,
-                },
-            ))
-        }
-
-        ("GET", ["api", "kids", username, "report"]) => {
-            let days = req
-                .query
-                .get("days")
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(7);
-            let screen = match state.handle_request(
-                admin,
-                Request::GetReport {
-                    username: (*username).to_string(),
-                    days,
-                },
-            ) {
-                Response::Ok {
-                    data: ResponseData::Report(r),
-                } => r,
+        ("DELETE", ["api", "apps", id]) => run(Request::RemoveAppRule { rule_id: (*id).to_string() }),
+        ("GET", ["api", "apps", "installed"]) => match state.handle_request(admin, Request::DiscoverApps) {
+            Response::Ok { data: ResponseData::InstalledApps { apps } } => (200, json!({ "apps": apps })),
+            other => response_to_http(other),
+        },
+        ("GET", ["api", "kids", u, "web-filter"]) => run(Request::GetWebPolicy { username: (*u).to_string() }),
+        ("PUT", ["api", "kids", u, "web-filter"]) => match parse_json::<WebFilterPolicy>(&req.body) {
+            Ok(policy) => run(Request::SetWebPolicy { username: (*u).to_string(), policy }),
+            Err(e) => bad(e),
+        },
+        ("GET", ["api", "kids", u, "report"]) => {
+            let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
+            let screen = match state.handle_request(admin, Request::GetReport { username: (*u).to_string(), days }) {
+                Response::Ok { data: ResponseData::Report(r) } => r,
                 other => return response_to_http(other),
             };
-            let apps = match state.handle_request(
-                admin,
-                Request::GetAppUsage {
-                    username: (*username).to_string(),
-                    days,
-                },
-            ) {
-                Response::Ok {
-                    data: ResponseData::AppUsage { days, .. },
-                } => days,
+            let apps = match state.handle_request(admin, Request::GetAppUsage { username: (*u).to_string(), days }) {
+                Response::Ok { data: ResponseData::AppUsage { days, .. } } => days,
                 _ => Vec::new(),
             };
             (200, json!({ "report": screen, "app_usage": apps }))
         }
-
-        ("POST", ["api", "requests", req_id, "resolve"]) => {
-            let body: ResolveRequestBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::ResolveRequest {
-                    request_id: (*req_id).to_string(),
-                    approve: body.approve,
-                    override_mins: body.override_mins,
-                },
-            ))
+        ("POST", ["api", "requests", id, "resolve"]) => {
+            let v = json_body!();
+            run(Request::ResolveRequest { request_id: (*id).to_string(), approve: field!(v, "approve"), override_mins: opt!(v, "override_mins") })
         }
-
         ("POST", ["api", "settings", "pin"]) => {
-            let body: PinBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(admin, Request::SetParentPin { pin: body.pin }))
+            let v = json_body!();
+            run(Request::SetParentPin { pin: field!(v, "pin") })
         }
-
-        ("GET", ["api", "settings", "notifications"]) => {
-            (200, json!(state.get_notification_config()))
-        }
-
-        ("PUT", ["api", "settings", "notifications"]) => {
-            let cfg: NotificationConfig = match parse_json_body(&req.body) {
-                Ok(c) => c,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            match state.set_notification_config(&cfg, &admin.username) {
+        ("GET", ["api", "settings", "notifications"]) => (200, json!(state.get_notification_config())),
+        ("PUT", ["api", "settings", "notifications"]) => match parse_json::<NotificationConfig>(&req.body) {
+            Ok(cfg) => match state.set_notification_config(&cfg, &admin.username) {
                 Ok(()) => (200, json!({ "ok": true, "notifications": cfg })),
-                Err(e) => (400, json!({ "error": e })),
-            }
-        }
-
+                Err(e) => bad(e),
+            },
+            Err(e) => bad(e),
+        },
         ("POST", ["api", "settings", "notifications", "test"]) => {
-            let cfg = state.get_notification_config();
-            match dispatch_test_notification(&cfg).await {
+            match dispatch_test_notification(&state.get_notification_config()).await {
                 Ok(()) => (200, json!({ "ok": true })),
-                Err(e) => (400, json!({ "error": e })),
+                Err(e) => bad(e),
             }
         }
-
-        ("POST", ["api", "settings", "notifications", "digest"]) => {
-            match dispatch_weekly_digest(state).await {
-                Ok(()) => (200, json!({ "ok": true })),
-                Err(e) => (400, json!({ "error": e })),
-            }
-        }
-
+        ("POST", ["api", "settings", "notifications", "digest"]) => match dispatch_weekly_digest(state).await {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(e) => bad(e),
+        },
         ("GET", ["api", "setup", "status"]) => (200, json!(state.build_setup_status())),
-
         ("GET", ["api", "theme"]) => (200, json!(state.get_theme())),
-
-        ("GET", ["api", "apps", "installed"]) => {
-            match state.handle_request(admin, Request::DiscoverApps) {
-                Response::Ok {
-                    data: ResponseData::InstalledApps { apps },
-                } => (200, json!({ "apps": apps })),
-                other => response_to_http(other),
-            }
-        }
-
         ("POST", ["api", "setup", "tailscale"]) => {
-            let body: TailscaleSetupBody = if req.body.is_empty() {
-                TailscaleSetupBody {
-                    https_port: 8443,
-                    disable: false,
-                }
-            } else {
-                match parse_json_body(&req.body) {
-                    Ok(b) => b,
-                    Err(e) => return (400, json!({ "error": e })),
-                }
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::ConfigureTailscale {
-                    https_port: body.https_port,
-                    disable: body.disable,
-                },
-            ))
+            let v = json_body!();
+            run(Request::ConfigureTailscale { https_port: def!(v, "https_port", 8443), disable: def!(v, "disable", false) })
         }
-
         ("POST", ["api", "setup", "claim-owner"]) => {
-            let body: ClaimOwnerBody = if req.body.is_empty() {
-                ClaimOwnerBody {
-                    display_name: None,
-                    tailscale_login: Some(actor.to_string()),
-                    pin: None,
-                    enable_tailscale: false,
-                    https_port: 8443,
-                }
-            } else {
-                match parse_json_body(&req.body) {
-                    Ok(b) => b,
-                    Err(e) => return (400, json!({ "error": e })),
-                }
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::ClaimOwner {
-                    display_name: body.display_name,
-                    tailscale_login: body.tailscale_login.or_else(|| Some(actor.to_string())),
-                    pin: body.pin,
-                    enable_tailscale: body.enable_tailscale,
-                    https_port: body.https_port,
-                },
-            ))
+            let v = json_body!();
+            let ts_login: Option<String> = opt!(v, "tailscale_login");
+            run(Request::ClaimOwner {
+                display_name: opt!(v, "display_name"),
+                tailscale_login: ts_login.or_else(|| Some(actor.to_string())),
+                pin: opt!(v, "pin"),
+                enable_tailscale: def!(v, "enable_tailscale", false),
+                https_port: def!(v, "https_port", 8443),
+            })
         }
-
-        ("GET", ["api", "remote"]) => (200, json!(state.build_remote_status())),
-
-        ("POST", ["api", "remote", "keys"]) => {
-            let body: AddRemoteKeyBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::AddRemoteKey {
-                    label: body.label,
-                    public_key: body.public_key,
-                },
-            ))
-        }
-
-        ("DELETE", ["api", "remote", "keys", key_id]) => response_to_http(state.handle_request(
-            admin,
-            Request::RemoveRemoteKey {
-                key_id: (*key_id).to_string(),
-            },
-        )),
-
-        ("POST", ["api", "kids", username, "remote"]) => {
-            let body: SetChildRemoteBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetChildRemote {
-                    username: (*username).to_string(),
-                    enabled: body.enabled,
-                },
-            ))
-        }
-
-        ("GET", ["api", "maint"]) => (200, json!(state.build_maint_overview())),
-
-        ("POST", ["api", "maint", "jobs"]) => {
-            let body: RunMaintJobBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::RunMaintJob {
-                    device_id: body.device_id,
-                    action: body.action,
-                    source: body.source,
-                    package_name: body.package_name,
-                },
-            ))
-        }
-
-        ("GET", ["api", "maint", "jobs", job_id]) => response_to_http(state.handle_request(
-            admin,
-            Request::GetMaintJobLog {
-                job_id: (*job_id).to_string(),
-            },
-        )),
-
         ("POST", ["api", "setup", "lan"]) => {
-            let body: LanWebBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetLanWeb {
-                    enabled: body.enabled,
-                    port: body.port,
-                },
-            ))
+            let v = json_body!();
+            run(Request::SetLanWeb { enabled: field!(v, "enabled"), port: opt!(v, "port") })
         }
-
-        ("POST", ["api", "sync", "pairing"]) => {
-            response_to_http(state.handle_request(admin, Request::PrepareHubPairing))
+        ("GET", ["api", "remote"]) => (200, json!(state.build_remote_status())),
+        ("POST", ["api", "remote", "keys"]) => {
+            let v = json_body!();
+            run(Request::AddRemoteKey { label: field!(v, "label"), public_key: field!(v, "public_key") })
         }
-
-        ("POST", ["api", "sync", "rotate-token"]) => {
-            response_to_http(state.handle_request(admin, Request::RotateSyncToken))
+        ("DELETE", ["api", "remote", "keys", id]) => run(Request::RemoveRemoteKey { key_id: (*id).to_string() }),
+        ("POST", ["api", "kids", u, "remote"]) => {
+            let v = json_body!();
+            run(Request::SetChildRemote { username: (*u).to_string(), enabled: field!(v, "enabled") })
         }
-
-        ("DELETE", ["api", "sync", "devices", device_id]) => response_to_http(
-            state.handle_request(
-                admin,
-                Request::RemoveSyncDevice {
-                    device_id: (*device_id).to_string(),
-                },
-            ),
-        ),
-
+        ("GET", ["api", "maint"]) => (200, json!(state.build_maint_overview())),
+        ("POST", ["api", "maint", "jobs"]) => {
+            let v = json_body!();
+            run(Request::RunMaintJob {
+                device_id: opt!(v, "device_id"),
+                action: field!(v, "action"),
+                source: opt!(v, "source"),
+                package_name: opt!(v, "package_name"),
+            })
+        }
+        ("GET", ["api", "maint", "jobs", id]) => run(Request::GetMaintJobLog { job_id: (*id).to_string() }),
+        ("POST", ["api", "sync", "pairing"]) => run(Request::PrepareHubPairing),
+        ("POST", ["api", "sync", "rotate-token"]) => run(Request::RotateSyncToken),
+        ("DELETE", ["api", "sync", "devices", id]) => run(Request::RemoveSyncDevice { device_id: (*id).to_string() }),
         ("POST", ["api", "family", "pause"]) => {
-            let body: FamilyPauseBody = if req.body.is_empty() {
-                FamilyPauseBody {
-                    minutes: Some(60),
-                    reason: None,
-                }
-            } else {
-                match parse_json_body(&req.body) {
-                    Ok(b) => b,
-                    Err(e) => return (400, json!({ "error": e })),
-                }
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::LockAllChildren {
-                    minutes: body.minutes,
-                    reason: body.reason,
-                },
-            ))
+            let v = json_body!();
+            let minutes = if req.body.is_empty() { Some(60) } else { opt!(v, "minutes") };
+            run(Request::LockAllChildren { minutes, reason: opt!(v, "reason") })
         }
-
-        ("POST", ["api", "family", "resume"]) => {
-            response_to_http(state.handle_request(admin, Request::UnlockAllChildren))
+        ("POST", ["api", "family", "resume"]) => run(Request::UnlockAllChildren),
+        ("POST", ["api", "kids", u, "focus"]) => {
+            let v = json_body!();
+            run(Request::SetFocusMode {
+                username: (*u).to_string(),
+                minutes: opt!(v, "minutes"),
+                pause_budget: def!(v, "pause_budget", false),
+                reason: opt!(v, "reason"),
+            })
         }
-
-        ("POST", ["api", "kids", username, "focus"]) => {
-            let body: FocusModeBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetFocusMode {
-                    username: (*username).to_string(),
-                    minutes: body.minutes,
-                    pause_budget: body.pause_budget,
-                    reason: body.reason,
-                },
-            ))
-        }
-
         ("POST", ["api", "setup", "guardians"]) => {
-            let body: CoGuardianBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(
-                state.handle_request(admin, Request::AddCoGuardian { login: body.login }),
-            )
+            let v = json_body!();
+            run(Request::AddCoGuardian { login: field!(v, "login") })
         }
-
-        ("DELETE", ["api", "setup", "guardians", login]) => response_to_http(
-            state.handle_request(
-                admin,
-                Request::RemoveCoGuardian {
-                    login: url_decode_segment(login),
-                },
-            ),
-        ),
-
+        ("DELETE", ["api", "setup", "guardians", login]) => run(Request::RemoveCoGuardian { login: url_decode_segment(login) }),
         ("PUT", ["api", "settings", "rewards"]) => {
-            let body: RewardPresetsBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(
-                state.handle_request(admin, Request::SetRewardPresets { presets: body.presets }),
-            )
+            let v = json_body!();
+            run(Request::SetRewardPresets { presets: field!(v, "presets") })
         }
-
         ("POST", ["api", "family", "holiday"]) => {
-            let body: HolidayBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetHolidayToday {
-                    username: None,
-                    enabled: body.enabled,
-                },
-            ))
+            let v = json_body!();
+            run(Request::SetHolidayToday { username: None, enabled: field!(v, "enabled") })
         }
-
-        ("POST", ["api", "kids", username, "holiday"]) => {
-            let body: HolidayBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::SetHolidayToday {
-                    username: Some((*username).to_string()),
-                    enabled: body.enabled,
-                },
-            ))
+        ("POST", ["api", "kids", u, "holiday"]) => {
+            let v = json_body!();
+            run(Request::SetHolidayToday { username: Some((*u).to_string()), enabled: field!(v, "enabled") })
         }
-
-        ("POST", ["api", "backup", "import"]) => {
-            let backup: ConfigBackup = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(
-                state.handle_request(admin, Request::ImportConfig {
-                    backup: Box::new(backup),
-                }),
-            )
-        }
-
-        ("GET", ["api", "pair", "unclaimed"]) => response_to_http(
-            state.handle_request(admin, Request::ListUnclaimedDevices),
-        ),
-
+        ("POST", ["api", "backup", "import"]) => match parse_json::<ConfigBackup>(&req.body) {
+            Ok(b) => run(Request::ImportConfig { backup: Box::new(b) }),
+            Err(e) => bad(e),
+        },
+        ("GET", ["api", "pair", "unclaimed"]) => run(Request::ListUnclaimedDevices),
         ("POST", ["api", "pair", "challenge"]) => {
-            let body: ChallengeUnclaimedBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::ChallengeUnclaimedDevice {
-                    device_id: body.device_id,
-                },
-            ))
+            let v = json_body!();
+            run(Request::ChallengeUnclaimedDevice { device_id: field!(v, "device_id") })
         }
-
         ("POST", ["api", "pair", "approve"]) => {
-            let body: ApproveUnclaimedBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            response_to_http(state.handle_request(
-                admin,
-                Request::ApproveUnclaimedDevice {
-                    device_id: body.device_id,
-                    code: body.code,
-                    device_name: body.device_name,
-                    kids: body.kids,
-                    prefer_lan: body.prefer_lan,
-                },
-            ))
+            let v = json_body!();
+            run(Request::ApproveUnclaimedDevice {
+                device_id: field!(v, "device_id"),
+                code: field!(v, "code"),
+                device_name: opt!(v, "device_name"),
+                kids: def!(v, "kids", Vec::new()),
+                prefer_lan: def!(v, "prefer_lan", false),
+            })
         }
-
         _ => (404, json!({ "error": "not found" })),
     }
+}
+
+fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, auth_mode: &str) -> (u16, Value) {
+    let children_status = match state.handle_request(admin, Request::GetStatus { username: None }) {
+        Response::Ok { data: ResponseData::Status { children, .. } } => children,
+        other => return response_to_http(other),
+    };
+    let enriched: Vec<OverviewChild> = children_status
+        .into_iter()
+        .map(|st| {
+            let u = &st.child.username;
+            let schedules = match state.handle_request(admin, Request::GetSchedule { username: u.clone() }) {
+                Response::Ok { data: ResponseData::Schedules { schedules, .. } } => schedules,
+                _ => Vec::new(),
+            };
+            let app_rules = match state.handle_request(admin, Request::ListAppRules { username: u.clone() }) {
+                Response::Ok { data: ResponseData::AppRules { rules, .. } } => rules,
+                _ => Vec::new(),
+            };
+            let web_policy = match state.handle_request(admin, Request::GetWebPolicy { username: u.clone() }) {
+                Response::Ok { data: ResponseData::WebPolicy { policy, .. } } => policy,
+                _ => WebFilterPolicy::default(),
+            };
+            OverviewChild { status: st, schedules, app_rules, web_policy }
+        })
+        .collect();
+
+    let requests = match state.handle_request(admin, Request::ListRequests { include_resolved: false }) {
+        Response::Ok { data: ResponseData::Requests { requests } } => requests,
+        _ => Vec::new(),
+    };
+    let audit = match state.handle_request(admin, Request::GetAudit { limit: 25 }) {
+        Response::Ok { data: ResponseData::Audit { entries } } => entries,
+        _ => Vec::new(),
+    };
+    let mut sync_info = match state.handle_request(admin, Request::SyncStatus) {
+        Response::Ok {
+            data: ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices },
+        } => json!({ "role": role, "device_id": device_id, "device_name": device_name, "hub_url": hub_url, "devices": devices }),
+        _ => json!({ "role": "standalone", "devices": [] }),
+    };
+    if let Some(obj) = sync_info.as_object_mut() {
+        obj.insert("unclaimed".to_string(), json!(state.list_unclaimed_devices()));
+    }
+
+    (
+        200,
+        json!({
+            "actor": actor,
+            "auth_mode": auth_mode,
+            "version": env!("CARGO_PKG_VERSION"),
+            "children": enriched,
+            "pending_requests": requests,
+            "audit": audit,
+            "notifications": state.get_notification_config(),
+            "sync": sync_info,
+            "setup": state.build_setup_status(),
+            "remote": state.build_remote_status(),
+            "maint": state.build_maint_overview(),
+            "theme": state.get_theme(),
+        }),
+    )
 }
 
 fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
@@ -1425,32 +796,18 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
             }
             let ts = crate::setup::probe_tailscale(&state.web_socket_path);
             let web = state.get_web_access_status();
-            let hub_url = ts.serve_url.or_else(|| {
-                if web.lan_enabled {
-                    web.lan_urls.first().cloned()
-                } else {
-                    None
-                }
-            });
-            (
-                200,
-                json!({
-                    "vesper_hub": true,
-                    "device_name": state.effective_device_name(),
-                    "hub_url": hub_url,
-                }),
-            )
+            let hub_url = ts.serve_url.or_else(|| web.lan_enabled.then(|| web.lan_urls.first().cloned()).flatten());
+            (200, json!({ "vesper_hub": true, "device_name": state.effective_device_name(), "hub_url": hub_url }))
         }
         ("POST", "/api/pair/announce") => {
             if !state.can_accept_spoke_pairing() {
                 return (403, json!({ "error": "hub pairing not available on this host" }));
             }
-            let body: PairAnnounceBody = match parse_json_body(&req.body) {
-                Ok(b) => b,
-                Err(e) => return (400, json!({ "error": e })),
-            };
-            match state.record_unclaimed_announcement(body) {
-                Ok(()) => (200, json!({ "ok": true })),
+            match parse_json::<PairAnnounceBody>(&req.body) {
+                Ok(b) => match state.record_unclaimed_announcement(b) {
+                    Ok(()) => (200, json!({ "ok": true })),
+                    Err(e) => (400, json!({ "error": e })),
+                },
                 Err(e) => (400, json!({ "error": e })),
             }
         }
@@ -1468,27 +825,16 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
 
 fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
     if state.effective_sync_role() != SyncRole::Hub {
-        return (
-            403,
-            json!({ "error": "this vesperd instance is not configured as a sync hub" }),
-        );
+        return (403, json!({ "error": "this vesperd instance is not configured as a sync hub" }));
     }
     let Some(expected) = state.effective_sync_token() else {
-        return (
-            403,
-            json!({ "error": "hub sync token is not configured" }),
-        );
+        return (403, json!({ "error": "hub sync token is not configured" }));
     };
-    let provided = req
-        .headers
-        .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or("");
+    let provided = req.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
     if !constant_time_eq(provided, &expected) {
         return (403, json!({ "error": "invalid sync bearer token" }));
     }
-    let hb: SyncHeartbeatRequest = match parse_json_body(&req.body) {
+    let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
         Err(e) => return (400, json!({ "error": e })),
     };
@@ -1508,10 +854,7 @@ fn url_decode_segment(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
+            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
         {
             out.push(((hi << 4) | lo) as u8);
             i += 3;
@@ -1521,10 +864,6 @@ fn url_decode_segment(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn parse_json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))
 }
 
 fn response_to_http(resp: Response) -> (u16, Value) {
@@ -1547,48 +886,30 @@ fn response_to_http(resp: Response) -> (u16, Value) {
 async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<Option<HttpRequest>, (u16, String)> {
-    let mut header_bytes = 0usize;
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .await
-        .map_err(|e| (400, format!("read error: {e}")))?;
-    if n == 0 {
+    let mut header_bytes = reader.read_line(&mut request_line).await.map_err(|e| (400, format!("read error: {e}")))?;
+    if header_bytes == 0 {
         return Ok(None);
     }
-    header_bytes += n;
     if header_bytes > MAX_HTTP_HEADER_BYTES {
         return Err((431, "request headers too large".to_string()));
     }
 
     let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP method".to_string()))?
-        .to_string();
-    let raw_target = parts
-        .next()
-        .ok_or_else(|| (400, "missing HTTP target".to_string()))?;
+    let method = parts.next().ok_or_else(|| (400, "missing HTTP method".to_string()))?.to_string();
+    let raw_target = parts.next().ok_or_else(|| (400, "missing HTTP target".to_string()))?;
+    let (path, query_str) = raw_target.split_once('?').map_or((raw_target.to_string(), ""), |(p, q)| (p.to_string(), q));
 
-    let (path, query_str) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q),
-        None => (raw_target.to_string(), ""),
-    };
-
-    let mut query = HashMap::new();
-    for pair in query_str.split('&').filter(|s| !s.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            query.insert(k.to_string(), v.to_string());
-        }
-    }
+    let query: HashMap<String, String> = query_str
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
 
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| (400, format!("header read error: {e}")))?;
+        let read = reader.read_line(&mut line).await.map_err(|e| (400, format!("header read error: {e}")))?;
         if read == 0 {
             break;
         }
@@ -1605,29 +926,15 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
         }
     }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     if content_len > MAX_HTTP_BODY_BYTES {
-        return Err((413, "request body exceeds 64 KiB limit".to_string()));
+        return Err((413, "request body exceeds limit".to_string()));
     }
-
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| (400, format!("body read error: {e}")))?;
+        reader.read_exact(&mut body).await.map_err(|e| (400, format!("body read error: {e}")))?;
     }
-
-    Ok(Some(HttpRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    }))
+    Ok(Some(HttpRequest { method, path, query, headers, body }))
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -1645,40 +952,35 @@ fn status_reason(code: u16) -> &'static str {
     }
 }
 
-async fn write_static_response<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_download<W: AsyncWrite + Unpin>(
+    w: &mut W,
     content_type: &str,
+    filename: &str,
     body: &[u8],
-    head_only: bool,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    writer.write_all(head.as_bytes()).await?;
-    if !head_only {
-        writer.write_all(body).await?;
-    }
-    writer.flush().await
+    w.write_all(head.as_bytes()).await?;
+    w.write_all(body).await?;
+    w.flush().await
 }
 
-async fn write_json_response<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_json<W: AsyncWrite + Unpin>(
+    w: &mut W,
     status: u16,
     value: &Value,
     set_cookie: Option<&str>,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_vec(value)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let cookie_hdr = set_cookie
-        .map(|c| format!("Set-Cookie: {c}\r\n"))
-        .unwrap_or_default();
+    let body = serde_json::to_vec(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let cookie_hdr = set_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{cookie_hdr}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         status_reason(status),
         body.len()
     );
-    writer.write_all(head.as_bytes()).await?;
-    writer.write_all(&body).await?;
-    writer.flush().await
+    w.write_all(head.as_bytes()).await?;
+    w.write_all(&body).await?;
+    w.flush().await
 }

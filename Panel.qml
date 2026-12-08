@@ -6,10 +6,6 @@ import qs.Ui as Ui
 import "lib/Model.js" as Model
 
 // Bar widget + keyboard-navigable popout for dev.deusvult.vesper.
-//
-//   bar    shield glyph + remaining time (icon-only on vertical bars)
-//   left   popout with screen-time progress, quick time requests, and Parent Unlock
-//   right  refresh status immediately
 Ui.Panel {
   id: root
   moduleName: "dev.deusvult.vesper"
@@ -18,13 +14,13 @@ Ui.Panel {
   readonly property string pluginId: "dev.deusvult.vesper"
   readonly property bool showRemainingText: setting("showRemainingText", true) !== false
   readonly property bool hideWhenUnmanaged: setting("hideWhenUnmanaged", true) !== false
+  readonly property string uiFont: root.bar ? root.bar.fontFamily : Style.font.family
 
   readonly property var famService: {
     var sh = root.bar ? root.bar.shell : null
     if (!sh) return null
-    var map = sh.services
     if (typeof sh.serviceFor === "function") return sh.serviceFor(root.pluginId)
-    return map ? (map[root.pluginId] || null) : null
+    return sh.services ? (sh.services[root.pluginId] || null) : null
   }
 
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
@@ -32,8 +28,7 @@ Ui.Panel {
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
-  readonly property string remoteGuardianName: famState.remoteGuardianName && famState.remoteGuardianName !== ""
-    ? famState.remoteGuardianName : "Guardian"
+  readonly property string remoteGuardianName: famState.remoteGuardianName || "Guardian"
   readonly property bool focusActive: famState.daemonReachable && famState.managed && famState.focusActive === true
   readonly property string remainingLabel: famState.daemonReachable && famState.managed
     ? (!famState.allowed ? "0m" : (famState.remainingSecs >= 0 ? Model.formatDurationCompact(famState.remainingSecs) : ""))
@@ -61,10 +56,7 @@ Ui.Panel {
   onSettingsChanged: syncServiceSettings()
   Component.onCompleted: syncServiceSettings()
 
-  Commons.Translations {
-    id: strings
-    directory: Qt.resolvedUrl("i18n")
-  }
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   Connections {
     target: root.famService
@@ -79,19 +71,13 @@ Ui.Panel {
   implicitHeight: shouldShowButton ? button.implicitHeight : 0
 
   function triggerRequest(minutes) {
-    if (!famService) {
-      localFeedback = strings.t("status.offline")
-      return
-    }
+    if (!famService) { localFeedback = strings.t("status.offline"); return }
+    var isDowntime = !famState.allowed && famState.lockReason === "outside_allowed_hours"
     if (famState.isAdmin && !famState.callerIsChild && famState.username !== "") {
-      var grantKind = (!famState.allowed && famState.lockReason === "outside_allowed_hours")
-        ? "downtime-bypass" : "screen-time"
-      famService.submitAdminGrant(famState.username, minutes, grantKind)
-      return
+      famService.submitAdminGrant(famState.username, minutes, isDowntime ? "downtime-bypass" : "screen-time")
+    } else {
+      famService.submitTimeRequest(minutes, isDowntime ? "downtime-bypass" : "more-time", "")
     }
-    var kind = (!famState.allowed && famState.lockReason === "outside_allowed_hours")
-      ? "downtime-bypass" : "more-time"
-    famService.submitTimeRequest(minutes, kind, "")
   }
 
   function openParentUnlock() {
@@ -119,26 +105,21 @@ Ui.Panel {
     tooltipText: {
       if (root.opened) return ""
       if (!root.famState.daemonReachable) return Model.sanitizePlainText(strings.t("tooltip.offline"), 120)
-      if (root.remoteViewing) {
-        return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
-      }
+      if (root.remoteViewing) return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
       if (root.focusActive) {
-        var r = root.famState.focusReason !== "" ? root.famState.focusReason : strings.t("focus.defaultReason")
-        return Model.sanitizePlainText(strings.t("focus.tooltip").arg(r), 120)
+        return Model.sanitizePlainText(strings.t("focus.tooltip").arg(root.famState.focusReason || strings.t("focus.defaultReason")), 120)
       }
       if (!root.famState.managed) {
         if (root.famState.pendingRequests > 0) {
           return Model.sanitizePlainText(
-            strings.tn("status.pendingRequests", root.famState.pendingRequests)
-              .arg(Commons.I18n.formatNumber(root.famState.pendingRequests)),
+            strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests)),
             120
           )
         }
         return Model.sanitizePlainText(strings.t("status.unmanaged"), 120)
       }
       if (!root.famState.allowed) return Model.sanitizePlainText(strings.t("tooltip.locked"), 120)
-      var label = root.remainingLabel !== "" ? root.remainingLabel : strings.t("status.unlimited")
-      return Model.sanitizePlainText(strings.t("tooltip.active").arg(label), 120)
+      return Model.sanitizePlainText(strings.t("tooltip.active").arg(root.remainingLabel || strings.t("status.unlimited")), 120)
     }
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
@@ -179,7 +160,7 @@ Ui.Panel {
         anchors.top: parent.top
         spacing: Style.space(12)
 
-        // Hero: shield glyph + title/account + remaining readout
+        // Hero
         Item {
           width: parent.width
           implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
@@ -189,7 +170,7 @@ Ui.Panel {
             textFormat: Text.PlainText
             text: root.shieldGlyph
             color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : root.barForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.family: root.uiFont
             font.pixelSize: Style.font.display
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -206,17 +187,16 @@ Ui.Panel {
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.famState.displayName !== "" ? root.famState.displayName : strings.t("app.title")
+              text: root.famState.displayName || strings.t("app.title")
               elide: Text.ElideRight
               color: root.barForeground
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.family: root.uiFont
               font.pixelSize: Style.font.title
               font.bold: true
             }
 
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
+            BodyLabel {
+              opacity: 0.72
               text: {
                 if (!root.famState.daemonReachable) return strings.t("status.offline")
                 if (!root.famState.managed) {
@@ -232,15 +212,8 @@ Ui.Panel {
                   if (root.famState.lockReason === "manual_lock") return strings.t("lock.manual")
                   return strings.t("lock.dailyLimit")
                 }
-                return root.remainingLabel !== ""
-                  ? strings.t("status.remaining").arg(root.remainingLabel)
-                  : strings.t("status.unlimited")
+                return root.remainingLabel ? strings.t("status.remaining").arg(root.remainingLabel) : strings.t("status.unlimited")
               }
-              wrapMode: Text.WordWrap
-              color: root.barForeground
-              opacity: 0.72
-              font.family: root.bar ? root.bar.fontFamily : Style.font.family
-              font.pixelSize: Style.font.bodySmall
             }
           }
 
@@ -250,7 +223,7 @@ Ui.Panel {
             textFormat: Text.PlainText
             text: root.remainingLabel
             color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : root.barForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.family: root.uiFont
             font.pixelSize: Style.font.title
             font.bold: true
             anchors.right: parent.right
@@ -258,64 +231,20 @@ Ui.Panel {
           }
         }
 
-        // Visible banner while a guardian is actively viewing via Gliff
-        Rectangle {
+        // Gliff & Focus banners
+        AccentBanner {
           visible: root.remoteViewing
-          width: parent.width
-          implicitHeight: remoteViewingLabel.implicitHeight + Style.space(12)
-          radius: Style.cornerRadius
-          color: Qt.alpha(Commons.Color.accent, 0.18)
-          border.width: 1
-          border.color: Qt.alpha(Commons.Color.accent, 0.55)
-
-          Text {
-            id: remoteViewingLabel
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            textFormat: Text.PlainText
-            text: strings.t("remote.viewingBanner").arg(root.remoteGuardianName)
-            wrapMode: Text.WordWrap
-            color: root.barForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
-          }
+          text: strings.t("remote.viewingBanner").arg(root.remoteGuardianName)
         }
-
-        // Visible banner while Homework / Focus Mode is active
-        Rectangle {
+        AccentBanner {
           visible: root.focusActive
-          width: parent.width
-          implicitHeight: focusBannerLabel.implicitHeight + Style.space(12)
-          radius: Style.cornerRadius
-          color: Qt.alpha(Commons.Color.accent, 0.14)
-          border.width: 1
-          border.color: Qt.alpha(Commons.Color.accent, 0.45)
-
-          Text {
-            id: focusBannerLabel
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            textFormat: Text.PlainText
-            text: {
-              var reason = root.famState.focusReason !== "" ? root.famState.focusReason : strings.t("focus.defaultReason")
-              return root.famState.focusPauseBudget
-                ? strings.t("focus.bannerPaused").arg(reason)
-                : strings.t("focus.banner").arg(reason)
-            }
-            wrapMode: Text.WordWrap
-            color: root.barForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
+          text: {
+            var reason = root.famState.focusReason || strings.t("focus.defaultReason")
+            return root.famState.focusPauseBudget ? strings.t("focus.bannerPaused").arg(reason) : strings.t("focus.banner").arg(reason)
           }
         }
 
-        // Daily screen-time progress bar
+        // Daily progress bar
         Rectangle {
           visible: root.famState.daemonReachable && root.famState.managed && root.famState.dailyLimitSecs > 0
           width: parent.width
@@ -328,54 +257,29 @@ Ui.Panel {
             height: parent.height
             radius: parent.radius
             color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : Commons.Color.accent
-            Behavior on width {
-              NumberAnimation {
-                duration: Style.duration(180)
-                easing.type: Easing.OutCubic
-              }
-            }
+            Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
           }
         }
 
-        // Usage breakdown rows
+        // Usage breakdown
         Column {
           visible: root.famState.daemonReachable && root.famState.managed
           width: parent.width
           spacing: Style.space(4)
 
-          InfoRow {
-            label: strings.t("status.used")
-            value: Model.formatDurationCompact(root.famState.activeSecsToday) || "0m"
-          }
-          InfoRow {
-            visible: root.famState.dailyLimitSecs > 0
-            label: strings.t("status.budget")
-            value: Model.formatDurationCompact(root.famState.dailyLimitSecs)
-          }
-          InfoRow {
-            visible: root.famState.bonusSecsToday > 0
-            label: strings.t("status.bonus")
-            value: "+" + Model.formatDurationCompact(root.famState.bonusSecsToday)
-          }
-          InfoRow {
-            visible: root.famState.nextAllowed !== ""
-            label: strings.t("status.nextAllowed")
-            value: root.famState.nextAllowed
-          }
+          InfoRow { label: strings.t("status.used"); value: Model.formatDurationCompact(root.famState.activeSecsToday) || "0m" }
+          InfoRow { visible: root.famState.dailyLimitSecs > 0; label: strings.t("status.budget"); value: Model.formatDurationCompact(root.famState.dailyLimitSecs) }
+          InfoRow { visible: root.famState.bonusSecsToday > 0; label: strings.t("status.bonus"); value: "+" + Model.formatDurationCompact(root.famState.bonusSecsToday) }
+          InfoRow { visible: root.famState.nextAllowed !== ""; label: strings.t("status.nextAllowed"); value: root.famState.nextAllowed }
         }
 
-        // Top apps used today
+        // Top apps
         Column {
           visible: root.famState.daemonReachable && root.famState.managed && root.famState.appUsageToday.length > 0
           width: parent.width
           spacing: Style.space(4)
 
-          Ui.PanelSectionHeader {
-            text: strings.t("status.topApps")
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-          }
-
+          Ui.PanelSectionHeader { text: strings.t("status.topApps"); foreground: root.barForeground; fontFamily: root.uiFont }
           Repeater {
             model: root.famState.appUsageToday.slice(0, 3)
             delegate: InfoRow {
@@ -386,120 +290,68 @@ Ui.Panel {
           }
         }
 
-        Ui.PanelSeparator {
-          visible: root.famState.daemonReachable && root.famState.managed
-          foreground: root.barForeground
-        }
+        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed; foreground: root.barForeground }
 
-        // Quick "Ask for more time" actions
+        // Quick request / grant buttons
         Column {
           visible: root.famState.daemonReachable && root.famState.managed
           width: parent.width
           spacing: Style.space(8)
 
           Ui.PanelSectionHeader {
-            text: (root.famState.isAdmin && !root.famState.callerIsChild)
-              ? strings.t("grant.section") : strings.t("request.section")
+            text: (root.famState.isAdmin && !root.famState.callerIsChild) ? strings.t("grant.section") : strings.t("request.section")
             foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            fontFamily: root.uiFont
           }
 
           Row {
             width: parent.width
             spacing: Style.space(6)
 
-            Ui.Button {
-              width: (parent.width - Style.space(12)) / 3
-              text: "+15m"
-              bordered: true
-              focusable: true
-              enabled: !root.famService || !root.famService.actionBusy
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-              onClicked: root.triggerRequest(15)
-            }
-            Ui.Button {
-              width: (parent.width - Style.space(12)) / 3
-              text: "+30m"
-              bordered: true
-              focusable: true
-              enabled: !root.famService || !root.famService.actionBusy
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-              onClicked: root.triggerRequest(30)
-            }
-            Ui.Button {
-              width: (parent.width - Style.space(12)) / 3
-              text: "+1h"
-              bordered: true
-              focusable: true
-              enabled: !root.famService || !root.famService.actionBusy
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-              onClicked: root.triggerRequest(60)
+            Repeater {
+              model: [{ label: "+15m", mins: 15 }, { label: "+30m", mins: 30 }, { label: "+1h", mins: 60 }]
+              delegate: ActionBtn {
+                required property var modelData
+                width: (parent.width - Style.space(12)) / 3
+                text: modelData.label
+                enabled: !root.famService || !root.famService.actionBusy
+                onClicked: root.triggerRequest(modelData.mins)
+              }
             }
           }
 
-          Text {
-            visible: root.localFeedback !== ""
-            width: parent.width
-            textFormat: Text.PlainText
-            text: root.localFeedback
-            wrapMode: Text.WordWrap
-            color: root.barForeground
-            opacity: 0.78
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-          }
+          BodyLabel { visible: root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
-        // Parent console & 1-click Tailscale setup (shown on admin sessions)
+        // Guardian console & onboarding (admin sessions)
         Column {
           visible: root.famState.daemonReachable && root.famState.isAdmin
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.PanelSeparator {
-            foreground: root.barForeground
-          }
+          Ui.PanelSeparator { foreground: root.barForeground }
 
           Ui.PanelSectionHeader {
-            text: (root.setupState.loaded && !root.setupState.ownerClaimed)
-              ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
+            text: (root.setupState.loaded && !root.setupState.ownerClaimed) ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
             foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+            fontFamily: root.uiFont
           }
 
-          Text {
+          BodyLabel {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed
-            width: parent.width
-            textFormat: Text.PlainText
-            text: strings.t("admin.onboardingHint")
-            wrapMode: Text.WordWrap
-            color: root.barForeground
             opacity: 0.76
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
+            text: strings.t("admin.onboardingHint")
           }
 
-          Ui.Button {
+          ActionBtn {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed
             width: parent.width
-            text: (root.famService && root.famService.setupBusy)
-              ? strings.t("admin.settingUp")
-              : strings.t("admin.claimOwner")
-            bordered: true
-            focusable: true
+            text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp") : strings.t("admin.claimOwner")
             enabled: !root.famService || !root.famService.setupBusy
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            onClicked: {
-              if (root.famService) {
-                root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning, 8443)
-              }
-            }
+            onClicked: { if (root.famService) root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning, 8443) }
           }
 
+          // Unclaimed Spoke Pair Code box
           Rectangle {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed && root.setupState.pairEligible && root.setupState.pairCode !== ""
             width: parent.width
@@ -511,84 +363,39 @@ Ui.Panel {
 
             Column {
               id: pairCodeCol
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
+              anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
               anchors.margins: Style.space(8)
               spacing: Style.space(2)
 
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: strings.t("admin.pairCodeTitle")
-                color: root.barForeground
-                opacity: 0.78
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.bodySmall
-              }
-
+              BodyLabel { opacity: 0.78; text: strings.t("admin.pairCodeTitle") }
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.setupState.pairCode
                 color: root.barForeground
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.family: root.uiFont
                 font.pixelSize: Style.font.title
                 font.bold: true
               }
-
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: strings.t("admin.pairCodeHint")
-                wrapMode: Text.WordWrap
-                color: root.barForeground
-                opacity: 0.72
-                font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                font.pixelSize: Style.font.bodySmall
-              }
+              BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
             }
           }
 
-          InfoRow {
-            visible: root.setupState.loaded && root.setupState.ownerClaimed
-            label: strings.t("admin.owner")
-            value: root.setupState.ownerDisplayName
-          }
-
+          InfoRow { visible: root.setupState.loaded && root.setupState.ownerClaimed; label: strings.t("admin.owner"); value: root.setupState.ownerDisplayName }
           InfoRow {
             visible: root.setupState.loaded
             label: strings.t("admin.tailscale")
-            value: root.setupState.serveActive
-              ? (":" + root.setupState.servePort)
+            value: root.setupState.serveActive ? (":" + root.setupState.servePort)
               : (root.setupState.tailscaleRunning ? strings.t("admin.notExposed") : strings.t("admin.offline"))
           }
+          InfoRow { visible: root.setupState.loaded; label: strings.t("admin.pin"); value: root.setupState.pinConfigured ? strings.t("admin.ready") : strings.t("admin.notSet") }
+          InfoRow { visible: root.setupState.loaded && root.setupState.ownerClaimed; label: strings.t("admin.children"); value: String(root.setupState.childCount) }
 
-          InfoRow {
-            visible: root.setupState.loaded
-            label: strings.t("admin.pin")
-            value: root.setupState.pinConfigured ? strings.t("admin.ready") : strings.t("admin.notSet")
-          }
-
-          InfoRow {
-            visible: root.setupState.loaded && root.setupState.ownerClaimed
-            label: strings.t("admin.children")
-            value: String(root.setupState.childCount)
-          }
-
-          Ui.Button {
+          ActionBtn {
             visible: root.setupState.loaded
             width: parent.width
             text: strings.t("admin.openDashboard")
-            bordered: true
-            focusable: true
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            onClicked: {
-              if (root.famService && root.famService.openDashboard()) {
-                root.close()
-              }
-            }
+            onClicked: { if (root.famService && root.famService.openDashboard()) root.close() }
           }
 
           Row {
@@ -596,60 +403,29 @@ Ui.Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            Ui.Button {
+            ActionBtn {
               width: (parent.width - Style.space(8)) / 2
               text: strings.t("admin.pauseDinner")
-              bordered: true
-              focusable: true
               enabled: !root.famService || !root.famService.actionBusy
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-              onClicked: {
-                if (root.famService) root.famService.pauseFamily(60, "Dinner")
-              }
+              onClicked: { if (root.famService) root.famService.pauseFamily(60, "Dinner") }
             }
-
-            Ui.Button {
+            ActionBtn {
               width: (parent.width - Style.space(8)) / 2
               text: strings.t("admin.resumeAll")
-              bordered: true
-              focusable: true
               enabled: !root.famService || !root.famService.actionBusy
-              foreground: root.barForeground
-              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-              onClicked: {
-                if (root.famService) root.famService.resumeFamily()
-              }
+              onClicked: { if (root.famService) root.famService.resumeFamily() }
             }
           }
 
-          Ui.Button {
+          ActionBtn {
             visible: root.setupState.loaded && root.setupState.ownerClaimed && !root.setupState.serveActive && root.setupState.tailscaleInstalled
             width: parent.width
-            text: (root.famService && root.famService.setupBusy)
-              ? strings.t("admin.enablingTailscale")
-              : strings.t("admin.enableTailscale")
-            bordered: true
-            focusable: true
+            text: (root.famService && root.famService.setupBusy) ? strings.t("admin.enablingTailscale") : strings.t("admin.enableTailscale")
             enabled: !root.famService || !root.famService.setupBusy
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-            onClicked: {
-              if (root.famService) root.famService.enableTailscaleServe(8443)
-            }
+            onClicked: { if (root.famService) root.famService.enableTailscaleServe(8443) }
           }
 
-          Text {
-            visible: !root.famState.managed && root.localFeedback !== ""
-            width: parent.width
-            textFormat: Text.PlainText
-            text: root.localFeedback
-            wrapMode: Text.WordWrap
-            color: root.barForeground
-            opacity: 0.78
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.bodySmall
-          }
+          BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
         // Footer actions
@@ -657,24 +433,15 @@ Ui.Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.Button {
+          ActionBtn {
             visible: root.famState.daemonReachable && root.famState.managed
             width: (parent.width - Style.space(8)) / 2
             text: strings.t("pin.open")
-            bordered: true
-            focusable: true
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
             onClicked: root.openParentUnlock()
           }
-
-          Ui.Button {
+          ActionBtn {
             width: (root.famState.daemonReachable && root.famState.managed) ? (parent.width - Style.space(8)) / 2 : parent.width
             text: strings.t("action.refresh")
-            bordered: true
-            focusable: true
-            foreground: root.barForeground
-            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
             onClicked: {
               if (root.famService) {
                 root.famService.refresh()
@@ -684,6 +451,40 @@ Ui.Panel {
           }
         }
       }
+    }
+  }
+
+  component ActionBtn: Ui.Button {
+    bordered: true
+    focusable: true
+    foreground: root.barForeground
+    fontFamily: root.uiFont
+  }
+
+  component BodyLabel: Text {
+    width: parent ? parent.width : 0
+    textFormat: Text.PlainText
+    wrapMode: Text.WordWrap
+    color: root.barForeground
+    font.family: root.uiFont
+    font.pixelSize: Style.font.bodySmall
+  }
+
+  component AccentBanner: Rectangle {
+    property string text: ""
+    width: parent ? parent.width : 0
+    implicitHeight: bannerLbl.implicitHeight + Style.space(12)
+    radius: Style.cornerRadius
+    color: Qt.alpha(Commons.Color.accent, 0.16)
+    border.width: 1
+    border.color: Qt.alpha(Commons.Color.accent, 0.5)
+
+    BodyLabel {
+      id: bannerLbl
+      anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+      anchors.margins: Style.space(8)
+      text: parent.text
+      font.bold: true
     }
   }
 
@@ -699,7 +500,7 @@ Ui.Panel {
       text: parent.label
       color: root.barForeground
       opacity: 0.65
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.family: root.uiFont
       font.pixelSize: Style.font.bodySmall
       anchors.left: parent.left
     }
@@ -709,7 +510,7 @@ Ui.Panel {
       textFormat: Text.PlainText
       text: parent.value
       color: root.barForeground
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+      font.family: root.uiFont
       font.pixelSize: Style.font.bodySmall
       anchors.right: parent.right
     }

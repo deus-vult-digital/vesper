@@ -2,6 +2,22 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.7.0] — 2026-12-07
+
+### Changed
+- **Major Codebase Simplification (~47% fewer lines across refactored core modules, -9,451 lines net, zero lost functionality)**:
+  - **Guardian Console PWA (`web/app.js` -52%, `web/app.css` -67%)**: Consolidated duplicated card/form/button builders, modal drawers, and CSS utility rules while keeping every tab, action, SSE live update, and pairing flow identical.
+  - **Daemon & CLI Core (`daemon/vesperd/src/main.rs` -66%, `daemon/vesperctl/src/main.rs` -60%, `daemon/common/src/db.rs` -53%, `daemon/vesperd/src/state.rs` -45%, `daemon/vesperd/src/web.rs` -41%)**: Replaced boilerplate IPC/HTTP/SQLite glue with concise helpers and shared row mappers while preserving 100% backward compatibility with existing `state.db` schemas, IPC JSON, REST API routes, and CLI flags.
+  - **Unified HTTP Client (`daemon/vesperd/src/http_client.rs`)**: Merged three separate `curl` wrappers (`notify.rs`, `sync.rs`, `pair.rs`) into a single shared helper using atomic `0600` `-K` config files so Bearer tokens never appear in process arguments.
+  - **Omarchy Bar Plugin & Installers (`Service.qml` -34%, `Panel.qml` -28%, `packaging/install-omarchy.sh` -49%, `packaging/install-linux.sh` -48%)**: Deduplicated QML helpers/popout cards and installer logic while keeping all flags and Omarchy 4 Quattro manifest contracts intact.
+
+### Fixed
+- **Guardian Console UI checkboxes**: Fixed Focus Mode pause-budget, Weekly Digest, and Auto-Enroll Kids checkboxes in `web/app.js` that previously referenced `.el` instead of `.row`.
+- **Settings pairing drawer**: Fixed broken `renderSetup()` calls inside `renderSettings()` when toggling Connect, Cancel, or Manual 1-Line Command.
+- **Co-Guardian email input styling**: Added `input[type="email"]` to `web/app.css` input selectors.
+- **`Service.qml` qmllint warnings**: Eliminated remaining `var` → `const` lint warnings (0 `qmllint` warnings).
+- **Daemon wakeup lock safety**: Switched `watch::Sender` wakeups in `state.rs` to `send_modify` to prevent holding a read-guard across a write.
+
 ## [0.6.0] — 2026-12-07
 
 ### Added

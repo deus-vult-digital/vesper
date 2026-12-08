@@ -1,12 +1,10 @@
 use vesper_common::protocol::Event;
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
+use crate::http_client::http_post_text;
 use crate::state::DaemonState;
 
 /// Optional outbound phone notification settings (ntfy or generic HTTPS webhook).
@@ -197,49 +195,17 @@ async fn post_notification(
     body: &str,
     priority: &str,
 ) -> Result<(), String> {
-    let url = cfg.webhook_url.trim();
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsS",
-        "--max-time",
-        "5",
-        "-X",
-        "POST",
-        "-H",
-        &format!("Title: {}", sanitize_header(title)),
-        "-H",
-        &format!("Priority: {}", sanitize_header(priority)),
-        "-H",
-        "Content-Type: text/plain; charset=utf-8",
-        "--data-binary",
-        "@-",
-    ]);
+    let mut headers = vec![
+        ("Title", sanitize_header(title)),
+        ("Priority", sanitize_header(priority)),
+        ("Content-Type", "text/plain; charset=utf-8".to_string()),
+    ];
     if !cfg.pwa_url.trim().is_empty() {
-        cmd.args(["-H", &format!("Click: {}", sanitize_header(&cfg.pwa_url))]);
+        headers.push(("Click", sanitize_header(&cfg.pwa_url)));
     }
-    cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch curl for notification: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes()).await;
-    }
-    let output = child
-        .wait_with_output()
+    http_post_text(cfg.webhook_url.trim(), 5, &headers, body)
         .await
-        .map_err(|e| format!("notification wait error: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "webhook returned error: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+        .map_err(|e| format!("webhook returned error: {e}"))
 }
 
 fn sanitize_header(raw: &str) -> String {

@@ -7,10 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
@@ -681,7 +679,9 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         commitment: commitment.clone(),
                     };
 
-                    if let Err(e) = http_post_json(&format!("{hub_url}/api/pair/announce"), &body).await
+                    if let Err(e) =
+                        crate::http_client::http_post_json_unit(&format!("{hub_url}/api/pair/announce"), 4, &body)
+                            .await
                     {
                         debug!(hub = %hub_url, "pair announce failed: {e}");
                         continue;
@@ -691,7 +691,9 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         "{hub_url}/api/pair/poll?device_id={}&nonce={nonce}",
                         state.sync.device_id
                     );
-                    if let Ok(poll) = http_get_json::<PairPollResponse>(&poll_url).await {
+                    if let Ok(poll) =
+                        crate::http_client::http_get_json::<PairPollResponse>(&poll_url, 3).await
+                    {
                         if poll.status == "challenge" {
                             let info = state.get_pair_code_info(false);
                             if let Some(display_code) = info.code {
@@ -827,7 +829,8 @@ async fn discover_tailscale_hubs() -> Vec<(String, String)> {
     let mut found = Vec::new();
     for host in candidates {
         let base = format!("https://{host}:8443");
-        if let Ok(info) = http_get_json::<Value>(&format!("{base}/api/pair/hub")).await
+        if let Ok(info) =
+            crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 3).await
             && info.get("vesper_hub").and_then(Value::as_bool) == Some(true)
         {
             let name = info
@@ -845,49 +848,6 @@ async fn discover_tailscale_hubs() -> Vec<(String, String)> {
         }
     }
     found
-}
-
-async fn http_post_json<T: Serialize>(url: &str, body: &T) -> Result<(), String> {
-    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsS",
-        "--max-time",
-        "4",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-        "--",
-        url,
-    ]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload).await;
-    }
-    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-async fn http_get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let out = Command::new("curl")
-        .args(["-fsS", "--max-time", "3", "--", url])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

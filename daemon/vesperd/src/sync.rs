@@ -5,11 +5,8 @@ use vesper_common::protocol::{
 };
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::maint::{describe_job_action, probe_local_maint_status};
@@ -450,64 +447,7 @@ async fn post_heartbeat(
     payload: &SyncHeartbeatRequest,
 ) -> Result<SyncHeartbeatResponse, String> {
     let endpoint = format!("{}/api/sync/heartbeat", hub_url.trim_end_matches('/'));
-    let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-
-    // Pass Bearer token via curl's stdin config (`-K -`) or temp header so it never leaks in argv/`ps`.
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsS",
-        "--max-time",
-        "10",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-    ]);
-    let token_tmp = if let Some(tok) = token {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "vesper-sync-{}.cfg",
-            std::process::id()
-        ));
-        let cfg_line = format!("header = \"Authorization: Bearer {tok}\"\n");
-        fs::write(&tmp_path, cfg_line).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        cmd.arg("-K").arg(&tmp_path);
-        Some(tmp_path)
-    } else {
-        None
-    };
-
-    cmd.arg("--").arg(&endpoint);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn curl: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes).await;
-    }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-
-    if let Some(tmp) = token_tmp {
-        let _ = fs::remove_file(tmp);
-    }
-
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid hub heartbeat response JSON: {e}"))
+    crate::http_client::http_post_json(&endpoint, 10, token, payload).await
 }
 
 #[cfg(test)]
