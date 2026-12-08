@@ -37,11 +37,13 @@
   "admin.section": "Guardian console",
   "admin.onboardingTitle": "Parent onboarding",
   "admin.onboardingReady": "First-run setup ready",
-  "admin.onboardingHint": "Set yourself as the primary guardian on this machine and enable your private Tailscale console in one click.",
+  "admin.onboardingHint": "Set yourself as the primary guardian on this machine to open the local Guardian Console (and optionally enable Home Wi-Fi LAN or Tailscale).",
   "admin.ownerSubtitle": "Primary guardian · %1",
   "admin.owner": "Owner",
   "admin.children": "Enrolled kids",
-  "admin.claimOwner": "Set Up as Owner & Enable Tailscale",
+  "admin.claimOwner": "Set Up as Primary Guardian",
+  "admin.pauseDinner": "Dinner (1h)",
+  "admin.resumeAll": "Resume All",
   "admin.settingUp": "Setting up…",
   "admin.tailscale": "Tailscale PWA",
   "admin.pin": "Parent PIN",
@@ -57,5 +59,10 @@
   "tooltip.active": "Vesper: %1 remaining",
   "remote.viewingShort": "%1 viewing",
   "remote.viewingBanner": "%1 is viewing your screen",
-  "remote.viewingTooltip": "Vesper: %1 is viewing your screen"
+  "remote.viewingTooltip": "Vesper: %1 is viewing your screen",
+  "focus.short": "Focus",
+  "focus.defaultReason": "Homework",
+  "focus.tooltip": "Vesper: Focus Mode (%1)",
+  "focus.banner": "Focus Mode · %1 (games & chat paused)",
+  "focus.bannerPaused": "Focus Mode · %1 (play budget paused)"
 }

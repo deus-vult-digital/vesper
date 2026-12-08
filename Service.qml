@@ -247,6 +247,51 @@ Item {
     return true
   }
 
+  function pauseFamily(minutes, reason) {
+    if (actionProc.running) return false
+    var args = [
+      root.helperCommand,
+      "--socket", root.socketPath,
+      "--json",
+      "pause"
+    ]
+    var mins = Math.round(Number(minutes) || 0)
+    if (mins > 0) {
+      args.push("--minutes")
+      args.push(String(Math.min(1440, mins)))
+    }
+    var safeReason = Model.sanitizePlainText(reason || "", 48)
+    if (safeReason.length > 0) {
+      args.push("--reason")
+      args.push(safeReason)
+    }
+    actionBusy = true
+    actionStatus = ""
+    actionOk = false
+    actionProc.actionKind = "pause"
+    actionProc.command = args
+    actionTimeout.restart()
+    actionProc.running = true
+    return true
+  }
+
+  function resumeFamily() {
+    if (actionProc.running) return false
+    actionBusy = true
+    actionStatus = ""
+    actionOk = false
+    actionProc.actionKind = "resume"
+    actionProc.command = [
+      root.helperCommand,
+      "--socket", root.socketPath,
+      "--json",
+      "resume"
+    ]
+    actionTimeout.restart()
+    actionProc.running = true
+    return true
+  }
+
   function submitPinUnlock(pin, grantMins, targetUser) {
     if (pinProc.running) return false
     if (!Model.validatePinInput(pin)) {
@@ -351,10 +396,18 @@ Item {
         root.busy = false
         let next = Model.parseStatusResponse(this.text)
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
+        let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
         root.familyState = next
         root.statusUpdated(next)
         if (next.daemonReachable && next.isAdmin && !root.setupState.loaded) {
           root.refreshSetup()
+        }
+        if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
+          let label = next.focusReason !== "" ? (" (" + next.focusReason + ")") : ""
+          let suffix = next.focusPauseBudget ? " — daily play budget paused" : ""
+          root.sendNotification("Vesper", "Focus Mode started" + label + suffix, "normal")
+        } else if (next.daemonReachable && next.managed && hadFocus && !next.focusActive) {
+          root.sendNotification("Vesper", "Focus Mode ended", "normal")
         }
         if (wasBlocked && next.managed && next.allowed) {
           root.hideOverlay()
@@ -434,7 +487,10 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            msg = actionProc.actionKind === "grant" ? "Time granted" : "Request sent"
+            if (actionProc.actionKind === "grant") msg = "Time granted"
+            else if (actionProc.actionKind === "pause") msg = "All kids paused"
+            else if (actionProc.actionKind === "resume") msg = "All kids resumed"
+            else msg = "Request sent"
           } else if (parsed && parsed.message) {
             msg = Model.sanitizePlainText(parsed.message, 160)
           }

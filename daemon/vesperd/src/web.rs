@@ -1,7 +1,8 @@
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    AppAction, AppMatchType, DaySchedule, ErrorCode, GrantKind, MaintAction, PackageSource,
-    Request, Response, ResponseData, RewardPreset, SyncHeartbeatRequest, SyncRole, WebFilterPolicy,
+    AppAction, AppMatchType, ConfigBackup, DaySchedule, ErrorCode, GrantKind, MaintAction,
+    PackageSource, Request, Response, ResponseData, RewardPreset, SyncHeartbeatRequest, SyncRole,
+    WebFilterPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -313,6 +314,33 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let _ = write_json_response(&mut write_half, st, &payload, None).await;
                     return;
                 }
+            }
+        }
+    }
+
+    // JSON Config Backup download (authenticated guardian only)
+    if req.method == "GET" && req.path == "/api/backup/export" {
+        let admin_peer =
+            PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
+        match state.handle_request(&admin_peer, Request::ExportConfig) {
+            Response::Ok {
+                data: ResponseData::ConfigExport(backup),
+            } => {
+                if let Ok(body) = serde_json::to_string_pretty(&backup) {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Disposition: attachment; filename=\"vesper-backup.json\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = write_half.write_all(head.as_bytes()).await;
+                    let _ = write_half.write_all(body.as_bytes()).await;
+                    let _ = write_half.flush().await;
+                    return;
+                }
+            }
+            other => {
+                let (st, payload) = response_to_http(other);
+                let _ = write_json_response(&mut write_half, st, &payload, None).await;
+                return;
             }
         }
     }
@@ -703,6 +731,11 @@ struct CoGuardianBody {
 #[derive(Debug, Deserialize)]
 struct RewardPresetsBody {
     presets: Vec<RewardPreset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HolidayBody {
+    enabled: bool,
 }
 
 fn default_https_port() -> u16 {
@@ -1272,6 +1305,46 @@ async fn route_api(
             };
             response_to_http(
                 state.handle_request(admin, Request::SetRewardPresets { presets: body.presets }),
+            )
+        }
+
+        ("POST", ["api", "family", "holiday"]) => {
+            let body: HolidayBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::SetHolidayToday {
+                    username: None,
+                    enabled: body.enabled,
+                },
+            ))
+        }
+
+        ("POST", ["api", "kids", username, "holiday"]) => {
+            let body: HolidayBody = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(state.handle_request(
+                admin,
+                Request::SetHolidayToday {
+                    username: Some((*username).to_string()),
+                    enabled: body.enabled,
+                },
+            ))
+        }
+
+        ("POST", ["api", "backup", "import"]) => {
+            let backup: ConfigBackup = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            response_to_http(
+                state.handle_request(admin, Request::ImportConfig {
+                    backup: Box::new(backup),
+                }),
             )
         }
 

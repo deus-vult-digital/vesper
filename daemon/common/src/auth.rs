@@ -219,7 +219,10 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetFocusMode { .. }
         | Request::AddCoGuardian { .. }
         | Request::RemoveCoGuardian { .. }
-        | Request::SetRewardPresets { .. } => {
+        | Request::SetRewardPresets { .. }
+        | Request::SetHolidayToday { .. }
+        | Request::ExportConfig
+        | Request::ImportConfig { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

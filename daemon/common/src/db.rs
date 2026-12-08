@@ -285,6 +285,7 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         self.ensure_column("children", "focus_reason", "TEXT")?;
+        self.ensure_column("children", "holiday_date", "TEXT")?;
         Ok(())
     }
 
@@ -457,6 +458,33 @@ impl Store {
         } else {
             Ok(FocusModeState::default())
         }
+    }
+
+    pub fn set_child_holiday_date(
+        &self,
+        child_uid: u32,
+        holiday_date: Option<&str>,
+    ) -> DbResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE children SET holiday_date = ?1 WHERE uid = ?2",
+            params![holiday_date, child_uid],
+        )?;
+        if affected == 0 {
+            return Err(DbError::NotFound(format!("child uid {child_uid} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn get_child_holiday_date(&self, child_uid: u32) -> DbResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT holiday_date FROM children WHERE uid = ?1",
+                params![child_uid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|opt| opt.flatten())
+            .map_err(DbError::from)
     }
 
     // --- Schedules ---

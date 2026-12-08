@@ -106,6 +106,21 @@ enum Commands {
         reason: Option<String>,
     },
 
+    /// Toggle "No School Today" (uses weekend schedule for today only) for one child or all children.
+    Holiday {
+        /// Optional child username (omit to toggle for all children).
+        username: Option<String>,
+        /// Clear the holiday override and return to the regular weekday schedule.
+        #[arg(long)]
+        off: bool,
+    },
+
+    /// Export or import a portable, secret-free JSON backup of household rules and settings.
+    Backup {
+        #[command(subcommand)]
+        action: BackupCliAction,
+    },
+
     /// List, submit, approve, or deny "Ask for more time" requests.
     Requests {
         #[command(subcommand)]
@@ -359,6 +374,17 @@ enum GuardianCliAction {
     Add { login: String },
     /// Revoke a secondary Co-Guardian Tailscale login.
     Remove { login: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCliAction {
+    /// Export household rules, schedules, web filters, and presets to JSON (stdout or --output).
+    Export {
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import a previously exported Vesper JSON backup file.
+    Import { file: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -618,6 +644,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 
     let mut pair_spoke_opts: Option<(String, Vec<String>, bool)> = None;
+    let mut backup_export_output: Option<PathBuf> = None;
     let req = match cli.command {
         Commands::Ping => Request::Ping,
         Commands::Status { user } => Request::GetStatus { username: user },
@@ -704,6 +731,25 @@ async fn run(cli: Cli) -> Result<(), String> {
                 reason,
             }
         }
+        Commands::Holiday { username, off } => Request::SetHolidayToday {
+            username,
+            enabled: !off,
+        },
+        Commands::Backup { action } => match action {
+            BackupCliAction::Export { output } => {
+                backup_export_output = output;
+                Request::ExportConfig
+            }
+            BackupCliAction::Import { file } => {
+                let raw = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                let backup: vesper_common::protocol::ConfigBackup = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid Vesper backup JSON: {e}"))?;
+                Request::ImportConfig {
+                    backup: Box::new(backup),
+                }
+            }
+        },
         Commands::Requests { action } => match action {
             RequestAction::List { all } => Request::ListRequests {
                 include_resolved: all,
@@ -970,7 +1016,19 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     match resp {
         Response::Ok { data } => {
-            if let (
+            if let (Some(out_path), ResponseData::ConfigExport(backup)) =
+                (backup_export_output.as_ref(), &data)
+            {
+                let json_str =
+                    serde_json::to_string_pretty(backup).map_err(|e| e.to_string())?;
+                std::fs::write(out_path, format!("{json_str}\n"))
+                    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+                println!(
+                    "Exported Vesper config backup ({} children) to {}.",
+                    backup.children.len(),
+                    out_path.display()
+                );
+            } else if let (
                 Some((name, kids, prefer_lan)),
                 ResponseData::HubPairing {
                     hub_url,
@@ -1900,6 +1958,30 @@ fn print_human(data: &ResponseData) {
                 .map(|p| format!("{} (+{}m)", p.label, p.minutes))
                 .collect();
             println!("Updated reward presets: {}", labels.join(", "));
+        }
+        ResponseData::HolidayUpdated { enabled, count } => {
+            if *enabled {
+                println!(
+                    "Enabled 'No School Today' (weekend schedule) for {count} child account(s)."
+                );
+            } else {
+                println!(
+                    "Cleared 'No School Today' override for {count} child account(s)."
+                );
+            }
+        }
+        ResponseData::ConfigExport(backup) => {
+            if let Ok(raw) = serde_json::to_string_pretty(backup) {
+                println!("{raw}");
+            }
+        }
+        ResponseData::ConfigImported {
+            children_updated,
+            children_skipped,
+        } => {
+            println!(
+                "Imported Vesper config backup ({children_updated} child account(s) updated, {children_skipped} skipped)."
+            );
         }
     }
 }

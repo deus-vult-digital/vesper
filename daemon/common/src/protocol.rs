@@ -311,6 +311,9 @@ pub struct ChildPolicyBundle {
     pub focus_pause_budget: bool,
     #[serde(default)]
     pub focus_reason: Option<String>,
+    /// Optional YYYY-MM-DD holiday / "No School Today" override synced from Hub to Spokes.
+    #[serde(default)]
+    pub holiday_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,6 +551,33 @@ pub struct ChildStatus {
     pub active_ssh_host: Option<String>,
     #[serde(default)]
     pub focus_mode: Option<FocusModeState>,
+    #[serde(default)]
+    pub holiday_today: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildBackupEntry {
+    pub username: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub schedules: Vec<DaySchedule>,
+    pub app_rules: Vec<AppRule>,
+    pub web_policy: WebFilterPolicy,
+    #[serde(default)]
+    pub remote_enabled: bool,
+}
+
+/// Portable, secret-free household configuration snapshot for backup & migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigBackup {
+    pub version: String,
+    pub exported_at: DateTime<Utc>,
+    #[serde(default)]
+    pub co_guardians: Vec<String>,
+    #[serde(default)]
+    pub reward_presets: Vec<RewardPreset>,
+    #[serde(default)]
+    pub children: Vec<ChildBackupEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,6 +901,17 @@ pub enum Request {
     SetRewardPresets {
         presets: Vec<RewardPreset>,
     },
+    /// Admin toggles "No School Today" (uses weekend schedule for today only) for one child or all children.
+    SetHolidayToday {
+        username: Option<String>,
+        enabled: bool,
+    },
+    /// Admin exports a portable, secret-free JSON snapshot of household rules and settings.
+    ExportConfig,
+    /// Admin imports a previously exported household configuration backup.
+    ImportConfig {
+        backup: Box<ConfigBackup>,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -989,6 +1030,15 @@ pub enum ResponseData {
     },
     RewardPresetsUpdated {
         presets: Vec<RewardPreset>,
+    },
+    HolidayUpdated {
+        enabled: bool,
+        count: usize,
+    },
+    ConfigExport(Box<ConfigBackup>),
+    ConfigImported {
+        children_updated: usize,
+        children_skipped: usize,
     },
 }
 

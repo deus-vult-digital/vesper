@@ -153,6 +153,26 @@ pub fn evaluate_access<Tz: TimeZone>(
     active_grants: &[Grant],
     now_local: DateTime<Tz>,
 ) -> AccessDecision {
+    evaluate_access_with_holiday(
+        child,
+        schedules,
+        active_secs_today,
+        active_grants,
+        now_local,
+        false,
+    )
+}
+
+/// Evaluates access with an optional "No School Today" (holiday) override that applies
+/// the weekend schedule for today without mutating saved weekday rules.
+pub fn evaluate_access_with_holiday<Tz: TimeZone>(
+    child: &ChildRecord,
+    schedules: &[DaySchedule],
+    active_secs_today: u64,
+    active_grants: &[Grant],
+    now_local: DateTime<Tz>,
+    holiday_today: bool,
+) -> AccessDecision {
     let now_utc: DateTime<Utc> = now_local.to_utc();
     let local_time = now_local.time();
 
@@ -170,7 +190,12 @@ pub fn evaluate_access<Tz: TimeZone>(
         .map(|g| g.expires_at)
         .max();
 
-    let today_sched = schedule_for_weekday(schedules, now_local.weekday());
+    let effective_weekday = if holiday_today {
+        Weekday::Sat
+    } else {
+        now_local.weekday()
+    };
+    let today_sched = schedule_for_weekday(schedules, effective_weekday);
     let daily_limit_secs = today_sched
         .and_then(|s| s.daily_limit_mins)
         .map(|m| u64::from(m) * 60);
@@ -490,6 +515,23 @@ mod tests {
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(10 * 60));
         assert_eq!(d.warning_level, WarningLevel::FifteenMin);
+    }
+
+    #[test]
+    fn holiday_override_applies_weekend_schedule_on_weekday() {
+        let child = sample_child();
+        let scheds = default_schedules();
+        // Thursday 20:15 (after weekday 20:00 cutoff, but inside weekend 21:00 cutoff)
+        let now = dt(2026, 12, 3, 20, 15);
+        let normal = evaluate_access_with_holiday(&child, &scheds, 130 * 60, &[], now, false);
+        assert!(!normal.allowed);
+        assert_eq!(normal.daily_limit_secs, Some(120 * 60));
+
+        // With holiday_today = true, uses weekend 240m limit & 21:00 bedtime!
+        let holiday = evaluate_access_with_holiday(&child, &scheds, 130 * 60, &[], now, true);
+        assert!(holiday.allowed);
+        assert_eq!(holiday.daily_limit_secs, Some(240 * 60));
+        assert_eq!(holiday.remaining_secs, Some(45 * 60));
     }
 
     #[test]

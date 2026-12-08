@@ -1809,4 +1809,218 @@ mod tests {
 
         srv.abort();
     }
+
+    #[test]
+    fn holiday_override_and_config_backup_roundtrip() {
+        use crate::sync::{apply_spoke_bundle, build_spoke_heartbeat, handle_hub_heartbeat};
+        use vesper_common::protocol::{
+            AppAction, AppMatchType, DaySchedule, RewardPreset, WebFilterPolicy, WEEKDAY_MASK,
+            WEEKEND_MASK,
+        };
+
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        hub.dry_run = true;
+        hub.sync.role = SyncRole::Hub;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+
+        // Enroll alex with distinct weekday (60m) vs weekend (180m) schedules, an app rule, web filter, Co-Guardian, and reward preset.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(2001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetSchedule {
+                    username: "alex".to_string(),
+                    schedules: vec![
+                        DaySchedule {
+                            day_mask: WEEKDAY_MASK,
+                            daily_limit_mins: Some(60),
+                            allowed_windows: vec![],
+                        },
+                        DaySchedule {
+                            day_mask: WEEKEND_MASK,
+                            daily_limit_mins: Some(180),
+                            allowed_windows: vec![],
+                        },
+                    ],
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddAppRule {
+                    username: "alex".to_string(),
+                    label: "All Games".to_string(),
+                    match_type: AppMatchType::Category,
+                    match_value: "games".to_string(),
+                    action: AppAction::Limit,
+                    daily_limit_mins: Some(45),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetWebPolicy {
+                    username: "alex".to_string(),
+                    policy: WebFilterPolicy {
+                        enabled: true,
+                        dns_server: Some("1.1.1.3".to_string()),
+                        blocked_domains: vec!["tiktok.com".to_string()],
+                        ..WebFilterPolicy::default()
+                    },
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::AddCoGuardian {
+                    login: "parent2@example.com".to_string(),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetRewardPresets {
+                    presets: vec![RewardPreset {
+                        label: "Dishes".to_string(),
+                        minutes: 25,
+                    }],
+                }
+            ),
+            Response::Ok { .. }
+        ));
+
+        // 1. Toggle "No School Today" on Hub and verify it activates & syncs to Spoke.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::SetHolidayToday {
+                    username: Some("alex".to_string()),
+                    enabled: true,
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::HolidayUpdated {
+                    enabled: true,
+                    count: 1
+                }
+            }
+        ));
+        match hub.handle_request(
+            &admin,
+            Request::GetStatus {
+                username: Some("alex".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => {
+                assert!(children[0].holiday_today);
+                assert_eq!(children[0].access.daily_limit_secs, Some(180 * 60));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        spoke.dry_run = true;
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kid-pc".to_string();
+        assert!(matches!(
+            spoke.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(2001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        let hb = build_spoke_heartbeat(&spoke);
+        let resp = handle_hub_heartbeat(&hub, hb).expect("hub hb");
+        apply_spoke_bundle(&spoke, resp).expect("spoke apply");
+        match spoke.handle_request(
+            &admin,
+            Request::GetStatus {
+                username: Some("alex".to_string()),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::Status { children, .. },
+            } => assert!(children[0].holiday_today),
+            other => panic!("unexpected spoke status: {other:?}"),
+        }
+
+        // 2. Export config backup (secret-free) and restore onto a fresh daemon!
+        let backup = match hub.handle_request(&admin, Request::ExportConfig) {
+            Response::Ok {
+                data: ResponseData::ConfigExport(b),
+            } => *b,
+            other => panic!("unexpected export: {other:?}"),
+        };
+        assert_eq!(backup.children.len(), 1);
+        assert_eq!(backup.co_guardians, vec!["parent2@example.com".to_string()]);
+        assert_eq!(backup.reward_presets[0].label, "Dishes");
+
+        let mut fresh = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+        fresh.dry_run = true;
+        assert!(matches!(
+            fresh.handle_request(
+                &admin,
+                Request::AddChild {
+                    username: "alex".to_string(),
+                    uid: Some(2001),
+                    display_name: Some("Alex".to_string()),
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            fresh.handle_request(
+                &admin,
+                Request::ImportConfig {
+                    backup: Box::new(backup),
+                }
+            ),
+            Response::Ok {
+                data: ResponseData::ConfigImported {
+                    children_updated: 1,
+                    children_skipped: 0
+                }
+            }
+        ));
+        assert_eq!(fresh.get_co_guardians(), vec!["parent2@example.com".to_string()]);
+        assert_eq!(fresh.get_reward_presets()[0].label, "Dishes");
+        match fresh.handle_request(
+            &admin,
+            Request::ListAppRules {
+                username: "alex".to_string(),
+            },
+        ) {
+            Response::Ok {
+                data: ResponseData::AppRules { rules, .. },
+            } => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].label, "All Games");
+            }
+            other => panic!("unexpected rules after import: {other:?}"),
+        }
+    }
 }

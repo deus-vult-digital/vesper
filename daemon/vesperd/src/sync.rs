@@ -233,6 +233,7 @@ pub fn handle_hub_heartbeat(
                 focus_until: if focus.active { focus.until } else { None },
                 focus_pause_budget: focus.active && focus.pause_budget,
                 focus_reason: if focus.active { focus.reason } else { None },
+                holiday_date: store.get_child_holiday_date(child.uid).ok().flatten(),
             });
         }
 
@@ -300,6 +301,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 bundle.focus_pause_budget,
                 bundle.focus_reason.as_deref(),
             );
+            let _ = store.set_child_holiday_date(local_child.uid, bundle.holiday_date.as_deref());
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",

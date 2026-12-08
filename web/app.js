@@ -42,6 +42,8 @@
     confirmRemoveKid: "",
     confirmRebootDevice: "",
     expandedMaintJob: "",
+    focusPickerKid: "",
+    focusPauseBudget: true,
     hubPairing: null,
     pairingMachineName: "kids-pc",
     pairingKidName: "",
@@ -726,6 +728,7 @@
     }
 
     const anyLocked = kids.some((k) => k.status && k.status.access && k.status.access.lock_reason === "manual_lock");
+    const allHoliday = kids.length > 0 && kids.every((k) => k.status && k.status.holiday_today);
     const doFamilyPause = async (minutes, reason) => {
       try {
         await api("POST", "/api/family/pause", { minutes, reason });
@@ -740,11 +743,25 @@
         refreshOverview();
       } catch (e) { showToast(e.message); }
     };
+    const doFamilyHoliday = async () => {
+      try {
+        const next = !allHoliday;
+        await api("POST", "/api/family/holiday", { enabled: next });
+        showToast(next ? "No School Today enabled (weekend schedule)" : "Returned to regular weekday schedule");
+        refreshOverview();
+      } catch (e) { showToast(e.message); }
+    };
 
     root.appendChild(
       el("div", { class: "card-head", style: "margin-bottom:10px;" },
         makeEyebrow("Household", `${kids.length} enrolled`),
         el("div", { class: "btn-row", style: "gap:6px;" },
+          el("button", {
+            class: allHoliday ? "btn ok sm" : "btn sm",
+            type: "button",
+            title: "Use weekend schedule for today only without editing saved weekday rules",
+            onClick: doFamilyHoliday,
+          }, allHoliday ? "No School: ON" : "No School Today"),
           el("button", { class: "btn sm", type: "button", onClick: () => doFamilyPause(30, "Break") }, "Pause 30m"),
           el("button", { class: "btn sm", type: "button", onClick: () => doFamilyPause(60, "Dinner") }, "Dinner (1h)"),
           el("button", { class: "btn danger sm", type: "button", onClick: () => doFamilyPause(null, "Family Time") }, "Pause All"),
@@ -806,25 +823,40 @@
       };
 
       const focusMode = st.focus_mode && st.focus_mode.active ? st.focus_mode : null;
-      const doFocusToggle = async () => {
+      const startFocus = async (mins) => {
         try {
-          if (focusMode) {
-            await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
-              minutes: null,
-              pause_budget: false,
-            });
-            showToast(`Ended Focus Mode for ${child.display_name}`);
-          } else {
-            await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
-              minutes: 45,
-              pause_budget: true,
-              reason: "Homework",
-            });
-            showToast(`Homework / Focus Mode active (45m) for ${child.display_name}`);
-          }
+          await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
+            minutes: mins,
+            pause_budget: state.focusPauseBudget !== false,
+            reason: "Homework",
+          });
+          state.focusPickerKid = "";
+          showToast(`Focus Mode active (${mins}m) for ${child.display_name}`);
           refreshOverview();
         } catch (e) { showToast(e.message); }
       };
+      const endFocus = async () => {
+        try {
+          await api("POST", `/api/kids/${encodeURIComponent(child.username)}/focus`, {
+            minutes: null,
+            pause_budget: false,
+          });
+          showToast(`Ended Focus Mode for ${child.display_name}`);
+          refreshOverview();
+        } catch (e) { showToast(e.message); }
+      };
+      const doKidHolidayToggle = async () => {
+        try {
+          const next = !st.holiday_today;
+          await api("POST", `/api/kids/${encodeURIComponent(child.username)}/holiday`, { enabled: next });
+          showToast(next ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`);
+          refreshOverview();
+        } catch (e) { showToast(e.message); }
+      };
+      const focusPauseBox = makeCheckbox(state.focusPauseBudget !== false, "Pause daily play-budget burn during Focus");
+      focusPauseBox.input.addEventListener("change", () => {
+        state.focusPauseBudget = focusPauseBox.input.checked;
+      });
 
       const doLockToggle = async () => {
         try {
@@ -852,6 +884,7 @@
               )
             ),
             el("div", { class: "btn-row", style: "gap:6px;" },
+              st.holiday_today ? makePill("ok", "No School") : null,
               focusMode ? makePill("plan", focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode") : null,
               activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
               makePill(pillKind, pillText)
@@ -890,9 +923,22 @@
             el("button", {
               class: focusMode ? "btn hot sm" : "btn sm",
               type: "button",
-              title: focusMode ? "End Homework / Focus Mode" : "Block games & chat for 45m while pausing daily play budget",
-              onClick: doFocusToggle,
-            }, focusMode ? "End Focus" : "Focus 45m"),
+              title: focusMode ? "End Homework / Focus Mode" : "Pick Focus Mode duration to block games & chat",
+              onClick: () => {
+                if (focusMode) {
+                  endFocus();
+                } else {
+                  state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username;
+                  renderOverview();
+                }
+              },
+            }, focusMode ? "End Focus" : "Focus…"),
+            el("button", {
+              class: st.holiday_today ? "btn ok sm" : "btn sm",
+              type: "button",
+              title: "Use weekend schedule for today only",
+              onClick: doKidHolidayToggle,
+            }, st.holiday_today ? "No School ✓" : "No School"),
             el("button", {
               class: access.lock_reason === "manual_lock" ? "btn hot sm" : "btn danger sm",
               type: "button",
@@ -915,7 +961,25 @@
                 setTab("rules");
               },
             }, "Rules →")
-          )
+          ),
+          !focusMode && state.focusPickerKid === child.username
+            ? el("div", { style: "margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,0.02);" },
+                el("div", { class: "kid-sub", style: "margin-bottom:8px;font-weight:500;" }, "Start Homework / Focus Mode (blocks games & chat):"),
+                el("div", { class: "btn-row", style: "margin-bottom:8px;" },
+                  el("button", { class: "btn hot sm", type: "button", onClick: () => startFocus(30) }, "30m"),
+                  el("button", { class: "btn hot sm", type: "button", onClick: () => startFocus(45) }, "45m"),
+                  el("button", { class: "btn hot sm", type: "button", onClick: () => startFocus(60) }, "1h"),
+                  el("button", { class: "btn hot sm", type: "button", onClick: () => startFocus(120) }, "2h"),
+                  el("button", {
+                    class: "btn sm",
+                    style: "margin-left:auto;",
+                    type: "button",
+                    onClick: () => { state.focusPickerKid = ""; renderOverview(); },
+                  }, "Cancel")
+                ),
+                focusPauseBox.el
+              )
+            : null
         )
       );
     }
@@ -2288,7 +2352,48 @@
                 }, "Copy")
               )
             : null
-        )
+        ),
+        (() => {
+          const importInput = el("input", {
+            type: "file",
+            accept: ".json,application/json",
+            style: "display:none;",
+          });
+          importInput.addEventListener("change", async () => {
+            const file = importInput.files && importInput.files[0];
+            if (!file) return;
+            try {
+              const text = await file.text();
+              const parsed = JSON.parse(text);
+              const res = await api("POST", "/api/backup/import", parsed);
+              const p = res.data && res.data.payload;
+              showToast(p ? `Imported backup (${p.children_updated} updated, ${p.children_skipped} skipped)` : "Backup imported");
+              refreshOverview();
+            } catch (err) {
+              showToast(`Import failed: ${err.message}`);
+            } finally {
+              importInput.value = "";
+            }
+          });
+          return el("div", { style: "margin-top:14px;border-top:1px solid var(--line);padding-top:12px;" },
+            el("div", { style: "font-weight:500;font-size:13.5px;margin-bottom:4px;" }, "Portable Config Backup & Restore"),
+            el("div", { class: "kid-sub", style: "margin-bottom:8px;" }, "Export or restore schedules, app rules, web filters, Co-Guardians, and reward presets (never includes PINs or tokens)."),
+            el("div", { class: "btn-row" },
+              el("a", {
+                class: "btn sm",
+                href: "/api/backup/export",
+                download: "vesper-backup.json",
+                style: "text-decoration:none;",
+              }, "Export Backup (.json)"),
+              el("button", {
+                class: "btn sm",
+                type: "button",
+                onClick: () => importInput.click(),
+              }, "Import Backup (.json)"),
+              importInput
+            )
+          );
+        })()
       )
     );
 
@@ -2333,7 +2438,7 @@
           el("div", null,
             makeEyebrow("Multi-Machine Sync", "Pooled Screen Time, Gliff Keys & Remote Updates"),
             el("div", { class: "kid-name" }, sync.device_name || "This Host"),
-            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.5.0"}`)
+            el("div", { class: "kid-sub mono" }, `role: ${sync.role || "standalone"} · v${state.overview.version || "0.5.1"}`)
           ),
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone")
         ),

@@ -34,12 +34,13 @@ Ui.Panel {
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
   readonly property string remoteGuardianName: famState.remoteGuardianName && famState.remoteGuardianName !== ""
     ? famState.remoteGuardianName : "Guardian"
+  readonly property bool focusActive: famState.daemonReachable && famState.managed && famState.focusActive === true
   readonly property string remainingLabel: famState.daemonReachable && famState.managed
     ? (!famState.allowed ? "0m" : (famState.remainingSecs >= 0 ? Model.formatDurationCompact(famState.remainingSecs) : ""))
     : ""
   readonly property string barLabel: remoteViewing
     ? strings.t("remote.viewingShort").arg(remoteGuardianName)
-    : remainingLabel
+    : (focusActive ? strings.t("focus.short") : remainingLabel)
   readonly property bool isUrgent: Model.isUrgentState(famState)
   readonly property bool isWarning: Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
@@ -113,13 +114,17 @@ Ui.Panel {
     bar: root.bar
     text: root.shieldGlyph
     labelText: root.showRemainingText && !vertical ? root.barLabel : ""
-    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing ? 4.2 : 2.6) : 1)
-    active: root.isUrgent || root.remoteViewing || root.famState.pendingRequests > 0
+    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing ? 4.2 : 2.8) : 1)
+    active: root.isUrgent || root.remoteViewing || root.focusActive || root.famState.pendingRequests > 0
     tooltipText: {
       if (root.opened) return ""
       if (!root.famState.daemonReachable) return Model.sanitizePlainText(strings.t("tooltip.offline"), 120)
       if (root.remoteViewing) {
         return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
+      }
+      if (root.focusActive) {
+        var r = root.famState.focusReason !== "" ? root.famState.focusReason : strings.t("focus.defaultReason")
+        return Model.sanitizePlainText(strings.t("focus.tooltip").arg(r), 120)
       }
       if (!root.famState.managed) {
         if (root.famState.pendingRequests > 0) {
@@ -141,7 +146,7 @@ Ui.Panel {
           root.famService.refresh()
           if (root.famState.isAdmin) root.famService.refreshSetup()
         }
-      } else if (mouseButton === Qt.MiddleButton && root.famState.isAdmin && root.setupState.serveActive) {
+      } else if (mouseButton === Qt.MiddleButton && root.famState.isAdmin) {
         if (root.famService) root.famService.openDashboard()
       } else {
         root.localFeedback = ""
@@ -271,6 +276,37 @@ Ui.Panel {
             anchors.margins: Style.space(8)
             textFormat: Text.PlainText
             text: strings.t("remote.viewingBanner").arg(root.remoteGuardianName)
+            wrapMode: Text.WordWrap
+            color: root.barForeground
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+        }
+
+        // Visible banner while Homework / Focus Mode is active
+        Rectangle {
+          visible: root.focusActive
+          width: parent.width
+          implicitHeight: focusBannerLabel.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius
+          color: Qt.alpha(Commons.Color.accent, 0.14)
+          border.width: 1
+          border.color: Qt.alpha(Commons.Color.accent, 0.45)
+
+          Text {
+            id: focusBannerLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            textFormat: Text.PlainText
+            text: {
+              var reason = root.famState.focusReason !== "" ? root.famState.focusReason : strings.t("focus.defaultReason")
+              return root.famState.focusPauseBudget
+                ? strings.t("focus.bannerPaused").arg(reason)
+                : strings.t("focus.banner").arg(reason)
+            }
             wrapMode: Text.WordWrap
             color: root.barForeground
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
@@ -459,7 +495,7 @@ Ui.Panel {
             fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
             onClicked: {
               if (root.famService) {
-                root.famService.claimOwnerAndSetup(root.setupState.tailscaleInstalled, 8443)
+                root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning, 8443)
               }
             }
           }
@@ -501,6 +537,38 @@ Ui.Panel {
             onClicked: {
               if (root.famService && root.famService.openDashboard()) {
                 root.close()
+              }
+            }
+          }
+
+          Row {
+            visible: root.setupState.loaded && root.setupState.childCount > 0
+            width: parent.width
+            spacing: Style.space(8)
+
+            Ui.Button {
+              width: (parent.width - Style.space(8)) / 2
+              text: strings.t("admin.pauseDinner")
+              bordered: true
+              focusable: true
+              enabled: !root.famService || !root.famService.actionBusy
+              foreground: root.barForeground
+              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              onClicked: {
+                if (root.famService) root.famService.pauseFamily(60, "Dinner")
+              }
+            }
+
+            Ui.Button {
+              width: (parent.width - Style.space(8)) / 2
+              text: strings.t("admin.resumeAll")
+              bordered: true
+              focusable: true
+              enabled: !root.famService || !root.famService.actionBusy
+              foreground: root.barForeground
+              fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+              onClicked: {
+                if (root.famService) root.famService.resumeFamily()
               }
             }
           }

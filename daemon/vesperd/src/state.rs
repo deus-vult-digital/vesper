@@ -3,13 +3,13 @@ use vesper_common::auth::{
     PeerIdentity, authorize, hash_pin, uid_for_username, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
-use vesper_common::policy::{clamp_tick_delta, evaluate_access, evaluate_app_rule};
+use vesper_common::policy::{clamp_tick_delta, evaluate_access_with_holiday, evaluate_app_rule};
 use vesper_common::protocol::{
-    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, ChildRecord,
-    ChildStatus, ErrorCode, Event, GrantKind, InstalledApp, LoginDecision, MaintAction, MaintJob,
-    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
-    RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset, SetupStatus,
-    SyncRole, WarningLevel, WebAccessStatus,
+    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, ChildBackupEntry,
+    ChildRecord, ChildStatus, ConfigBackup, ErrorCode, Event, GrantKind, InstalledApp,
+    LoginDecision, MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord,
+    PackageSource, RemoteChildAccess, RemoteStatus, Request, RequestKind, Response, ResponseData,
+    RewardPreset, SetupStatus, SyncRole, WarningLevel, WebAccessStatus,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use rand_core::{OsRng, RngCore};
@@ -1006,6 +1006,11 @@ impl DaemonState {
             Request::AddCoGuardian { login } => self.handle_add_co_guardian(peer, &login),
             Request::RemoveCoGuardian { login } => self.handle_remove_co_guardian(peer, &login),
             Request::SetRewardPresets { presets } => self.handle_set_reward_presets(peer, presets),
+            Request::SetHolidayToday { username, enabled } => {
+                self.handle_set_holiday_today(peer, username.as_deref(), enabled)
+            }
+            Request::ExportConfig => self.handle_export_config(peer),
+            Request::ImportConfig { backup } => self.handle_import_config(peer, *backup),
         }
     }
 
@@ -1026,7 +1031,21 @@ impl DaemonState {
         let active_grants = store.active_grants(child.uid, now_utc)?;
         let pending_requests = store.pending_request_count(child.uid)?;
         let app_usage_today = store.app_usage_on_date(child.uid, today)?;
-        let access = evaluate_access(child, &schedules, active_secs, &active_grants, now_local);
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let holiday_today = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let access = evaluate_access_with_holiday(
+            child,
+            &schedules,
+            active_secs,
+            &active_grants,
+            now_local,
+            holiday_today,
+        );
 
         let snap = self
             .sessions
@@ -1079,6 +1098,7 @@ impl DaemonState {
             active_device_name,
             active_ssh_host,
             focus_mode,
+            holiday_today,
         })
     }
 
@@ -2833,6 +2853,167 @@ impl DaemonState {
         Response::ok(ResponseData::RewardPresetsUpdated { presets: cleaned })
     }
 
+    fn handle_set_holiday_today(
+        &self,
+        peer: &PeerIdentity,
+        username: Option<&str>,
+        enabled: bool,
+    ) -> Response {
+        let now_local = Local::now();
+        let today_s = now_local.date_naive().format("%Y-%m-%d").to_string();
+        let val = if enabled { Some(today_s.as_str()) } else { None };
+        let (count, updates) = {
+            let store = self.store.lock().expect("store lock");
+            let targets = match username {
+                Some(u) => match require_child(&store, u) {
+                    Ok(c) => vec![c],
+                    Err(resp) => return *resp,
+                },
+                None => match store.list_children() {
+                    Ok(list) => list,
+                    Err(e) => return db_err(e),
+                },
+            };
+            let mut ups = Vec::new();
+            for kid in &targets {
+                if store.set_child_holiday_date(kid.uid, val).is_ok()
+                    && let Ok(st) = self.build_child_status(&store, kid, now_local)
+                {
+                    ups.push((kid.uid, kid.username.clone(), st.access));
+                }
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "holiday_override_updated",
+                &format!(
+                    "{} 'No School Today' weekend schedule for {} child account(s)",
+                    if enabled { "enabled" } else { "cleared" },
+                    ups.len()
+                ),
+            );
+            (ups.len(), ups)
+        };
+        for (uid, uname, access) in updates {
+            self.emit(Event::StatusChanged {
+                child_uid: uid,
+                username: uname,
+                access,
+            });
+        }
+        Response::ok(ResponseData::HolidayUpdated { enabled, count })
+    }
+
+    fn handle_export_config(&self, peer: &PeerIdentity) -> Response {
+        let co_guardians = self.get_co_guardians();
+        let reward_presets = self.get_reward_presets();
+        let entries = {
+            let store = self.store.lock().expect("store lock");
+            let kids = match store.list_children() {
+                Ok(v) => v,
+                Err(e) => return db_err(e),
+            };
+            let mut out = Vec::with_capacity(kids.len());
+            for kid in kids {
+                out.push(ChildBackupEntry {
+                    username: kid.username,
+                    display_name: kid.display_name,
+                    enabled: kid.enabled,
+                    schedules: store.get_schedules(kid.uid).unwrap_or_default(),
+                    app_rules: store.list_app_rules(kid.uid).unwrap_or_default(),
+                    web_policy: store.get_web_policy(kid.uid).unwrap_or_default(),
+                    remote_enabled: store.is_child_remote_enabled(kid.uid).unwrap_or(false),
+                });
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "config_exported",
+                &format!("exported household config backup ({} children)", out.len()),
+            );
+            out
+        };
+        Response::ok(ResponseData::ConfigExport(Box::new(ConfigBackup {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            exported_at: Utc::now(),
+            co_guardians,
+            reward_presets,
+            children: entries,
+        })))
+    }
+
+    fn handle_import_config(&self, peer: &PeerIdentity, backup: ConfigBackup) -> Response {
+        // Validate all web policies & reward presets up front before mutating state.
+        for c in &backup.children {
+            if let Err(msg) = validate_web_policy(&c.web_policy) {
+                return Response::err(
+                    ErrorCode::BadRequest,
+                    format!("invalid web policy for '{}': {msg}", c.username),
+                );
+            }
+        }
+        if !backup.reward_presets.is_empty() {
+            match self.handle_set_reward_presets(peer, backup.reward_presets.clone()) {
+                Response::Ok { .. } => {}
+                err => return err,
+            }
+        }
+        for cg in &backup.co_guardians {
+            let _ = self.handle_add_co_guardian(peer, cg);
+        }
+
+        let mut children_updated = 0usize;
+        let mut children_skipped = 0usize;
+        {
+            let store = self.store.lock().expect("store lock");
+            for entry in &backup.children {
+                let existing = store.get_child_by_username(&entry.username).ok().flatten();
+                let child = match existing {
+                    Some(c) => c,
+                    None => {
+                        if let Some(uid) = uid_for_username(&entry.username)
+                            && let Ok(added) =
+                                store.add_child(uid, &entry.username, &entry.display_name)
+                        {
+                            added
+                        } else {
+                            children_skipped += 1;
+                            continue;
+                        }
+                    }
+                };
+                if !entry.schedules.is_empty() {
+                    let _ = store.set_schedules(child.uid, &entry.schedules);
+                }
+                let _ = store.apply_synced_child_fields(
+                    child.uid,
+                    &entry.display_name,
+                    entry.enabled,
+                    child.manual_lock_until,
+                    &entry.app_rules,
+                    &store.active_grants(child.uid, Utc::now()).unwrap_or_default(),
+                );
+                let _ = store.set_web_policy(child.uid, &entry.web_policy);
+                let _ = store.set_child_remote_enabled(child.uid, entry.remote_enabled);
+                children_updated += 1;
+            }
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &peer.username,
+                "config_imported",
+                &format!(
+                    "imported household config backup ({children_updated} updated, {children_skipped} skipped)"
+                ),
+            );
+        }
+        self.sync_web_policies();
+        self.sync_remote_authorized_keys();
+        Response::ok(ResponseData::ConfigImported {
+            children_updated,
+            children_skipped,
+        })
+    }
+
     /// Periodic enforcement & screen-time accounting tick.
     pub fn tick<Tz: TimeZone>(
         &self,
@@ -2887,7 +3068,7 @@ impl DaemonState {
                 .expect("sessions lock")
                 .insert(child.uid, snapshot.clone());
 
-            let (schedules, active_secs, grants) = {
+            let (schedules, active_secs, grants, holiday_today) = {
                 let store = self.store.lock().expect("store lock");
                 let focus = store.get_child_focus(child.uid, now_utc).unwrap_or_default();
                 if delta_secs > 0
@@ -2911,11 +3092,24 @@ impl DaemonState {
                     .unwrap_or(0);
                 let active_secs = local_active.saturating_add(remote_active);
                 let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
-                (schedules, active_secs, grants)
+                let today_s = today.format("%Y-%m-%d").to_string();
+                let holiday_today = store
+                    .get_child_holiday_date(child.uid)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(today_s.as_str());
+                (schedules, active_secs, grants, holiday_today)
             };
 
-            let decision =
-                evaluate_access(child, &schedules, active_secs, &grants, now_local.clone());
+            let decision = evaluate_access_with_holiday(
+                child,
+                &schedules,
+                active_secs,
+                &grants,
+                now_local.clone(),
+                holiday_today,
+            );
 
             // Emit warning transitions once per threshold crossing.
             if decision.allowed {

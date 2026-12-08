@@ -2,6 +2,22 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.5.1] — 2026-12-07
+
+### Added
+- **Omarchy Bar Plugin Parity (`Panel.qml`, `Service.qml`, `lib/Model.js`, `i18n/en.json`)**:
+  - Live **Focus Mode** pill (`Focus`), tooltip, popout banner (*"Focus Mode · Homework (play budget paused)"*), and desktop start/end notifications on child sessions.
+  - 1-click **Dinner (1h)** and **Resume All** quick-pause actions inside the Guardian bar popout, middle-click local console launch without requiring Tailscale Serve, and updated local-first onboarding copy.
+- **"No School Today" (Holiday / Snow-Day Override)**:
+  - Toggle weekend schedules for today only — per child (`vesperctl holiday <kid>`) or household-wide (`vesperctl holiday`, Overview **No School Today** button) — without altering saved weekday rules. Syncs Hub → Spokes and applies to PAM login checks.
+- **Flexible Focus Mode Picker**:
+  - Click **Focus…** on any child card in Overview to pick `30m`, `45m`, `1h`, or `2h` and toggle whether daily play-budget burn is paused.
+- **Portable Config Backup & Restore**:
+  - Secret-free JSON export & import (`vesperctl backup export|import`, `GET /api/backup/export`, `POST /api/backup/import`, and Setup UI buttons) covering children, schedules, app rules, web filters, Co-Guardians, and reward presets.
+- **PWA Service Worker & Fresh Preview**:
+  - Upgraded `web/sw.js` to a versioned network-first shell cache (`vesper-shell-v0.5.1`) that automatically drops stale caches on mobile PWA updates.
+  - Refreshed `preview.png` to showcase the `v0.5.1` Guardian Console (fictional household data).
+
 ## [0.5.0] — 2026-12-07
 
 ### Added

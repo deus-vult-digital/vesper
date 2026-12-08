@@ -196,6 +196,12 @@ TestCase {
             serve_active: true,
             serve_port: 8443,
             serve_url: "https://family-host.example.ts.net:8443"
+          },
+          web_access: {
+            lan_enabled: true
+          },
+          pam: {
+            installed: true
           }
         }
       }
@@ -210,5 +216,59 @@ TestCase {
     verify(st.serveActive)
     compare(st.servePort, 8443)
     compare(st.serveUrl, "https://family-host.example.ts.net:8443")
+    verify(st.lanEnabled)
+    verify(st.pamInstalled)
+  }
+
+  function test_focus_mode_and_family_lock_parsing() {
+    var raw = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: true,
+          is_admin: false,
+          caller_is_child: true,
+          children: [
+            {
+              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+              online: true,
+              session_locked: false,
+              idle: false,
+              pending_requests: 0,
+              access: {
+                allowed: true,
+                active_secs_today: 1800,
+                daily_limit_secs: 7200,
+                bonus_secs_today: 0,
+                remaining_secs: 5400,
+                warning_level: "none",
+                lock_reason: null
+              },
+              focus_mode: {
+                active: true,
+                pause_budget: true,
+                reason: "<b>Homework</b>"
+              }
+            },
+            {
+              child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
+              online: false,
+              pending_requests: 0,
+              access: {
+                allowed: false,
+                active_secs_today: 0,
+                lock_reason: "manual_lock"
+              }
+            }
+          ]
+        }
+      }
+    })
+    var parsed = Model.parseStatusResponse(raw)
+    verify(parsed.focusActive)
+    verify(parsed.focusPauseBudget)
+    compare(parsed.focusReason, "bHomework/b")
+    verify(parsed.anyLocked)
   }
 }
