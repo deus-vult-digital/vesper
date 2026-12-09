@@ -278,4 +278,77 @@ TestCase {
     compare(parsed.focusReason, "bHomework/b")
     verify(parsed.anyLocked)
   }
+
+  function test_parent_bar_is_calm_when_kid_out_of_time() {
+    var rawOut = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          daemon_version: "0.10.7",
+          managed: true,
+          is_admin: true,
+          caller_is_child: false,
+          children: [
+            {
+              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+              online: false,
+              session_locked: false,
+              idle: false,
+              pending_requests: 0,
+              access: {
+                allowed: false,
+                active_secs_today: 7200,
+                daily_limit_secs: 7200,
+                bonus_secs_today: 0,
+                remaining_secs: 0,
+                warning_level: "locked",
+                lock_reason: "daily_limit_reached"
+              }
+            },
+            {
+              child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
+              online: true,
+              session_locked: false,
+              idle: false,
+              pending_requests: 0,
+              access: {
+                allowed: true,
+                active_secs_today: 1800,
+                daily_limit_secs: 7200,
+                bonus_secs_today: 0,
+                remaining_secs: 5400,
+                warning_level: "none",
+                lock_reason: null
+              }
+            }
+          ]
+        }
+      }
+    })
+    var st = Model.parseStatusResponse(rawOut)
+    compare(st.daemonVersion, "0.10.7")
+    verify(Model.isParentView(st))
+    // Kid is out of time, so kid urgency would be true, but parent bar stays calm.
+    verify(Model.isUrgentState(st))
+    verify(!Model.parentBarActive(st))
+    compare(st.children.length, 2)
+    compare(st.activeCount, 1)
+    compare(st.children[0].displayName, "Alex")
+    verify(!st.children[0].allowed)
+    compare(st.children[1].displayName, "Maya")
+    verify(st.children[1].allowed)
+
+    // When a child sends a time request, the parent bar highlights so the parent notices.
+    var rawReq = rawOut.replace('"pending_requests":0', '"pending_requests":1')
+    var stReq = Model.parseStatusResponse(rawReq)
+    verify(Model.isParentView(stReq))
+    compare(stReq.pendingRequests, 1)
+    verify(Model.parentBarActive(stReq))
+
+    // Child view is never treated as parent view.
+    var rawKid = rawOut.replace('"is_admin":true,"caller_is_child":false', '"is_admin":false,"caller_is_child":true')
+    var stKid = Model.parseStatusResponse(rawKid)
+    verify(!Model.isParentView(stKid))
+  }
 }

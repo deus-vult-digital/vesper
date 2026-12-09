@@ -26,7 +26,8 @@ Ui.Panel {
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
   readonly property string pluginVersion: famService && famService.pluginVersion ? String(famService.pluginVersion) : ""
-  readonly property bool isKidView: famState.managed && (famState.callerIsChild || !famState.isAdmin)
+  readonly property bool isParentView: Model.isParentView(famState)
+  readonly property bool isKidView: famState.managed && !isParentView
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
@@ -35,12 +36,26 @@ Ui.Panel {
   readonly property string remainingLabel: famState.daemonReachable && famState.managed
     ? (!famState.allowed ? "0m" : (famState.remainingSecs >= 0 ? Model.formatDurationCompact(famState.remainingSecs) : ""))
     : ""
-  readonly property string barLabel: remoteViewing
-    ? strings.t("remote.viewingShort").arg(remoteGuardianName)
-    : (focusActive ? strings.t("focus.short") : remainingLabel)
-  readonly property bool isUrgent: Model.isUrgentState(famState)
-  readonly property bool isWarning: Model.isWarningState(famState)
+  readonly property string barLabel: isParentView
+    ? (famState.pendingRequests > 0 ? String(famState.pendingRequests) : "")
+    : (remoteViewing
+      ? strings.t("remote.viewingShort").arg(remoteGuardianName)
+      : (focusActive ? strings.t("focus.short") : remainingLabel))
+  readonly property bool isUrgent: isParentView ? !famState.daemonReachable : Model.isUrgentState(famState)
+  readonly property bool isWarning: isParentView ? false : Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
+
+  function kidSummaryStatus(kid) {
+    if (!kid) return ""
+    if (!kid.allowed) {
+      if (kid.lockReason === "outside_allowed_hours") return strings.t("parent.statusDowntime")
+      if (kid.lockReason === "manual_lock") return strings.t("parent.statusPaused")
+      return strings.t("parent.statusTimeUp")
+    }
+    if (kid.focusActive) return strings.t("parent.statusFocus")
+    if (kid.remainingSecs >= 0) return strings.t("status.remaining").arg(Model.formatDurationCompact(kid.remainingSecs))
+    return strings.t("status.unlimited")
+  }
 
   property string localFeedback: ""
 
@@ -102,11 +117,25 @@ Ui.Panel {
     bar: root.bar
     text: root.shieldGlyph
     labelText: root.showRemainingText && !vertical ? root.barLabel : ""
-    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing ? 4.2 : 2.8) : 1)
-    active: root.isUrgent || root.remoteViewing || root.focusActive || root.famState.pendingRequests > 0
+    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing && !root.isParentView ? 4.2 : (root.isParentView ? 2.0 : 2.8)) : 1)
+    active: root.isParentView
+      ? Model.parentBarActive(root.famState)
+      : (root.isUrgent || root.remoteViewing || root.focusActive || root.famState.pendingRequests > 0)
     tooltipText: {
       if (root.opened) return ""
       if (!root.famState.daemonReachable) return Model.sanitizePlainText(strings.t("tooltip.offline"), 120)
+      if (root.isParentView) {
+        if (root.famState.pendingRequests > 0) {
+          return Model.sanitizePlainText(
+            strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests)),
+            120
+          )
+        }
+        if (root.famState.activeCount > 0) {
+          return Model.sanitizePlainText(strings.t("tooltip.parentAllGood").arg(Commons.I18n.formatNumber(root.famState.activeCount)), 120)
+        }
+        return Model.sanitizePlainText(strings.t("tooltip.parentIdle"), 120)
+      }
       if (root.remoteViewing) return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
       if (root.focusActive) {
         return Model.sanitizePlainText(strings.t("focus.tooltip").arg(root.famState.focusReason || strings.t("focus.defaultReason")), 120)
@@ -171,7 +200,9 @@ Ui.Panel {
             id: heroIcon
             textFormat: Text.PlainText
             text: root.shieldGlyph
-            color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : root.barForeground
+            color: (root.isUrgent || (root.isParentView && root.famState.pendingRequests > 0))
+              ? (root.isUrgent && root.bar ? root.bar.urgent : Commons.Color.accent)
+              : root.barForeground
             font.family: root.uiFont
             font.pixelSize: Style.font.display
             anchors.left: parent.left
@@ -182,14 +213,14 @@ Ui.Panel {
             id: heroLabels
             anchors.left: heroIcon.right
             anchors.leftMargin: Style.space(10)
-            anchors.right: heroRemaining.left
+            anchors.right: heroRemaining.visible ? heroRemaining.left : parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
-              text: root.famState.displayName || strings.t("app.title")
+              text: root.isParentView ? strings.t("app.title") : (root.famState.displayName || strings.t("app.title"))
               elide: Text.ElideRight
               color: root.barForeground
               font.family: root.uiFont
@@ -201,14 +232,17 @@ Ui.Panel {
               opacity: 0.72
               text: {
                 if (!root.famState.daemonReachable) return strings.t("status.offline")
-                if (!root.famState.managed) {
-                  if (root.famState.isAdmin) {
-                    if (root.setupState.loaded && !root.setupState.ownerClaimed) return strings.t("admin.onboardingReady")
-                    if (root.setupState.ownerClaimed) return strings.t("admin.ownerSubtitle").arg(root.setupState.ownerDisplayName)
-                    return strings.t("admin.section")
+                if (root.isParentView) {
+                  if (root.famState.pendingRequests > 0) {
+                    return strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests))
                   }
-                  return strings.t("status.unmanaged")
+                  if (root.setupState.loaded && !root.setupState.ownerClaimed) return strings.t("admin.onboardingReady")
+                  if (root.famState.activeCount > 0) return strings.t("parent.allGoodActive").arg(Commons.I18n.formatNumber(root.famState.activeCount))
+                  if (root.famState.childCount > 0) return strings.t("parent.allGoodCount").arg(Commons.I18n.formatNumber(root.famState.childCount))
+                  if (root.setupState.ownerClaimed) return strings.t("admin.ownerSubtitle").arg(root.setupState.ownerDisplayName)
+                  return strings.t("admin.section")
                 }
+                if (!root.famState.managed) return strings.t("status.unmanaged")
                 if (!root.famState.allowed) {
                   if (root.famState.lockReason === "outside_allowed_hours") return strings.t("lock.downtime")
                   if (root.famState.lockReason === "manual_lock") return strings.t("lock.manual")
@@ -224,7 +258,7 @@ Ui.Panel {
 
           Text {
             id: heroRemaining
-            visible: root.famState.daemonReachable && root.famState.managed && root.remainingLabel !== ""
+            visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.remainingLabel !== ""
             textFormat: Text.PlainText
             text: root.remainingLabel
             color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : root.barForeground
@@ -236,22 +270,22 @@ Ui.Panel {
           }
         }
 
-        // Gliff & Focus banners
+        // Gliff & Focus banners (kid view only)
         AccentBanner {
-          visible: root.remoteViewing
+          visible: root.isKidView && root.remoteViewing
           text: strings.t("remote.viewingBanner").arg(root.remoteGuardianName)
         }
         AccentBanner {
-          visible: root.focusActive
+          visible: root.isKidView && root.focusActive
           text: {
             var reason = root.famState.focusReason || strings.t("focus.defaultReason")
             return root.famState.focusPauseBudget ? strings.t("focus.bannerPaused").arg(reason) : strings.t("focus.banner").arg(reason)
           }
         }
 
-        // Daily progress bar
+        // Daily progress bar (kid view only — parents see calm household rows below)
         Rectangle {
-          visible: root.famState.daemonReachable && root.famState.managed && root.famState.dailyLimitSecs > 0
+          visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.famState.dailyLimitSecs > 0
           width: parent.width
           height: Style.space(6)
           radius: Math.min(Style.space(3), Style.cornerRadius)
@@ -266,14 +300,30 @@ Ui.Panel {
           }
         }
 
-        // Usage breakdown (simple 1-line summary for kids; detailed breakdown for parents)
+        // Calm household summary (parent view)
         Column {
-          visible: root.famState.daemonReachable && root.famState.managed
+          visible: root.isParentView && root.famState.daemonReachable && root.famState.children.length > 0
+          width: parent.width
+          spacing: Style.space(4)
+
+          Ui.PanelSectionHeader { text: strings.t("parent.household"); foreground: root.barForeground; fontFamily: root.uiFont }
+          Repeater {
+            model: root.famState.children
+            delegate: InfoRow {
+              required property var modelData
+              label: modelData.displayName
+              value: root.kidSummaryStatus(modelData)
+            }
+          }
+        }
+
+        // Usage breakdown (kid view: simple 1-line summary)
+        Column {
+          visible: root.isKidView && root.famState.daemonReachable && root.famState.managed
           width: parent.width
           spacing: Style.space(4)
 
           InfoRow {
-            visible: root.isKidView
             label: strings.t("status.used")
             value: {
               var used = Model.formatDurationCompact(root.famState.activeSecsToday) || "0m"
@@ -286,39 +336,17 @@ Ui.Panel {
             }
           }
           InfoRow {
-            visible: root.isKidView && !root.famState.allowed && root.famState.nextAllowed !== ""
+            visible: !root.famState.allowed && root.famState.nextAllowed !== ""
             label: strings.t("status.backAt")
             value: root.famState.nextAllowed
-          }
-
-          InfoRow { visible: !root.isKidView; label: strings.t("status.used"); value: Model.formatDurationCompact(root.famState.activeSecsToday) || "0m" }
-          InfoRow { visible: !root.isKidView && root.famState.dailyLimitSecs > 0; label: strings.t("status.budget"); value: Model.formatDurationCompact(root.famState.dailyLimitSecs) }
-          InfoRow { visible: !root.isKidView && root.famState.bonusSecsToday > 0; label: strings.t("status.bonus"); value: "+" + Model.formatDurationCompact(root.famState.bonusSecsToday) }
-          InfoRow { visible: !root.isKidView && root.famState.nextAllowed !== ""; label: strings.t("status.nextAllowed"); value: root.famState.nextAllowed }
-        }
-
-        // Top apps (parent view only)
-        Column {
-          visible: !root.isKidView && root.famState.daemonReachable && root.famState.managed && root.famState.appUsageToday.length > 0
-          width: parent.width
-          spacing: Style.space(4)
-
-          Ui.PanelSectionHeader { text: strings.t("status.topApps"); foreground: root.barForeground; fontFamily: root.uiFont }
-          Repeater {
-            model: root.famState.appUsageToday.slice(0, 3)
-            delegate: InfoRow {
-              required property var modelData
-              label: modelData.appLabel
-              value: Model.formatDurationCompact(modelData.activeSecs) || "0m"
-            }
           }
         }
 
         Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed; foreground: root.barForeground }
 
-        // Earned Time Bank self-redemption (child accounts with saved chore minutes)
+        // Earned Time Bank self-redemption (kid view with saved chore minutes)
         Column {
-          visible: root.famState.daemonReachable && root.famState.managed && root.famState.timeBankMins > 0
+          visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.famState.timeBankMins > 0
           width: parent.width
           spacing: Style.space(8)
 
@@ -349,9 +377,9 @@ Ui.Panel {
           }
         }
 
-        // Quick request / grant buttons
+        // Quick request / grant buttons (in parent view, show when 1 child so target is unambiguous)
         Column {
-          visible: root.famState.daemonReachable && root.famState.managed
+          visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1)
           width: parent.width
           spacing: Style.space(8)
 
@@ -509,21 +537,21 @@ Ui.Panel {
           BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
-        // Footer actions (kid view: only show Parent unlock button when locked; parent view: Parent unlock + Refresh)
+        // Footer actions (kid view: Parent unlock button only when locked; parent view: clean Refresh button)
         Row {
           visible: !root.isKidView || (root.famState.daemonReachable && !root.famState.allowed)
           width: parent.width
           spacing: Style.space(8)
 
           ActionBtn {
-            visible: root.famState.daemonReachable && root.famState.managed && (!root.isKidView || !root.famState.allowed)
-            width: root.isKidView ? parent.width : (parent.width - Style.space(8)) / 2
+            visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && !root.famState.allowed
+            width: parent.width
             text: strings.t("pin.open")
             onClicked: root.openParentUnlock()
           }
           ActionBtn {
             visible: !root.isKidView
-            width: (root.famState.daemonReachable && root.famState.managed) ? (parent.width - Style.space(8)) / 2 : parent.width
+            width: parent.width
             text: strings.t("action.refresh")
             onClicked: {
               if (root.famService) {

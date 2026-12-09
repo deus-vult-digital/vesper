@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.7] — 2026-12-08
+
+### Changed
+- **Calm, glanceable Parent bar icon & popout (`Panel.qml`, `lib/Model.js`, `i18n/en.json`)**:
+  - Split the Omarchy bar widget cleanly between **Parent view** (guardian desktop / Hub) and **Kid view** (enrolled child session).
+  - On the parent's desktop, the bar now shows a calm plain shield (`all good`) instead of staying red with `0m` whenever a kid runs out of time or hits bedtime; it only highlights or badges when the parent actually needs to act (pending time requests or `vesperd` unreachable).
+  - Updated the parent bar popout to show a calm `Vesper` header (`All good · N active`), a compact **Household** status list per child (`22m left`, `Time's up`, `Downtime`, `Paused`, `Focus`, or `Unlimited`), conditional quick `+15m`/`+30m`/`+1h` grant row for single-child households, Guardian console links/controls, and a clean `Refresh` footer (removing the redundant `Parent unlock` PIN button on the parent's own desktop).
+
 ## [0.10.6] — 2026-12-08
 
 ### Changed
