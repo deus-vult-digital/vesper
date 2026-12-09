@@ -53,3 +53,6 @@ jobs:
           bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
           node --check web/app.js
           node --check web/sw.js
+          node --check tests/ui-smoke.mjs
+      - name: Run headless Chromium UI smoke tests
+        run: node tests/ui-smoke.mjs

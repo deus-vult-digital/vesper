@@ -13,7 +13,15 @@ const MAX_DOMAIN_LEN: usize = 128;
 const CHROMIUM_POLICY_PATH: &str = "/etc/chromium/policies/managed/vesper.json";
 const BRAVE_POLICY_PATH: &str = "/etc/brave/policies/managed/vesper.json";
 const CHROME_POLICY_PATH: &str = "/etc/opt/chrome/policies/managed/vesper.json";
+const VIVALDI_POLICY_PATH: &str = "/etc/vivaldi/policies/managed/vesper.json";
 const FIREFOX_POLICY_PATH: &str = "/etc/firefox/policies/policies.json";
+
+const CHROMIUM_FAMILY_POLICY_PATHS: &[&str] = &[
+    CHROMIUM_POLICY_PATH,
+    BRAVE_POLICY_PATH,
+    CHROME_POLICY_PATH,
+    VIVALDI_POLICY_PATH,
+];
 
 /// Strictly validates DNS server IPs and domain patterns before persistence or nftables rendering.
 pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
@@ -250,7 +258,7 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
         .collect();
 
     if active_browser.is_empty() {
-        for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH, CHROME_POLICY_PATH, FIREFOX_POLICY_PATH] {
+        for path in CHROMIUM_FAMILY_POLICY_PATHS.iter().copied().chain([FIREFOX_POLICY_PATH]) {
             let _ = fs::remove_file(path);
         }
         return;
@@ -260,9 +268,9 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
     let chromium_json = render_chromium_policy(&merged);
     let firefox_json = render_firefox_policy(&merged);
 
-    for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH, CHROME_POLICY_PATH] {
+    for path in CHROMIUM_FAMILY_POLICY_PATHS {
         if let Err(e) = write_json_atomic(Path::new(path), &chromium_json) {
-            warn!(path, "failed to write managed Chromium/Brave/Chrome policy: {e}");
+            warn!(path, "failed to write managed Chromium/Brave/Chrome/Vivaldi policy: {e}");
         }
     }
     if let Err(e) = write_json_atomic(Path::new(FIREFOX_POLICY_PATH), &firefox_json) {
@@ -454,5 +462,6 @@ mod tests {
             allowed_domains: vec![],
         };
         assert!(render_nftables_rules(&[(1001, passthrough)]).is_none());
+        assert!(CHROMIUM_FAMILY_POLICY_PATHS.contains(&VIVALDI_POLICY_PATH));
     }
 }

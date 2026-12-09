@@ -1,6 +1,9 @@
+use chrono::NaiveTime;
 use vesper_common::protocol::{Event, RequestKind, TimeRequest};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
@@ -23,10 +26,45 @@ pub struct NotificationConfig {
     /// Send an automated weekly 7-day family screen-time summary every Sunday evening.
     #[serde(default)]
     pub weekly_digest: bool,
+    /// Optional local quiet-hours start (`HH:MM`) during which non-urgent request pushes are muted.
+    #[serde(default)]
+    pub quiet_start: Option<String>,
+    /// Optional local quiet-hours end (`HH:MM`) during which non-urgent request pushes are muted.
+    #[serde(default)]
+    pub quiet_end: Option<String>,
+    /// Minimum minutes between request push alerts for the same child (0 = instant).
+    #[serde(default)]
+    pub min_request_interval_mins: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn parse_hhmm(raw: &str) -> Result<NaiveTime, String> {
+    NaiveTime::parse_from_str(raw.trim(), "%H:%M")
+        .map_err(|_| format!("invalid time '{raw}' (expected HH:MM)"))
+}
+
+pub fn is_in_quiet_hours(cfg: &NotificationConfig, now: NaiveTime) -> bool {
+    let (Some(start_s), Some(end_s)) = (
+        cfg.quiet_start.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        cfg.quiet_end.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (parse_hhmm(start_s), parse_hhmm(end_s)) else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    if start < end {
+        now >= start && now < end
+    } else {
+        // Overnight span (e.g., 21:30 -> 07:00).
+        now >= start || now < end
+    }
 }
 
 pub fn validate_notification_config(cfg: &NotificationConfig) -> Result<(), String> {
@@ -51,6 +89,19 @@ pub fn validate_notification_config(cfg: &NotificationConfig) -> Result<(), Stri
             return Err("pwa_url cannot contain whitespace or control characters".to_string());
         }
     }
+    let qs = cfg.quiet_start.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let qe = cfg.quiet_end.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (qs, qe) {
+        (Some(s), Some(e)) => {
+            parse_hhmm(s)?;
+            parse_hhmm(e)?;
+        }
+        (None, None) => {}
+        _ => return Err("both quiet_start and quiet_end must be set (or both empty)".to_string()),
+    }
+    if cfg.min_request_interval_mins > 120 {
+        return Err("min_request_interval_mins must be between 0 and 120".to_string());
+    }
     Ok(())
 }
 
@@ -59,6 +110,7 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
     let state_digest = Arc::clone(&state);
     tokio::spawn(async move {
         let mut rx = state.subscribe();
+        let mut last_req_push: HashMap<String, Instant> = HashMap::new();
         loop {
             match rx.recv().await {
                 Ok(evt) => {
@@ -68,6 +120,21 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                     }
                     match evt {
                         Event::RequestCreated { request } if cfg.on_requests => {
+                            if is_in_quiet_hours(&cfg, chrono::Local::now().time()) {
+                                debug!(username = %request.username, "muted request push during quiet hours");
+                                continue;
+                            }
+                            if cfg.min_request_interval_mins > 0 {
+                                let cooldown = Duration::from_secs(u64::from(cfg.min_request_interval_mins) * 60);
+                                let key = request.username.to_lowercase();
+                                if let Some(prev) = last_req_push.get(&key)
+                                    && prev.elapsed() < cooldown
+                                {
+                                    debug!(username = %request.username, "skipped request push within cooldown");
+                                    continue;
+                                }
+                                last_req_push.insert(key, Instant::now());
+                            }
                             let display_name = state
                                 .lock_store()
                                 .get_child_by_username(&request.username)
@@ -300,5 +367,33 @@ mod tests {
         let (t3, b3) = format_request_notification("Maya", &sample_req(RequestKind::UnlockApp, Some("Minecraft"), None));
         assert_eq!(t3, "Vesper: Maya asked to unlock Minecraft");
         assert_eq!(b3, "Maya requested +20m for Minecraft");
+    }
+
+    #[test]
+    fn quiet_hours_handles_overnight_and_validation() {
+        let mut cfg = NotificationConfig {
+            webhook_url: "https://ntfy.example.ts.net/vesper".into(),
+            pwa_url: "https://hub.example.ts.net:8443".into(),
+            on_requests: true,
+            on_security_alerts: true,
+            weekly_digest: false,
+            quiet_start: Some("21:30".into()),
+            quiet_end: Some("07:00".into()),
+            min_request_interval_mins: 5,
+        };
+        assert!(validate_notification_config(&cfg).is_ok());
+        assert!(is_in_quiet_hours(&cfg, NaiveTime::from_hms_opt(22, 15, 0).unwrap()));
+        assert!(is_in_quiet_hours(&cfg, NaiveTime::from_hms_opt(6, 59, 0).unwrap()));
+        assert!(!is_in_quiet_hours(&cfg, NaiveTime::from_hms_opt(7, 0, 0).unwrap()));
+        assert!(!is_in_quiet_hours(&cfg, NaiveTime::from_hms_opt(15, 30, 0).unwrap()));
+
+        // Partial quiet hours rejected
+        cfg.quiet_end = None;
+        assert!(validate_notification_config(&cfg).is_err());
+
+        // Excessive cooldown rejected
+        cfg.quiet_start = None;
+        cfg.min_request_interval_mins = 180;
+        assert!(validate_notification_config(&cfg).is_err());
     }
 }

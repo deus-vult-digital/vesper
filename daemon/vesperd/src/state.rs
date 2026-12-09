@@ -3067,9 +3067,13 @@ impl DaemonState {
                 if let Some(rule) = matched_rule
                     && rule.match_type == AppMatchType::Category
                 {
-                    store.category_active_secs_on_date(uid, today, &rule.match_value).unwrap_or(0)
+                    store
+                        .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
+                        .unwrap_or(0)
                 } else {
-                    store.app_active_secs_on_date(uid, today, &app_key).unwrap_or(0)
+                    store
+                        .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
+                        .unwrap_or(0)
                 }
             };
             let resolved_label = friendly_app_label(rep, &known_desktop_bins, &known_steam_names);

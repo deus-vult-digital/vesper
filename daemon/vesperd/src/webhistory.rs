@@ -13,6 +13,7 @@ const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 const MAX_URL_LEN: usize = 240;
 const MAX_TITLE_LEN: usize = 120;
 const MAX_SINGLE_VISIT_SECS: u64 = 30 * 60;
+const FIREFOX_SESSION_GAP_SECS: u64 = 15 * 60;
 const FALLBACK_VISIT_SECS: u64 = 30;
 const MAX_DB_COPY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -53,7 +54,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
                         &url_raw,
                         &title_raw,
                         visited_at,
-                        visit_secs,
+                        (visit_secs > 0).then_some(visit_secs),
                         &today_s,
                         &mut visits,
                         &mut duration_by_domain_today,
@@ -71,17 +72,18 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
         ("LibreWolf", home_dir.join(".librewolf")),
         ("Firefox", home_dir.join(".var/app/org.mozilla.firefox/.mozilla/firefox")),
     ];
+    let now_utc = now_local.to_utc();
     for (browser, root) in &firefox_roots {
         for places_path in find_profile_files(root, "places.sqlite") {
             idx += 1;
             if let Ok(rows) = read_firefox_history(&places_path, uid, idx, cutoff_utc, &today_s) {
-                for (url_raw, title_raw, visited_at) in rows {
+                for (url_raw, title_raw, visited_at, est_secs) in estimate_firefox_visit_durations(&rows, now_utc) {
                     ingest_row(
                         browser,
                         &url_raw,
                         &title_raw,
                         visited_at,
-                        0,
+                        Some(est_secs),
                         &today_s,
                         &mut visits,
                         &mut duration_by_domain_today,
@@ -126,13 +128,49 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     ScannedWebHistory { domains_today, recent_visits: visits }
 }
 
+/// Estimates per-visit dwell time for Firefox-family browsers (whose `moz_historyvisits`
+/// table omits visit duration) using chronological inter-visit intervals within the same
+/// browsing session. Rapid redirects (`<= 2s`) count as 0s; gaps up to 15m accrue their
+/// actual elapsed time; session breaks (`> 15m`) fall back to 30s; and an active trailing
+/// visit accrues elapsed time up to 15m (monotonically preserved via `MAX` in SQLite).
+fn estimate_firefox_visit_durations(
+    rows: &[(String, String, DateTime<Utc>)],
+    now_utc: DateTime<Utc>,
+) -> Vec<(String, String, DateTime<Utc>, u64)> {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by_key(|(_, _, dt)| *dt);
+    let len = sorted.len();
+    let mut out = Vec::with_capacity(len);
+    for (i, (url, title, ts)) in sorted.iter().enumerate() {
+        let est_secs = if let Some((_, _, next_ts)) = sorted.get(i + 1) {
+            let gap = (*next_ts - *ts).num_seconds().max(0) as u64;
+            if gap <= 2 {
+                0
+            } else if gap <= FIREFOX_SESSION_GAP_SECS {
+                gap
+            } else {
+                FALLBACK_VISIT_SECS
+            }
+        } else {
+            let since = (now_utc - *ts).num_seconds().max(0) as u64;
+            if since <= FIREFOX_SESSION_GAP_SECS {
+                since.clamp(FALLBACK_VISIT_SECS, FIREFOX_SESSION_GAP_SECS)
+            } else {
+                FALLBACK_VISIT_SECS
+            }
+        };
+        out.push((url.clone(), title.clone(), *ts, est_secs));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_row(
     browser: &str,
     url_raw: &str,
     title_raw: &str,
     visited_at: DateTime<Utc>,
-    visit_secs: u64,
+    visit_secs: Option<u64>,
     today_s: &str,
     visits: &mut Vec<WebVisitRecord>,
     duration_by_domain_today: &mut HashMap<String, u64>,
@@ -146,11 +184,9 @@ fn ingest_row(
     let local_date = visited_at.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
     if local_date == today_s {
         *visits_by_domain_today.entry(domain.clone()).or_insert(0) += 1;
-        let est_secs = if visit_secs > 0 {
-            visit_secs.min(MAX_SINGLE_VISIT_SECS)
-        } else {
-            FALLBACK_VISIT_SECS
-        };
+        let est_secs = visit_secs
+            .map(|s| s.min(MAX_SINGLE_VISIT_SECS))
+            .unwrap_or(FALLBACK_VISIT_SECS);
         let entry = duration_by_domain_today.entry(domain.clone()).or_insert(0);
         *entry = entry.saturating_add(est_secs);
         latest_by_domain_today
@@ -492,5 +528,26 @@ mod tests {
         assert_eq!(scanned.domains_today[0].active_secs, 120);
         assert_eq!(scanned.recent_visits.len(), 1);
         assert_eq!(scanned.recent_visits[0].title, "Cool Video");
+    }
+
+    #[test]
+    fn estimates_firefox_dwell_time_from_inter_visit_gaps() {
+        let now = Utc::now();
+        let rows = vec![
+            // Rapid 1s redirect -> 0s
+            ("https://youtu.be/abc".into(), "".into(), now - chrono::Duration::minutes(25)),
+            // Watched video 1 for 8m before clicking video 2 -> 480s
+            ("https://www.youtube.com/watch?v=1".into(), "Vid 1".into(), now - chrono::Duration::minutes(25) + chrono::Duration::seconds(1)),
+            // Watched video 2 for 11m before clicking video 3 -> 660s
+            ("https://www.youtube.com/watch?v=2".into(), "Vid 2".into(), now - chrono::Duration::minutes(17) + chrono::Duration::seconds(1)),
+            // Active trailing visit started 6m ago -> 360s
+            ("https://www.youtube.com/watch?v=3".into(), "Vid 3".into(), now - chrono::Duration::minutes(6) + chrono::Duration::seconds(1)),
+        ];
+        let est = estimate_firefox_visit_durations(&rows, now);
+        assert_eq!(est.len(), 4);
+        assert_eq!(est[0].3, 0);
+        assert_eq!(est[1].3, 480);
+        assert_eq!(est[2].3, 660);
+        assert_eq!(est[3].3, 359);
     }
 }

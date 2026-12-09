@@ -1,0 +1,469 @@
+#!/usr/bin/env node
+// Zero-dependency headless Chromium UI smoke test for the Vesper Guardian Console PWA.
+// Runs in CI (ubuntu-latest /usr/bin/google-chrome) and locally (Chromium / agent-browser Chrome).
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const webDir = path.join(repoRoot, 'web');
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  const abDir = path.join(os.homedir(), '.agent-browser', 'browsers');
+  if (fs.existsSync(abDir)) {
+    const dirs = fs.readdirSync(abDir).filter((d) => d.startsWith('chrome-')).sort();
+    const last = dirs.at(-1);
+    if (last) {
+      const bin = path.join(abDir, last, 'chrome');
+      if (fs.existsSync(bin)) return bin;
+    }
+  }
+  throw new Error('No Chrome/Chromium binary found (set CHROME_BIN to override)');
+}
+
+function buildFixture() {
+  const now = new Date();
+  const iso = (minsAgo = 0) => new Date(now.getTime() - minsAgo * 60000).toISOString();
+  const dayStr = (daysAgo) => {
+    const d = new Date(now.getTime() - daysAgo * 86400000);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  const DARK_THEME = {
+    name: 'miasma', mode: 'dark',
+    bg: '#1c1b19', panel: '#22211e', panel2: '#2a2824', surface: '#23221f',
+    fg: '#d7c483', mute: '#a79b78', dim: '#78715a',
+    o1: '#c9a554', o2: '#78824b', o3: '#5f875f', on_accent: '#1a1a16',
+    ok: '#5f875f', warn: '#d7af5f', danger: '#b36d43', plan: '#8a7dff',
+  };
+  const LIGHT_THEME = {
+    name: 'rose-pine-dawn', mode: 'light',
+    bg: '#faf4ed', panel: '#fffaf3', panel2: '#f2e9e1', surface: '#fffaf3',
+    fg: '#575279', mute: '#797593', dim: '#6e6a86',
+    o1: '#d7827e', o2: '#ea9d34', o3: '#b4637a', on_accent: '#1f1d2e',
+    ok: '#286983', warn: '#b87414', danger: '#b4637a', plan: '#907aa9',
+  };
+
+  const overview = {
+    actor: 'jordan@example.com',
+    auth_mode: 'tailscale',
+    version: '0.11.1',
+    theme: DARK_THEME,
+    setup: {
+      owner: { username: 'jordan', display_name: 'Jordan', tailscale_login: 'jordan@example.com' },
+      pin_configured: true,
+      child_count: 5,
+      tailscale: { installed: true, running: true, serve_active: true, serve_port: 8443, serve_url: 'https://hub.family.ts.net:8443', dns_name: 'hub.family.ts.net' },
+      web_access: { local_port: 8480, local_url: 'http://127.0.0.1:8480', lan_enabled: true, lan_urls: ['http://192.168.1.40:8480'], ufw_active: false },
+      candidate_accounts: [],
+      co_guardians: ['sam@example.com'],
+      reward_presets: [{ label: 'Chores', minutes: 30 }, { label: 'Reading', minutes: 30 }],
+      pam: { installed: true, target_file: '/etc/pam.d/system-auth' },
+    },
+    sync: {
+      role: 'hub', device_id: 'hub-desktop', device_name: 'Living Room Hub',
+      devices: [
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }] },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }] },
+      ],
+      unclaimed: [],
+    },
+    maint: {
+      devices: [
+        { device_id: 'hub-desktop', device_name: 'Living Room Hub', is_local: true, online: true, is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', is_local: false, online: true, is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+      ],
+      jobs: [],
+      release: { current_version: '0.11.1', latest_version: '0.11.1', update_available: false, source: 'pkg.deusvult.dev', auto_update: { enabled: true, only_when_idle: true, include_spokes: true } },
+    },
+    remote: {
+      gliff_server_installed: true, sshd_active: true, sshd_config_installed: true, tailscale_host: 'hub.family.ts.net',
+      keys: [], children: [],
+    },
+    notifications: { webhook_url: 'https://ntfy.family.ts.net/vesper', pwa_url: 'https://hub.family.ts.net:8443', on_requests: true, on_security_alerts: true, weekly_digest: true, quiet_start: '21:30', quiet_end: '07:00', min_request_interval_mins: 5 },
+    pending_requests: [
+      { id: 'req-1', username: 'maya', kind: 'more_time', requested_mins: 20, note: 'Finishing art project', status: 'pending', created_at: iso(4) },
+    ],
+    children: [
+      {
+        status: {
+          child: { uid: 1000001, username: 'alex', display_name: 'Alex', enabled: true },
+          online: true, session_locked: false, idle: false, active_device_name: 'alex-laptop',
+          time_bank_mins: 45, holiday_today: false, remote_enabled: true,
+          focus_mode: { active: true, reason: 'Homework', pause_budget: true, scheduled: false },
+          access: { allowed: true, active_secs_today: 4320, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 2880, warning_level: 'none', limited_by_window: false },
+          app_usage_today: [{ app_key: 'steam:413150', app_label: 'Stardew Valley', active_secs: 2520, blocked_attempts: 0 }],
+        },
+        schedules: [
+          { day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
+          { day_mask: 0b1100000, daily_limit_mins: 180, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+        ],
+        focus_windows: [{ id: 'fw1', label: 'Homework', day_mask: 0b0011111, window: { start: '15:30:00', end: '17:00:00' }, pause_budget: true }],
+        app_rules: [
+          { id: 'ar1', label: 'All Games', match_type: 'category', match_value: 'games', action: 'limit', daily_limit_mins: 60 },
+          { id: 'ar2', label: 'Discord', match_type: 'flatpak', match_value: 'com.discordapp.Discord', action: 'block' },
+        ],
+        web_policy: { enabled: true, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [{ id: 'wr1', domain: 'youtube.com', action: 'limit', daily_limit_mins: 30 }],
+      },
+      {
+        status: {
+          child: { uid: 1000002, username: 'maya', display_name: 'Maya', enabled: true },
+          online: true, session_locked: false, idle: false, active_device_name: 'maya-desktop',
+          time_bank_mins: 30, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
+          access: { allowed: true, active_secs_today: 3180, daily_limit_secs: 10800, bonus_secs_today: 0, remaining_secs: 4200, warning_level: 'none', limited_by_window: true, window_ends_at: '21:30' },
+          app_usage_today: [],
+        },
+        schedules: [
+          { day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
+          { day_mask: 0b1100000, daily_limit_mins: 180, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+        ],
+        focus_windows: [], app_rules: [],
+        web_policy: { enabled: true, dns_server: '1.1.1.3', block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [],
+      },
+      {
+        status: {
+          child: { uid: 1000003, username: 'leo', display_name: 'Leo', enabled: true },
+          online: true, session_locked: false, idle: false, active_device_name: 'leo-laptop',
+          time_bank_mins: 0, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
+          access: { allowed: false, lock_reason: 'daily_limit_reached', active_secs_today: 3600, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 0, warning_level: 'none', limited_by_window: false },
+          app_usage_today: [],
+        },
+        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }],
+        focus_windows: [], app_rules: [],
+        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [],
+      },
+      {
+        status: {
+          child: { uid: 1000004, username: 'sam', display_name: 'Sam', enabled: true },
+          online: false, session_locked: false, idle: false, active_device_name: 'sam-laptop',
+          time_bank_mins: 15, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
+          access: { allowed: true, active_secs_today: 1800, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 5400, warning_level: 'none', limited_by_window: false },
+          app_usage_today: [],
+        },
+        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [] }],
+        focus_windows: [], app_rules: [],
+        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [],
+      },
+      {
+        status: {
+          child: { uid: 1000005, username: 'zoe', display_name: 'Zoe', enabled: true },
+          online: false, session_locked: false, idle: false, active_device_name: 'sam-laptop',
+          time_bank_mins: 0, holiday_today: false, remote_enabled: false, focus_mode: { active: false },
+          access: { allowed: true, active_secs_today: 900, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 2700, warning_level: 'none', limited_by_window: false },
+          app_usage_today: [],
+        },
+        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }],
+        focus_windows: [], app_rules: [],
+        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [],
+      },
+    ],
+    audit: [
+      { timestamp: iso(4), severity: 'info', actor: 'maya', action: 'request_created', details: 'maya requested +20m' },
+    ],
+  };
+
+  const report = {
+    report: {
+      total_active_secs: 40500,
+      days: [6, 5, 4, 3, 2, 1, 0].map((d, i) => ({
+        date: dayStr(d),
+        active_secs: [4200, 5100, 3600, 8100, 5400, 9780, 4320][i],
+        idle_secs: 0,
+        bonus_mins: 0,
+      })),
+    },
+    app_usage: [
+      { date: dayStr(0), app_key: 'steam:413150', app_label: 'Stardew Valley', category: 'games', active_secs: 2520, blocked_attempts: 0 },
+      { date: dayStr(0), app_key: 'flatpak:com.discordapp.Discord', app_label: 'Discord', category: 'chat', active_secs: 0, blocked_attempts: 2 },
+    ],
+    web_domains: [
+      { date: dayStr(0), domain: 'youtube.com', visits: 10, active_secs: 1440, last_url: 'https://www.youtube.com/watch?v=test', last_title: 'Test Video', last_visited_at: iso(10) },
+    ],
+    web_visits: [
+      { date: dayStr(0), domain: 'youtube.com', url: 'https://www.youtube.com/watch?v=test', title: 'Test Video', browser: 'Firefox', visited_at: iso(10) },
+    ],
+  };
+
+  return { DARK_THEME, LIGHT_THEME, overview, report };
+}
+
+async function startMockServer() {
+  const { DARK_THEME, LIGHT_THEME, overview, report } = buildFixture();
+  let activeTheme = DARK_THEME;
+  let nextId = 50;
+  const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+
+  const readBody = (req) => new Promise((resolve) => {
+    let s = '';
+    req.on('data', (c) => { s += c; });
+    req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } });
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/mock/theme') {
+      activeTheme = url.searchParams.get('mode') === 'light' ? LIGHT_THEME : DARK_THEME;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname === '/api/overview') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...overview, theme: activeTheme }));
+      return;
+    }
+    if (url.pathname.includes('/report')) {
+      const u = url.pathname.split('/')[3];
+      const kid = overview.children.find((k) => k.status.child.username === u) || overview.children[0];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...report, web_rules: kid.web_rules }));
+      return;
+    }
+    if (url.pathname === '/api/apps/installed') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ apps: [] }));
+      return;
+    }
+    if (url.pathname === '/api/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(': connected\n\n');
+      return;
+    }
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
+      const body = await readBody(req);
+      const segs = url.pathname.split('/').filter(Boolean);
+      if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
+        const kid = overview.children.find((k) => k.status.child.username === segs[2]);
+        if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'web-rules' && req.method === 'POST') {
+        const kid = overview.children.find((k) => k.status.child.username === segs[2]);
+        if (kid) {
+          kid.web_rules = kid.web_rules.filter((r) => r.domain !== body.domain);
+          kid.web_rules.push({ id: `wr${++nextId}`, domain: body.domain, action: body.action, daily_limit_mins: body.daily_limit_mins || null });
+        }
+      } else if (segs[0] === 'api' && segs[1] === 'settings' && segs[2] === 'notifications' && req.method === 'PUT') {
+        overview.notifications = { ...overview.notifications, ...body };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: { payload: {} } }));
+      return;
+    }
+    const fp = path.join(webDir, url.pathname === '/' ? 'index.html' : url.pathname);
+    if (fs.existsSync(fp) && fs.statSync(fp).isFile()) {
+      res.writeHead(200, { 'Content-Type': mime[path.extname(fp)] || 'application/octet-stream' });
+      fs.createReadStream(fp).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, port: server.address().port };
+}
+
+class CdpClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.id = 0;
+    this.pending = new Map();
+    this.errors = [];
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        this.errors.push(msg.params?.exceptionDetails?.text || 'Uncaught exception');
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+        this.errors.push(msg.params.entry.text);
+      }
+    });
+  }
+  send(method, params = {}) {
+    const id = ++this.id;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (res.exceptionDetails) {
+      throw new Error(`Eval error: ${res.exceptionDetails.exception?.description || res.exceptionDetails.text}`);
+    }
+    return res.result?.value;
+  }
+  async waitFor(fnExpr, timeoutMs = 8000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (await this.eval(`Boolean((${fnExpr})())`)) return;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error(`Timed out waiting for: ${fnExpr}`);
+  }
+  async setViewport(width, height) {
+    await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: width < 600 });
+    await this.eval('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+  }
+}
+
+async function launchChrome(chromeBin) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vesper-ui-smoke-'));
+  const proc = spawn(chromeBin, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error(`Chrome startup timeout: ${stderr}`)), 15000);
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(timer); resolve(m[1]); }
+    });
+    proc.on('exit', (code) => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)); });
+  });
+
+  const baseHttp = wsUrl.replace(/^ws:\/\//, 'http://').split('/devtools/')[0];
+  const targets = await (await fetch(`${baseHttp}/json/list`)).json();
+  const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  const cdp = new CdpClient(ws);
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Log.enable');
+
+  return {
+    cdp,
+    cleanup: () => {
+      try { ws.close(); } catch {}
+      try { proc.kill('SIGKILL'); } catch {}
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    },
+  };
+}
+
+async function main() {
+  const chromeBin = findChrome();
+  const { server, port } = await startMockServer();
+  const { cdp, cleanup } = await launchChrome(chromeBin);
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    await cdp.setViewport(1280, 900);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
+
+    // 1. Overview 1280px dark mode checks
+    const ov = await cdp.eval(`(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const wrappedRows = Array.from(document.querySelectorAll('#tab-overview .kid-actions')).filter((row) =>
+        new Set(Array.from(row.querySelectorAll('button')).map((b) => Math.round(b.getBoundingClientRect().top))).size > 1
+      ).length;
+      const misalignedStats = Array.from(document.querySelectorAll('#tab-overview .stats-row')).filter((sr) =>
+        new Set(Array.from(sr.querySelectorAll('.stat-value')).map((v) => Math.round(v.getBoundingClientRect().top))).size > 1
+      ).length;
+      const kidOrder = Array.from(document.querySelectorAll('#tab-overview .grid .card .kid-name')).map((n) => n.textContent);
+      const reqTitle = document.querySelector('#tab-overview .card.hotp .kid-name')?.textContent || '';
+      const subTitle = document.getElementById('topSub')?.textContent || '';
+      return { overflow, wrappedRows, misalignedStats, kidOrder, reqTitle, subTitle };
+    })()`);
+    assert.equal(ov.overflow, 0, 'Desktop Overview must have zero horizontal overflow');
+    assert.equal(ov.wrappedRows, 0, 'All 5 child card action rows must stay on one line at 1280px');
+    assert.equal(ov.misalignedStats, 0, 'All 3 stat values per child card must share one baseline');
+    assert.deepEqual(ov.kidOrder, ['Leo', 'Alex', 'Maya', 'Sam', 'Zoe'], '5-kid Overview must sort locked -> active -> offline');
+    assert.equal(ov.reqTitle, 'Maya asked for +20m', 'Request card must display child display name');
+    assert.equal(ov.subTitle, 'Guardian Console', 'Overview subheader must read Guardian Console');
+
+    // 2. Rules tab: Copy Rules, Per-Day Override, and + Video & Streams bundle
+    await cdp.eval(`document.querySelector('[data-tab="rules"]').click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-web') !== null);
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules button')).find((b) => b.textContent.includes('Add Day Override'))?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Save Day Override'));
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Day Override')?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Per-Day Overrides (1)'));
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-web button')).find((b) => b.textContent === '+ Video & Streams')?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-web').textContent.includes('twitch.tv'));
+    const hasDupBox = await cdp.eval(`document.getElementById('sec-rules-web').textContent.includes('Additional blocked domains')`);
+    assert.equal(hasDupBox, false, 'Duplicate Additional blocked domains input must be removed');
+
+    // 3. Activity tab: 7-day chart budget line geometry & Apps & Games pills
+    await cdp.eval(`document.querySelector('[data-tab="activity"]').click()`);
+    await cdp.waitFor(() => document.querySelector('.bar-budget-line') !== null);
+    const chartCheck = await cdp.eval(`(() => {
+      const lineTop = document.querySelector('.bar-budget-line').getBoundingClientRect().top;
+      const bars = Array.from(document.querySelectorAll('.bar-col .bar-fill')).map((el) => el.getBoundingClientRect().top);
+      const hasBlocked = document.getElementById('tab-activity').textContent.includes('Unblock');
+      // Index 3 is 2h 15m (8100s > 7200s budget), index 5 is 2h 43m (9780s > 7200s budget) -> smaller top Y than lineTop!
+      return { over3: bars[3] < lineTop, over5: bars[5] < lineTop, under0: bars[0] > lineTop, hasBlocked };
+    })()`);
+    assert.equal(chartCheck.over3, true, '2h 15m bar must rise above 2h 00m budget line');
+    assert.equal(chartCheck.over5, true, '2h 43m bar must rise above 2h 00m budget line');
+    assert.equal(chartCheck.under0, true, '1h 10m bar must stay below 2h 00m budget line');
+    assert.equal(chartCheck.hasBlocked, true, 'Apps & Games must show Unblock control for blocked apps');
+
+    // 4. Setup tab: 01-07 numbering, OUTDATED Spoke accent button, Quiet Hours, inline Confirm
+    await cdp.eval(`document.querySelector('[data-tab="settings"]').click()`);
+    await cdp.waitFor(() => document.getElementById('sec-settings-advanced') !== null);
+    const setupCheck = await cdp.eval(`(() => {
+      const txt = document.getElementById('tab-settings').textContent;
+      const sections = ['01', '02', '03', '04', '05', '06', '07'].every((n) => txt.includes(n));
+      const mayaRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop'));
+      const outdatedHot = Boolean(mayaRow && Array.from(mayaRow.querySelectorAll('button')).some((b) => b.textContent === 'Update Now' && b.classList.contains('hot')));
+      const hasQuietPill = txt.includes('Quiet 21:30–07:00');
+      return { sections, outdatedHot, hasQuietPill };
+    })()`);
+    assert.equal(setupCheck.sections, true, 'Setup must show unified 01-07 section numbers');
+    assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
+    assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
+
+    // 5. Light mode & 390px narrow layout zero-overflow checks
+    await fetch(`${baseUrl}/mock/theme?mode=light`);
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.documentElement.getAttribute('data-theme-mode') === 'light');
+    await cdp.eval(`document.querySelector('[data-tab="overview"]').click()`);
+    await cdp.setViewport(390, 844);
+    const mobileOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(mobileOverflow, 0, '390px narrow Overview must have zero horizontal overflow');
+
+    assert.deepEqual(cdp.errors, [], `Expected zero browser errors, got: ${cdp.errors.join('; ')}`);
+    console.log('UI_SMOKE_OK: all 5 tabs, dark+light themes, 1280px+390px viewports, and interactive flows passed.');
+  } finally {
+    cleanup();
+    server.close();
+  }
+}
+
+main().catch((err) => {
+  console.error('UI_SMOKE_FAILED:', err);
+  process.exit(1);
+});

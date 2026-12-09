@@ -1,5 +1,5 @@
 ensure_policy_dirs() {
-  install -d -m755 /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/firefox/policies >/dev/null 2>&1 || true
+  install -d -m755 /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies >/dev/null 2>&1 || true
 }
 
 post_install() {

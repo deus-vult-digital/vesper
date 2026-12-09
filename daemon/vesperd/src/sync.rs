@@ -277,6 +277,9 @@ pub fn handle_hub_heartbeat(
                 .other_devices_active_secs(&child.username, req.device_id.trim(), today)
                 .unwrap_or(0);
             let other_devices_active_secs = hub_local.saturating_add(other_spokes);
+            let other_devices_app_usage = store
+                .pooled_app_usage_on_date(&child, today, req.device_id.trim())
+                .unwrap_or_default();
 
             let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
             let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
@@ -300,6 +303,7 @@ pub fn handle_hub_heartbeat(
                 focus_windows,
                 time_bank_mins,
                 web_rules,
+                other_devices_app_usage,
             });
         }
 
@@ -395,6 +399,12 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 &today_s,
                 bundle.other_devices_active_secs,
                 0,
+            );
+            let _ = store.replace_remote_app_usage_for_device(
+                &bundle.username,
+                "hub-pool",
+                &today_s,
+                &bundle.other_devices_app_usage,
             );
         }
 

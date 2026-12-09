@@ -1418,4 +1418,67 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn spoke_app_limits_pool_usage_across_devices_via_hub() {
+        let mut hub = make_state(15);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub".into();
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&hub, &admin, "alex", 180);
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "All Games".into(),
+                match_type: AppMatchType::Category,
+                match_value: "games".into(),
+                action: AppAction::Limit,
+                daily_limit_mins: Some(1),
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        let mut spoke_a = make_state(15);
+        spoke_a.sync.role = SyncRole::Spoke;
+        spoke_a.sync.device_id = "spoke-a".into();
+        enroll(&spoke_a, &admin, "alex", 1001, "Alex");
+
+        let mut spoke_b = make_state(15);
+        spoke_b.sync.role = SyncRole::Spoke;
+        spoke_b.sync.device_id = "spoke-b".into();
+        enroll(&spoke_b, &admin, "alex", 1001, "Alex");
+
+        // Sync rules to both Spokes.
+        apply_spoke_bundle(&spoke_a, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke_b, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap()).unwrap();
+
+        // Play 40s of Game A on Spoke A using today's local date.
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let now_local = chrono::Local::now();
+        let game_a = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(5001, 1001, "game_a".into(), "game_a".into(), None, Some("100".into()), None),
+        ]);
+        for step in 0..4 {
+            spoke_a.tick(&sess, &game_a, Duration::from_secs(10), now_local + chrono::Duration::seconds(step * 10));
+        }
+        assert!(game_a.signals.lock().unwrap().is_empty());
+
+        // Spoke A heartbeats usage to Hub -> Hub pools and delivers to Spoke B.
+        let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        assert!(resp_b.children[0].other_devices_app_usage.iter().any(|u| u.app_key == "steam:100" && u.active_secs == 40));
+        apply_spoke_bundle(&spoke_b, resp_b).unwrap();
+
+        // Play 20s of Game B on Spoke B -> pooled total hits 60s -> terminated on Spoke B!
+        let game_b = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(5002, 1001, "game_b".into(), "game_b".into(), None, Some("200".into()), None),
+        ]);
+        spoke_b.tick(&sess, &game_b, Duration::from_secs(10), now_local + chrono::Duration::seconds(40));
+        assert!(game_b.signals.lock().unwrap().is_empty(), "50s pooled should still be allowed");
+        spoke_b.tick(&sess, &game_b, Duration::from_secs(10), now_local + chrono::Duration::seconds(50));
+        assert_eq!(*game_b.signals.lock().unwrap(), vec![(5002, false)], "60s pooled across Spokes must enforce category limit");
+    }
 }

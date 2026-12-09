@@ -1133,6 +1133,61 @@ impl Store {
         Ok(())
     }
 
+    pub fn replace_remote_app_usage_for_device(
+        &self,
+        username: &str,
+        device_id: &str,
+        date: &str,
+        entries: &[AppUsageDay],
+    ) -> DbResult<()> {
+        self.conn.execute(
+            "DELETE FROM sync_remote_app_usage WHERE username = ?1 AND device_id = ?2 AND date = ?3",
+            params![username, device_id, date],
+        )?;
+        for u in entries {
+            if u.date == date && !u.app_key.trim().is_empty() {
+                self.upsert_remote_app_usage(username, device_id, u)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pooled_app_active_secs_on_date(
+        &self,
+        child: &ChildRecord,
+        date: NaiveDate,
+        app_key: &str,
+        exclude_device_id: &str,
+    ) -> DbResult<u64> {
+        let local = self.app_active_secs_on_date(child.uid, date, app_key)?;
+        let date_s = date.format("%Y-%m-%d").to_string();
+        let remote: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(active_secs), 0) FROM sync_remote_app_usage
+             WHERE username = ?1 AND device_id != ?2 AND date = ?3 AND app_key = ?4",
+            params![child.username, exclude_device_id, date_s, app_key],
+            |r| r.get(0),
+        )?;
+        Ok(local.saturating_add(remote.max(0) as u64))
+    }
+
+    pub fn pooled_category_active_secs_on_date(
+        &self,
+        child: &ChildRecord,
+        date: NaiveDate,
+        category: &str,
+        exclude_device_id: &str,
+    ) -> DbResult<u64> {
+        let local = self.category_active_secs_on_date(child.uid, date, category)?;
+        let date_s = date.format("%Y-%m-%d").to_string();
+        let remote: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(active_secs), 0) FROM sync_remote_app_usage
+             WHERE username = ?1 AND device_id != ?2 AND date = ?3 AND LOWER(COALESCE(category, '')) = LOWER(?4)",
+            params![child.username, exclude_device_id, date_s, category.trim()],
+            |r| r.get(0),
+        )?;
+        Ok(local.saturating_add(remote.max(0) as u64))
+    }
+
     pub fn pooled_app_usage_on_date(&self, child: &ChildRecord, date: NaiveDate, exclude_device_id: &str) -> DbResult<Vec<AppUsageDay>> {
         let date_s = date.format("%Y-%m-%d").to_string();
         let local = self.app_usage_on_date(child.uid, date)?;

@@ -457,6 +457,10 @@ pub struct ChildPolicyBundle {
     /// Per-website Ban / Pause / Daily Limit rules synced from Hub to Spokes.
     #[serde(default)]
     pub web_rules: Vec<WebRule>,
+    /// Per-app usage accumulated today across all *other* devices (Hub + other Spokes),
+    /// enabling household-wide enforcement of per-app and category daily limits.
+    #[serde(default)]
+    pub other_devices_app_usage: Vec<AppUsageDay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

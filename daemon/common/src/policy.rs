@@ -685,6 +685,34 @@ mod tests {
     }
 
     #[test]
+    fn single_day_override_takes_precedence_over_weekday_default() {
+        let child = sample_child();
+        let mut scheds = default_schedules();
+        // Friday override (bit 4): 3h daily budget and 22:30 late bedtime.
+        scheds.push(DaySchedule {
+            day_mask: 1 << 4,
+            daily_limit_mins: Some(180),
+            allowed_windows: vec![TimeWindow {
+                start: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
+                end: NaiveTime::from_hms_opt(22, 30, 0).unwrap(),
+            }],
+        });
+
+        // Thursday 2026-12-03 20:15 -> still uses weekday 20:00 bedtime (locked).
+        let thu = dt(2026, 12, 3, 20, 15);
+        let d_thu = evaluate_access(&child, &scheds, 60 * 60, &[], thu);
+        assert!(!d_thu.allowed);
+        assert_eq!(d_thu.lock_reason, Some(LockReason::OutsideAllowedHours));
+
+        // Friday 2026-12-04 20:15 -> uses Friday override (allowed, 180m limit, 22:30 bedtime).
+        let fri = dt(2026, 12, 4, 20, 15);
+        let d_fri = evaluate_access(&child, &scheds, 120 * 60, &[], fri);
+        assert!(d_fri.allowed);
+        assert_eq!(d_fri.daily_limit_secs, Some(180 * 60));
+        assert_eq!(d_fri.remaining_secs, Some(60 * 60));
+    }
+
+    #[test]
     fn sleep_gap_clamping_ignores_suspend() {
         assert_eq!(clamp_tick_delta(Duration::from_secs(5), 30), 5);
         assert_eq!(clamp_tick_delta(Duration::from_secs(30), 30), 30);

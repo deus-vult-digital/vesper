@@ -164,6 +164,7 @@
     showAppPicker: false,
     showCustomAppRule: false,
     showAddFocusWin: false,
+    showAddDayOverride: false,
     showCopyRules: false,
     editingFocusWinId: "",
     editingAppRuleId: "",
@@ -1254,8 +1255,20 @@
     }
 
     // 1. Daily Schedule & Bedtime
-    const wd = current.schedules.find((s) => (s.day_mask & 0b0011111) !== 0) || { daily_limit_mins: 120, allowed_windows: [] };
-    const we = current.schedules.find((s) => (s.day_mask & 0b1100000) !== 0) || { daily_limit_mins: 180, allowed_windows: [] };
+    const DAY_BITS = [
+      [1 << 0, "Monday"], [1 << 1, "Tuesday"], [1 << 2, "Wednesday"],
+      [1 << 3, "Thursday"], [1 << 4, "Friday"], [1 << 5, "Saturday"], [1 << 6, "Sunday"],
+    ];
+    const bitCount = (m) => { let n = m & 0x7f, c = 0; while (n) { c += n & 1; n >>= 1; } return c; };
+    const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || `mask ${m}`;
+    const wd = current.schedules.find((s) => s.day_mask === 0b0011111)
+      || current.schedules.find((s) => bitCount(s.day_mask) > 1 && (s.day_mask & 0b0011111) !== 0)
+      || { daily_limit_mins: 120, allowed_windows: [] };
+    const we = current.schedules.find((s) => s.day_mask === 0b1100000)
+      || current.schedules.find((s) => bitCount(s.day_mask) > 1 && (s.day_mask & 0b1100000) !== 0)
+      || { daily_limit_mins: 180, allowed_windows: [] };
+    const dayOverrides = (current.schedules || []).filter((s) => bitCount(s.day_mask) === 1).sort((a, b) => a.day_mask - b.day_mask);
+
     const wdMins = el("input", { type: "number", min: "0", max: "1440", value: wd.daily_limit_mins ?? "", placeholder: "Unlimited" });
     const weMins = el("input", { type: "number", min: "0", max: "1440", value: we.daily_limit_mins ?? "", placeholder: "Unlimited" });
     const wdStart = el("input", { type: "time", value: wd.allowed_windows?.[0]?.start.slice(0, 5) || "07:00" });
@@ -1264,6 +1277,30 @@
     const weEnd = el("input", { type: "time", value: we.allowed_windows?.[0]?.end.slice(0, 5) || "21:30" });
     const limitHours = makeCheckbox(Boolean(wd.allowed_windows?.length || we.allowed_windows?.length), "Enforce allowed hours / bedtime window");
     const buildWin = (s, e) => (!limitHours.input.checked || !s || !e || s === e) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
+    const baseSchedules = () => [
+      { day_mask: 0b0011111, daily_limit_mins: wdMins.value.trim() === "" ? null : Number(wdMins.value), allowed_windows: buildWin(wdStart.value, wdEnd.value) },
+      { day_mask: 0b1100000, daily_limit_mins: weMins.value.trim() === "" ? null : Number(weMins.value), allowed_windows: buildWin(weStart.value, weEnd.value) },
+    ];
+
+    const ovDaySel = el("select", null, ...DAY_BITS.map(([b, lbl]) => el("option", { value: String(b) }, lbl)));
+    ovDaySel.value = String(1 << 4); // Default Friday (most common late-bedtime override)
+    const ovMins = el("input", { type: "number", min: "0", max: "1440", value: "180", placeholder: "Unlimited" });
+    const ovStart = el("input", { type: "time", value: "07:00" });
+    const ovEnd = el("input", { type: "time", value: "22:30" });
+    const saveDayOverride = () => {
+      const mask = Number(ovDaySel.value);
+      const nextOv = {
+        day_mask: mask,
+        daily_limit_mins: ovMins.value.trim() === "" ? null : Number(ovMins.value),
+        allowed_windows: (ovStart.value && ovEnd.value && ovStart.value !== ovEnd.value)
+          ? [{ start: `${ovStart.value}:00`, end: `${ovEnd.value}:00` }]
+          : [],
+      };
+      const mergedOverrides = [...dayOverrides.filter((o) => o.day_mask !== mask), nextOv].sort((a, b) => a.day_mask - b.day_mask);
+      act("PUT", `/api/kids/${kidEnc}/schedule`, { schedules: [...baseSchedules(), ...mergedOverrides] },
+        `Saved ${dayNameForMask(mask)} override for ${current.status.child.display_name}`,
+        { onSuccess: () => { state.showAddDayOverride = false; } });
+    };
 
     const schedForm = el("form", {
       id: "sec-rules-schedule",
@@ -1271,10 +1308,7 @@
       onSubmit: (e) => {
         e.preventDefault();
         act("PUT", `/api/kids/${kidEnc}/schedule`, {
-          schedules: [
-            { day_mask: 0b0011111, daily_limit_mins: wdMins.value.trim() === "" ? null : Number(wdMins.value), allowed_windows: buildWin(wdStart.value, wdEnd.value) },
-            { day_mask: 0b1100000, daily_limit_mins: weMins.value.trim() === "" ? null : Number(weMins.value), allowed_windows: buildWin(weStart.value, weEnd.value) },
-          ],
+          schedules: [...baseSchedules(), ...dayOverrides],
         }, `Schedule saved for ${current.status.child.display_name}`);
       },
     },
@@ -1292,10 +1326,39 @@
         el("div", { class: "field" }, el("span", null, "Weekend allowed hours"), el("div", { class: "time-range" }, weStart, el("span", { class: "time-sep" }, "to"), weEnd))
       ),
       el("div", { class: "mt-12" }, limitHours.row),
-      el("div", { class: "btn-row mt-14" }, submitBtn("Save Schedule", "hot"))
+      dayOverrides.length > 0 ? el("div", { class: "divider" },
+        el("div", { class: "caps mb-8", style: "color:var(--dim);" }, `Per-Day Overrides (${dayOverrides.length})`),
+        ...dayOverrides.map((ov) => el("div", { class: "list-row" },
+          el("div", null,
+            el("div", { class: "row-title" }, dayNameForMask(ov.day_mask)),
+            el("div", { class: "kid-sub mono" }, `${ov.daily_limit_mins !== null && ov.daily_limit_mins !== undefined ? fmtSecs(ov.daily_limit_mins * 60) : "Unlimited"}${ov.allowed_windows?.[0] ? ` · ${String(ov.allowed_windows[0].start).slice(0, 5)}–${String(ov.allowed_windows[0].end).slice(0, 5)}` : " · anytime"}`)
+          ),
+          btn("Remove", "danger sm", () => {
+            const remaining = dayOverrides.filter((o) => o.day_mask !== ov.day_mask);
+            act("PUT", `/api/kids/${kidEnc}/schedule`, { schedules: [...baseSchedules(), ...remaining] },
+              `Removed ${dayNameForMask(ov.day_mask)} override`);
+          })
+        ))
+      ) : null,
+      state.showAddDayOverride ? el("div", { class: "sub-box" },
+        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Add a single-day override (e.g. Friday late bedtime or mid-week sports):"),
+        el("div", { class: "form-grid two" },
+          field("Day of week", ovDaySel),
+          field("Daily budget (minutes, blank = unlimited)", ovMins),
+          el("div", { class: "field" }, el("span", null, "Allowed hours (blank = anytime)"), el("div", { class: "time-range" }, ovStart, el("span", { class: "time-sep" }, "to"), ovEnd))
+        ),
+        el("div", { class: "btn-row mt-10" },
+          btn("Save Day Override", "hot sm", saveDayOverride),
+          btn("Cancel", "sm", () => { state.showAddDayOverride = false; renderRules(); })
+        )
+      ) : null,
+      el("div", { class: "btn-row mt-14" },
+        submitBtn("Save Schedule", "hot"),
+        btn(state.showAddDayOverride ? "Close Override" : "+ Add Day Override", "sm", () => { state.showAddDayOverride = !state.showAddDayOverride; renderRules(); })
+      )
     );
 
-    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : `mask ${m}`;
+    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
     const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
 
     // 2. Scheduled Focus Windows
@@ -1634,7 +1697,7 @@
     const wfDns = el("input", { type: "text", value: initialDns, placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
     const wfDnsWrap = field("Filtered DNS server IP", wfDns);
     const wfDoh = makeCheckbox(Boolean(wp.enabled && wp.block_doh_dot !== false), "Block encrypted DNS bypass (DoT port 853 & browser DoH — keeps kids on your DNS)");
-    const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Firefox browser safety (SafeSearch & No Incognito — applies system-wide on shared PCs)");
+    const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Vivaldi / Firefox browser safety (SafeSearch & No Incognito — applies system-wide on shared PCs)");
     const wfSafe = makeCheckbox(wp.force_safe_search !== false, "Force SafeSearch & YouTube Restricted Mode");
     const wfIncog = makeCheckbox(wp.disable_incognito !== false, "Disable Incognito / Private windows");
     const wfBrowserSub = el("div", { class: `form-grid${wp.apply_browser_policies === true ? "" : " hidden"}`, style: "margin-top:0;padding-left:26px;" }, wfSafe.row, wfIncog.row);
@@ -1744,7 +1807,7 @@
         btn("Browsing Activity →", "sm", () => navigate(`activity/${kidEnc}/websites`))
       ),
       el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Website Rules (Ban · Pause · Daily Limits)"),
-      el("div", { class: "kid-sub mb-10" }, "Enforced live in Brave, Chromium, Chrome & Firefox on the kid's machine. On dedicated kid laptops, parent desktops are untouched; on shared PCs, browser blocks apply system-wide."),
+      el("div", { class: "kid-sub mb-10" }, "Brave, Chromium, Chrome & Vivaldi apply website bans immediately; Firefox picks up updated rules on next restart. On dedicated kid laptops, parent desktops are untouched; on shared PCs, browser blocks apply system-wide."),
       el("div", { class: "btn-row mb-12" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => applyDomainBundle(b), { title: `Ban ${b.domains.join(", ")}` }))),
       ...(webRules.length === 0
         ? [el("div", { class: "kid-sub" }, "No per-website rules yet. Pick a bundle above, add a domain below, or click Ban / Pause / 30m/d from Activity & Reports.")]
@@ -2479,11 +2542,16 @@
     const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper & system when a new signed release is published");
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
+    const anyOutdated = maintDevices.some((d) => {
+      const sd = syncList.find((x) => x.device_id === d.device_id);
+      const devVer = d.is_local ? hubVerSet : (sd?.version || "");
+      return !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
+    });
     const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
-      : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date";
+      : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : anyOutdated ? "Outdated Spoke" : "Up to Date";
     out.push(collapsibleCard("maint", "04 · System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
-      makePill(relInfo.update_available || anyReboot || totalPending > 0 ? "warn" : "ok", maintBadgeText),
-      anyRunning || totalPending > 0 || relInfo.update_available,
+      makePill(relInfo.update_available || anyReboot || totalPending > 0 || anyOutdated ? "warn" : "ok", maintBadgeText),
+      anyRunning || totalPending > 0 || relInfo.update_available || anyOutdated,
       el("div", { class: "sub-box mb-10" },
         el("div", { class: "card-head", style: "margin-bottom:8px;" },
           el("div", null,
@@ -2614,18 +2682,55 @@
     const notif = state.overview.notifications || {};
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
+    const onReqsBox = makeCheckbox(notif.on_requests !== false, "Notify on kid time & app unlock requests");
+    const onSecBox = makeCheckbox(notif.on_security_alerts !== false, "Notify on security alerts (e.g. failed Parent PIN attempts)");
     const weeklyDigestBox = makeCheckbox(notif.weekly_digest === true, "Send automated Sunday evening 7-day family summary");
-    out.push(collapsibleCard("alerts", "06 · Alerts", "Phone Push via ntfy / Webhook", "Notifications & Weekly Digest",
-      makePill(notif.webhook_url ? "ok" : "", notif.webhook_url ? "Active" : "Not Set"),
+    const quietStartIn = el("input", { type: "time", value: notif.quiet_start || "" });
+    const quietEndIn = el("input", { type: "time", value: notif.quiet_end || "" });
+    const cooldownSel = el("select", null,
+      el("option", { value: "0" }, "Instant (every request)"),
+      el("option", { value: "5" }, "Calm — at most once every 5m per child"),
+      el("option", { value: "10" }, "Calm — at most once every 10m per child"),
+      el("option", { value: "15" }, "Calm — at most once every 15m per child"),
+      el("option", { value: "30" }, "Calm — at most once every 30m per child")
+    );
+    cooldownSel.value = String(notif.min_request_interval_mins || 0);
+    const hasQuiet = Boolean(notif.quiet_start && notif.quiet_end);
+    out.push(collapsibleCard("alerts", "06 · Alerts", "Phone Push via ntfy / Webhook", "Notifications & Quiet Hours",
+      makePill(notif.webhook_url ? "ok" : "", notif.webhook_url ? (hasQuiet ? `Active · Quiet ${notif.quiet_start}–${notif.quiet_end}` : "Active") : "Not Set"),
       false,
       el("form", {
         onSubmit: (e) => {
           e.preventDefault();
-          act("PUT", "/api/settings/notifications", { webhook_url: hookInput.value.trim(), pwa_url: pwaInput.value.trim(), on_requests: true, on_security_alerts: true, weekly_digest: weeklyDigestBox.input.checked }, "Notification settings saved");
+          const qs = quietStartIn.value.trim() || null;
+          const qe = quietEndIn.value.trim() || null;
+          if ((qs && !qe) || (!qs && qe)) {
+            showToast("Set both quiet-hours start and end (or clear both)");
+            return;
+          }
+          act("PUT", "/api/settings/notifications", {
+            webhook_url: hookInput.value.trim(),
+            pwa_url: pwaInput.value.trim(),
+            on_requests: onReqsBox.input.checked,
+            on_security_alerts: onSecBox.input.checked,
+            weekly_digest: weeklyDigestBox.input.checked,
+            quiet_start: qs,
+            quiet_end: qe,
+            min_request_interval_mins: Number(cooldownSel.value) || 0,
+          }, "Notification settings saved");
         },
       },
-        el("div", { class: "form-grid" }, field("ntfy or webhook URL", hookInput), field("PWA click-through URL", pwaInput)),
-        el("div", { class: "mt-10" }, weeklyDigestBox.row),
+        el("div", { class: "form-grid" },
+          field("ntfy or webhook URL", hookInput),
+          field("PWA click-through URL", pwaInput),
+          onReqsBox.row,
+          onSecBox.row,
+          weeklyDigestBox.row
+        ),
+        el("div", { class: "form-grid two mt-10" },
+          el("div", { class: "field" }, el("span", null, "Quiet hours for request pushes (optional)"), el("div", { class: "time-range" }, quietStartIn, el("span", { class: "time-sep" }, "to"), quietEndIn)),
+          field("Request alert pacing (5-kid calm mode)", cooldownSel)
+        ),
         el("div", { class: "btn-row mt-12" },
           submitBtn("Save Alerts", "hot sm"),
           btn("Send Test", "sm", () => act("POST", "/api/settings/notifications/test", undefined, "Test notification sent", { refresh: false })),
