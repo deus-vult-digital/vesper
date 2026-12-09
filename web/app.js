@@ -755,7 +755,7 @@
         ),
         el("div", { class: "stats-row" },
           el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Until Bedtime (${access.window_ends_at})` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
           el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Web Filter"), el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${wp.enabled ? "var(--ok)" : "var(--dim)"};` }, wp.enabled ? (wp.dns_server || "Filtered") : "Off"))
         ),
         el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
@@ -1207,7 +1207,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.8"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.9"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),

@@ -79,9 +79,9 @@ pub fn warning_level_for(remaining_secs: Option<u64>) -> WarningLevel {
     }
 }
 
-/// Seconds until the end of the currently active allowed window, if any.
-fn secs_until_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<u64> {
-    let mut best: Option<u64> = None;
+/// Seconds and formatted end time ("HH:MM") until the end of the currently active allowed window, if any.
+fn active_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<(u64, String)> {
+    let mut best: Option<(u64, String)> = None;
     for w in windows {
         if w.contains(now) {
             let secs = if w.start < w.end {
@@ -97,13 +97,47 @@ fn secs_until_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<u64> 
             } else {
                 (w.end - now).num_seconds().max(0) as u64
             };
-            best = Some(match best {
-                Some(prev) => prev.max(secs),
-                None => secs,
-            });
+            let label = w.end.format("%H:%M").to_string();
+            if best.as_ref().is_none_or(|(prev, _)| secs > *prev) {
+                best = Some((secs, label));
+            }
         }
     }
     best
+}
+
+/// Seconds until the end of the currently active allowed window, if any.
+fn secs_until_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<u64> {
+    active_window_end(now, windows).map(|(s, _)| s)
+}
+
+/// Returns the effective remaining seconds until bedtime/downtime (combining today's
+/// allowed windows with any active `DowntimeBypass` grant), or `None` if no windows
+/// are configured for today. Returns `Some(0)` when currently outside allowed hours.
+pub fn effective_window_remaining_secs<Tz: TimeZone>(
+    schedules: &[DaySchedule],
+    active_grants: &[Grant],
+    now_local: DateTime<Tz>,
+    holiday_today: bool,
+) -> Option<u64> {
+    let now_utc: DateTime<Utc> = now_local.to_utc();
+    let effective_weekday = if holiday_today { Weekday::Sat } else { now_local.weekday() };
+    let sched = schedule_for_weekday(schedules, effective_weekday)?;
+    if sched.allowed_windows.is_empty() {
+        return None;
+    }
+    let window_secs = active_window_end(now_local.time(), &sched.allowed_windows).map(|(s, _)| s);
+    let bypass_secs = active_grants
+        .iter()
+        .filter(|g| g.kind == GrantKind::DowntimeBypass && g.expires_at > now_utc)
+        .map(|g| (g.expires_at - now_utc).num_seconds().max(0) as u64)
+        .max();
+    Some(match (window_secs, bypass_secs) {
+        (Some(w), Some(b)) => w.max(b),
+        (Some(w), None) => w,
+        (None, Some(b)) => b,
+        (None, None) => 0,
+    })
 }
 
 /// Finds a human-friendly next-allowed time label ("07:00" or "Tomorrow 07:00").
@@ -211,6 +245,8 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
             lock_reason: Some(LockReason::Disabled),
             next_allowed: None,
             warning_level: WarningLevel::None,
+            limited_by_window: false,
+            window_ends_at: None,
         };
     }
 
@@ -227,32 +263,46 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
             lock_reason: Some(LockReason::ManualLock),
             next_allowed: Some(lock_until.with_timezone(&Local).format("%H:%M").to_string()),
             warning_level: WarningLevel::None,
+            limited_by_window: false,
+            window_ends_at: None,
         };
     }
 
-    // 3. Allowed hours / downtime check (unless bypassed by an active grant).
-    let window_remaining = if let Some(sched) = today_sched {
+    // 3. Allowed hours / downtime check (combined with any active downtime bypass grant).
+    let bypass_info = downtime_bypass_until.map(|u| {
+        let secs = (u - now_utc).num_seconds().max(0) as u64;
+        let label = u.with_timezone(&now_local.timezone()).time().format("%H:%M").to_string();
+        (secs, label)
+    });
+    let (window_remaining, window_ends_at) = if let Some(sched) = today_sched {
         if sched.allowed_windows.is_empty() {
-            None
-        } else if let Some(secs) = secs_until_window_end(local_time, &sched.allowed_windows) {
-            Some(secs)
-        } else if let Some(bypass_until) = downtime_bypass_until {
-            let bypass_secs = (bypass_until - now_utc).num_seconds().max(0) as u64;
-            Some(bypass_secs)
+            (None, None)
         } else {
-            return AccessDecision {
-                allowed: false,
-                active_secs_today,
-                daily_limit_secs,
-                bonus_secs_today,
-                remaining_secs: Some(0),
-                lock_reason: Some(LockReason::OutsideAllowedHours),
-                next_allowed: next_allowed_label(&now_local, schedules),
-                warning_level: WarningLevel::None,
-            };
+            let scheduled = active_window_end(local_time, &sched.allowed_windows);
+            match (scheduled, bypass_info) {
+                (Some((ws, wl)), Some((bs, bl))) => {
+                    if bs > ws { (Some(bs), Some(bl)) } else { (Some(ws), Some(wl)) }
+                }
+                (Some((ws, wl)), None) => (Some(ws), Some(wl)),
+                (None, Some((bs, bl))) => (Some(bs), Some(bl)),
+                (None, None) => {
+                    return AccessDecision {
+                        allowed: false,
+                        active_secs_today,
+                        daily_limit_secs,
+                        bonus_secs_today,
+                        remaining_secs: Some(0),
+                        lock_reason: Some(LockReason::OutsideAllowedHours),
+                        next_allowed: next_allowed_label(&now_local, schedules),
+                        warning_level: WarningLevel::None,
+                        limited_by_window: true,
+                        window_ends_at: None,
+                    };
+                }
+            }
         }
     } else {
-        None
+        (None, None)
     };
 
     // 4. Daily budget check (base limit + bonus grants).
@@ -271,15 +321,17 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
             lock_reason: Some(LockReason::DailyLimitReached),
             next_allowed: next_allowed_label(&now_local, schedules),
             warning_level: WarningLevel::None,
+            limited_by_window: false,
+            window_ends_at,
         };
     }
 
     // Effective remaining time is the tighter of daily budget and upcoming bedtime cutoff.
-    let remaining_secs = match (budget_remaining, window_remaining) {
-        (Some(b), Some(w)) => Some(b.min(w)),
-        (Some(b), None) => Some(b),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
+    let (remaining_secs, limited_by_window) = match (budget_remaining, window_remaining) {
+        (Some(b), Some(w)) => (Some(b.min(w)), w < b),
+        (Some(b), None) => (Some(b), false),
+        (None, Some(w)) => (Some(w), true),
+        (None, None) => (None, false),
     };
 
     AccessDecision {
@@ -291,6 +343,8 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
         lock_reason: None,
         next_allowed: None,
         warning_level: warning_level_for(remaining_secs),
+        limited_by_window,
+        window_ends_at,
     }
 }
 
@@ -571,12 +625,34 @@ mod tests {
     fn bedtime_tighter_than_daily_budget() {
         let child = sample_child();
         let scheds = default_schedules();
-        // Thursday 19:50: 10m before bedtime, 110m of daily budget still unused
+        // Thursday 19:50: 10m before 20:00 bedtime, 110m of daily budget still unused
         let now = dt(2026, 12, 3, 19, 50);
         let d = evaluate_access(&child, &scheds, 10 * 60, &[], now);
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(10 * 60));
         assert_eq!(d.warning_level, WarningLevel::FifteenMin);
+        assert!(d.limited_by_window);
+        assert_eq!(d.window_ends_at.as_deref(), Some("20:00"));
+
+        // A DowntimeBypass granted BEFORE 20:00 extends the countdown immediately (does not stay stuck at 10m).
+        let now_utc: DateTime<Utc> = now.into();
+        let bypass = Grant {
+            id: "g-ext".to_string(),
+            child_uid: 1001,
+            kind: GrantKind::DowntimeBypass,
+            target: None,
+            delta_mins: 60,
+            expires_at: now_utc + chrono::Duration::minutes(70), // 21:00
+            granted_by: "parent".to_string(),
+            reason: Some("Stay up an extra hour".to_string()),
+            created_at: now_utc,
+        };
+        let d2 = evaluate_access(&child, &scheds, 10 * 60, &[bypass], now);
+        assert!(d2.allowed);
+        assert_eq!(d2.remaining_secs, Some(70 * 60));
+        assert!(d2.limited_by_window);
+        assert_eq!(d2.window_ends_at.as_deref(), Some("21:00"));
+        assert_eq!(d2.warning_level, WarningLevel::None);
     }
 
     #[test]

@@ -1217,4 +1217,58 @@ mod tests {
             other => panic!("unexpected kid status: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn grant_time_near_bedtime_extends_window_immediately() {
+        use chrono::Timelike;
+        let state = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(0, "root", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+
+        // Configure a tight allowed window ending 5 minutes from now (so bedtime is the bottleneck).
+        let now_local = chrono::Local::now();
+        let start = (now_local - chrono::Duration::minutes(30)).time();
+        let end = (now_local + chrono::Duration::minutes(5)).time();
+        let window = vesper_common::protocol::TimeWindow {
+            start: chrono::NaiveTime::from_hms_opt(start.hour(), start.minute(), 0).unwrap(),
+            end: chrono::NaiveTime::from_hms_opt(end.hour(), end.minute(), 0).unwrap(),
+        };
+        let sched = vesper_common::protocol::DaySchedule {
+            day_mask: vesper_common::protocol::ALL_DAYS_MASK,
+            daily_limit_mins: Some(240),
+            allowed_windows: vec![window],
+        };
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetSchedule { username: "alex".into(), schedules: vec![sched] }),
+            Response::Ok { .. }
+        ));
+
+        // Before granting: child is limited by the upcoming window (~4-5m left).
+        let pre_rem = match state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(children[0].access.allowed);
+                assert!(children[0].access.limited_by_window);
+                assert!(children[0].access.window_ends_at.is_some());
+                children[0].access.remaining_secs.unwrap()
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(pre_rem <= 6 * 60);
+
+        // Granting +60m ScreenTime right before bedtime auto-adds a stacking DowntimeBypass!
+        assert!(matches!(
+            state.handle_request(&admin, Request::GrantTime {
+                username: "alex".into(), kind: GrantKind::ScreenTime, minutes: 60, target: None, reason: Some("Extra hour".into()),
+            }),
+            Response::Ok { .. }
+        ));
+        match state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let rem = children[0].access.remaining_secs.unwrap();
+                assert!(rem >= 60 * 60, "expected >= 60m remaining after bedtime-adjacent grant, got {rem}s");
+                assert!(children[0].active_grants.iter().any(|g| g.kind == GrantKind::DowntimeBypass));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }

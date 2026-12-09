@@ -213,6 +213,10 @@ pub struct AccessDecision {
     pub lock_reason: Option<LockReason>,
     pub next_allowed: Option<String>,
     pub warning_level: WarningLevel,
+    #[serde(default)]
+    pub limited_by_window: bool,
+    #[serde(default)]
+    pub window_ends_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

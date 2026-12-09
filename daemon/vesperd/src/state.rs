@@ -13,8 +13,8 @@ use vesper_common::auth::{
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{
-    active_focus_window, clamp_tick_delta, evaluate_access_with_holiday, evaluate_app_rule_at,
-    window_end_utc,
+    active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
+    evaluate_access_with_holiday, evaluate_app_rule_at, window_end_utc,
 };
 use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, AutoUpdatePolicy,
@@ -1229,7 +1229,7 @@ impl DaemonState {
         let _ = store.clear_pin_failures(child.uid);
         let _ = store.set_manual_lock(child.uid, None);
         let now_local = Local::now();
-        let expires_at = now + ChronoDuration::minutes(i64::from(grant_mins));
+        let expires_at = self.downtime_bypass_expires_at(&store, &child, grant_mins, now_local);
         let end_of_day = end_of_local_day_utc(now_local);
         let effective_mins = self.effective_screen_time_grant_mins(&store, &child, grant_mins, now_local);
         let _ = store.add_grant(NewGrant {
@@ -1897,6 +1897,89 @@ impl DaemonState {
         requested_mins.saturating_add(deficit_mins)
     }
 
+    /// Computes a stacking expiry time for a `DowntimeBypass` grant: adds `requested_mins`
+    /// on top of any currently remaining allowed-window or existing bypass time.
+    fn downtime_bypass_expires_at(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        requested_mins: u32,
+        now_local: DateTime<Local>,
+    ) -> DateTime<Utc> {
+        let now_utc: DateTime<Utc> = now_local.to_utc();
+        let today_s = now_local.date_naive().format("%Y-%m-%d").to_string();
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+        let holiday = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let base_secs = effective_window_remaining_secs(&schedules, &grants, now_local, holiday).unwrap_or(0);
+        now_utc
+            + ChronoDuration::seconds(base_secs.min(i64::MAX as u64) as i64)
+            + ChronoDuration::minutes(i64::from(requested_mins))
+    }
+
+    /// When a parent grants `ScreenTime` right before or during bedtime/downtime, adds a
+    /// companion `DowntimeBypass` so the granted minutes actually take effect immediately.
+    /// Does nothing mid-day when bedtime is farther away than `requested_mins`.
+    fn maybe_extend_downtime_for_grant(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        requested_mins: u32,
+        now_local: DateTime<Local>,
+        granted_by: &str,
+        reason: Option<String>,
+    ) {
+        let now_utc: DateTime<Utc> = now_local.to_utc();
+        let today = now_local.date_naive();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+        let holiday = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let Some(window_secs) = effective_window_remaining_secs(&schedules, &grants, now_local, holiday) else {
+            return;
+        };
+        let active_secs = store
+            .active_secs_on_date(child.uid, today)
+            .unwrap_or(0)
+            .saturating_add(
+                store
+                    .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                    .unwrap_or(0),
+            );
+        let decision = evaluate_access_with_holiday(child, &schedules, active_secs, &grants, now_local, holiday);
+        let req_secs = u64::from(requested_mins) * 60;
+        let expires_at = if decision.lock_reason == Some(LockReason::OutsideAllowedHours) || decision.limited_by_window {
+            // Bedtime is already the active bottleneck: stack +requested_mins past the current window/bypass end.
+            now_utc
+                + ChronoDuration::seconds(window_secs.min(i64::MAX as u64) as i64)
+                + ChronoDuration::minutes(i64::from(requested_mins))
+        } else if window_secs < req_secs {
+            // Daily budget ran out shortly before bedtime: ensure the full requested_mins are usable now.
+            now_utc + ChronoDuration::minutes(i64::from(requested_mins))
+        } else {
+            return;
+        };
+        let _ = store.add_grant(NewGrant {
+            child_uid: child.uid,
+            kind: GrantKind::DowntimeBypass,
+            delta_mins: requested_mins,
+            target: None,
+            granted_by,
+            reason,
+            expires_at,
+        });
+    }
+
     fn handle_grant_time(&self, peer: &PeerIdentity, username: &str, kind: GrantKind, minutes: u32, target: Option<String>, reason: Option<String>) -> Response {
         if minutes == 0 || minutes > MAX_GRANT_MINUTES {
             return Response::err(ErrorCode::BadRequest, format!("minutes must be between 1 and {MAX_GRANT_MINUTES}"));
@@ -1915,8 +1998,12 @@ impl DaemonState {
         };
         let expires_at = match kind {
             GrantKind::ScreenTime => end_of_local_day_utc(now_local).max(now + ChronoDuration::minutes(i64::from(minutes))),
+            GrantKind::DowntimeBypass => self.downtime_bypass_expires_at(&store, &child, minutes, now_local),
             _ => now + ChronoDuration::minutes(i64::from(minutes)),
         };
+        if kind == GrantKind::ScreenTime {
+            self.maybe_extend_downtime_for_grant(&store, &child, minutes, now_local, &peer.username, reason.clone());
+        }
         let grant = match store.add_grant(NewGrant {
             child_uid: child.uid, kind, delta_mins: effective_mins, target, granted_by: &peer.username, reason: reason.clone(), expires_at,
         }) {
@@ -1961,21 +2048,30 @@ impl DaemonState {
             let now = Utc::now();
             let now_local = Local::now();
             let dur = ChronoDuration::minutes(i64::from(mins));
+            let child_opt = store.get_child_by_uid(resolved.child_uid).ok().flatten();
             let (kind, expires_at) = match resolved.kind {
                 RequestKind::MoreTime => (GrantKind::ScreenTime, end_of_local_day_utc(now_local).max(now + dur)),
-                RequestKind::DowntimeBypass => (GrantKind::DowntimeBypass, now + dur),
+                RequestKind::DowntimeBypass => {
+                    let exp = child_opt.as_ref().map_or_else(
+                        || now + dur,
+                        |c| self.downtime_bypass_expires_at(&store, c, mins, now_local),
+                    );
+                    (GrantKind::DowntimeBypass, exp)
+                }
                 RequestKind::UnlockApp => (GrantKind::AppUnlock, now + dur),
             };
+            let grant_reason = Some(format!("Approved request {}", resolved.id));
             let effective_mins = if kind == GrantKind::ScreenTime
-                && let Ok(Some(child)) = store.get_child_by_uid(resolved.child_uid)
+                && let Some(ref child) = child_opt
             {
-                self.effective_screen_time_grant_mins(&store, &child, mins, now_local)
+                self.maybe_extend_downtime_for_grant(&store, child, mins, now_local, &peer.username, grant_reason.clone());
+                self.effective_screen_time_grant_mins(&store, child, mins, now_local)
             } else {
                 mins
             };
             let _ = store.add_grant(NewGrant {
                 child_uid: resolved.child_uid, kind, delta_mins: effective_mins, target: resolved.target.clone(),
-                granted_by: &peer.username, reason: Some(format!("Approved request {}", resolved.id)), expires_at,
+                granted_by: &peer.username, reason: grant_reason, expires_at,
             });
             self.grace_deadlines.lock().expect("grace lock").remove(&resolved.child_uid);
         }

@@ -53,7 +53,13 @@ Ui.Panel {
       return strings.t("parent.statusTimeUp")
     }
     if (kid.focusActive) return strings.t("parent.statusFocus")
-    if (kid.remainingSecs >= 0) return strings.t("status.remaining").arg(Model.formatDurationCompact(kid.remainingSecs))
+    if (kid.remainingSecs >= 0) {
+      const compact = Model.formatDurationCompact(kid.remainingSecs)
+      if (kid.limitedByWindow && kid.windowEndsAt !== "") {
+        return strings.t("parent.statusUntilBedtime").arg(compact).arg(kid.windowEndsAt)
+      }
+      return strings.t("status.remaining").arg(compact)
+    }
     return strings.t("status.unlimited")
   }
 
@@ -157,6 +163,9 @@ Ui.Panel {
         return Model.sanitizePlainText(strings.t("status.unmanaged"), 120)
       }
       if (!root.famState.allowed) return Model.sanitizePlainText(strings.t("tooltip.locked"), 120)
+      if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
+        return Model.sanitizePlainText(strings.t("tooltip.untilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
+      }
       return Model.sanitizePlainText(strings.t("tooltip.active").arg(root.remainingLabel || strings.t("status.unlimited")), 120)
     }
     onPressed: function(mouseButton) {
@@ -256,6 +265,9 @@ Ui.Panel {
                   return strings.t("lock.dailyLimit")
                 }
                 if (root.isKidView) {
+                  if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
+                    return strings.t("status.untilBedtime").arg(root.famState.windowEndsAt)
+                  }
                   return root.remainingLabel ? strings.t("status.timeLeftToday") : strings.t("status.unlimited")
                 }
                 return root.remainingLabel ? strings.t("status.remaining").arg(root.remainingLabel) : strings.t("status.unlimited")

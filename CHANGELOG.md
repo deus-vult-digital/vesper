@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.9] — 2026-12-08
+
+### Fixed
+- **Clear bedtime/downtime countdown indicators & seamless bedtime-adjacent extra-time grants**:
+  - Added `limited_by_window` and `window_ends_at` to `AccessDecision` (`vesper-common`) and surfaced them cleanly across both UIs: the Guardian Console Overview card switches from `Remaining` to `Until Bedtime (HH:MM)`, the parent Omarchy bar popout shows `5m · Bedtime 20:30`, and the kid popout/tooltip shows `Until bedtime (20:30)`.
+  - Fixed `evaluate_access_with_holiday()` so active `DowntimeBypass` grants extend the countdown **immediately** even when granted before bedtime begins (taking `max(window_secs, bypass_secs)`).
+  - Updated parent `+15m` / `+30m` / `+1h` grants and approved `MoreTime` requests to automatically add a stacking `DowntimeBypass` whenever bedtime/downtime is the active bottleneck (or closer than the granted minutes) — while leaving bedtime untouched for mid-day grants and kid Time Bank self-redemptions.
+
 ## [0.10.8] — 2026-12-08
 
 ### Added

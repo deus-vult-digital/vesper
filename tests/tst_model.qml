@@ -319,7 +319,9 @@ TestCase {
                 bonus_secs_today: 0,
                 remaining_secs: 5400,
                 warning_level: "none",
-                lock_reason: null
+                lock_reason: null,
+                limited_by_window: true,
+                window_ends_at: "20:30"
               }
             }
           ]
@@ -338,6 +340,8 @@ TestCase {
     verify(!st.children[0].allowed)
     compare(st.children[1].displayName, "Maya")
     verify(st.children[1].allowed)
+    verify(st.children[1].limitedByWindow)
+    compare(st.children[1].windowEndsAt, "20:30")
 
     // When a child sends a time request, the parent bar highlights so the parent notices.
     var rawReq = rawOut.replace('"pending_requests":0', '"pending_requests":1')
