@@ -24,7 +24,7 @@
   ];
 
   const DOMAIN_BUNDLES = [
-    { label: "+ Short Video", domains: ["tiktok.com", "youtube.com/shorts"] },
+    { label: "+ Video & Streams", domains: ["tiktok.com", "youtube.com", "twitch.tv"] },
     { label: "+ Social Media", domains: ["instagram.com", "snapchat.com", "x.com", "reddit.com"] },
     { label: "+ Gaming Portals", domains: ["roblox.com", "poki.com", "crazygames.com"] },
   ];
@@ -164,6 +164,10 @@
     showAppPicker: false,
     showCustomAppRule: false,
     showAddFocusWin: false,
+    showCopyRules: false,
+    editingFocusWinId: "",
+    editingAppRuleId: "",
+    editingWebRuleId: "",
     showAddComputer: false,
     showAddAccount: false,
     kidMoreMenu: "",
@@ -178,6 +182,8 @@
     pendingRoute: "",
     flashTargetId: "",
     confirmRemoveKid: "",
+    confirmRemoveDevice: "",
+    confirmRotateToken: false,
     confirmRebootDevice: "",
     expandedMaintJob: "",
     focusPickerKid: "",
@@ -559,11 +565,11 @@
   function setTab(tab, opts = {}) {
     state.tab = tab;
     const titles = {
-      overview: ["Family Overview", "Tailscale Parent Console"],
+      overview: ["Family Overview", "Guardian Console"],
       requests: ["Pending Requests", "1-Tap Time Approvals"],
       rules: ["Schedules, Apps & Web", "Per-Child Policy Engine"],
       activity: ["Activity & Reports", "7-Day Usage & Audit Trail"],
-      settings: ["Setup & Settings", "Tailscale, Accounts & Alerts"],
+      settings: ["Setup & Settings", "Devices, Accounts & Access"],
     };
     const [h, sub] = titles[tab] || ["Vesper", "Guardian Console"];
     document.getElementById("pageTitle").textContent = h;
@@ -668,13 +674,26 @@
     );
   }
 
+  function childDisplayName(username) {
+    const kids = state.overview?.children || [];
+    const found = kids.find((k) => k.status?.child?.username === username);
+    return found?.status?.child?.display_name || username;
+  }
+
+  function formatRequestKind(kind) {
+    return ({ more_time: "Extra screen time", downtime_bypass: "Bedtime / downtime bypass", unlock_app: "App unlock" })[kind]
+      || String(kind || "request").replace(/_/g, " ");
+  }
+
   function renderRequestCard(r, featured) {
+    const kidName = childDisplayName(r.username);
     const resolve = (approve, mins) => act("POST", `/api/requests/${enc(r.id)}/resolve`, { approve, override_mins: mins || null },
-      approve ? `Approved +${mins || r.requested_mins}m for ${r.username}` : `Denied request for ${r.username}`);
-    const subtitle = r.target ? `${r.kind.replace(/_/g, " ")} · ${r.target}` : r.kind.replace(/_/g, " ");
+      approve ? `Approved +${mins || r.requested_mins}m for ${kidName}` : `Denied request for ${kidName}`);
+    const kindLabel = formatRequestKind(r.kind);
+    const subtitle = r.target ? `@${r.username} · ${kindLabel} · ${r.target}` : `@${r.username} · ${kindLabel}`;
     return el("div", { class: featured ? "card hotp" : "card" },
       el("div", { class: "card-head" },
-        el("div", null, el("div", { class: "kid-name" }, `${r.username} asked for +${r.requested_mins}m`), el("div", { class: "kid-sub mono" }, subtitle)),
+        el("div", null, el("div", { class: "kid-name" }, `${kidName} asked for +${r.requested_mins}m`), el("div", { class: "kid-sub mono" }, subtitle)),
         makePill("warn", "Pending")
       ),
       r.note ? el("p", { style: "margin:0 0 14px;color:var(--fg);font-size:14px;" }, `“${r.note}”`) : null,
@@ -836,14 +855,14 @@
         return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
       });
       if (outdatedFleet.length > 0) {
-        out.push(el("div", { class: "card hotp" },
+        out.push(el("div", { class: "card subtle-notice" },
           el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
             el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
               makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
               el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
               el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
             ),
-            btn(`Update All (${outdatedFleet.length})`, "hot sm", () =>
+            btn(`Update All (${outdatedFleet.length})`, "sm", () =>
               act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
           )
         ));
@@ -936,8 +955,18 @@
     ));
 
     const rewardPresets = setup.reward_presets || [];
+    const kidRank = (item) => {
+      const st = item.status, access = st.access;
+      if (!access.allowed) return 0;
+      if (st.online && !st.session_locked && !st.idle) return 1;
+      if (st.online) return 2;
+      return 3;
+    };
+    const sortedKids = [...kids].sort((a, b) =>
+      (kidRank(a) - kidRank(b)) || a.status.child.display_name.localeCompare(b.status.child.display_name)
+    );
     const grid = el("div", { class: "grid" });
-    for (const item of kids) {
+    for (const item of sortedKids) {
       const st = item.status, child = st.child, access = st.access, wp = item.web_policy || {};
       let pillKind = "", pillText = "Offline";
       if (!access.allowed) {
@@ -986,19 +1015,24 @@
         ),
         el("div", { class: "stats-row" },
           el("div", { class: "stat clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day screen time` }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
-          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: `Edit ${child.display_name}'s daily schedule & bedtime` }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Until Bedtime (${access.window_ends_at})` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
-          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: `Configure ${child.display_name}'s Web & DNS filter` }, el("div", { class: "stat-label" }, "Web Filter"), (() => {
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: access.allowed && access.limited_by_window && access.window_ends_at ? `Remaining until bedtime (${access.window_ends_at}) — click to edit schedule` : `Edit ${child.display_name}'s daily schedule & bedtime` }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Bedtime ${access.window_ends_at}` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:var(--danger);" }, fmtSecs(access.remaining_secs))),
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: (() => {
+            const rc = (item.web_rules || []).length;
+            return wp.enabled && wp.dns_server
+              ? `Custom DNS (${wp.dns_server}) · ${rc} website rule${rc === 1 ? "" : "s"}`
+              : `Router / Network DNS · ${rc} website rule${rc === 1 ? "" : "s"}`;
+          })() }, el("div", { class: "stat-label" }, "Web Filter"), (() => {
             const ruleCnt = (item.web_rules || []).length;
             const label = wp.enabled && wp.dns_server
               ? wp.dns_server
-              : (ruleCnt > 0 ? `Router · ${ruleCnt} rule${ruleCnt === 1 ? "" : "s"}` : "Router DNS");
+              : (ruleCnt > 0 ? `Router · ${ruleCnt}` : "Router DNS");
             const active = Boolean((wp.enabled && (wp.dns_server || wp.block_doh_dot)) || wp.apply_browser_policies || ruleCnt > 0);
-            return el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${active ? "var(--ok)" : "var(--mute)"};` }, label);
+            return el("div", { class: "stat-value mono", style: `font-size:13.5px;color:${active ? "var(--ok)" : "var(--mute)"};` }, label);
           })())
         ),
         el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
         topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row clickable", onClick: () => navigate(`rules/${uEnc}/apps`), title: `Manage app rules for ${child.display_name}` }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
-        el("div", { class: "btn-row" },
+        el("div", { class: "btn-row kid-actions" },
           btn("+15m", "ok sm", () => doGrant(15)),
           btn("+30m", "ok sm", () => doGrant(30)),
           btn("+1h", "sm", () => doGrant(60)),
@@ -1106,7 +1140,118 @@
     const current = kids.find((k) => k.status.child.username === state.selectedKid) || kids[0];
     state.selectedKid = current.status.child.username;
     const kidEnc = enc(state.selectedKid);
-    const pillBar = renderKidPillBar(() => renderRules());
+    const siblings = kids.filter((k) => k.status.child.username !== state.selectedKid);
+    const pillBar = renderKidPillBar(() => {
+      state.editingFocusWinId = "";
+      state.editingAppRuleId = "";
+      state.editingWebRuleId = "";
+      renderRules();
+    });
+
+    const toolbar = el("div", { class: "rules-toolbar" },
+      pillBar,
+      siblings.length > 0
+        ? btn(state.showCopyRules ? "Close Copy" : "Copy Rules to Siblings…", state.showCopyRules ? "sm" : "chip sm", () => {
+            state.showCopyRules = !state.showCopyRules;
+            renderRules();
+          })
+        : null
+    );
+
+    let copyCard = null;
+    if (state.showCopyRules && siblings.length > 0) {
+      const sibBoxes = siblings.map((s) => ({
+        kid: s,
+        box: makeCheckbox(true, `${s.status.child.display_name} (@${s.status.child.username})`),
+      }));
+      const cpSched = makeCheckbox(true, "Daily Schedule & Bedtime");
+      const cpFocus = makeCheckbox(true, `Scheduled Focus Windows (${(current.focus_windows || []).length})`);
+      const cpApps = makeCheckbox(true, `App & Game Rules (${(current.app_rules || []).length})`);
+      const cpWeb = makeCheckbox(true, `Website Rules & DNS Policy (${(current.web_rules || []).length} rules)`);
+      copyCard = el("form", {
+        class: "card",
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const targets = sibBoxes.filter((x) => x.box.input.checked).map((x) => x.kid);
+          if (targets.length === 0) { showToast("Select at least one sibling"); return; }
+          if (!cpSched.input.checked && !cpFocus.input.checked && !cpApps.input.checked && !cpWeb.input.checked) {
+            showToast("Select at least one rule section to copy");
+            return;
+          }
+          try {
+            for (const t of targets) {
+              const tEnc = enc(t.status.child.username);
+              if (cpSched.input.checked && (current.schedules || []).length > 0) {
+                await api("PUT", `/api/kids/${tEnc}/schedule`, { schedules: current.schedules });
+              }
+              if (cpFocus.input.checked) {
+                const existingFw = new Set((t.focus_windows || []).map((w) => `${w.label}|${w.day_mask}|${String(w.window?.start || "").slice(0, 5)}-${String(w.window?.end || "").slice(0, 5)}`));
+                for (const fw of (current.focus_windows || [])) {
+                  const winStr = `${String(fw.window?.start || "").slice(0, 5)}-${String(fw.window?.end || "").slice(0, 5)}`;
+                  const sig = `${fw.label}|${fw.day_mask}|${winStr}`;
+                  if (existingFw.has(sig)) continue;
+                  await api("POST", `/api/kids/${tEnc}/focus-windows`, {
+                    label: fw.label, day_mask: fw.day_mask, window: winStr, pause_budget: fw.pause_budget !== false,
+                  });
+                }
+              }
+              if (cpApps.input.checked) {
+                const existingApp = new Set((t.app_rules || []).map((r) => `${r.match_type}|${r.match_value}|${r.action}|${r.daily_limit_mins || ""}`));
+                for (const r of (current.app_rules || [])) {
+                  const sig = `${r.match_type}|${r.match_value}|${r.action}|${r.daily_limit_mins || ""}`;
+                  if (existingApp.has(sig)) continue;
+                  const win = r.allowed_window ? `${String(r.allowed_window.start).slice(0, 5)}-${String(r.allowed_window.end).slice(0, 5)}` : null;
+                  await api("POST", `/api/kids/${tEnc}/apps`, {
+                    label: r.label, match_type: r.match_type, match_value: r.match_value,
+                    action: r.action, daily_limit_mins: r.daily_limit_mins ?? null,
+                    allowed_day_mask: r.allowed_day_mask ?? null, allowed_window: win,
+                  });
+                }
+              }
+              if (cpWeb.input.checked) {
+                for (const r of (current.web_rules || [])) {
+                  const body = { domain: r.domain, action: r.action };
+                  if (r.action === "limit") body.daily_limit_mins = r.daily_limit_mins || 30;
+                  if (r.action === "pause") body.pause_mins = 60;
+                  await api("POST", `/api/kids/${tEnc}/web-rules`, body);
+                }
+                if (current.web_policy) {
+                  await api("PUT", `/api/kids/${tEnc}/web-filter`, current.web_policy);
+                }
+              }
+            }
+            state.showCopyRules = false;
+            showToast(`Copied rules from ${current.status.child.display_name} to ${targets.map((t) => t.status.child.display_name).join(", ")}`);
+            refreshOverview();
+          } catch (err) {
+            showToast(err.message);
+          }
+        },
+      },
+        el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
+          makeEyebrow("Bulk Apply", `Copy from ${current.status.child.display_name}`),
+          el("div", { class: "btn-row gap-6" },
+            btn("All", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = true; }); }),
+            btn("None", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = false; }); })
+          )
+        ),
+        el("div", { class: "kid-sub mb-10" }, `Apply ${current.status.child.display_name}'s selected policies to sibling profiles in one click (existing matching app/focus rules are kept without duplicating).`),
+        el("div", { class: "form-grid two" },
+          el("div", { class: "form-grid", style: "margin-top:0;" },
+            el("div", { class: "caps", style: "color:var(--dim);" }, "Target Siblings"),
+            ...sibBoxes.map((x) => x.box.row)
+          ),
+          el("div", { class: "form-grid", style: "margin-top:0;" },
+            el("div", { class: "caps", style: "color:var(--dim);" }, "Sections to Copy"),
+            cpSched.row, cpFocus.row, cpApps.row, cpWeb.row
+          )
+        ),
+        el("div", { class: "btn-row mt-14" },
+          submitBtn("Copy Selected Rules", "hot sm"),
+          btn("Cancel", "sm", () => { state.showCopyRules = false; renderRules(); })
+        )
+      );
+    }
 
     // 1. Daily Schedule & Bedtime
     const wd = current.schedules.find((s) => (s.day_mask & 0b0011111) !== 0) || { daily_limit_mins: 120, allowed_windows: [] };
@@ -1173,13 +1318,58 @@
       ),
       ...((current.focus_windows || []).length === 0
         ? [el("div", { class: "kid-sub" }, "No scheduled Focus windows. Click + Add Window to automatically block games & chat during homework hours.")]
-        : current.focus_windows.map((fw) => el("div", { class: "list-row" },
-            el("div", null,
-              el("div", { class: "row-title" }, fw.label),
-              el("div", { class: "kid-sub mono" }, `${fmtDayMask(fw.day_mask)} · ${fmtWin(fw.window)}${fw.pause_budget ? " · pauses budget" : ""}`)
-            ),
-            btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
-          ))),
+        : current.focus_windows.map((fw) => {
+            const editing = state.editingFocusWinId === fw.id;
+            if (!editing) {
+              return el("div", { class: "list-row" },
+                el("div", null,
+                  el("div", { class: "row-title" }, fw.label),
+                  el("div", { class: "kid-sub mono" }, `${fmtDayMask(fw.day_mask)} · ${fmtWin(fw.window)}${fw.pause_budget ? " · pauses budget" : ""}`)
+                ),
+                el("div", { class: "btn-row gap-6" },
+                  btn("Edit", "sm", () => { state.editingFocusWinId = fw.id; renderRules(); }),
+                  btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
+                )
+              );
+            }
+            const eLabel = el("input", { type: "text", value: fw.label, required: "true" });
+            const eDays = el("select", null,
+              el("option", { value: String(0b0011111) }, "Weekdays (Mon–Fri)"),
+              el("option", { value: String(0b1100000) }, "Weekends (Sat–Sun)"),
+              el("option", { value: String(0b1111111) }, "Every Day")
+            );
+            eDays.value = String(fw.day_mask || 0b0011111);
+            const eStart = el("input", { type: "time", value: String(fw.window?.start || "15:30").slice(0, 5), required: "true" });
+            const eEnd = el("input", { type: "time", value: String(fw.window?.end || "17:00").slice(0, 5), required: "true" });
+            const ePause = makeCheckbox(fw.pause_budget !== false, "Pause daily play-budget burn during this window");
+            return el("form", {
+              class: "sub-box",
+              onSubmit: async (e) => {
+                e.preventDefault();
+                try {
+                  await api("POST", `/api/kids/${kidEnc}/focus-windows`, {
+                    label: eLabel.value.trim(), day_mask: Number(eDays.value),
+                    window: `${eStart.value}-${eEnd.value}`, pause_budget: ePause.input.checked,
+                  });
+                  await api("DELETE", `/api/focus-windows/${enc(fw.id)}`);
+                  state.editingFocusWinId = "";
+                  showToast(`Updated Focus window "${eLabel.value.trim()}"`);
+                  refreshOverview();
+                } catch (err) { showToast(err.message); }
+              },
+            },
+              el("div", { class: "form-grid two" },
+                field("Window label", eLabel),
+                field("Days", eDays),
+                el("div", { class: "field" }, el("span", null, "Focus hours"), el("div", { class: "time-range" }, eStart, el("span", { class: "time-sep" }, "to"), eEnd))
+              ),
+              el("div", { class: "mt-10" }, ePause.row),
+              el("div", { class: "btn-row mt-10" },
+                submitBtn("Save Changes", "hot sm"),
+                btn("Cancel", "sm", () => { state.editingFocusWinId = ""; renderRules(); })
+              )
+            );
+          })),
       state.showAddFocusWin ? el("form", {
         class: "divider",
         onSubmit: (e) => {
@@ -1291,13 +1481,74 @@
       ) : null,
       ...(current.app_rules.length === 0
         ? [el("div", { class: "kid-sub" }, "No app rules yet. Pick a preset, browse installed apps, or click + Custom Rule.")]
-        : current.app_rules.map((r) => el("div", { class: "list-row" },
-            el("div", null,
-              el("div", { style: "font-weight:500;" }, r.label),
-              el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}${r.allowed_day_mask ? ` · ${fmtDayMask(r.allowed_day_mask)}` : ""}${r.allowed_window ? ` · ${fmtWin(r.allowed_window)}` : ""}`)
-            ),
-            btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
-          ))),
+        : current.app_rules.map((r) => {
+            const editing = state.editingAppRuleId === r.id;
+            if (!editing) {
+              return el("div", { class: "list-row" },
+                el("div", null,
+                  el("div", { style: "font-weight:500;" }, r.label),
+                  el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}${r.allowed_day_mask ? ` · ${fmtDayMask(r.allowed_day_mask)}` : ""}${r.allowed_window ? ` · ${fmtWin(r.allowed_window)}` : ""}`)
+                ),
+                el("div", { class: "btn-row gap-6" },
+                  btn("Edit", "sm", () => { state.editingAppRuleId = r.id; renderRules(); }),
+                  btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
+                )
+              );
+            }
+            const eLbl = el("input", { type: "text", value: r.label, required: "true" });
+            const eAct = el("select", null,
+              el("option", { value: "limit" }, "Daily Limit"),
+              el("option", { value: "block" }, "Block"),
+              el("option", { value: "allow" }, "Allow (Optional Hours)")
+            );
+            eAct.value = r.action;
+            const eLim = el("input", { type: "number", min: "1", max: "1440", value: String(r.daily_limit_mins || 60) });
+            const eLimWrap = field("Daily limit (minutes)", eLim);
+            const eDays = el("select", null,
+              el("option", { value: "" }, "Any day"),
+              el("option", { value: String(0b0011111) }, "Weekdays only"),
+              el("option", { value: String(0b1100000) }, "Weekends only")
+            );
+            eDays.value = r.allowed_day_mask ? String(r.allowed_day_mask) : "";
+            const eStart = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.start).slice(0, 5) : "" });
+            const eEnd = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.end).slice(0, 5) : "" });
+            const eDaysWrap = field("Allowed days", eDays);
+            const eWinWrap = el("div", { class: "field" }, el("span", null, "Allowed hours (optional)"), el("div", { class: "time-range" }, eStart, el("span", { class: "time-sep" }, "to"), eEnd));
+            const syncEditVis = () => {
+              eLimWrap.classList.toggle("hidden", eAct.value !== "limit");
+              const hideWin = eAct.value === "block";
+              eDaysWrap.classList.toggle("hidden", hideWin);
+              eWinWrap.classList.toggle("hidden", hideWin);
+            };
+            syncEditVis();
+            eAct.addEventListener("change", syncEditVis);
+            return el("form", {
+              class: "sub-box",
+              onSubmit: async (e) => {
+                e.preventDefault();
+                try {
+                  const win = eAct.value !== "block" && eStart.value && eEnd.value ? `${eStart.value}-${eEnd.value}` : null;
+                  const dmask = eAct.value !== "block" && eDays.value ? Number(eDays.value) : null;
+                  await api("POST", `/api/kids/${kidEnc}/apps`, {
+                    label: eLbl.value.trim(), match_type: r.match_type, match_value: r.match_value,
+                    action: eAct.value, daily_limit_mins: eAct.value === "limit" ? Number(eLim.value) : null,
+                    allowed_day_mask: dmask, allowed_window: win,
+                  });
+                  await api("DELETE", `/api/apps/${enc(r.id)}`);
+                  state.editingAppRuleId = "";
+                  showToast(`Updated rule "${eLbl.value.trim()}"`);
+                  refreshOverview();
+                } catch (err) { showToast(err.message); }
+              },
+            },
+              el("div", { class: "kid-sub mono mb-8" }, `${r.match_type}:${r.match_value}`),
+              el("div", { class: "form-grid two" }, field("Rule label", eLbl), field("Action", eAct), eLimWrap, eDaysWrap, eWinWrap),
+              el("div", { class: "btn-row mt-10" },
+                submitBtn("Save Changes", "hot sm"),
+                btn("Cancel", "sm", () => { state.editingAppRuleId = ""; renderRules(); })
+              )
+            );
+          })),
       state.showCustomAppRule ? el("form", {
         class: "divider",
         onSubmit: (e) => {
@@ -1383,13 +1634,12 @@
     const wfDns = el("input", { type: "text", value: initialDns, placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
     const wfDnsWrap = field("Filtered DNS server IP", wfDns);
     const wfDoh = makeCheckbox(Boolean(wp.enabled && wp.block_doh_dot !== false), "Block encrypted DNS bypass (DoT port 853 & browser DoH — keeps kids on your DNS)");
-    const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Firefox managed policies (SafeSearch, No Incognito, Blocked Sites)");
+    const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Firefox browser safety (SafeSearch & No Incognito — applies system-wide on shared PCs)");
     const wfSafe = makeCheckbox(wp.force_safe_search !== false, "Force SafeSearch & YouTube Restricted Mode");
     const wfIncog = makeCheckbox(wp.disable_incognito !== false, "Disable Incognito / Private windows");
     const wfBrowserSub = el("div", { class: `form-grid${wp.apply_browser_policies === true ? "" : " hidden"}`, style: "margin-top:0;padding-left:26px;" }, wfSafe.row, wfIncog.row);
     wfBrowser.input.addEventListener("change", () => { wfBrowserSub.classList.toggle("hidden", !wfBrowser.input.checked); });
-    const wfBlocked = el("input", { type: "text", value: (wp.blocked_domains || []).join(", "), placeholder: "tiktok.com, instagram.com" });
-    const parseDomains = (raw) => Array.from(new Set(raw.split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)));
+    const legacyBlocked = (wp.blocked_domains || []).filter(Boolean);
 
     const providerGrid = el("div", { class: "provider-grid" });
     const syncDnsUi = () => {
@@ -1420,6 +1670,24 @@
       syncDnsUi();
     });
 
+    const migrateLegacyDomains = async () => {
+      try {
+        for (const dom of legacyBlocked) {
+          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain: dom, action: "block" });
+        }
+        await api("PUT", `/api/kids/${kidEnc}/web-filter`, {
+          enabled: Boolean(wp.enabled), dns_server: wp.dns_server || null, block_doh_dot: wp.block_doh_dot !== false,
+          apply_browser_policies: wp.apply_browser_policies === true, force_safe_search: wp.force_safe_search !== false,
+          disable_incognito: wp.disable_incognito !== false, disable_devtools: false,
+          blocked_domains: [], allowed_domains: wp.allowed_domains || [],
+        });
+        showToast(`Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Website Rules`);
+        refreshOverview();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
     const dnsForm = el("form", {
       class: "divider",
       onSubmit: (e) => {
@@ -1431,23 +1699,44 @@
           enabled, dns_server: dnsVal, block_doh_dot: doh,
           apply_browser_policies: wfBrowser.input.checked, force_safe_search: wfSafe.input.checked,
           disable_incognito: wfIncog.input.checked, disable_devtools: false,
-          blocked_domains: parseDomains(wfBlocked.value), allowed_domains: wp.allowed_domains || [],
+          blocked_domains: legacyBlocked, allowed_domains: wp.allowed_domains || [],
         }, dnsVal ? `DNS set to ${dnsVal}` : (doh ? "Using Router / Network DNS (DoT/DoH bypass blocked)" : "Using Router / Network DNS (unchanged)"));
       },
     },
       el("div", { class: "row-title", style: "margin-bottom:4px;" }, "DNS & Browser Safety"),
-      el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (never affects parent accounts)."),
+      el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (per-child DNS never affects parent accounts)."),
       el("div", { class: "form-grid" },
         providerGrid, wfDnsWrap, wfDoh.row, wfBrowser.row, wfBrowserSub,
-        field("Additional blocked domains (comma-separated)", wfBlocked),
-        el("div", { class: "btn-row" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => {
-          wfBlocked.value = Array.from(new Set([...parseDomains(wfBlocked.value), ...b.domains])).join(", ");
-          wfBrowser.input.checked = true;
-          wfBrowserSub.classList.remove("hidden");
-        })))
+        legacyBlocked.length > 0 ? el("div", { class: "sub-box" },
+          el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
+            el("div", null,
+              el("div", { class: "row-title" }, `Legacy blocked domains (${legacyBlocked.length})`),
+              el("div", { class: "kid-sub mono" }, legacyBlocked.join(", "))
+            ),
+            btn("Move to Website Rules", "ok sm", migrateLegacyDomains)
+          )
+        ) : null
       ),
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web & DNS Settings", "hot"))
     );
+
+    const applyDomainBundle = async (bundle) => {
+      const existingBanned = new Set(webRules.filter((r) => r.action === "block").map((r) => String(r.domain || "").toLowerCase()));
+      const toAdd = bundle.domains.filter((d) => !existingBanned.has(d.toLowerCase()));
+      if (toAdd.length === 0) {
+        showToast(`All sites in ${bundle.label.replace(/^\+\s*/, "")} are already banned`);
+        return;
+      }
+      try {
+        for (const domain of toAdd) {
+          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
+        }
+        showToast(`Banned ${toAdd.length} site${toAdd.length === 1 ? "" : "s"} (${bundle.label.replace(/^\+\s*/, "")})`);
+        refreshOverview();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
 
     const webCard = el("div", { id: "sec-rules-web", class: "card" },
       el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
@@ -1455,25 +1744,80 @@
         btn("Browsing Activity →", "sm", () => navigate(`activity/${kidEnc}/websites`))
       ),
       el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Website Rules (Ban · Pause · Daily Limits)"),
-      el("div", { class: "kid-sub mb-10" }, "Enforced live in Brave, Chromium, Chrome & Firefox on the kid's machine. Never blocks websites on your parent desktop."),
+      el("div", { class: "kid-sub mb-10" }, "Enforced live in Brave, Chromium, Chrome & Firefox on the kid's machine. On dedicated kid laptops, parent desktops are untouched; on shared PCs, browser blocks apply system-wide."),
+      el("div", { class: "btn-row mb-12" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => applyDomainBundle(b), { title: `Ban ${b.domains.join(", ")}` }))),
       ...(webRules.length === 0
-        ? [el("div", { class: "kid-sub" }, "No per-website rules yet. Add a domain below or click Ban / Pause / 30m/d from Activity & Reports.")]
+        ? [el("div", { class: "kid-sub" }, "No per-website rules yet. Pick a bundle above, add a domain below, or click Ban / Pause / 30m/d from Activity & Reports.")]
         : webRules.map((r) => {
             const info = formatRuleInfo(r);
-            return el("div", { class: "list-row" },
-              el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;" },
-                el("span", { class: "row-title mono" }, r.domain),
-                makePill(info.kind, info.text)
-              ),
-              btn(info.removeLabel, r.action === "block" ? "ok sm" : "danger sm", () =>
-                act("DELETE", `/api/web-rules/${enc(r.id)}`, undefined, `Removed rule for ${r.domain}`))
+            const editing = state.editingWebRuleId === r.id;
+            if (!editing) {
+              return el("div", { class: "list-row" },
+                el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;" },
+                  el("span", { class: "row-title mono" }, r.domain),
+                  makePill(info.kind, info.text)
+                ),
+                el("div", { class: "btn-row gap-6" },
+                  btn("Edit", "sm", () => { state.editingWebRuleId = r.id; renderRules(); }),
+                  btn(info.removeLabel, r.action === "block" ? "ok sm" : "danger sm", () =>
+                    act("DELETE", `/api/web-rules/${enc(r.id)}`, undefined, `Removed rule for ${r.domain}`))
+                )
+              );
+            }
+            const ePreset = el("select", null,
+              el("option", { value: "block" }, "Ban Site"),
+              el("option", { value: "pause:60" }, "Pause for 1 hour"),
+              el("option", { value: "pause:1440" }, "Pause Today (24h)"),
+              el("option", { value: "limit:30" }, "Limit 30m / day"),
+              el("option", { value: "limit:60" }, "Limit 1h / day"),
+              el("option", { value: "limit:custom" }, "Custom daily limit...")
+            );
+            const eMins = el("input", { type: "number", min: "1", max: "1440", value: String(r.daily_limit_mins || 45) });
+            const eMinsWrap = field("Daily limit (minutes)", eMins);
+            if (r.action === "block") ePreset.value = "block";
+            else if (r.action === "pause") ePreset.value = "pause:60";
+            else if (r.daily_limit_mins === 30) ePreset.value = "limit:30";
+            else if (r.daily_limit_mins === 60) ePreset.value = "limit:60";
+            else ePreset.value = "limit:custom";
+            eMinsWrap.classList.toggle("hidden", ePreset.value !== "limit:custom");
+            ePreset.addEventListener("change", () => { eMinsWrap.classList.toggle("hidden", ePreset.value !== "limit:custom"); });
+            return el("form", {
+              class: "sub-box",
+              onSubmit: (e) => {
+                e.preventDefault();
+                const v = ePreset.value;
+                let payload;
+                let msg;
+                if (v === "block") {
+                  payload = { domain: r.domain, action: "block" };
+                  msg = `Banned ${r.domain}`;
+                } else if (v.startsWith("pause:")) {
+                  const mins = Number(v.split(":")[1]) || 60;
+                  payload = { domain: r.domain, action: "pause", pause_mins: mins };
+                  msg = `Paused ${r.domain} for ${mins >= 1440 ? "24h" : `${mins}m`}`;
+                } else {
+                  const mins = v === "limit:custom" ? Math.max(1, Number(eMins.value) || 30) : (Number(v.split(":")[1]) || 30);
+                  payload = { domain: r.domain, action: "limit", daily_limit_mins: mins };
+                  msg = `Limited ${r.domain} to ${mins}m/day`;
+                }
+                act("POST", `/api/kids/${kidEnc}/web-rules`, payload, msg, {
+                  onSuccess: () => { state.editingWebRuleId = ""; },
+                });
+              },
+            },
+              el("div", { class: "kid-sub mono mb-8" }, r.domain),
+              el("div", { class: "form-grid two" }, field("Rule action", ePreset), eMinsWrap),
+              el("div", { class: "btn-row mt-10" },
+                submitBtn("Save Changes", "hot sm"),
+                btn("Cancel", "sm", () => { state.editingWebRuleId = ""; renderRules(); })
+              )
             );
           })),
       wrForm,
       dnsForm
     );
 
-    mountKeepScroll(root, [pillBar, schedForm, focusWinCard, appsCard, webCard]);
+    mountKeepScroll(root, [toolbar, copyCard, schedForm, focusWinCard, appsCard, webCard].filter(Boolean));
   }
 
   function renderActivity() {
@@ -1481,7 +1825,8 @@
     const kids = state.overview.children || [];
     if (kids.length === 0) { mountKeepScroll(root, [el("div", { class: "card" }, el("div", { class: "empty" }, "Enroll a child in Setup to view 7-day activity reports."))]); return; }
 
-    const pillBar = renderKidPillBar((u) => loadReport(u));
+    const activeKidOverview = kids.find((k) => k.status.child.username === state.selectedKid);
+    const pillBar = renderKidPillBar((u) => { loadReport(u); renderActivity(); });
     const repData = state.reportCache[state.selectedKid];
     const chartCard = el("div", { class: "card" },
       el("div", { class: "card-head" },
@@ -1496,32 +1841,111 @@
       const days = repData.report.days || [];
       const totalSecs = repData.report.total_active_secs || 0;
       const avgSecs = days.length > 0 ? Math.round(totalSecs / days.length) : 0;
+      const wdSched = (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
+      const budgetMins = wdSched?.daily_limit_mins ?? null;
+      const budgetSecs = budgetMins && budgetMins > 0 ? budgetMins * 60 : 0;
       chartCard.appendChild(el("div", { class: "stats-row two" },
         el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
         el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Average"), el("div", { class: "stat-value" }, fmtSecs(avgSecs)))
       ));
-      const maxSecs = Math.max(60, ...days.map((d) => d.active_secs));
-      chartCard.appendChild(el("div", { class: "bar-chart" }, ...days.map((d) => el("div", { class: "bar-col" },
-        el("div", { class: "bar-val" }, fmtSecs(d.active_secs)),
-        el("div", { class: "bar-fill", style: `height:${Math.max(5, Math.round((d.active_secs / maxSecs) * 100))}%` }),
-        el("div", { class: "bar-label" }, d.date.slice(5))
-      ))));
+      const maxSecs = Math.max(60, budgetSecs, ...days.map((d) => d.active_secs));
+      const todayIso = new Date().toLocaleDateString("en-CA");
+      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const formatDayCol = (iso) => {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+        if (!m) return { short: String(iso || "").slice(5), sub: "", full: String(iso || ""), isToday: false };
+        const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+        const isToday = iso === todayIso;
+        const wk = dayNames[dt.getDay()] || "";
+        return {
+          short: isToday ? "Today" : wk,
+          sub: `${m[2]}/${m[3]}`,
+          full: `${wk} ${m[2]}/${m[3]}`,
+          isToday,
+        };
+      };
+      const dayMeta = days.map((d) => {
+        const info = formatDayCol(d.date);
+        const pct = Math.max(4, Math.round((d.active_secs / maxSecs) * 1000) / 10);
+        const isOver = budgetSecs > 0 && d.active_secs > budgetSecs;
+        const tip = `${info.full}: ${fmtSecs(d.active_secs)}${budgetSecs > 0 ? ` (weekday budget ${fmtSecs(budgetSecs)})` : ""}`;
+        return { d, info, pct, isOver, tip };
+      });
+      const valsRow = el("div", { class: "bar-vals" }, ...dayMeta.map(({ d, tip }) =>
+        el("div", { class: "bar-val-cell", title: tip }, el("div", { class: "bar-val" }, fmtSecs(d.active_secs)))
+      ));
+      const plotEl = el("div", { class: "bar-plot" }, ...dayMeta.map(({ info, pct, isOver, tip }) =>
+        el("div", { class: `bar-col${info.isToday ? " is-today" : ""}${isOver ? " is-over" : ""}`, title: tip },
+          el("div", { class: "bar-fill", style: `height:${pct}%` })
+        )
+      ));
+      if (budgetSecs > 0) {
+        const budgetPct = Math.min(100, Math.round((budgetSecs / maxSecs) * 1000) / 10);
+        plotEl.appendChild(el("div", { class: "bar-budget-line", style: `bottom:${budgetPct}%;` },
+          el("span", { class: "bar-budget-tag" }, `${fmtSecs(budgetSecs)} budget`)
+        ));
+      }
+      const labelsRow = el("div", { class: "bar-labels" }, ...dayMeta.map(({ info, tip }) =>
+        el("div", { class: `bar-label-cell${info.isToday ? " is-today" : ""}`, title: tip },
+          el("div", { class: "bar-label" }, info.short),
+          el("div", { class: "bar-sub" }, info.sub)
+        )
+      ));
+      chartCard.appendChild(el("div", { class: "bar-chart-wrap" }, valsRow, plotEl, labelsRow));
 
       const appRows = repData.app_usage || [];
       if (appRows.length > 0) {
         chartCard.appendChild(el("div", { style: "margin-top:20px;" }, makeEyebrow("Apps & Games", "1-Click Rules")));
         const prefixMap = [["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
+        const kidAppRules = activeKidOverview?.app_rules || [];
+        const matchAppRule = (a) => {
+          const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
+          const mType = hit ? hit[1] : "binary";
+          const mVal = hit ? a.app_key.slice(hit[0].length) : a.app_key;
+          const direct = kidAppRules.find((r) => r.match_type === mType && String(r.match_value || "").toLowerCase() === mVal.toLowerCase());
+          if (direct) return { rule: direct, inherited: false, mType, mVal };
+          const cat = a.category ? kidAppRules.find((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === String(a.category).toLowerCase()) : null;
+          return { rule: cat || null, inherited: Boolean(cat), mType, mVal };
+        };
+        const appRulePill = (match) => {
+          if (!match.rule) return null;
+          const r = match.rule;
+          const pref = match.inherited ? `${r.label} · ` : "";
+          if (r.action === "block") return makePill("danger", `${pref}Blocked`);
+          if (r.action === "allow") return makePill("ok", `${pref}Allowed`);
+          return makePill("ok", `${pref}${r.daily_limit_mins || 60}m/d`);
+        };
         for (const a of appRows.slice(0, 12)) {
+          const match = matchAppRule(a);
           const quickApp = (action, mins) => {
-            const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
             act("POST", `/api/kids/${enc(state.selectedKid)}/apps`, {
-              label: a.app_label, match_type: hit ? hit[1] : "binary", match_value: hit ? a.app_key.slice(hit[0].length) : a.app_key,
+              label: a.app_label, match_type: match.mType, match_value: match.mVal,
               action, daily_limit_mins: mins || null,
-            }, `${action === "block" ? "Blocked" : `Limited ${mins}m/d:`} ${a.app_label}`);
+            }, `${action === "block" ? "Blocked" : `Limited ${mins}m/d:`} ${a.app_label}`, {
+              onSuccess: () => loadReport(state.selectedKid),
+            });
           };
+          const removeDirectRule = (rule) =>
+            act("DELETE", `/api/apps/${enc(rule.id)}`, undefined, `Removed rule for ${rule.label}`, {
+              onSuccess: () => loadReport(state.selectedKid),
+            });
+          const controls = (match.rule && !match.inherited)
+            ? el("div", { class: "btn-row" },
+                btn(match.rule.action === "block" ? "Unblock" : match.rule.action === "limit" ? "Remove Limit" : "Remove Rule",
+                  match.rule.action === "block" ? "ok sm" : "sm", () => removeDirectRule(match.rule)),
+                match.rule.action !== "block" ? btn("Block", "danger sm", () => quickApp("block", null)) : null
+              )
+            : el("div", { class: "btn-row" },
+                btn("30m/d", "sm", () => quickApp("limit", 30)),
+                btn("1h/d", "sm", () => quickApp("limit", 60)),
+                btn("Block", "danger sm", () => quickApp("block", null))
+              );
           chartCard.appendChild(el("div", { class: "list-row" },
-            el("div", { style: "cursor:pointer;", onClick: () => navigate(`rules/${enc(state.selectedKid)}/apps`), title: "Open Apps & Games rules" }, el("div", { class: "row-title" }, a.app_label), el("div", { class: "kid-sub mono" }, `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`)),
-            el("div", { class: "btn-row" }, btn("30m/d", "sm", () => quickApp("limit", 30)), btn("Block", "danger sm", () => quickApp("block", null)))
+            el("div", { style: "min-width:0;flex:1;cursor:pointer;", onClick: () => navigate(`rules/${enc(state.selectedKid)}/apps`), title: "Open Apps & Games rules" },
+              el("div", { class: "audit-row-title" }, el("span", null, a.app_label), appRulePill(match)),
+              el("div", { class: "kid-sub mono" }, `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`)
+            ),
+            controls
           ));
         }
       }
@@ -1529,7 +1953,6 @@
 
     // Websites & URLs Activity Card
     const selectedEnc = enc(state.selectedKid);
-    const activeKidOverview = kids.find((k) => k.status.child.username === state.selectedKid);
     const webDomainsRaw = repData?.web_domains || [];
     const webVisits = repData?.web_visits || [];
     const webRulesList = repData?.web_rules || activeKidOverview?.web_rules || [];
@@ -1883,7 +2306,12 @@
               ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset))),
               d.gliff_ready ? makePill("ok", "Gliff") : null,
               makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
-              btn("Remove", "danger sm", () => { if (confirm(`Remove synced device "${d.device_name}" from this Hub?`)) act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`); })
+              state.confirmRemoveDevice === d.device_id
+                ? el("div", { class: "btn-row", style: "gap:4px;" },
+                    btn("Confirm Remove", "danger sm", () => act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`, { onSuccess: () => { state.confirmRemoveDevice = ""; } })),
+                    btn("Cancel", "sm", () => { state.confirmRemoveDevice = ""; renderSettings(); })
+                  )
+                : btn("Remove", "danger sm", () => { state.confirmRemoveDevice = d.device_id; renderSettings(); })
             )
           );
         }),
@@ -1909,10 +2337,17 @@
           : el("div", null, ...unclaimed.map((u) => renderUnclaimedRow(u, renderSettings))),
         el("div", { class: "btn-row mt-10" },
           btn(state.showManualPairing ? "Hide Manual 1-Line Command" : "Manual 1-Line Command (Advanced)", "sm", () => { state.showManualPairing = !state.showManualPairing; renderSettings(); }),
-          sync.role === "hub" ? btn("Rotate Sync Token", "sm", () => {
-            if (!confirm("Rotate the Hub sync token? Paired kid machines will need the new token to keep syncing.")) return;
-            act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
-          }) : null
+          sync.role === "hub"
+            ? (state.confirmRotateToken
+                ? el("div", { class: "btn-row", style: "gap:4px;" },
+                    btn("Confirm Rotate Token", "danger sm", () => {
+                      state.confirmRotateToken = false;
+                      act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
+                    }),
+                    btn("Cancel", "sm", () => { state.confirmRotateToken = false; renderSettings(); })
+                  )
+                : btn("Rotate Sync Token", "sm", () => { state.confirmRotateToken = true; renderSettings(); }))
+            : null
         ),
         state.showManualPairing ? el("div", { class: "divider" },
           el("form", {
@@ -2046,7 +2481,7 @@
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
     const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
       : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : "Up to Date";
-    out.push(collapsibleCard("maint", "System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
+    out.push(collapsibleCard("maint", "04 · System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
       makePill(relInfo.update_available || anyReboot || totalPending > 0 ? "warn" : "ok", maintBadgeText),
       anyRunning || totalPending > 0 || relInfo.update_available,
       el("div", { class: "sub-box mb-10" },
@@ -2092,7 +2527,7 @@
           ),
           el("div", { class: "btn-row gap-6" },
             btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
-            btn(d.active_job_id ? "Running…" : "Update Now", pend > 0 ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
+            btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
             state.confirmRebootDevice === d.device_id
               ? el("div", { class: "btn-row", style: "gap:4px;" },
                   btn("Confirm Reboot", "danger sm", () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); }),
@@ -2131,7 +2566,7 @@
     const remoteHost = remote.tailscale_host || window.location.hostname || "localhost";
     const keyLabel = el("input", { type: "text", maxlength: "48", placeholder: "Guardian name (e.g. Dad)", required: "true" });
     const keyPub = el("input", { type: "text", class: "mono", placeholder: "ssh-ed25519 AAAA... guardian@laptop", required: "true" });
-    out.push(collapsibleCard("gliff", "Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
+    out.push(collapsibleCard("gliff", "05 · Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
       makePill(remoteReady ? "ok" : "warn", remoteReady ? `${(remote.keys || []).length} Key${(remote.keys || []).length === 1 ? "" : "s"}` : "Setup Needed"),
       false,
       remoteReady
@@ -2180,7 +2615,7 @@
     const hookInput = el("input", { type: "url", value: notif.webhook_url || "", placeholder: "https://ntfy.your-tailnet.ts.net/vesper" });
     const pwaInput = el("input", { type: "url", value: notif.pwa_url || pwaUrl, placeholder: "https://host.your-tailnet.ts.net:8443" });
     const weeklyDigestBox = makeCheckbox(notif.weekly_digest === true, "Send automated Sunday evening 7-day family summary");
-    out.push(collapsibleCard("alerts", "Alerts", "Phone Push via ntfy / Webhook", "Notifications & Weekly Digest",
+    out.push(collapsibleCard("alerts", "06 · Alerts", "Phone Push via ntfy / Webhook", "Notifications & Weekly Digest",
       makePill(notif.webhook_url ? "ok" : "", notif.webhook_url ? "Active" : "Not Set"),
       false,
       el("form", {
@@ -2216,7 +2651,7 @@
         refreshOverview();
       } catch (err) { showToast(`Import failed: ${err.message}`); } finally { importInput.value = ""; }
     });
-    out.push(collapsibleCard("advanced", "Advanced", "Co-Guardians · Rewards · PAM · Backup", "Household & Security Options",
+    out.push(collapsibleCard("advanced", "07 · Advanced", "Co-Guardians · Rewards · PAM · Backup", "Household & Security Options",
       makePill(pamInfo.installed ? "ok" : "", pamInfo.installed ? "PAM Active" : "Optional"),
       false,
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Co-Guardians (Additional Tailscale Logins)"),
