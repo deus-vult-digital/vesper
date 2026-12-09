@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export DEBIAN_FRONTEND=noninteractive
+
+step() {
+  local name="$1"
+  shift
+  local start end
+  start="$(date +%s)"
+  echo "==> ${name}"
+  "$@"
+  end="$(date +%s)"
+  echo "    done in $((end - start))s"
+}
+
+install_system_packages() {
+  local packages=(
+    build-essential
+    pkg-config
+    qt6-declarative-dev-tools
+    qml6-module-qtqml
+    qml6-module-qtquick
+    qml6-module-qtquick-window
+    qml6-module-qttest
+    qt6-qpa-plugins
+  )
+  local missing=()
+  local pkg
+  for pkg in "${packages[@]}"; do
+    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+      missing+=("$pkg")
+    fi
+  done
+
+  if (( ${#missing[@]} == 0 )); then
+    echo "    system packages already installed"
+    return 0
+  fi
+
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq --no-install-recommends "${missing[@]}"
+}
+
+install_rust_toolchain() {
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export PATH="$CARGO_HOME/bin:$PATH"
+
+  if ! command -v rustup >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 --compressed -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain stable --component clippy,rustfmt
+  else
+    if ! rustup toolchain list 2>/dev/null | grep -q '^stable'; then
+      rustup toolchain install stable --profile minimal --component clippy,rustfmt
+    fi
+    rustup default stable >/dev/null
+    rustup component add clippy rustfmt >/dev/null 2>&1 || true
+  fi
+
+  # Ensure ~/.cargo/bin is added to PATH in shell startup files so Amp snapshots retain it.
+  local profile
+  for profile in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+    if [[ ! -f "$profile" ]] || ! grep -Fq '.cargo/bin' "$profile" 2>/dev/null; then
+      printf '\nexport PATH="$HOME/.cargo/bin:$PATH"\n' >> "$profile"
+    fi
+  done
+
+  rustc --version
+  cargo --version
+  cargo clippy --version
+}
+
+warm_rust_workspace() {
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export PATH="$CARGO_HOME/bin:$PATH"
+
+  cargo fetch --locked --manifest-path "$REPO_ROOT/daemon/Cargo.toml"
+  cargo test --locked --no-run --manifest-path "$REPO_ROOT/daemon/Cargo.toml"
+}
+
+step "Installing system build and Qt6 QML test packages" install_system_packages
+step "Installing Rust stable toolchain (clippy, rustfmt)" install_rust_toolchain
+step "Fetching and pre-building Rust workspace dependencies" warm_rust_workspace
+
+echo "Vesper orb setup complete."

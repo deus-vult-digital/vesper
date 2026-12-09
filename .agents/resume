@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast, idempotent resume hook: ensure Cargo binaries remain on PATH in login shells.
+if [[ -d "$HOME/.cargo/bin" ]]; then
+  if [[ ! -f "$HOME/.bash_profile" ]] || ! grep -Fq '.cargo/bin' "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\nexport PATH="$HOME/.cargo/bin:$PATH"\n' >> "$HOME/.bash_profile"
+  fi
+fi

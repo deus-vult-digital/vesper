@@ -16,3 +16,6 @@
 *.swp
 *~
 .env
+
+# Amp orb runtime portals
+.amp/portals/*
