@@ -2,6 +2,18 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.12] — 2026-12-08
+
+### Added
+- **Filterable Activity & Audit Trail (`web/app.js`, `web/app.css`, `vesperd`, `vesper-common`)**:
+  - Added a selectable filter chip row right across the **Audit Trail** header (`All`, `Time`, `Apps`, `Web`, `Security`, `System` with live counts, plus an `Only <Child>` scope chip for multi-child households).
+  - Upgraded audit rows with human-readable action titles, clean actor labels, compact timestamps, category/severity pills, deeper 150-entry history, and a **Show more** button.
+  - Added idempotent Spoke → Hub syncing of child activity & security events (`app_blocked`, `login_denied`, `pin_unlock_failed`, `pin_unlock_granted`) so blocked apps and local PIN unlocks on kids' machines show up directly under the Hub's **Apps**, **Time**, and **Security** filters.
+
+### Fixed
+- **Silenced kid countdown toasts on the parent desktop (`Service.qml`)**:
+  - Scoped kid countdown warnings (`15m`/`5m`/`1m`), app warnings/blocks, lock overlays, Focus Mode status toasts, and remote-viewing notifications strictly to kid sessions (`!Model.isParentView(...)`) while keeping parent-actionable notifications (kid time requests, security alerts, Vesper updates, pairing).
+
 ## [0.10.11] — 2026-12-08
 
 ### Fixed

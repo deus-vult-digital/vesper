@@ -256,19 +256,31 @@ Item {
   function handleWatchLine(line) {
     var evt = Model.parseEventLine(line)
     if (!evt) return
+    const isParent = Model.isParentView(root.familyState)
     if (evt.event === "warning" || evt.event === "app_warning") {
-      sendNotification("Vesper", evt.message, evt.level === "one_min" ? "critical" : "normal")
+      if (!isParent) {
+        sendNotification("Vesper", evt.message, evt.level === "one_min" ? "critical" : "normal")
+      }
       refresh()
     } else if (evt.event === "app_blocked") {
-      sendNotification("Vesper", evt.message, "critical")
-      summonOverlay({ mode: "app_blocked", appKey: evt.appKey, appLabel: evt.appLabel, reason: evt.reason, message: evt.message, graceSecs: 0, enforced: false })
+      if (!isParent) {
+        sendNotification("Vesper", evt.message, "critical")
+        summonOverlay({ mode: "app_blocked", appKey: evt.appKey, appLabel: evt.appLabel, reason: evt.reason, message: evt.message, graceSecs: 0, enforced: false })
+      }
       refresh()
     } else if (evt.event === "lock_overlay") {
-      sendNotification("Vesper", evt.message, "critical")
-      summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, enforced: true })
+      if (!isParent) {
+        sendNotification("Vesper", evt.message, "critical")
+        summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, enforced: true })
+      }
+      refresh()
+    } else if (evt.event === "security_alert") {
+      if (isParent && evt.message) {
+        sendNotification("Vesper Security Alert", evt.message, "critical")
+      }
       refresh()
     } else if (evt.event === "request_created") {
-      if (Model.isParentView(root.familyState)) {
+      if (isParent) {
         let who = evt.username || "Child"
         const kids = root.familyState && Array.isArray(root.familyState.children) ? root.familyState.children : []
         for (let i = 0; i < kids.length; i++) {
@@ -289,8 +301,10 @@ Item {
     } else if (evt.event === "status_changed" || evt.event === "request_resolved") {
       refresh()
     } else if (evt.event === "remote_session_changed") {
-      let g = evt.guardianName || "Guardian"
-      sendNotification("Vesper", evt.active ? (g + " is viewing your screen") : (g + " stopped viewing your screen"), "normal")
+      if (!isParent) {
+        const g = evt.guardianName || "Guardian"
+        sendNotification("Vesper", evt.active ? (g + " is viewing your screen") : (g + " stopped viewing your screen"), "normal")
+      }
       refresh()
     } else if (evt.event === "pair_code_requested") {
       if (evt.pairCode) {
@@ -346,14 +360,16 @@ Item {
           root.refreshPendingRequestsFallback()
         }
         if (next.daemonReachable && next.isAdmin && !next.callerIsChild && !root.setupState.loaded) root.refreshSetup()
-        if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
-          let label = next.focusReason ? (" (" + next.focusReason + ")") : ""
-          let suffix = next.focusPauseBudget ? " — daily play budget paused" : ""
-          root.sendNotification("Vesper", "Focus Mode started" + label + suffix, "normal")
-        } else if (next.daemonReachable && next.managed && hadFocus && !next.focusActive) {
-          root.sendNotification("Vesper", "Focus Mode ended", "normal")
+        if (!Model.isParentView(next)) {
+          if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
+            const label = next.focusReason ? (" (" + next.focusReason + ")") : ""
+            const suffix = next.focusPauseBudget ? " — daily play budget paused" : ""
+            root.sendNotification("Vesper", "Focus Mode started" + label + suffix, "normal")
+          } else if (next.daemonReachable && next.managed && hadFocus && !next.focusActive) {
+            root.sendNotification("Vesper", "Focus Mode ended", "normal")
+          }
+          if (wasBlocked && next.managed && next.allowed) root.hideOverlay()
         }
-        if (wasBlocked && next.managed && next.allowed) root.hideOverlay()
       }
     }
     onExited: function(exitCode) {

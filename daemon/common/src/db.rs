@@ -12,8 +12,8 @@ use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity,
     BankRedemption, CandidateAccount, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
     FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
-    PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, TimeRequest, TimeWindow,
-    UsageDay, UsageReport, WebFilterPolicy,
+    PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, SyncedAuditEvent, TimeRequest,
+    TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
 };
 
 #[derive(Debug, Error)]
@@ -169,6 +169,9 @@ impl Store {
                 app_key TEXT NOT NULL, app_label TEXT NOT NULL, category TEXT,
                 active_secs INTEGER NOT NULL DEFAULT 0, blocked_attempts INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (username, device_id, date, app_key)
+            );
+            CREATE TABLE IF NOT EXISTS sync_imported_events (
+                event_key TEXT PRIMARY KEY
             );
             CREATE TABLE IF NOT EXISTS remote_keys (
                 id TEXT PRIMARY KEY, label TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
@@ -947,7 +950,7 @@ impl Store {
 
     pub fn recent_audit(&self, limit: u32) -> DbResult<Vec<AuditEntry>> {
         self.query_vec(
-            "SELECT id, timestamp, severity, actor, action, details FROM audit_log ORDER BY id DESC LIMIT ?1",
+            "SELECT id, timestamp, severity, actor, action, details FROM audit_log ORDER BY timestamp DESC, id DESC LIMIT ?1",
             params![i64::from(limit.clamp(1, 500))],
             |r| Ok(AuditEntry {
                 id: r.get(0)?,
@@ -958,6 +961,51 @@ impl Store {
                 details: r.get(5)?,
             }),
         )
+    }
+
+    pub fn recent_spoke_activity_events(&self, device_id: &str, limit: u32) -> DbResult<Vec<SyncedAuditEvent>> {
+        let dev = device_id.to_string();
+        self.query_vec(
+            "SELECT id, timestamp, severity, actor, action, details FROM audit_log
+             WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted')
+             ORDER BY id DESC LIMIT ?1",
+            params![i64::from(limit.clamp(1, 50))],
+            |r| {
+                let id: i64 = r.get(0)?;
+                Ok(SyncedAuditEvent {
+                    event_key: format!("{dev}:{id}"),
+                    timestamp: parse_dt(&r.get::<_, String>(1)?),
+                    severity: parse_json_col(r, 2)?,
+                    actor: r.get(3)?,
+                    action: r.get(4)?,
+                    details: r.get(5)?,
+                })
+            },
+        )
+    }
+
+    pub fn import_synced_audit_event(&self, ev: &SyncedAuditEvent, device_name: &str) -> DbResult<bool> {
+        let key = ev.event_key.trim();
+        if key.is_empty() || key.len() > 128 {
+            return Ok(false);
+        }
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO sync_imported_events (event_key) VALUES (?1)",
+            params![key],
+        )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        let details = if device_name.trim().is_empty() || ev.details.contains(device_name.trim()) {
+            ev.details.clone()
+        } else {
+            format!("{} (on {})", ev.details, device_name.trim())
+        };
+        self.conn.execute(
+            "INSERT INTO audit_log (timestamp, severity, actor, action, details) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ev.timestamp.to_rfc3339(), serde_json::to_string(&ev.severity)?, ev.actor, ev.action, details],
+        )?;
+        Ok(true)
     }
 
     // --- Remote Gliff Screen Assist ---

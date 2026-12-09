@@ -202,6 +202,11 @@ pub fn handle_hub_heartbeat(
             }
         }
 
+        // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks).
+        for ev in req.recent_events.iter().take(25) {
+            let _ = store.import_synced_audit_event(ev, &req.device_name);
+        }
+
         // Idempotently import pending requests created on the spoke.
         let mut imported = Vec::new();
         for pending in &req.pending_requests {
@@ -403,7 +408,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (usage_today, app_usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
+    let (usage_today, app_usage_today, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
         let store = state.lock_store();
 
         let children = store.list_children().unwrap_or_default();
@@ -424,6 +429,9 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
                 });
             }
         }
+        let recent_events = store
+            .recent_spoke_activity_events(&state.sync.device_id, 20)
+            .unwrap_or_default();
         let pending_requests = store.list_requests(false).unwrap_or_default();
         let existing_maint = store
             .get_device_maint_status(&state.sync.device_id)
@@ -443,7 +451,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             .list_maint_jobs_for_device(&state.sync.device_id, 15)
             .unwrap_or_default();
         let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
-        (usage_today, app_usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions)
+        (usage_today, app_usage_today, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions)
     };
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
@@ -468,6 +476,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         installed_apps,
         bank_redemptions,
         app_usage_today,
+        recent_events,
     }
 }
 
@@ -601,9 +610,15 @@ mod tests {
             .lock_store()
             .record_app_usage(2001, today, "flatpak:com.mojang.Minecraft", "Minecraft", Some("games"), 15 * 60)
             .unwrap();
+        spoke
+            .lock_store()
+            .append_audit(AuditSeverity::Info, "alex", "app_blocked", "flatpak:com.mojang.Minecraft (Minecraft): blocked")
+            .unwrap();
 
         let hb = build_spoke_heartbeat(&spoke);
-        let resp = handle_hub_heartbeat(&hub, hb).expect("hub heartbeat");
+        let resp = handle_hub_heartbeat(&hub, hb.clone()).expect("hub heartbeat");
+        // Re-sending the same heartbeat is idempotent (no duplicate audit rows).
+        let _ = handle_hub_heartbeat(&hub, hb).expect("hub heartbeat replay");
         apply_spoke_bundle(&spoke, resp).expect("apply spoke bundle");
 
         // Both Hub and Spoke now see 45m active today -> 15m remaining!
@@ -640,6 +655,14 @@ mod tests {
                 assert_eq!(days[0].active_secs, 15 * 60);
             }
             other => panic!("unexpected app usage: {other:?}"),
+        }
+        match hub.handle_request(&admin, Request::GetAudit { limit: 25 }) {
+            Response::Ok { data: ResponseData::Audit { entries } } => {
+                let blocked: Vec<_> = entries.iter().filter(|e| e.action == "app_blocked").collect();
+                assert_eq!(blocked.len(), 1, "expected exactly 1 deduplicated app_blocked audit entry");
+                assert!(blocked[0].details.contains("Kid Laptop"));
+            }
+            other => panic!("unexpected audit: {other:?}"),
         }
     }
 }

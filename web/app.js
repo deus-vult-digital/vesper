@@ -30,6 +30,126 @@
 
   const INSTALL_CMD = "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash";
 
+  const AUDIT_CATEGORIES = [
+    { id: "all", label: "All" },
+    { id: "time", label: "Time" },
+    { id: "apps", label: "Apps" },
+    { id: "web", label: "Web" },
+    { id: "security", label: "Security" },
+    { id: "system", label: "System" },
+  ];
+
+  const AUDIT_ACTION_LABELS = {
+    grant_added: "Extra Time Granted",
+    request_created: "Time Requested",
+    request_synced: "Time Requested",
+    request_approved: "Request Approved",
+    request_denied: "Request Denied",
+    schedule_updated: "Schedule Updated",
+    child_locked: "Account Locked",
+    child_unlocked: "Account Unlocked",
+    family_paused: "Household Paused",
+    family_resumed: "Household Resumed",
+    focus_mode_updated: "Focus Mode Updated",
+    focus_window_added: "Focus Schedule Added",
+    focus_window_removed: "Focus Schedule Removed",
+    holiday_updated: "No School Toggled",
+    time_bank_adjusted: "Time Bank Updated",
+    time_bank_redeemed: "Time Bank Redeemed",
+    login_denied: "Login Blocked",
+    app_blocked: "App Blocked",
+    app_rule_added: "App Rule Added",
+    app_rule_removed: "App Rule Removed",
+    web_policy_updated: "Web Filter Updated",
+    pin_unlock_granted: "Parent PIN Unlock",
+    pin_unlock_failed: "Failed Parent PIN",
+    web_pin_login: "Console PIN Login",
+    web_pin_failed: "Failed Console PIN",
+    parent_pin_updated: "Parent PIN Changed",
+    remote_session_started: "Gliff Assist Started",
+    remote_session_ended: "Gliff Assist Ended",
+    remote_key_added: "Gliff Key Added",
+    remote_key_removed: "Gliff Key Removed",
+    remote_child_updated: "Gliff Access Updated",
+    owner_claimed: "Owner Configured",
+    co_guardian_added: "Co-Guardian Added",
+    co_guardian_removed: "Co-Guardian Removed",
+    hub_sync_token_rotated: "Sync Token Rotated",
+    maint_job_queued: "Maintenance Queued",
+    maint_job_succeeded: "Maintenance Completed",
+    maint_job_failed: "Maintenance Failed",
+    auto_update_configured: "Auto-Update Updated",
+    tailscale_serve_configured: "Tailscale Enabled",
+    tailscale_serve_disabled: "Tailscale Disabled",
+    web_lan_updated: "Home Wi-Fi Updated",
+    hub_pairing_prepared: "Pairing Prepared",
+    spoke_paired: "Computer Paired",
+    spoke_unpaired: "Computer Unpaired",
+    sync_device_removed: "Computer Removed",
+    child_added: "Child Enrolled",
+    child_removed: "Child Removed",
+    config_exported: "Backup Exported",
+    config_imported: "Backup Restored",
+    notifications_updated: "Alerts Updated",
+  };
+
+  function classifyAuditAction(action) {
+    const a = String(action || "").toLowerCase();
+    if (a === "app_blocked" || a.startsWith("app_rule")) return "apps";
+    if (a.startsWith("web_policy")) return "web";
+    if (
+      a.startsWith("pin_unlock") || a.startsWith("web_pin") || a === "parent_pin_updated" ||
+      a.startsWith("remote_") || a.startsWith("owner_") || a.startsWith("co_guardian") ||
+      a === "hub_sync_token_rotated"
+    ) return "security";
+    if (
+      a.startsWith("grant_") || a.startsWith("request_") || a === "schedule_updated" ||
+      a === "child_locked" || a === "child_unlocked" || a.startsWith("family_") ||
+      a.startsWith("focus_") || a.startsWith("holiday_") || a.startsWith("time_bank") ||
+      a === "login_denied"
+    ) return "time";
+    return "system";
+  }
+
+  function formatAuditAction(action) {
+    if (AUDIT_ACTION_LABELS[action]) return AUDIT_ACTION_LABELS[action];
+    return String(action || "Event").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  function formatAuditActor(actor) {
+    const raw = String(actor || "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("tailscale:")) {
+      const login = raw.slice("tailscale:".length);
+      return login.includes("@") ? login.split("@")[0] : login;
+    }
+    return raw;
+  }
+
+  function fmtAuditTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (sameDay) return t;
+    const day = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return `${day} · ${t}`;
+  }
+
+  function auditMatchesKid(entry, username, displayName) {
+    if (!username) return true;
+    const u = username.toLowerCase();
+    const dn = String(displayName || "").toLowerCase();
+    const actor = String(entry.actor || "").toLowerCase();
+    const details = String(entry.details || "").toLowerCase();
+    if (actor === u || (dn && actor === dn)) return true;
+    const esc = u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(^|[^a-z0-9_])${esc}([^a-z0-9_]|$)`).test(details)) return true;
+    return false;
+  }
+
   const state = {
     tab: "overview",
     overview: null,
@@ -41,6 +161,9 @@
     showAppPicker: false,
     appFilterSource: "all",
     appSearch: "",
+    auditCategory: "all",
+    auditScopeKid: false,
+    auditVisibleCount: 20,
     confirmRemoveKid: "",
     confirmRebootDevice: "",
     expandedMaintJob: "",
@@ -1153,15 +1276,80 @@
       }
     }
 
-    const audit = state.overview.audit || [];
-    mountKeepScroll(root, [pillBar, chartCard, el("div", { class: "card" },
-      makeEyebrow("Audit Trail", "Recent Security & Policy Events"),
-      ...(audit.length === 0 ? [el("div", { class: "empty" }, "No audit events yet.")]
-        : audit.slice(0, 15).map((e) => el("div", { class: "list-row" },
-            el("div", null, el("div", { style: "font-size:13px;font-weight:500;" }, `${e.action} · ${e.actor}`), el("div", { class: "kid-sub" }, e.details)),
-            makePill(e.severity === "severe" ? "danger" : e.severity === "warn" ? "warn" : "", e.severity)
-          )))
-    )]);
+    const allAudit = state.overview.audit || [];
+    const activeKidObj = kids.find((k) => k.status.child.username === state.selectedKid);
+    const activeKidName = activeKidObj ? activeKidObj.status.child.display_name : state.selectedKid;
+    const scopedAudit = (kids.length > 1 && state.auditScopeKid && state.selectedKid)
+      ? allAudit.filter((e) => auditMatchesKid(e, state.selectedKid, activeKidName))
+      : allAudit;
+
+    const catCounts = { all: scopedAudit.length, time: 0, apps: 0, web: 0, security: 0, system: 0 };
+    for (const e of scopedAudit) {
+      const c = classifyAuditAction(e.action);
+      catCounts[c] = (catCounts[c] || 0) + 1;
+    }
+
+    const filteredAudit = state.auditCategory === "all"
+      ? scopedAudit
+      : scopedAudit.filter((e) => classifyAuditAction(e.action) === state.auditCategory);
+    const visibleAudit = filteredAudit.slice(0, state.auditVisibleCount);
+    const activeCatLabel = (AUDIT_CATEGORIES.find((c) => c.id === state.auditCategory) || AUDIT_CATEGORIES[0]).label;
+
+    const filterChips = el("div", { class: "audit-filters" },
+      ...AUDIT_CATEGORIES.map((c) => {
+        const cnt = catCounts[c.id] || 0;
+        const label = cnt > 0 ? `${c.label} (${cnt})` : c.label;
+        return btn(label, `chip${state.auditCategory === c.id ? " selected" : ""}`, () => {
+          state.auditCategory = c.id;
+          state.auditVisibleCount = 20;
+          renderActivity();
+        });
+      }),
+      kids.length > 1
+        ? btn(state.auditScopeKid ? `Only ${activeKidName}` : `Filter: ${activeKidName}`, `chip${state.auditScopeKid ? " selected" : ""}`, () => {
+            state.auditScopeKid = !state.auditScopeKid;
+            state.auditVisibleCount = 20;
+            renderActivity();
+          }, { title: `Scope audit trail to ${activeKidName}` })
+        : null
+    );
+
+    const auditCard = el("div", { class: "card" },
+      el("div", { class: "audit-head" },
+        makeEyebrow("Audit Trail", "Recent Activity"),
+        filterChips
+      ),
+      ...(visibleAudit.length === 0
+        ? [el("div", { class: "empty" }, state.auditCategory === "all" ? "No activity events yet." : `No ${activeCatLabel.toLowerCase()} events yet.`)]
+        : visibleAudit.map((e) => {
+            const cat = classifyAuditAction(e.action);
+            const actor = formatAuditActor(e.actor);
+            const when = fmtAuditTime(e.timestamp);
+            const meta = [actor, when].filter(Boolean).join(" · ");
+            const pillKind = e.severity === "severe" ? "danger" : e.severity === "warn" ? "warn" : "";
+            const pillText = e.severity === "info" ? cat : e.severity;
+            return el("div", { class: "list-row" },
+              el("div", { style: "min-width:0;" },
+                el("div", { class: "audit-row-title" },
+                  el("span", null, formatAuditAction(e.action)),
+                  meta ? el("span", { class: "audit-meta" }, meta) : null
+                ),
+                el("div", { class: "kid-sub" }, e.details)
+              ),
+              makePill(pillKind, pillText)
+            );
+          })),
+      filteredAudit.length > visibleAudit.length
+        ? el("div", { class: "audit-more" },
+            btn(`Show more (${filteredAudit.length - visibleAudit.length} remaining)`, "sm", () => {
+              state.auditVisibleCount += 25;
+              renderActivity();
+            })
+          )
+        : null
+    );
+
+    mountKeepScroll(root, [pillBar, chartCard, auditCard]);
   }
 
   function renderSettings() {
@@ -1208,7 +1396,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.11"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.12"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),

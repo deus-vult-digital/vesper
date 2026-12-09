@@ -831,7 +831,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
         Response::Ok { data: ResponseData::Requests { requests } } => requests,
         _ => Vec::new(),
     };
-    let audit = match state.handle_request(admin, Request::GetAudit { limit: 25 }) {
+    let audit = match state.handle_request(admin, Request::GetAudit { limit: 150 }) {
         Response::Ok { data: ResponseData::Audit { entries } } => entries,
         _ => Vec::new(),
     };
