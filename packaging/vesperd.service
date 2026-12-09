@@ -18,7 +18,7 @@ RestartSec=3
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vesper /run/vesper -/etc/vesper/authorized_keys -/run/tailscale -/etc/chromium/policies/managed -/etc/brave/policies/managed -/etc/firefox/policies
+ReadWritePaths=/var/lib/vesper /run/vesper -/etc/vesper/authorized_keys -/run/tailscale -/etc/chromium/policies/managed -/etc/brave/policies/managed -/etc/opt/chrome/policies/managed -/etc/firefox/policies
 ProtectHome=read-only
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 

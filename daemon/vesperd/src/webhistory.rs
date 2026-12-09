@@ -1,0 +1,420 @@
+use chrono::{DateTime, Local, TimeZone, Utc};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::debug;
+use vesper_common::protocol::{WebDomainUsageDay, WebVisitRecord};
+
+/// Chrome/Brave/Chromium epoch offset: seconds between 1601-01-01 and 1970-01-01.
+const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+const MAX_URL_LEN: usize = 240;
+const MAX_TITLE_LEN: usize = 120;
+const MAX_SINGLE_VISIT_SECS: u64 = 30 * 60;
+const FALLBACK_VISIT_SECS: u64 = 30;
+const MAX_DB_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct ScannedWebHistory {
+    pub domains_today: Vec<WebDomainUsageDay>,
+    pub recent_visits: Vec<WebVisitRecord>,
+}
+
+/// Scans standard Chromium-family and Firefox-family SQLite history databases inside `home_dir`
+/// using safe temporary copies (never locking or modifying the live browser database).
+pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<Local>) -> ScannedWebHistory {
+    let today_s = now_local.date_naive().format("%Y-%m-%d").to_string();
+    let cutoff_utc = now_local.to_utc() - chrono::Duration::hours(24);
+    let mut visits: Vec<WebVisitRecord> = Vec::new();
+    let mut duration_by_domain_today: HashMap<String, u64> = HashMap::new();
+    let mut visits_by_domain_today: HashMap<String, u32> = HashMap::new();
+    let mut latest_by_domain_today: HashMap<String, (DateTime<Utc>, String, String)> = HashMap::new();
+
+    let chromium_roots = [
+        ("Brave", home_dir.join(".config/BraveSoftware/Brave-Browser")),
+        ("Chromium", home_dir.join(".config/chromium")),
+        ("Chrome", home_dir.join(".config/google-chrome")),
+        ("Vivaldi", home_dir.join(".config/vivaldi")),
+        ("Brave", home_dir.join(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser")),
+        ("Chromium", home_dir.join(".var/app/org.chromium.Chromium/config/chromium")),
+        ("Chrome", home_dir.join(".var/app/com.google.Chrome/config/google-chrome")),
+    ];
+
+    let mut idx = 0usize;
+    for (browser, root) in &chromium_roots {
+        for hist_path in find_profile_files(root, "History") {
+            idx += 1;
+            if let Ok(rows) = read_chromium_history(&hist_path, uid, idx, cutoff_utc) {
+                for (url_raw, title_raw, visited_at, visit_secs) in rows {
+                    ingest_row(
+                        browser,
+                        &url_raw,
+                        &title_raw,
+                        visited_at,
+                        visit_secs,
+                        &today_s,
+                        &mut visits,
+                        &mut duration_by_domain_today,
+                        &mut visits_by_domain_today,
+                        &mut latest_by_domain_today,
+                    );
+                }
+            }
+        }
+    }
+
+    let firefox_roots = [
+        ("Firefox", home_dir.join(".mozilla/firefox")),
+        ("Zen", home_dir.join(".zen")),
+        ("LibreWolf", home_dir.join(".librewolf")),
+        ("Firefox", home_dir.join(".var/app/org.mozilla.firefox/.mozilla/firefox")),
+    ];
+    for (browser, root) in &firefox_roots {
+        for places_path in find_profile_files(root, "places.sqlite") {
+            idx += 1;
+            if let Ok(rows) = read_firefox_history(&places_path, uid, idx, cutoff_utc) {
+                for (url_raw, title_raw, visited_at) in rows {
+                    ingest_row(
+                        browser,
+                        &url_raw,
+                        &title_raw,
+                        visited_at,
+                        0,
+                        &today_s,
+                        &mut visits,
+                        &mut duration_by_domain_today,
+                        &mut visits_by_domain_today,
+                        &mut latest_by_domain_today,
+                    );
+                }
+            }
+        }
+    }
+
+    visits.sort_by_key(|a| std::cmp::Reverse(a.visited_at));
+    visits.dedup_by(|a, b| a.visited_at == b.visited_at && a.url == b.url);
+    visits.truncate(80);
+
+    let mut domains_today: Vec<WebDomainUsageDay> = visits_by_domain_today
+        .into_iter()
+        .map(|(domain, count)| {
+            let active_secs = duration_by_domain_today.get(&domain).copied().unwrap_or(0);
+            let (last_visited_at, last_url, last_title) = latest_by_domain_today
+                .remove(&domain)
+                .map_or((None, String::new(), String::new()), |(ts, u, t)| (Some(ts), u, t));
+            WebDomainUsageDay {
+                date: today_s.clone(),
+                domain,
+                visits: count,
+                active_secs,
+                last_url,
+                last_title,
+                last_visited_at,
+            }
+        })
+        .collect();
+    domains_today.sort_by(|a, b| {
+        b.active_secs
+            .cmp(&a.active_secs)
+            .then_with(|| b.visits.cmp(&a.visits))
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+    domains_today.truncate(50);
+
+    ScannedWebHistory { domains_today, recent_visits: visits }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_row(
+    browser: &str,
+    url_raw: &str,
+    title_raw: &str,
+    visited_at: DateTime<Utc>,
+    visit_secs: u64,
+    today_s: &str,
+    visits: &mut Vec<WebVisitRecord>,
+    duration_by_domain_today: &mut HashMap<String, u64>,
+    visits_by_domain_today: &mut HashMap<String, u32>,
+    latest_by_domain_today: &mut HashMap<String, (DateTime<Utc>, String, String)>,
+) {
+    let Some((domain, clean_url)) = normalize_url(url_raw) else {
+        return;
+    };
+    let clean_title = sanitize_title(title_raw);
+    let local_date = visited_at.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
+    if local_date == today_s {
+        *visits_by_domain_today.entry(domain.clone()).or_insert(0) += 1;
+        let est_secs = if visit_secs > 0 {
+            visit_secs.min(MAX_SINGLE_VISIT_SECS)
+        } else {
+            FALLBACK_VISIT_SECS
+        };
+        let entry = duration_by_domain_today.entry(domain.clone()).or_insert(0);
+        *entry = entry.saturating_add(est_secs);
+        latest_by_domain_today
+            .entry(domain.clone())
+            .and_modify(|cur| {
+                if visited_at > cur.0 {
+                    *cur = (visited_at, clean_url.clone(), clean_title.clone());
+                }
+            })
+            .or_insert_with(|| (visited_at, clean_url.clone(), clean_title.clone()));
+    }
+    visits.push(WebVisitRecord {
+        date: local_date,
+        domain,
+        url: clean_url,
+        title: clean_title,
+        browser: browser.to_string(),
+        visited_at,
+    });
+}
+
+fn find_profile_files(root: &Path, filename: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path().join(filename);
+        if p.is_file() {
+            found.push(p);
+        }
+    }
+    found
+}
+
+fn copy_sqlite_snapshot(src: &Path, uid: u32, idx: usize) -> Result<PathBuf, String> {
+    let meta = fs::metadata(src).map_err(|e| format!("stat failed: {e}"))?;
+    if meta.len() == 0 || meta.len() > MAX_DB_COPY_BYTES {
+        return Err("history db empty or too large".to_string());
+    }
+    let tmp = std::env::temp_dir().join(format!("vesper-hist-{uid}-{idx}.sqlite"));
+    fs::copy(src, &tmp).map_err(|e| format!("copy failed: {e}"))?;
+    // Copy WAL/SHM if present so uncommitted browser visits are included cleanly.
+    for ext in ["-wal", "-shm"] {
+        let sidecar_src = PathBuf::from(format!("{}{ext}", src.display()));
+        if sidecar_src.is_file() {
+            let sidecar_dst = PathBuf::from(format!("{}{ext}", tmp.display()));
+            let _ = fs::copy(&sidecar_src, &sidecar_dst);
+        }
+    }
+    Ok(tmp)
+}
+
+fn cleanup_snapshot(tmp: &Path) {
+    let _ = fs::remove_file(tmp);
+    for ext in ["-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{ext}", tmp.display()));
+    }
+}
+
+type ChromiumVisitRow = (String, String, DateTime<Utc>, u64);
+
+fn read_chromium_history(
+    src: &Path,
+    uid: u32,
+    idx: usize,
+    cutoff_utc: DateTime<Utc>,
+) -> Result<Vec<ChromiumVisitRow>, String> {
+    let tmp = copy_sqlite_snapshot(src, uid, idx)?;
+    let res = (|| -> Result<Vec<ChromiumVisitRow>, String> {
+        let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open chromium db: {e}"))?;
+        let cutoff_chrome_us = cutoff_utc.timestamp().saturating_add(CHROME_EPOCH_OFFSET_SECS).saturating_mul(1_000_000);
+        let mut stmt = conn
+            .prepare(
+                "SELECT u.url, COALESCE(u.title, ''), v.visit_time, COALESCE(v.visit_duration, 0)
+                 FROM visits v
+                 JOIN urls u ON u.id = v.url
+                 WHERE v.visit_time >= ?1
+                 ORDER BY v.visit_time DESC
+                 LIMIT 250",
+            )
+            .map_err(|e| format!("prepare chromium query: {e}"))?;
+        let rows = stmt
+            .query_map([cutoff_chrome_us], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("query chromium db: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let unix_secs = (row.2 / 1_000_000).saturating_sub(CHROME_EPOCH_OFFSET_SECS);
+            if let Some(dt) = Utc.timestamp_opt(unix_secs, 0).single() {
+                let dur_secs = (row.3.max(0) as u64) / 1_000_000;
+                out.push((row.0, row.1, dt, dur_secs));
+            }
+        }
+        Ok(out)
+    })();
+    cleanup_snapshot(&tmp);
+    if let Err(ref e) = res {
+        debug!(path = %src.display(), error = %e, "skipped chromium history db");
+    }
+    res
+}
+
+fn read_firefox_history(
+    src: &Path,
+    uid: u32,
+    idx: usize,
+    cutoff_utc: DateTime<Utc>,
+) -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
+    let tmp = copy_sqlite_snapshot(src, uid, idx)?;
+    let res = (|| -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
+        let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open firefox db: {e}"))?;
+        let cutoff_us = cutoff_utc.timestamp().saturating_mul(1_000_000);
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.url, COALESCE(p.title, ''), h.visit_date
+                 FROM moz_historyvisits h
+                 JOIN moz_places p ON p.id = h.place_id
+                 WHERE h.visit_date >= ?1
+                 ORDER BY h.visit_date DESC
+                 LIMIT 250",
+            )
+            .map_err(|e| format!("prepare firefox query: {e}"))?;
+        let rows = stmt
+            .query_map([cutoff_us], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })
+            .map_err(|e| format!("query firefox db: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let unix_secs = row.2 / 1_000_000;
+            if let Some(dt) = Utc.timestamp_opt(unix_secs, 0).single() {
+                out.push((row.0, row.1, dt));
+            }
+        }
+        Ok(out)
+    })();
+    cleanup_snapshot(&tmp);
+    if let Err(ref e) = res {
+        debug!(path = %src.display(), error = %e, "skipped firefox history db");
+    }
+    res
+}
+
+/// Normalizes an HTTP(S) URL into `(domain, sanitized_url)`.
+/// Ignores internal/local URLs and strips obvious auth/token query parameters.
+pub fn normalize_url(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        ("http://", r)
+    };
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".ts.net")
+        || host.starts_with("127.")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+    {
+        return None;
+    }
+    let domain = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    if !domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || !domain.contains('.') {
+        return None;
+    }
+
+    // Strip fragment and redact sensitive query keys while keeping useful params (e.g. ?v=, ?q=).
+    let no_frag = path_and_query.split('#').next().unwrap_or("");
+    let clean_pq = if let Some((path, query)) = no_frag.split_once('?') {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
+                !k.is_empty()
+                    && !matches!(
+                        k.as_str(),
+                        "token" | "access_token" | "id_token" | "auth" | "code" | "key" | "api_key"
+                            | "secret" | "password" | "session" | "sig" | "signature" | "jwt"
+                    )
+                    && !k.contains("token")
+                    && !k.contains("secret")
+                    && !k.contains("passwd")
+                    && !k.contains("password")
+            })
+            .take(4)
+            .collect();
+        if kept.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{}", kept.join("&"))
+        }
+    } else {
+        no_frag.to_string()
+    };
+
+    let mut clean = format!("{scheme}{host}{clean_pq}");
+    if clean.len() > MAX_URL_LEN {
+        clean.truncate(MAX_URL_LEN);
+    }
+    Some((domain, clean))
+}
+
+fn sanitize_title(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TITLE_LEN)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_urls_and_strips_sensitive_tokens() {
+        let (d, u) = normalize_url("https://www.youtube.com/watch?v=abc123&token=secret99#t=10").unwrap();
+        assert_eq!(d, "youtube.com");
+        assert_eq!(u, "https://www.youtube.com/watch?v=abc123");
+
+        assert!(normalize_url("chrome://settings").is_none());
+        assert!(normalize_url("http://127.0.0.1:8480/").is_none());
+        assert!(normalize_url("https://host.example.ts.net:8443/").is_none());
+    }
+
+    #[test]
+    fn reads_chromium_and_firefox_sqlite_histories() {
+        let tmp_home = tempfile::tempdir().unwrap();
+        let brave_dir = tmp_home.path().join(".config/BraveSoftware/Brave-Browser/Default");
+        fs::create_dir_all(&brave_dir).unwrap();
+        let hist_db = brave_dir.join("History");
+        let conn = Connection::open(&hist_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+             CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, visit_duration INTEGER);",
+        )
+        .unwrap();
+        let now_local = Local::now();
+        let chrome_now_us = (now_local.to_utc().timestamp() + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+        conn.execute("INSERT INTO urls VALUES (1, 'https://www.youtube.com/watch?v=xyz', 'Cool Video')", []).unwrap();
+        conn.execute("INSERT INTO visits VALUES (1, 1, ?1, ?2)", rusqlite::params![chrome_now_us, 120_000_000i64]).unwrap();
+
+        let scanned = scan_user_browser_history(tmp_home.path(), 1001, now_local);
+        assert_eq!(scanned.domains_today.len(), 1);
+        assert_eq!(scanned.domains_today[0].domain, "youtube.com");
+        assert_eq!(scanned.domains_today[0].active_secs, 120);
+        assert_eq!(scanned.recent_visits.len(), 1);
+        assert_eq!(scanned.recent_visits[0].title, "Cool Video");
+    }
+}

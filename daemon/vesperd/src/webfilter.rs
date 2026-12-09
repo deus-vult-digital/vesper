@@ -12,6 +12,7 @@ const MAX_DOMAIN_LEN: usize = 128;
 
 const CHROMIUM_POLICY_PATH: &str = "/etc/chromium/policies/managed/vesper.json";
 const BRAVE_POLICY_PATH: &str = "/etc/brave/policies/managed/vesper.json";
+const CHROME_POLICY_PATH: &str = "/etc/opt/chrome/policies/managed/vesper.json";
 const FIREFOX_POLICY_PATH: &str = "/etc/firefox/policies/policies.json";
 
 /// Strictly validates DNS server IPs and domain patterns before persistence or nftables rendering.
@@ -35,6 +36,24 @@ pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
         validate_domain(d)?;
     }
     Ok(())
+}
+
+pub fn normalize_rule_domain(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once(['/', '?', '#']) {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    if let Some(stripped) = s.strip_prefix("www.") {
+        s = stripped.to_string();
+    }
+    validate_domain(&s)?;
+    Ok(s)
 }
 
 fn validate_domain(raw: &str) -> Result<(), String> {
@@ -173,11 +192,12 @@ pub fn render_firefox_policy(policy: &WebFilterPolicy) -> Value {
     if !policy.blocked_domains.is_empty() || !policy.allowed_domains.is_empty() {
         let mut filter = serde_json::Map::new();
         if !policy.blocked_domains.is_empty() {
-            let blocked: Vec<String> = policy
-                .blocked_domains
-                .iter()
-                .map(|d| format!("*://*.{}/*", d.trim().to_ascii_lowercase()))
-                .collect();
+            let mut blocked: Vec<String> = Vec::new();
+            for d in &policy.blocked_domains {
+                let clean = d.trim().to_ascii_lowercase();
+                blocked.push(format!("*://{clean}/*"));
+                blocked.push(format!("*://*.{clean}/*"));
+            }
             filter.insert("Block".to_string(), json!(blocked));
         }
         if !policy.allowed_domains.is_empty() {
@@ -221,15 +241,15 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
         }
     }
 
-    // 2. Opt-in system browser policies (merged from any enabled child with apply_browser_policies).
+    // 2. System browser policies (enabled via apply_browser_policies OR whenever active blocked_domains exist).
     let active_browser: Vec<&WebFilterPolicy> = entries
         .iter()
         .map(|(_, p)| p)
-        .filter(|p| p.enabled && p.apply_browser_policies)
+        .filter(|p| (p.enabled && p.apply_browser_policies) || !p.blocked_domains.is_empty())
         .collect();
 
     if active_browser.is_empty() {
-        for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH] {
+        for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH, CHROME_POLICY_PATH, FIREFOX_POLICY_PATH] {
             let _ = fs::remove_file(path);
         }
         return;
@@ -239,9 +259,9 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
     let chromium_json = render_chromium_policy(&merged);
     let firefox_json = render_firefox_policy(&merged);
 
-    for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH] {
+    for path in [CHROMIUM_POLICY_PATH, BRAVE_POLICY_PATH, CHROME_POLICY_PATH] {
         if let Err(e) = write_json_atomic(Path::new(path), &chromium_json) {
-            warn!(path, "failed to write managed Chromium/Brave policy: {e}");
+            warn!(path, "failed to write managed Chromium/Brave/Chrome policy: {e}");
         }
     }
     if let Err(e) = write_json_atomic(Path::new(FIREFOX_POLICY_PATH), &firefox_json) {
@@ -373,7 +393,7 @@ mod tests {
         assert_eq!(ff["policies"]["DNSOverHTTPS"]["Enabled"], json!(false));
         assert_eq!(
             ff["policies"]["WebsiteFilter"]["Block"],
-            json!(["*://*.tiktok.com/*"])
+            json!(["*://tiktok.com/*", "*://*.tiktok.com/*"])
         );
     }
 }

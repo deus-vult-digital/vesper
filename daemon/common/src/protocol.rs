@@ -364,6 +364,65 @@ pub struct SyncedAuditEvent {
     pub details: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebRuleAction {
+    Block,
+    Pause,
+    Limit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRule {
+    pub id: String,
+    pub child_uid: u32,
+    pub domain: String,
+    pub action: WebRuleAction,
+    #[serde(default)]
+    pub daily_limit_mins: Option<u32>,
+    #[serde(default)]
+    pub paused_until: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDomainUsageDay {
+    pub date: String,
+    pub domain: String,
+    pub visits: u32,
+    pub active_secs: u64,
+    #[serde(default)]
+    pub last_url: String,
+    #[serde(default)]
+    pub last_title: String,
+    #[serde(default)]
+    pub last_visited_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebVisitRecord {
+    pub date: String,
+    pub domain: String,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub browser: String,
+    pub visited_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildWebSyncUsage {
+    pub username: String,
+    pub usage: WebDomainUsageDay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildWebSyncVisit {
+    pub username: String,
+    pub visit: WebVisitRecord,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildPolicyBundle {
     pub username: String,
@@ -395,6 +454,9 @@ pub struct ChildPolicyBundle {
     /// Earned Time Bank balance (minutes) synced from Hub to Spokes.
     #[serde(default)]
     pub time_bank_mins: u32,
+    /// Per-website Ban / Pause / Daily Limit rules synced from Hub to Spokes.
+    #[serde(default)]
+    pub web_rules: Vec<WebRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +489,10 @@ pub struct SyncHeartbeatRequest {
     pub app_usage_today: Vec<ChildAppSyncUsage>,
     #[serde(default)]
     pub recent_events: Vec<SyncedAuditEvent>,
+    #[serde(default)]
+    pub web_usage_today: Vec<ChildWebSyncUsage>,
+    #[serde(default)]
+    pub recent_web_visits: Vec<ChildWebSyncVisit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -945,6 +1011,25 @@ pub enum Request {
         username: String,
         policy: WebFilterPolicy,
     },
+    ListWebRules {
+        username: String,
+    },
+    UpsertWebRule {
+        username: String,
+        domain: String,
+        action: WebRuleAction,
+        #[serde(default)]
+        daily_limit_mins: Option<u32>,
+        #[serde(default)]
+        pause_mins: Option<u32>,
+    },
+    RemoveWebRule {
+        rule_id: String,
+    },
+    GetWebActivity {
+        username: String,
+        days: u32,
+    },
     SyncStatus,
     GetSetupStatus,
     ConfigureTailscale {
@@ -1216,6 +1301,20 @@ pub enum ResponseData {
     WebPolicy {
         username: String,
         policy: WebFilterPolicy,
+    },
+    WebRule(WebRule),
+    WebRules {
+        username: String,
+        rules: Vec<WebRule>,
+    },
+    WebRuleRemoved {
+        rule_id: String,
+    },
+    WebActivity {
+        username: String,
+        domains: Vec<WebDomainUsageDay>,
+        visits: Vec<WebVisitRecord>,
+        rules: Vec<WebRule>,
     },
     SyncStatus {
         role: SyncRole,

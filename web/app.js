@@ -61,6 +61,8 @@
     app_rule_added: "App Rule Added",
     app_rule_removed: "App Rule Removed",
     web_policy_updated: "Web Filter Updated",
+    web_rule_updated: "Website Rule Updated",
+    web_rule_removed: "Website Rule Removed",
     pin_unlock_granted: "Parent PIN Unlock",
     pin_unlock_failed: "Failed Parent PIN",
     web_pin_login: "Console PIN Login",
@@ -96,7 +98,7 @@
   function classifyAuditAction(action) {
     const a = String(action || "").toLowerCase();
     if (a === "app_blocked" || a.startsWith("app_rule")) return "apps";
-    if (a.startsWith("web_policy")) return "web";
+    if (a.startsWith("web_policy") || a.startsWith("web_rule")) return "web";
     if (
       a.startsWith("pin_unlock") || a.startsWith("web_pin") || a === "parent_pin_updated" ||
       a.startsWith("remote_") || a.startsWith("owner_") || a.startsWith("co_guardian") ||
@@ -169,6 +171,9 @@
     auditCategory: "all",
     auditScopeKid: false,
     auditVisibleCount: 20,
+    webActivityView: "domains",
+    webActivitySearch: "",
+    expandedWebDomain: "",
     pendingRoute: "",
     flashTargetId: "",
     confirmRemoveKid: "",
@@ -516,10 +521,16 @@
           focusId = "sec-activity-audit";
         }
       }
-      if (parsed.seg2 && AUDIT_CATEGORIES.some((c) => c.id === parsed.seg2.toLowerCase())) {
-        state.auditCategory = parsed.seg2.toLowerCase();
-        state.auditVisibleCount = 20;
-        focusId = "sec-activity-audit";
+      if (parsed.seg2) {
+        const s2 = parsed.seg2.toLowerCase();
+        if (s2 === "websites" || s2 === "urls") {
+          state.webActivityView = s2 === "urls" ? "urls" : "domains";
+          focusId = "sec-activity-web";
+        } else if (AUDIT_CATEGORIES.some((c) => c.id === s2)) {
+          state.auditCategory = s2;
+          state.auditVisibleCount = 20;
+          focusId = "sec-activity-audit";
+        }
       }
     } else if (parsed.tab === "settings" && parsed.seg1) {
       const sec = parsed.seg1.toLowerCase();
@@ -1295,6 +1306,68 @@
 
     // 4. Web & DNS Filtering
     const wp = current.web_policy || { enabled: false, dns_server: "", block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, blocked_domains: [], allowed_domains: [] };
+    const webRules = current.web_rules || [];
+    const formatRuleInfo = (r) => {
+      if (r.action === "block") return { kind: "danger", text: "Banned", removeLabel: "Unblock" };
+      if (r.action === "pause") {
+        const active = !r.paused_until || new Date(r.paused_until).getTime() > Date.now();
+        return {
+          kind: active ? "warn" : "",
+          text: active ? (r.paused_until ? `Paused until ${fmtAuditTime(r.paused_until)}` : "Paused") : "Pause expired",
+          removeLabel: "Resume",
+        };
+      }
+      return { kind: "ok", text: `${r.daily_limit_mins || 30}m/day`, removeLabel: "Remove" };
+    };
+
+    const wrDomain = el("input", { type: "text", placeholder: "e.g. youtube.com or tiktok.com", required: "true" });
+    const wrPreset = el("select", null,
+      el("option", { value: "block" }, "Ban Site"),
+      el("option", { value: "pause:60" }, "Pause for 1 hour"),
+      el("option", { value: "pause:1440" }, "Pause Today (24h)"),
+      el("option", { value: "limit:30" }, "Limit 30m / day"),
+      el("option", { value: "limit:60" }, "Limit 1h / day"),
+      el("option", { value: "limit:custom" }, "Custom daily limit...")
+    );
+    const wrCustomMins = el("input", { type: "number", min: "1", max: "1440", value: "45", placeholder: "Minutes/day" });
+    const wrCustomWrap = field("Daily limit (minutes)", wrCustomMins);
+    wrCustomWrap.classList.add("hidden");
+    wrPreset.addEventListener("change", () => { wrCustomWrap.classList.toggle("hidden", wrPreset.value !== "limit:custom"); });
+
+    const wrForm = el("form", {
+      class: "mt-10",
+      onSubmit: (e) => {
+        e.preventDefault();
+        const domain = wrDomain.value.trim();
+        if (!domain) return;
+        const v = wrPreset.value;
+        let payload;
+        let msg;
+        if (v === "block") {
+          payload = { domain, action: "block" };
+          msg = `Banned ${domain}`;
+        } else if (v.startsWith("pause:")) {
+          const mins = Number(v.split(":")[1]) || 60;
+          payload = { domain, action: "pause", pause_mins: mins };
+          msg = `Paused ${domain} for ${mins >= 1440 ? "24h" : `${mins}m`}`;
+        } else {
+          const mins = v === "limit:custom" ? Math.max(1, Number(wrCustomMins.value) || 30) : (Number(v.split(":")[1]) || 30);
+          payload = { domain, action: "limit", daily_limit_mins: mins };
+          msg = `Limited ${domain} to ${mins}m/day`;
+        }
+        act("POST", `/api/kids/${kidEnc}/web-rules`, payload, msg, {
+          onSuccess: () => { wrDomain.value = ""; },
+        });
+      },
+    },
+      el("div", { class: "form-grid two" },
+        field("Website domain or URL", wrDomain),
+        field("Rule action", wrPreset),
+        wrCustomWrap
+      ),
+      el("div", { class: "btn-row mt-10" }, submitBtn("Add Website Rule", "hot sm"))
+    );
+
     const wfEnabled = makeCheckbox(wp.enabled === true, "Enable per-UID nftables DNS filtering");
     const wfDns = el("input", { type: "text", value: wp.dns_server || "", placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
     const wfDoh = makeCheckbox(wp.block_doh_dot !== false, "Block encrypted DNS bypass (DoT port 853 & browser DoH)");
@@ -1321,9 +1394,8 @@
     renderProviders();
     wfDns.addEventListener("input", renderProviders);
 
-    const webCard = el("form", {
-      id: "sec-rules-web",
-      class: "card",
+    const dnsForm = el("form", {
+      class: "divider",
       onSubmit: (e) => {
         e.preventDefault();
         act("PUT", `/api/kids/${kidEnc}/web-filter`, {
@@ -1334,11 +1406,11 @@
         }, "Web & DNS policy saved");
       },
     },
-      makeEyebrow("04", "Web & DNS Filtering"),
+      el("div", { class: "row-title", style: "margin-bottom:4px;" }, "DNS & Browser Safety"),
       el("div", { class: "kid-sub mb-12" }, "Scoped strictly to this child's Linux UID via isolated nftables table (never affects parent accounts)."),
       el("div", { class: "form-grid" },
         wfEnabled.row, providerGrid, field("Filtered DNS server IP", wfDns), wfDoh.row, wfBrowser.row, wfBrowserSub,
-        field("Blocked domains (comma-separated)", wfBlocked),
+        field("Additional blocked domains (comma-separated)", wfBlocked),
         el("div", { class: "btn-row" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => {
           wfBlocked.value = Array.from(new Set([...parseDomains(wfBlocked.value), ...b.domains])).join(", ");
           wfBrowser.input.checked = true;
@@ -1346,6 +1418,30 @@
         })))
       ),
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web Filter", "hot"))
+    );
+
+    const webCard = el("div", { id: "sec-rules-web", class: "card" },
+      el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
+        makeEyebrow("04", "Web & DNS Filtering"),
+        btn("Browsing Activity →", "sm", () => navigate(`activity/${kidEnc}/websites`))
+      ),
+      el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Website Rules (Ban · Pause · Daily Limits)"),
+      el("div", { class: "kid-sub mb-10" }, "Enforced live in Brave, Chromium, Chrome & Firefox on the kid's machine. Never blocks websites on your parent desktop."),
+      ...(webRules.length === 0
+        ? [el("div", { class: "kid-sub" }, "No per-website rules yet. Add a domain below or click Ban / Pause / 30m/d from Activity & Reports.")]
+        : webRules.map((r) => {
+            const info = formatRuleInfo(r);
+            return el("div", { class: "list-row" },
+              el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;" },
+                el("span", { class: "row-title mono" }, r.domain),
+                makePill(info.kind, info.text)
+              ),
+              btn(info.removeLabel, r.action === "block" ? "ok sm" : "danger sm", () =>
+                act("DELETE", `/api/web-rules/${enc(r.id)}`, undefined, `Removed rule for ${r.domain}`))
+            );
+          })),
+      wrForm,
+      dnsForm
     );
 
     mountKeepScroll(root, [pillBar, schedForm, focusWinCard, appsCard, webCard]);
@@ -1402,6 +1498,198 @@
       }
     }
 
+    // Websites & URLs Activity Card
+    const selectedEnc = enc(state.selectedKid);
+    const activeKidOverview = kids.find((k) => k.status.child.username === state.selectedKid);
+    const webDomainsRaw = repData?.web_domains || [];
+    const webVisits = repData?.web_visits || [];
+    const webRulesList = repData?.web_rules || activeKidOverview?.web_rules || [];
+    const ruleByDomain = new Map();
+    for (const r of webRulesList) {
+      if (r.action === "pause" && r.paused_until && new Date(r.paused_until).getTime() <= Date.now()) continue;
+      ruleByDomain.set(String(r.domain || "").toLowerCase(), r);
+    }
+
+    const todayStr = new Date().toLocaleDateString("en-CA");
+    const domainAgg = new Map();
+    for (const row of webDomainsRaw) {
+      const dom = String(row.domain || "").toLowerCase();
+      if (!dom) continue;
+      let agg = domainAgg.get(dom);
+      if (!agg) {
+        agg = { domain: dom, visits: 0, active_secs: 0, today_secs: 0, last_url: "", last_title: "", last_visited_at: null };
+        domainAgg.set(dom, agg);
+      }
+      agg.visits += Number(row.visits || 0);
+      agg.active_secs += Number(row.active_secs || 0);
+      if (row.date === todayStr) agg.today_secs += Number(row.active_secs || 0);
+      if (!agg.last_visited_at || (row.last_visited_at && row.last_visited_at > agg.last_visited_at)) {
+        agg.last_visited_at = row.last_visited_at || agg.last_visited_at;
+        if (row.last_url) agg.last_url = row.last_url;
+        if (row.last_title) agg.last_title = row.last_title;
+      }
+    }
+    const mergedDomains = Array.from(domainAgg.values()).sort((a, b) => (b.active_secs - a.active_secs) || (b.visits - a.visits));
+
+    const quickWebRule = (domain, action, extra, msg) =>
+      act("POST", `/api/kids/${selectedEnc}/web-rules`, { domain, action, ...extra }, msg, {
+        onSuccess: () => loadReport(state.selectedKid),
+      });
+    const clearWebRule = (rule) =>
+      act("DELETE", `/api/web-rules/${enc(rule.id)}`, undefined, `Removed rule for ${rule.domain}`, {
+        onSuccess: () => loadReport(state.selectedKid),
+      });
+
+    const webRuleControls = (domain) => {
+      const existing = ruleByDomain.get(domain.toLowerCase());
+      if (existing) {
+        const removeLbl = existing.action === "block" ? "Unblock" : existing.action === "pause" ? "Resume" : "Remove Limit";
+        return el("div", { class: "btn-row" },
+          btn(removeLbl, existing.action === "block" ? "ok sm" : "sm", () => clearWebRule(existing)),
+          existing.action !== "block" ? btn("Ban", "danger sm", () => quickWebRule(domain, "block", {}, `Banned ${domain}`)) : null
+        );
+      }
+      return el("div", { class: "btn-row" },
+        btn("30m/d", "sm", () => quickWebRule(domain, "limit", { daily_limit_mins: 30 }, `Limited ${domain} to 30m/day`)),
+        btn("Pause 1h", "sm", () => quickWebRule(domain, "pause", { pause_mins: 60 }, `Paused ${domain} for 1h`)),
+        btn("Ban", "danger sm", () => quickWebRule(domain, "block", {}, `Banned ${domain}`))
+      );
+    };
+
+    const webRulePill = (domain) => {
+      const r = ruleByDomain.get(domain.toLowerCase());
+      if (!r) return null;
+      if (r.action === "block") return makePill("danger", "Banned");
+      if (r.action === "pause") return makePill("warn", r.paused_until ? `Paused · ${fmtAuditTime(r.paused_until)}` : "Paused");
+      return makePill("ok", `${r.daily_limit_mins || 30}m/d`);
+    };
+
+    const webListEl = el("div", null);
+    const renderWebList = () => {
+      clear(webListEl);
+      if (!repData) {
+        webListEl.appendChild(el("div", { class: "empty" }, "Loading browsing activity..."));
+        return;
+      }
+      const q = state.webActivitySearch.trim().toLowerCase();
+      if (state.webActivityView === "urls") {
+        const filtered = webVisits.filter((v) =>
+          !q ||
+          String(v.domain || "").toLowerCase().includes(q) ||
+          String(v.url || "").toLowerCase().includes(q) ||
+          String(v.title || "").toLowerCase().includes(q) ||
+          String(v.browser || "").toLowerCase().includes(q)
+        );
+        if (filtered.length === 0) {
+          webListEl.appendChild(el("div", { class: "empty" }, q ? "No matching URLs found." : "No browser history captured yet. Vesper scans Brave, Chromium, Chrome & Firefox automatically every 30s."));
+          return;
+        }
+        for (const v of filtered.slice(0, 60)) {
+          const title = (v.title || "").trim() || v.domain;
+          const meta = [v.domain, v.browser, fmtAuditTime(v.visited_at)].filter(Boolean).join(" · ");
+          webListEl.appendChild(el("div", { class: "list-row", style: "align-items:flex-start;" },
+            el("div", { style: "min-width:0;flex:1;cursor:pointer;", onClick: () => copyText(v.url, "URL copied"), title: "Click to copy full URL" },
+              el("div", { class: "audit-row-title" }, el("span", null, title), webRulePill(v.domain)),
+              el("div", { class: "url-sub" }, v.url),
+              el("div", { class: "kid-sub mono" }, meta)
+            ),
+            webRuleControls(v.domain)
+          ));
+        }
+      } else {
+        const filtered = mergedDomains.filter((d) =>
+          !q ||
+          d.domain.includes(q) ||
+          String(d.last_url || "").toLowerCase().includes(q) ||
+          String(d.last_title || "").toLowerCase().includes(q) ||
+          webVisits.some((v) => v.domain.toLowerCase() === d.domain && (v.url.toLowerCase().includes(q) || (v.title || "").toLowerCase().includes(q)))
+        );
+        if (filtered.length === 0) {
+          webListEl.appendChild(el("div", { class: "empty" }, q ? "No matching websites found." : "No browsing activity captured yet. Vesper scans Brave, Chromium, Chrome & Firefox automatically every 30s."));
+          return;
+        }
+        for (const d of filtered.slice(0, 35)) {
+          const isExp = state.expandedWebDomain === d.domain;
+          const domVisits = webVisits.filter((v) => String(v.domain || "").toLowerCase() === d.domain);
+          const timeParts = [];
+          if (d.today_secs > 0) timeParts.push(`${fmtSecs(d.today_secs)} today`);
+          if (d.active_secs > d.today_secs) timeParts.push(`${fmtSecs(d.active_secs)} (7d)`);
+          else if (d.today_secs === 0 && d.active_secs > 0) timeParts.push(fmtSecs(d.active_secs));
+          timeParts.push(`${d.visits} ${d.visits === 1 ? "visit" : "visits"}`);
+          if (d.last_visited_at) timeParts.push(fmtAuditTime(d.last_visited_at));
+
+          const block = el("div", { class: "web-domain-block" },
+            el("div", { class: "list-row", style: "align-items:flex-start;" },
+              el("div", {
+                style: "min-width:0;flex:1;cursor:pointer;",
+                onClick: () => { state.expandedWebDomain = isExp ? "" : d.domain; renderWebList(); },
+                title: domVisits.length > 0 ? "Click to show visited URLs on this site" : "",
+              },
+                el("div", { class: "audit-row-title" },
+                  el("span", { style: "color:var(--dim);font-family:var(--mono);font-size:11px;" }, isExp ? "▾" : "▸"),
+                  el("span", null, d.domain),
+                  webRulePill(d.domain)
+                ),
+                el("div", { class: "kid-sub mono" }, timeParts.join(" · ")),
+                d.last_url ? el("div", { class: "url-sub" }, d.last_title ? `${d.last_title} — ${d.last_url}` : d.last_url) : null
+              ),
+              webRuleControls(d.domain)
+            )
+          );
+          if (isExp) {
+            const drawer = el("div", { class: "web-url-drawer" });
+            if (domVisits.length === 0) {
+              drawer.appendChild(el("div", { class: "kid-sub" }, d.last_url || "No individual URLs captured for this domain yet."));
+            } else {
+              for (const v of domVisits.slice(0, 15)) {
+                drawer.appendChild(el("div", { class: "list-row", style: "align-items:flex-start;" },
+                  el("div", { style: "min-width:0;flex:1;" },
+                    el("div", { class: "row-title", style: "font-size:12.5px;" }, (v.title || "").trim() || v.domain),
+                    el("div", { class: "url-sub" }, v.url),
+                    el("div", { class: "kid-sub mono" }, [v.browser, fmtAuditTime(v.visited_at)].filter(Boolean).join(" · "))
+                  ),
+                  btn("Copy", "sm", () => copyText(v.url, "URL copied"))
+                ));
+              }
+            }
+            block.appendChild(drawer);
+          }
+          webListEl.appendChild(block);
+        }
+      }
+    };
+    renderWebList();
+
+    const webSearchInput = el("input", {
+      type: "text",
+      value: state.webActivitySearch,
+      placeholder: "Filter by domain, URL, or page title...",
+      style: "margin-bottom:8px;",
+    });
+    webSearchInput.addEventListener("input", () => {
+      state.webActivitySearch = webSearchInput.value;
+      renderWebList();
+    });
+
+    const webActivityCard = el("div", { id: "sec-activity-web", class: "card" },
+      el("div", { class: "audit-head" },
+        makeEyebrow("Websites & URLs", "Browsing Activity"),
+        el("div", { class: "audit-filters" },
+          btn(`By Website (${mergedDomains.length})`, `chip${state.webActivityView === "domains" ? " selected" : ""}`, () => {
+            state.webActivityView = "domains";
+            renderActivity();
+          }),
+          btn(`Recent URLs (${webVisits.length})`, `chip${state.webActivityView === "urls" ? " selected" : ""}`, () => {
+            state.webActivityView = "urls";
+            renderActivity();
+          }),
+          btn("Manage Rules →", "sm", () => navigate(`rules/${selectedEnc}/web`))
+        )
+      ),
+      (mergedDomains.length > 0 || webVisits.length > 0) ? webSearchInput : null,
+      webListEl
+    );
+
     const allAudit = state.overview.audit || [];
     const activeKidObj = kids.find((k) => k.status.child.username === state.selectedKid);
     const activeKidName = activeKidObj ? activeKidObj.status.child.display_name : state.selectedKid;
@@ -1445,7 +1733,7 @@
       const matchedKid = kids.find((k) => auditMatchesKid(e, k.status.child.username, k.status.child.display_name))?.status.child.username || state.selectedKid;
       const kEnc = matchedKid ? enc(matchedKid) : "";
       if (a.startsWith("maint_job") || a.startsWith("auto_update")) return "settings/maint";
-      if (a.startsWith("web_policy") && kEnc) return `rules/${kEnc}/web`;
+      if ((a.startsWith("web_policy") || a.startsWith("web_rule")) && kEnc) return `rules/${kEnc}/web`;
       if ((a === "app_blocked" || a.startsWith("app_rule")) && kEnc) return `rules/${kEnc}/apps`;
       if (a.startsWith("focus_") && kEnc) return `rules/${kEnc}/focus`;
       if ((a === "schedule_updated" || a.startsWith("holiday_")) && kEnc) return `rules/${kEnc}/schedule`;
@@ -1498,7 +1786,7 @@
         : null
     );
 
-    mountKeepScroll(root, [pillBar, chartCard, auditCard]);
+    mountKeepScroll(root, [pillBar, chartCard, webActivityCard, auditCard]);
   }
 
   function renderSettings() {
@@ -1546,7 +1834,7 @@
     const showPairDrawer = devices.length === 0 || unclaimed.length > 0 || state.showAddComputer;
     out.push(el("div", { id: "sec-settings-computers", class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.14"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.11.0"} · ${devices.length} paired`,
         el("div", { class: "btn-row gap-6" },
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"),
           sync.role !== "spoke" ? btn("Scan", "sm", () => { state.showAddComputer = true; scanForKidComputers(); }) : null,

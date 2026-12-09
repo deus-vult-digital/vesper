@@ -7,36 +7,33 @@ use tracing::{debug, warn};
 
 const MAX_ENVIRON_BYTES: usize = 64 * 1024;
 
-/// Plumbing / desktop-host processes that should never be tracked as user apps.
+/// Plumbing / desktop-host / shell / coreutils processes that should never be tracked as user apps.
 const IGNORED_INFRA_BINARIES: &[&str] = &[
-    "systemd",
-    "sd-pam",
-    "dbus-daemon",
-    "dbus-broker",
-    "dbus-broker-launch",
-    "pipewire",
-    "pipewire-pulse",
-    "wireplumber",
-    "hyprland",
-    "Hyprland",
-    "quickshell",
-    "qs",
-    "xdg-desktop-portal",
-    "xdg-desktop-portal-hyprland",
-    "xdg-desktop-portal-gtk",
-    "xdg-document-portal",
-    "xdg-permission-store",
-    "gvfsd",
-    "gvfsd-fuse",
-    "at-spi-bus-launcher",
-    "at-spi2-registryd",
-    "polkit-agent",
-    "ssh-agent",
-    "gpg-agent",
-    "dconf-service",
-    "vesperctl",
-    "vesperd",
-    "vesper-pam-check",
+    "systemd", "sd-pam", "dbus-daemon", "dbus-broker", "dbus-broker-launch", "dbus-monitor", "gdbus",
+    "pipewire", "pipewire-pulse", "wireplumber", "hyprland", "Hyprland", "hypridle", "hyprlock",
+    "hyprpaper", "hyprsunset", "quickshell", "qs", "waybar", "mako", "dunst", "swaybg", "swayidle",
+    "swaylock", "swww-daemon", "awww-daemon", "xdg-desktop-portal", "xdg-desktop-portal-hyprland",
+    "xdg-desktop-portal-gtk", "xdg-document-portal", "xdg-permission-store", "gvfsd", "gvfsd-fuse",
+    "gvfsd-metadata", "gvfsd-trash", "gvfsd-network", "gvfsd-dnssd", "at-spi-bus-launcher",
+    "at-spi2-registryd", "polkit-agent", "polkit-gnome-authentication-agent-1", "ssh-agent",
+    "gpg-agent", "dconf-service", "gnome-keyring-daemon", "fcitx5", "fcitx", "bt-agent", "blueman-applet",
+    "nm-applet", "fusermount", "fusermount3", "inotifywait", "chrome_crashpad_handler", "chrome-sandbox",
+    "nacl_helper", "nacl_helper_bootstrap", "bwrap", "slirp4netns", "bash", "sh", "dash", "zsh", "fish",
+    "cat", "sleep", "grep", "rg", "awk", "sed", "find", "fd", "xargs", "tee", "tail", "head", "env",
+    "timeout", "socat", "jq", "curl", "wget", "git", "ssh", "sshd", "rsync", "tar", "gzip", "zstd",
+    "python", "python3", "node", "perl", "ruby", "dbus-launch", "xwayland", "Xwayland",
+    "vesperctl", "vesperd", "vesper-pam-check", "vesper-console", "vesper-remote-gliff",
+    "gliff", "gliff-server", "tailscaled", "tailscale",
+];
+
+pub const LEGACY_INFRA_APP_KEYS: &[&str] = &[
+    "bin:bash", "bin:sh", "bin:zsh", "bin:fish", "bin:cat", "bin:sleep", "bin:grep", "bin:awk",
+    "bin:sed", "bin:find", "bin:xargs", "bin:tee", "bin:tail", "bin:head", "bin:env", "bin:timeout",
+    "bin:bt-agent", "bin:chrome_crashpad_handler", "bin:chrome-sandbox", "bin:dbus-monitor",
+    "bin:gdbus", "bin:fcitx5", "bin:fusermount3", "bin:fusermount", "bin:gnome-keyring-daemon",
+    "bin:gvfsd-metadata", "bin:gvfsd", "bin:inotifywait", "bin:bwrap", "bin:jq", "bin:socat",
+    "bin:curl", "bin:git", "bin:ssh", "bin:python3", "bin:node", "bin:waybar", "bin:mako",
+    "bin:dunst", "bin:quickshell", "bin:qs", "bin:xwayland", "bin:polkit-gnome-authentication-agent-1",
 ];
 
 const GAME_BINARIES: &[&str] = &[
@@ -261,10 +258,115 @@ fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> 
     ))
 }
 
-fn is_ignored_infra(bin: &str) -> bool {
-    IGNORED_INFRA_BINARIES
-        .iter()
-        .any(|ignored| ignored.eq_ignore_ascii_case(bin))
+pub fn is_ignored_infra(bin: &str) -> bool {
+    let lower = bin.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if IGNORED_INFRA_BINARIES.iter().any(|ignored| ignored.eq_ignore_ascii_case(&lower)) {
+        return true;
+    }
+    lower.ends_with("crashpad_handler")
+        || lower.starts_with("gvfs")
+        || lower.starts_with("dbus-")
+        || lower.starts_with("xdg-")
+        || lower.starts_with("at-spi")
+        || lower.starts_with("fcitx")
+        || lower.starts_with("fusermount")
+        || lower.starts_with("gnome-keyring")
+        || lower.starts_with("hypr")
+        || lower.starts_with("omarchy-")
+        || lower.starts_with("wl-")
+        || lower.starts_with("systemd-")
+        || lower.starts_with("polkit")
+        || lower.starts_with("pipewire")
+        || lower.starts_with("kworker")
+}
+
+/// Builds fast lookup maps from installed `.desktop` & Steam apps so background helpers are never
+/// recorded and real apps get human-friendly names (e.g. "Brave", "Stardew Valley").
+pub fn build_installed_app_maps(
+    installed: &[InstalledApp],
+) -> (std::collections::HashMap<String, String>, std::collections::HashMap<String, String>) {
+    let mut by_bin = std::collections::HashMap::new();
+    let mut by_steam = std::collections::HashMap::new();
+    for app in installed {
+        match app.match_type {
+            AppMatchType::SteamAppId => {
+                by_steam.entry(app.match_value.clone()).or_insert_with(|| app.label.clone());
+            }
+            AppMatchType::Binary => {
+                let key = app.match_value.to_ascii_lowercase();
+                if !is_ignored_infra(&key) {
+                    by_bin.entry(key).or_insert_with(|| app.label.clone());
+                }
+            }
+            AppMatchType::DesktopId => {
+                let short = app.match_value.rsplit('.').next().unwrap_or(&app.match_value).to_ascii_lowercase();
+                if !short.is_empty() && !is_ignored_infra(&short) {
+                    by_bin.entry(short).or_insert_with(|| app.label.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    (by_bin, by_steam)
+}
+
+/// Returns true only for genuine user-facing apps (Steam, Flatpak, .desktop apps, known browsers/games/chat/terminals,
+/// or anything explicitly targeted by a parent AppRule) — filtering out all OS plumbing & CLI helpers.
+pub fn is_trackable_user_app(
+    app: &RunningApp,
+    has_rule: bool,
+    known_desktop_bins: &std::collections::HashMap<String, String>,
+) -> bool {
+    if has_rule {
+        return true;
+    }
+    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    if is_ignored_infra(bin) {
+        return false;
+    }
+    if app.steam_appid.is_some()
+        || app.flatpak_id.is_some()
+        || app.desktop_id.is_some()
+        || app.category.is_some()
+    {
+        return true;
+    }
+    known_desktop_bins.contains_key(&bin.to_ascii_lowercase())
+}
+
+/// Resolves a clean human-friendly display name for a running app.
+pub fn friendly_app_label(
+    app: &RunningApp,
+    known_desktop_bins: &std::collections::HashMap<String, String>,
+    known_steam_names: &std::collections::HashMap<String, String>,
+) -> String {
+    if let Some(ref sid) = app.steam_appid
+        && let Some(name) = known_steam_names.get(sid)
+    {
+        return name.clone();
+    }
+    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    if let Some(name) = known_desktop_bins.get(&bin.to_ascii_lowercase()) {
+        return name.clone();
+    }
+    match bin.to_ascii_lowercase().as_str() {
+        "brave" => "Brave".to_string(),
+        "chromium" => "Chromium".to_string(),
+        "chrome" | "google-chrome" => "Google Chrome".to_string(),
+        "firefox" | "firefox-esr" => "Firefox".to_string(),
+        "zen-bin" => "Zen Browser".to_string(),
+        "librewolf" => "LibreWolf".to_string(),
+        "vivaldi-bin" => "Vivaldi".to_string(),
+        "steam" => "Steam".to_string(),
+        "discord" | "vesktop" => "Discord".to_string(),
+        "alacritty" => "Alacritty".to_string(),
+        "ghostty" => "Ghostty".to_string(),
+        "kitty" => "Kitty".to_string(),
+        _ => app.app_label.clone(),
+    }
 }
 
 fn parse_real_uid(status_text: &str) -> Option<u32> {
@@ -742,6 +844,59 @@ mod tests {
 
         let hidden = "[Desktop Entry]\nType=Application\nName=Helper\nNoDisplay=true\n";
         assert!(parse_desktop_entry(hidden, "helper", AppMatchType::DesktopId, "desktop").is_none());
+    }
+
+    #[test]
+    fn filters_out_system_plumbing_and_tracks_real_user_apps() {
+        let known = std::collections::HashMap::from([
+            ("blender".to_string(), "Blender".to_string()),
+        ]);
+        let steam_names = std::collections::HashMap::from([
+            ("413150".to_string(), "Stardew Valley".to_string()),
+        ]);
+
+        // System daemons & CLI plumbing from real Linux desktops must NEVER be tracked
+        for junk in [
+            "bash",
+            "cat",
+            "bt-agent",
+            "chrome_crashpad_handler",
+            "dbus-monitor",
+            "fcitx5",
+            "fusermount3",
+            "gdbus",
+            "gnome-keyring-daemon",
+            "gvfsd-metadata",
+            "inotifywait",
+            "random-cli-helper",
+        ] {
+            let app = RunningApp::from_metadata(100, 1001, junk.into(), junk.into(), None, None, None);
+            assert!(
+                !is_trackable_user_app(&app, false, &known),
+                "system/CLI process '{junk}' should NOT be tracked as a user app"
+            );
+        }
+
+        // Known browser is tracked and gets a friendly label
+        let brave = RunningApp::from_metadata(200, 1001, "brave".into(), "brave".into(), None, None, None);
+        assert!(is_trackable_user_app(&brave, false, &known));
+        assert_eq!(friendly_app_label(&brave, &known, &steam_names), "Brave");
+
+        // Steam game is tracked and resolved via Steam manifest map
+        let game = RunningApp::from_metadata(
+            201, 1001, "wine64-preloader".into(), "wine64-preloader".into(), None, Some("413150".into()), None,
+        );
+        assert!(is_trackable_user_app(&game, false, &known));
+        assert_eq!(friendly_app_label(&game, &known, &steam_names), "Stardew Valley");
+
+        // Installed desktop app is tracked and resolved via known desktop map
+        let blender = RunningApp::from_metadata(202, 1001, "blender".into(), "blender".into(), None, None, None);
+        assert!(is_trackable_user_app(&blender, false, &known));
+        assert_eq!(friendly_app_label(&blender, &known, &steam_names), "Blender");
+
+        // Any explicitly rule-matched binary is still tracked
+        let custom = RunningApp::from_metadata(203, 1001, "custom-tool".into(), "custom-tool".into(), None, None, None);
+        assert!(is_trackable_user_app(&custom, true, &known));
     }
 }
 

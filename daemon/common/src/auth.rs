@@ -74,6 +74,20 @@ pub fn username_for_uid(uid: u32) -> Option<String> {
     )
 }
 
+/// Resolves a Linux UID to its home directory path via `getpwuid`.
+pub fn home_dir_for_uid(uid: u32) -> Option<String> {
+    let pw = unsafe { libc::getpwuid(uid) };
+    if pw.is_null() {
+        return None;
+    }
+    let dir_ptr = unsafe { (*pw).pw_dir };
+    if dir_ptr.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(dir_ptr) }.to_string_lossy().into_owned();
+    (!dir.trim().is_empty()).then_some(dir)
+}
+
 /// Resolves a Linux group name to its GID via `getgrnam`.
 pub fn gid_for_group(group: &str) -> Option<u32> {
     let c_name = CString::new(group).ok()?;
@@ -155,7 +169,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::ListAppRules { username: u }
         | Request::ListFocusWindows { username: u }
         | Request::GetAppUsage { username: u, .. }
-        | Request::GetWebPolicy { username: u } => {
+        | Request::GetWebPolicy { username: u }
+        | Request::ListWebRules { username: u } => {
             if peer.is_admin || u == &peer.username {
                 Ok(())
             } else {
@@ -199,6 +214,9 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::RemoveAppRule { .. }
         | Request::DiscoverApps
         | Request::SetWebPolicy { .. }
+        | Request::UpsertWebRule { .. }
+        | Request::RemoveWebRule { .. }
+        | Request::GetWebActivity { .. }
         | Request::SyncStatus
         | Request::GetSetupStatus
         | Request::ConfigureTailscale { .. }

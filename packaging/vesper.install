@@ -1,4 +1,9 @@
+ensure_policy_dirs() {
+  install -d -m755 /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/firefox/policies >/dev/null 2>&1 || true
+}
+
 post_install() {
+  ensure_policy_dirs
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now vesperd.service >/dev/null 2>&1 || true
@@ -6,6 +11,7 @@ post_install() {
 }
 
 post_upgrade() {
+  ensure_policy_dirs
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl try-restart vesperd.service >/dev/null 2>&1 || true

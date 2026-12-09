@@ -91,7 +91,7 @@ install -Dm755 "$ROOT/packaging/vesper-maint-runner" "$BIN_DIR/vesper-maint-runn
 install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
 install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
 install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
-install -d -m755 /etc/vesper/authorized_keys
+install -d -m755 /etc/vesper/authorized_keys /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/firefox/policies
 
 sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
   "$ROOT/packaging/vesperd.service" > "$SYSTEMD_DIR/vesperd.service"

@@ -2,6 +2,22 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.11.0] — 2026-12-09
+
+### Added
+- **Actual Website & URL Activity Tracking (`webhistory.rs`, `db.rs`, `sync.rs`, `web.rs`, `web/app.js`)**:
+  - Read-only browser history scanner automatically snapshots Chromium-family (`Brave`, `Chromium`, `Google Chrome`, `Vivaldi`, Flatpak variants) `History` and Firefox-family (`Firefox`, `Zen Browser`, `LibreWolf`, Flatpak Firefox) `places.sqlite` every 30s without touching live browser locks.
+  - Strips sensitive query parameters (`token`, `auth`, `code`, `password`, `key`, etc.) while preserving readable context (`?v=`, `?q=`), and syncs per-domain usage + recent URLs Spoke → Hub automatically.
+  - New **Websites & URLs** card in **Activity & Reports** with `By Website` (grouped domains, expandable actual visited URLs, search filter) and `Recent URLs` (chronological stream of exact pages, titles, browser & timestamp) plus 1-click **30m/d**, **Pause 1h**, and **Ban** / **Unblock** actions.
+- **Per-Website Ban, Pause & Daily Time Limits (`WebRule`, `webfilter.rs`, `state.rs`, `web/app.js`)**:
+  - Added per-domain `Block`, timed `Pause` (e.g. Pause 1h / Pause Today with automatic expiry), and daily `Limit` (e.g. 30m/day, auto-blocked as soon as today's usage hits the limit) rules synced Hub → Spoke and enforced live via Brave, Chromium, Google Chrome, and Firefox managed browser policies strictly on machines with local child accounts (never affecting parent desktops).
+  - Added inline **Website Rules** management right at the top of **Rules → 04 · Web & DNS Filtering**.
+
+### Fixed
+- **Smart App Tracking & Accurate App Durations (`apps.rs`, `state.rs`, `db.rs`)**:
+  - Filtered out OS plumbing, shells, portals, and background helpers (`bash`, `cat`, `bt-agent`, `chrome_crashpad_handler`, `dbus-monitor`, `fcitx5`, `fusermount3`, `gdbus`, `gnome-keyring-daemon`, `gvfsd-metadata`, `inotifywait`, etc.) so only real user-facing apps (Steam games, Flatpaks, installed `.desktop` apps, browsers, chat, terminals, or parent-ruled binaries) are tracked with friendly names.
+  - Fixed app usage accruing during lockouts/overnight when sessions were not actively allowed; app time now accrues strictly when the child is active and allowed, and legacy OS-helper rows are automatically pruned from the database on startup.
+
 ## [0.10.14] — 2026-12-09
 
 ### Added

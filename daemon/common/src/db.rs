@@ -13,7 +13,8 @@ use crate::protocol::{
     BankRedemption, CandidateAccount, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
     FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
     PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, SyncedAuditEvent, TimeRequest,
-    TimeWindow, UsageDay, UsageReport, WebFilterPolicy,
+    TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction,
+    WebVisitRecord,
 };
 
 #[derive(Debug, Error)]
@@ -173,6 +174,62 @@ impl Store {
             CREATE TABLE IF NOT EXISTS sync_imported_events (
                 event_key TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS web_rules (
+                id TEXT PRIMARY KEY,
+                child_uid INTEGER NOT NULL REFERENCES children(uid) ON DELETE CASCADE,
+                domain TEXT NOT NULL,
+                action TEXT NOT NULL,
+                daily_limit_mins INTEGER,
+                paused_until TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(child_uid, domain)
+            );
+            CREATE TABLE IF NOT EXISTS usage_web_daily (
+                child_uid INTEGER NOT NULL REFERENCES children(uid) ON DELETE CASCADE,
+                date TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                visits INTEGER NOT NULL DEFAULT 0,
+                active_secs INTEGER NOT NULL DEFAULT 0,
+                last_url TEXT NOT NULL DEFAULT '',
+                last_title TEXT NOT NULL DEFAULT '',
+                last_visited_at TEXT,
+                PRIMARY KEY (child_uid, date, domain)
+            );
+            CREATE TABLE IF NOT EXISTS web_visits (
+                child_uid INTEGER NOT NULL REFERENCES children(uid) ON DELETE CASCADE,
+                date TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                browser TEXT NOT NULL DEFAULT '',
+                visited_at TEXT NOT NULL,
+                PRIMARY KEY (child_uid, visited_at, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_web_visits_child_time ON web_visits(child_uid, visited_at DESC);
+            CREATE TABLE IF NOT EXISTS sync_remote_web_usage (
+                username TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                visits INTEGER NOT NULL DEFAULT 0,
+                active_secs INTEGER NOT NULL DEFAULT 0,
+                last_url TEXT NOT NULL DEFAULT '',
+                last_title TEXT NOT NULL DEFAULT '',
+                last_visited_at TEXT,
+                PRIMARY KEY (username, device_id, date, domain)
+            );
+            CREATE TABLE IF NOT EXISTS sync_remote_web_visits (
+                username TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                browser TEXT NOT NULL DEFAULT '',
+                visited_at TEXT NOT NULL,
+                PRIMARY KEY (username, device_id, visited_at, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_remote_web_visits_user_time ON sync_remote_web_visits(username, visited_at DESC);
             CREATE TABLE IF NOT EXISTS remote_keys (
                 id TEXT PRIMARY KEY, label TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
             );
@@ -672,6 +729,275 @@ impl Store {
         self.query_vec("SELECT child_uid, policy_json FROM web_policies ORDER BY child_uid ASC", [], |r| Ok((r.get(0)?, parse_json_col(r, 1)?)))
     }
 
+    // --- Website Rules (Ban / Pause / Daily Limit) & Browsing Activity ---
+
+    pub fn list_web_rules(&self, child_uid: u32) -> DbResult<Vec<WebRule>> {
+        self.query_vec(
+            "SELECT id, child_uid, domain, action, daily_limit_mins, paused_until, created_at FROM web_rules WHERE child_uid = ?1 ORDER BY domain ASC",
+            params![child_uid],
+            row_to_web_rule,
+        )
+    }
+
+    pub fn upsert_web_rule(
+        &self,
+        child_uid: u32,
+        domain: &str,
+        action: WebRuleAction,
+        daily_limit_mins: Option<u32>,
+        paused_until: Option<DateTime<Utc>>,
+    ) -> DbResult<WebRule> {
+        let now = Utc::now();
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM web_rules WHERE child_uid = ?1 AND domain = ?2",
+                params![child_uid, domain],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let paused_s = paused_until.map(|d| d.to_rfc3339());
+        self.conn.execute(
+            "INSERT INTO web_rules (id, child_uid, domain, action, daily_limit_mins, paused_until, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(child_uid, domain) DO UPDATE SET
+               action = excluded.action,
+               daily_limit_mins = excluded.daily_limit_mins,
+               paused_until = excluded.paused_until",
+            params![id, child_uid, domain, serde_json::to_string(&action)?, daily_limit_mins.map(i64::from), paused_s, now.to_rfc3339()],
+        )?;
+        Ok(WebRule {
+            id,
+            child_uid,
+            domain: domain.to_string(),
+            action,
+            daily_limit_mins,
+            paused_until,
+            created_at: now,
+        })
+    }
+
+    pub fn remove_web_rule(&self, rule_id: &str) -> DbResult<bool> {
+        Ok(self.conn.execute("DELETE FROM web_rules WHERE id = ?1", params![rule_id])? > 0)
+    }
+
+    pub fn replace_synced_web_rules(&self, child_uid: u32, rules: &[WebRule]) -> DbResult<()> {
+        self.conn.execute("DELETE FROM web_rules WHERE child_uid = ?1", params![child_uid])?;
+        for r in rules {
+            self.conn.execute(
+                "INSERT INTO web_rules (id, child_uid, domain, action, daily_limit_mins, paused_until, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    r.id,
+                    child_uid,
+                    r.domain,
+                    serde_json::to_string(&r.action)?,
+                    r.daily_limit_mins.map(i64::from),
+                    r.paused_until.map(|d| d.to_rfc3339()),
+                    r.created_at.to_rfc3339()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_web_domain_usage(&self, child_uid: u32, u: &WebDomainUsageDay) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO usage_web_daily (child_uid, date, domain, visits, active_secs, last_url, last_title, last_visited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(child_uid, date, domain) DO UPDATE SET
+               visits = MAX(usage_web_daily.visits, excluded.visits),
+               active_secs = MAX(usage_web_daily.active_secs, excluded.active_secs),
+               last_url = CASE WHEN excluded.last_url != '' THEN excluded.last_url ELSE usage_web_daily.last_url END,
+               last_title = CASE WHEN excluded.last_title != '' THEN excluded.last_title ELSE usage_web_daily.last_title END,
+               last_visited_at = COALESCE(excluded.last_visited_at, usage_web_daily.last_visited_at)",
+            params![
+                child_uid,
+                u.date,
+                u.domain,
+                i64::from(u.visits),
+                u.active_secs as i64,
+                u.last_url,
+                u.last_title,
+                u.last_visited_at.map(|d| d.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_web_visit(&self, child_uid: u32, v: &WebVisitRecord) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO web_visits (child_uid, date, domain, url, title, browser, visited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![child_uid, v.date, v.domain, v.url, v.title, v.browser, v.visited_at.to_rfc3339()],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM web_visits WHERE child_uid = ?1 AND rowid NOT IN (SELECT rowid FROM web_visits WHERE child_uid = ?1 ORDER BY visited_at DESC LIMIT 500)",
+            params![child_uid],
+        );
+        Ok(())
+    }
+
+    pub fn upsert_remote_web_usage(&self, username: &str, device_id: &str, u: &WebDomainUsageDay) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO sync_remote_web_usage (username, device_id, date, domain, visits, active_secs, last_url, last_title, last_visited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(username, device_id, date, domain) DO UPDATE SET
+               visits = excluded.visits,
+               active_secs = excluded.active_secs,
+               last_url = excluded.last_url,
+               last_title = excluded.last_title,
+               last_visited_at = excluded.last_visited_at",
+            params![
+                username,
+                device_id,
+                u.date,
+                u.domain,
+                i64::from(u.visits),
+                u.active_secs as i64,
+                u.last_url,
+                u.last_title,
+                u.last_visited_at.map(|d| d.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_remote_web_visit(&self, username: &str, device_id: &str, v: &WebVisitRecord) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sync_remote_web_visits (username, device_id, date, domain, url, title, browser, visited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![username, device_id, v.date, v.domain, v.url, v.title, v.browser, v.visited_at.to_rfc3339()],
+        )?;
+        let _ = self.conn.execute(
+            "DELETE FROM sync_remote_web_visits WHERE username = ?1 AND rowid NOT IN (SELECT rowid FROM sync_remote_web_visits WHERE username = ?1 ORDER BY visited_at DESC LIMIT 500)",
+            params![username],
+        );
+        Ok(())
+    }
+
+    pub fn web_usage_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<Vec<WebDomainUsageDay>> {
+        self.query_vec(
+            "SELECT date, domain, visits, active_secs, last_url, last_title, last_visited_at
+             FROM usage_web_daily WHERE child_uid = ?1 AND date = ?2
+             ORDER BY active_secs DESC, visits DESC LIMIT 60",
+            params![child_uid, date.format("%Y-%m-%d").to_string()],
+            row_to_web_usage,
+        )
+    }
+
+    pub fn recent_web_visits_for_child(&self, child_uid: u32, limit: u32) -> DbResult<Vec<WebVisitRecord>> {
+        self.query_vec(
+            "SELECT date, domain, url, title, browser, visited_at FROM web_visits WHERE child_uid = ?1 ORDER BY visited_at DESC LIMIT ?2",
+            params![child_uid, i64::from(limit.clamp(1, 200))],
+            row_to_web_visit,
+        )
+    }
+
+    pub fn pooled_web_usage_since(&self, child: &ChildRecord, days: u32, exclude_device_id: &str) -> DbResult<Vec<WebDomainUsageDay>> {
+        let start = (Local::now().date_naive() - Duration::days(i64::from(days.clamp(1, 90) - 1))).format("%Y-%m-%d").to_string();
+        let local = self.query_vec(
+            "SELECT date, domain, visits, active_secs, last_url, last_title, last_visited_at
+             FROM usage_web_daily WHERE child_uid = ?1 AND date >= ?2",
+            params![child.uid, start],
+            row_to_web_usage,
+        )?;
+        let remote = self.query_vec(
+            "SELECT date, domain, visits, active_secs, last_url, last_title, last_visited_at
+             FROM sync_remote_web_usage WHERE username = ?1 AND device_id != ?2 AND date >= ?3",
+            params![child.username, exclude_device_id, start],
+            row_to_web_usage,
+        )?;
+        let mut by_domain: std::collections::HashMap<String, WebDomainUsageDay> = std::collections::HashMap::new();
+        for item in local.into_iter().chain(remote) {
+            by_domain
+                .entry(item.domain.clone())
+                .and_modify(|e| {
+                    e.visits = e.visits.saturating_add(item.visits);
+                    e.active_secs = e.active_secs.saturating_add(item.active_secs);
+                    if item.date > e.date {
+                        e.date = item.date.clone();
+                    }
+                    let newer = match (item.last_visited_at, e.last_visited_at) {
+                        (Some(a), Some(b)) => a > b,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if newer || e.last_url.is_empty() {
+                        if !item.last_url.is_empty() { e.last_url = item.last_url.clone(); }
+                        if !item.last_title.is_empty() { e.last_title = item.last_title.clone(); }
+                        if item.last_visited_at.is_some() { e.last_visited_at = item.last_visited_at; }
+                    }
+                })
+                .or_insert(item);
+        }
+        let mut merged: Vec<WebDomainUsageDay> = by_domain.into_values().collect();
+        merged.sort_by(|a, b| b.active_secs.cmp(&a.active_secs).then_with(|| b.visits.cmp(&a.visits)).then_with(|| a.domain.cmp(&b.domain)));
+        merged.truncate(60);
+        Ok(merged)
+    }
+
+    pub fn pooled_web_usage_today_for_domain(&self, child: &ChildRecord, date: NaiveDate, domain: &str, exclude_device_id: &str) -> u64 {
+        let date_s = date.format("%Y-%m-%d").to_string();
+        let local: i64 = self
+            .conn
+            .query_row(
+                "SELECT active_secs FROM usage_web_daily WHERE child_uid = ?1 AND date = ?2 AND domain = ?3",
+                params![child.uid, date_s, domain],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let remote: i64 = self
+            .conn
+            .query_row(
+                "SELECT SUM(active_secs) FROM sync_remote_web_usage WHERE username = ?1 AND device_id != ?2 AND date = ?3 AND domain = ?4",
+                params![child.username, exclude_device_id, date_s, domain],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        (local.max(0) as u64).saturating_add(remote.max(0) as u64)
+    }
+
+    pub fn pooled_web_visits_since(&self, child: &ChildRecord, days: u32, exclude_device_id: &str, limit: u32) -> DbResult<Vec<WebVisitRecord>> {
+        let start = (Local::now().date_naive() - Duration::days(i64::from(days.clamp(1, 90) - 1))).format("%Y-%m-%d").to_string();
+        let local = self.query_vec(
+            "SELECT date, domain, url, title, browser, visited_at FROM web_visits WHERE child_uid = ?1 AND date >= ?2 ORDER BY visited_at DESC LIMIT 120",
+            params![child.uid, start],
+            row_to_web_visit,
+        )?;
+        let remote = self.query_vec(
+            "SELECT date, domain, url, title, browser, visited_at FROM sync_remote_web_visits WHERE username = ?1 AND device_id != ?2 AND date >= ?3 ORDER BY visited_at DESC LIMIT 120",
+            params![child.username, exclude_device_id, start],
+            row_to_web_visit,
+        )?;
+        let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let mut all: Vec<WebVisitRecord> = Vec::new();
+        for v in local.into_iter().chain(remote) {
+            if seen.insert((v.visited_at.to_rfc3339(), v.url.clone())) {
+                all.push(v);
+            }
+        }
+        all.sort_by_key(|a| std::cmp::Reverse(a.visited_at));
+        all.truncate(limit.clamp(1, 200) as usize);
+        Ok(all)
+    }
+
+    pub fn prune_infra_app_usage(&self, ignored_keys: &[&str]) -> DbResult<()> {
+        for key in ignored_keys {
+            let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE app_key = ?1", params![key]);
+            let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE app_key = ?1", params![key]);
+        }
+        let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE app_key LIKE 'bin:%crashpad%' OR app_key LIKE 'bin:gvfs%' OR app_key LIKE 'bin:dbus%' OR app_key LIKE 'bin:xdg-%' OR app_key LIKE 'bin:fcitx%' OR app_key LIKE 'bin:fusermount%' OR app_key LIKE 'bin:gnome-keyring%' OR app_key LIKE 'bin:at-spi%' OR app_key LIKE 'bin:hypr%' OR app_key LIKE 'bin:omarchy-%' OR app_key LIKE 'bin:wl-%'", []);
+        let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE app_key LIKE 'bin:%crashpad%' OR app_key LIKE 'bin:gvfs%' OR app_key LIKE 'bin:dbus%' OR app_key LIKE 'bin:xdg-%' OR app_key LIKE 'bin:fcitx%' OR app_key LIKE 'bin:fusermount%' OR app_key LIKE 'bin:gnome-keyring%' OR app_key LIKE 'bin:at-spi%' OR app_key LIKE 'bin:hypr%' OR app_key LIKE 'bin:omarchy-%' OR app_key LIKE 'bin:wl-%'", []);
+        Ok(())
+    }
+
     // --- Multi-Machine Homelab Sync ---
 
     pub fn upsert_sync_device(&self, device_id: &str, device_name: &str, role: SyncRole, version: &str, now: DateTime<Utc>) -> DbResult<()> {
@@ -709,6 +1035,8 @@ impl Store {
         let _ = self.conn.execute("DELETE FROM device_maint_status WHERE device_id = ?1", params![device_id]);
         let _ = self.conn.execute("DELETE FROM sync_remote_usage WHERE device_id = ?1", params![device_id]);
         let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE device_id = ?1", params![device_id]);
+        let _ = self.conn.execute("DELETE FROM sync_remote_web_usage WHERE device_id = ?1", params![device_id]);
+        let _ = self.conn.execute("DELETE FROM sync_remote_web_visits WHERE device_id = ?1", params![device_id]);
         Ok(affected > 0)
     }
 
@@ -1178,6 +1506,41 @@ fn row_to_app_usage(row: &Row<'_>) -> rusqlite::Result<AppUsageDay> {
         category: row.get(3)?,
         active_secs: row.get::<_, i64>(4)?.max(0) as u64,
         blocked_attempts: row.get::<_, i64>(5)?.max(0) as u32,
+    })
+}
+
+fn row_to_web_rule(row: &Row<'_>) -> rusqlite::Result<WebRule> {
+    Ok(WebRule {
+        id: row.get(0)?,
+        child_uid: row.get::<_, i64>(1)? as u32,
+        domain: row.get(2)?,
+        action: parse_json_col(row, 3)?,
+        daily_limit_mins: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+        paused_until: row.get::<_, Option<String>>(5)?.as_deref().map(parse_dt),
+        created_at: parse_dt(&row.get::<_, String>(6)?),
+    })
+}
+
+fn row_to_web_usage(row: &Row<'_>) -> rusqlite::Result<WebDomainUsageDay> {
+    Ok(WebDomainUsageDay {
+        date: row.get(0)?,
+        domain: row.get(1)?,
+        visits: row.get::<_, i64>(2)?.max(0) as u32,
+        active_secs: row.get::<_, i64>(3)?.max(0) as u64,
+        last_url: row.get(4)?,
+        last_title: row.get(5)?,
+        last_visited_at: row.get::<_, Option<String>>(6)?.as_deref().map(parse_dt),
+    })
+}
+
+fn row_to_web_visit(row: &Row<'_>) -> rusqlite::Result<WebVisitRecord> {
+    Ok(WebVisitRecord {
+        date: row.get(0)?,
+        domain: row.get(1)?,
+        url: row.get(2)?,
+        title: row.get(3)?,
+        browser: row.get(4)?,
+        visited_at: parse_dt(&row.get::<_, String>(5)?),
     })
 }
 

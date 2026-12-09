@@ -1,8 +1,9 @@
 use chrono::{Local, Utc};
 use vesper_common::db::NewGrant;
 use vesper_common::protocol::{
-    AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, Event, GrantKind,
-    MaintJobStatus, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
+    AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
+    ChildWebSyncVisit, Event, GrantKind, MaintJobStatus, SyncHeartbeatRequest,
+    SyncHeartbeatResponse, SyncRole,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -207,6 +208,18 @@ pub fn handle_hub_heartbeat(
             let _ = store.import_synced_audit_event(ev, &req.device_name);
         }
 
+        // Record remote device's per-domain web usage and recent visited URLs.
+        for wu in req.web_usage_today.iter().take(100) {
+            if wu.usage.date == today_s && !wu.username.trim().is_empty() && !wu.usage.domain.trim().is_empty() {
+                let _ = store.upsert_remote_web_usage(&wu.username, req.device_id.trim(), &wu.usage);
+            }
+        }
+        for wv in req.recent_web_visits.iter().take(120) {
+            if !wv.username.trim().is_empty() && !wv.visit.url.trim().is_empty() {
+                let _ = store.upsert_remote_web_visit(&wv.username, req.device_id.trim(), &wv.visit);
+            }
+        }
+
         // Idempotently import pending requests created on the spoke.
         let mut imported = Vec::new();
         for pending in &req.pending_requests {
@@ -268,6 +281,7 @@ pub fn handle_hub_heartbeat(
             let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
             let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
             let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
+            let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
             bundles.push(ChildPolicyBundle {
                 username: child.username,
                 display_name: child.display_name,
@@ -285,6 +299,7 @@ pub fn handle_hub_heartbeat(
                 holiday_date: store.get_child_holiday_date(child.uid).ok().flatten(),
                 focus_windows,
                 time_bank_mins,
+                web_rules,
             });
         }
 
@@ -363,6 +378,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 let _ = store.set_schedules(local_child.uid, &bundle.schedules);
             }
             let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
+            let _ = store.replace_synced_web_rules(local_child.uid, &bundle.web_rules);
             let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
             let _ = store.set_child_focus(
                 local_child.uid,
@@ -408,12 +424,14 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (usage_today, app_usage_today, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
+    let (usage_today, app_usage_today, web_usage_today, recent_web_visits, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
         let store = state.lock_store();
 
         let children = store.list_children().unwrap_or_default();
         let mut usage_today = Vec::with_capacity(children.len());
         let mut app_usage_today = Vec::new();
+        let mut web_usage_today = Vec::new();
+        let mut recent_web_visits = Vec::new();
         for child in children {
             let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
             usage_today.push(ChildSyncUsage {
@@ -426,6 +444,18 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
                 app_usage_today.push(ChildAppSyncUsage {
                     username: child.username.clone(),
                     usage,
+                });
+            }
+            for usage in store.web_usage_on_date(child.uid, today).unwrap_or_default().into_iter().take(40) {
+                web_usage_today.push(ChildWebSyncUsage {
+                    username: child.username.clone(),
+                    usage,
+                });
+            }
+            for visit in store.recent_web_visits_for_child(child.uid, 50).unwrap_or_default() {
+                recent_web_visits.push(ChildWebSyncVisit {
+                    username: child.username.clone(),
+                    visit,
                 });
             }
         }
@@ -451,7 +481,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             .list_maint_jobs_for_device(&state.sync.device_id, 15)
             .unwrap_or_default();
         let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
-        (usage_today, app_usage_today, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions)
+        (usage_today, app_usage_today, web_usage_today, recent_web_visits, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions)
     };
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
@@ -477,6 +507,8 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         bank_redemptions,
         app_usage_today,
         recent_events,
+        web_usage_today,
+        recent_web_visits,
     }
 }
 
@@ -663,6 +695,77 @@ mod tests {
                 assert!(blocked[0].details.contains("Kid Laptop"));
             }
             other => panic!("unexpected audit: {other:?}"),
+        }
+
+        // Website rules sync Hub -> Spoke, and website visits/usage sync Spoke -> Hub!
+        let _ = hub.handle_request(
+            &admin,
+            Request::UpsertWebRule {
+                username: "alex".to_string(),
+                domain: "https://www.youtube.com/watch?v=123".to_string(),
+                action: vesper_common::protocol::WebRuleAction::Limit,
+                daily_limit_mins: Some(30),
+                pause_mins: None,
+            },
+        );
+        let now = Utc::now();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        spoke
+            .lock_store()
+            .upsert_web_domain_usage(
+                2001,
+                &vesper_common::protocol::WebDomainUsageDay {
+                    date: today_str.clone(),
+                    domain: "youtube.com".to_string(),
+                    visits: 4,
+                    active_secs: 12 * 60,
+                    last_url: "https://www.youtube.com/watch?v=abc123".to_string(),
+                    last_title: "Science Experiments".to_string(),
+                    last_visited_at: Some(now),
+                },
+            )
+            .unwrap();
+        spoke
+            .lock_store()
+            .record_web_visit(
+                2001,
+                &vesper_common::protocol::WebVisitRecord {
+                    date: today_str,
+                    domain: "youtube.com".to_string(),
+                    url: "https://www.youtube.com/watch?v=abc123".to_string(),
+                    title: "Science Experiments".to_string(),
+                    browser: "Brave".to_string(),
+                    visited_at: now,
+                },
+            )
+            .unwrap();
+
+        let hb2 = build_spoke_heartbeat(&spoke);
+        let resp2 = handle_hub_heartbeat(&hub, hb2).expect("hub heartbeat 2");
+        apply_spoke_bundle(&spoke, resp2).expect("apply spoke bundle 2");
+
+        // Spoke received the normalized website rule from Hub
+        match spoke.handle_request(&admin, Request::ListWebRules { username: "alex".to_string() }) {
+            Response::Ok { data: ResponseData::WebRules { rules, .. } } => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].domain, "youtube.com");
+                assert_eq!(rules[0].daily_limit_mins, Some(30));
+            }
+            other => panic!("unexpected spoke web rules: {other:?}"),
+        }
+
+        // Hub sees pooled domain usage + exact URL visits from Spoke
+        match hub.handle_request(&admin, Request::GetWebActivity { username: "alex".to_string(), days: 7 }) {
+            Response::Ok { data: ResponseData::WebActivity { domains, visits, rules, .. } } => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(domains.len(), 1);
+                assert_eq!(domains[0].domain, "youtube.com");
+                assert_eq!(domains[0].active_secs, 12 * 60);
+                assert_eq!(visits.len(), 1);
+                assert_eq!(visits[0].url, "https://www.youtube.com/watch?v=abc123");
+                assert_eq!(visits[0].browser, "Brave");
+            }
+            other => panic!("unexpected hub web activity: {other:?}"),
         }
     }
 }

@@ -468,6 +468,7 @@ struct OverviewChild {
     schedules: Vec<DaySchedule>,
     app_rules: Vec<vesper_common::protocol::AppRule>,
     web_policy: WebFilterPolicy,
+    web_rules: Vec<vesper_common::protocol::WebRule>,
     focus_windows: Vec<FocusWindow>,
 }
 
@@ -600,6 +601,22 @@ async fn route_api(
             Ok(policy) => run(Request::SetWebPolicy { username: (*u).to_string(), policy }),
             Err(e) => bad(e),
         },
+        ("GET", ["api", "kids", u, "web-rules"]) => run(Request::ListWebRules { username: (*u).to_string() }),
+        ("POST", ["api", "kids", u, "web-rules"]) => {
+            let v = json_body!();
+            run(Request::UpsertWebRule {
+                username: (*u).to_string(),
+                domain: field!(v, "domain"),
+                action: field!(v, "action"),
+                daily_limit_mins: opt!(v, "daily_limit_mins"),
+                pause_mins: opt!(v, "pause_mins"),
+            })
+        }
+        ("DELETE", ["api", "web-rules", id]) => run(Request::RemoveWebRule { rule_id: (*id).to_string() }),
+        ("GET", ["api", "kids", u, "web-activity"]) => {
+            let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
+            run(Request::GetWebActivity { username: (*u).to_string(), days })
+        }
         ("GET", ["api", "kids", u, "report"]) => {
             let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
             let screen = match state.handle_request(admin, Request::GetReport { username: (*u).to_string(), days }) {
@@ -610,7 +627,17 @@ async fn route_api(
                 Response::Ok { data: ResponseData::AppUsage { days, .. } } => days,
                 _ => Vec::new(),
             };
-            (200, json!({ "report": screen, "app_usage": apps }))
+            let (web_domains, web_visits, web_rules) = match state.handle_request(admin, Request::GetWebActivity { username: (*u).to_string(), days }) {
+                Response::Ok { data: ResponseData::WebActivity { domains, visits, rules, .. } } => (domains, visits, rules),
+                _ => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            (200, json!({
+                "report": screen,
+                "app_usage": apps,
+                "web_domains": web_domains,
+                "web_visits": web_visits,
+                "web_rules": web_rules,
+            }))
         }
         ("POST", ["api", "requests", id, "resolve"]) => {
             let v = json_body!();
@@ -819,11 +846,15 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
                 Response::Ok { data: ResponseData::WebPolicy { policy, .. } } => policy,
                 _ => WebFilterPolicy::default(),
             };
+            let web_rules = match state.handle_request(admin, Request::ListWebRules { username: u.clone() }) {
+                Response::Ok { data: ResponseData::WebRules { rules, .. } } => rules,
+                _ => Vec::new(),
+            };
             let focus_windows = match state.handle_request(admin, Request::ListFocusWindows { username: u.clone() }) {
                 Response::Ok { data: ResponseData::FocusWindows { windows, .. } } => windows,
                 _ => Vec::new(),
             };
-            OverviewChild { status: st, schedules, app_rules, web_policy, focus_windows }
+            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows }
         })
         .collect();
 

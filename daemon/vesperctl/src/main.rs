@@ -795,6 +795,25 @@ fn print_human(data: &ResponseData) {
             if !p.blocked_domains.is_empty() { println!("  Blocked domains:  {}", p.blocked_domains.join(", ")); }
             if !p.allowed_domains.is_empty() { println!("  Allowed domains:  {}", p.allowed_domains.join(", ")); }
         }
+        ResponseData::WebRule(r) => {
+            println!("Saved website rule [{}] {} ({:?})", r.id, r.domain, r.action);
+        }
+        ResponseData::WebRules { username, rules } => {
+            if rules.is_empty() {
+                println!("No website rules for {username}.");
+            } else {
+                for r in rules {
+                    println!("  [{}] {} | {:?} | limit={:?}m | paused_until={:?}", r.id, r.domain, r.action, r.daily_limit_mins, r.paused_until);
+                }
+            }
+        }
+        ResponseData::WebRuleRemoved { rule_id } => println!("Removed website rule {rule_id}"),
+        ResponseData::WebActivity { username, domains, visits, .. } => {
+            println!("Website activity for {username} ({} domains, {} recent URLs):", domains.len(), visits.len());
+            for d in domains.iter().take(20) {
+                println!("  {} | {}m | {} visits | {}", d.domain, d.active_secs / 60, d.visits, d.last_url);
+            }
+        }
         ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices } => {
             println!("Sync role:   {role:?}\nDevice:      {device_name} (id={device_id})");
             if let Some(hub) = hub_url { println!("Hub URL:     {hub}"); }

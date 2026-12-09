@@ -12,6 +12,7 @@ mod sync;
 mod theme;
 mod web;
 mod webfilter;
+mod webhistory;
 
 use chrono::Local;
 use clap::{Parser, ValueEnum};
@@ -578,6 +579,8 @@ mod tests {
             bank_redemptions: vec![],
             app_usage_today: vec![],
             recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
         }).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1004,6 +1007,8 @@ mod tests {
             bank_redemptions: vec![],
             app_usage_today: vec![],
             recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
         })
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1045,7 +1050,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![],
         }).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1066,7 +1071,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![],
         }).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
