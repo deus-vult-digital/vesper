@@ -1,6 +1,6 @@
 // Versioned network-first service worker for the Vesper Guardian Console PWA.
 // Bump CACHE_NAME on UI releases so mobile PWAs drop stale assets automatically.
-const CACHE_NAME = "vesper-shell-v0.10.13";
+const CACHE_NAME = "vesper-shell-v0.10.14";
 const SHELL_ASSETS = ["/", "/app.css", "/app.js", "/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {

@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.14] — 2026-12-09
+
+### Added
+- **Hash deep links & contextual in-app navigation (`web/app.js`, `web/app.css`, `Panel.qml`, `Service.qml`, `vesper-console`, `notify.rs`)**:
+  - Added full hash routing in the Guardian Console (`#overview`, `#requests`, `#rules/<kid>/<schedule|focus|apps|web>`, `#activity/<kid>/<category>`, `#settings/<computers|accounts|access|maint|gliff|alerts|advanced>`) with browser Back/Forward support, reload persistence, auto-expanding target sections, and `#ticket=...&next=<route>` launch preservation.
+  - Added contextual in-app links throughout Overview (click child header or `Used` → `#activity/<kid>`, `Remaining`/`Until Bedtime` → `#rules/<kid>/schedule`, `Web Filter` → `#rules/<kid>/web`, `Focus` pill → `#rules/<kid>/focus`, top apps → `#rules/<kid>/apps`, update banners → `#settings/maint`, KPI cards → their target sections), Activity (click Audit Trail rows or app rows to jump straight to the relevant Rules/Setup section), and Setup (click child accounts → `#rules/<kid>`, clickable `Access & Security` tip link).
+  - Wired deep links from the parent Omarchy bar popout (click any child in **Household** → `#activity/<kid>`; **Open Guardian Console** jumps straight to `#requests` when requests are pending), `vesper-console [route]`, and outbound phone push notifications (`#requests`, `#activity/all/security`, `#activity`, `#settings/alerts`).
+
 ## [0.10.13] — 2026-12-08
 
 ### Changed

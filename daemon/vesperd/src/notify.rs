@@ -80,15 +80,20 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                                 request.username, request.requested_mins, request.kind, note_part
                             );
                             if let Err(e) =
-                                post_notification(&cfg, &title, &body, "high").await
+                                post_notification(&cfg, &title, &body, "high", Some("requests")).await
                             {
                                 warn!("outbound notification failed: {e}");
                             }
                         }
                         Event::SecurityAlert { message, .. } if cfg.on_security_alerts => {
-                            if let Err(e) =
-                                post_notification(&cfg, "Vesper Security Alert", &message, "urgent")
-                                    .await
+                            if let Err(e) = post_notification(
+                                &cfg,
+                                "Vesper Security Alert",
+                                &message,
+                                "urgent",
+                                Some("activity/all/security"),
+                            )
+                            .await
                             {
                                 warn!("outbound security alert failed: {e}");
                             }
@@ -119,7 +124,7 @@ pub fn build_weekly_digest_text(state: &DaemonState) -> String {
     }
     let mut lines = vec!["7-Day Family Screen Time Summary:".to_string()];
     for child in &children {
-        if let Ok(rep) = store.usage_report(child, 7) {
+        if let Ok(rep) = store.usage_report_for_device(child, 7, Some(&state.sync.device_id)) {
             let total_mins = rep.total_active_secs / 60;
             let hrs = total_mins / 60;
             let rem = total_mins % 60;
@@ -140,7 +145,7 @@ pub async fn dispatch_weekly_digest(state: &DaemonState) -> Result<(), String> {
         return Err("webhook_url is not configured".to_string());
     }
     let body = build_weekly_digest_text(state);
-    post_notification(&cfg, "Vesper Weekly Family Summary", &body, "default").await
+    post_notification(&cfg, "Vesper Weekly Family Summary", &body, "default", Some("activity")).await
 }
 
 async fn maybe_send_scheduled_weekly_digest(state: &DaemonState) {
@@ -185,6 +190,7 @@ pub async fn dispatch_test_notification(cfg: &NotificationConfig) -> Result<(), 
         "Vesper Test Notification",
         "Phone approvals and alerts are connected.",
         "default",
+        Some("settings/alerts"),
     )
     .await
 }
@@ -194,14 +200,20 @@ async fn post_notification(
     title: &str,
     body: &str,
     priority: &str,
+    deep_route: Option<&str>,
 ) -> Result<(), String> {
     let mut headers = vec![
         ("Title", sanitize_header(title)),
         ("Priority", sanitize_header(priority)),
         ("Content-Type", "text/plain; charset=utf-8".to_string()),
     ];
-    if !cfg.pwa_url.trim().is_empty() {
-        headers.push(("Click", sanitize_header(&cfg.pwa_url)));
+    let base_pwa = cfg.pwa_url.trim();
+    if !base_pwa.is_empty() {
+        let click_url = match deep_route {
+            Some(r) if !r.is_empty() => format!("{}#{}", base_pwa.split('#').next().unwrap_or(base_pwa), r.trim_start_matches('#')),
+            _ => base_pwa.to_string(),
+        };
+        headers.push(("Click", sanitize_header(&click_url)));
     }
     http_post_text(cfg.webhook_url.trim(), 5, &headers, body)
         .await

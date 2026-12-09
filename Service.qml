@@ -119,16 +119,19 @@ Item {
     return runSetup("claim", args, true)
   }
 
-  function openDashboard() {
+  function openDashboard(route) {
     if (openProc.running) return false
+    const cleanRoute = typeof route === "string" ? route.trim().replace(/^#?\/?/, "") : ""
+    const safeRoute = /^[A-Za-z0-9\/_-]{1,96}$/.test(cleanRoute) ? cleanRoute : ""
     if (setupState && Model.isSafeHttpsUrl(setupState.serveUrl)) {
-      openProc.fallbackUrl = setupState.serveUrl
+      const targetUrl = safeRoute ? (setupState.serveUrl.split("#")[0] + "#" + safeRoute) : setupState.serveUrl
+      openProc.fallbackUrl = targetUrl
       openProc.usedFallback = false
-      openProc.command = ["omarchy-launch-webapp", setupState.serveUrl]
+      openProc.command = ["omarchy-launch-webapp", targetUrl]
     } else {
       openProc.fallbackUrl = ""
       openProc.usedFallback = true
-      openProc.command = ["vesper-console"]
+      openProc.command = safeRoute ? ["vesper-console", safeRoute] : ["vesper-console"]
     }
     openProc.running = true
     return true

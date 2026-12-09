@@ -53,6 +53,17 @@ if [[ -z "$url" ]]; then
   exit 1
 fi
 
+route="${1:-}"
+route="${route#\#}"
+route="${route#/}"
+if [[ -n "$route" && "$route" =~ ^[A-Za-z0-9/_-]{1,96}$ ]]; then
+  if [[ "$url" == *"#ticket="* ]]; then
+    url="${url}&next=${route}"
+  else
+    url="${url%%#*}#${route}"
+  fi
+fi
+
 if command -v omarchy-launch-webapp >/dev/null 2>&1; then
   exec omarchy-launch-webapp "$url"
 elif command -v xdg-open >/dev/null 2>&1; then

@@ -169,6 +169,8 @@
     auditCategory: "all",
     auditScopeKid: false,
     auditVisibleCount: 20,
+    pendingRoute: "",
+    flashTargetId: "",
     confirmRemoveKid: "",
     confirmRebootDevice: "",
     expandedMaintJob: "",
@@ -465,7 +467,84 @@
     }
   }
 
-  function setTab(tab) {
+  function parseHashRoute(rawHash) {
+    const clean = String(rawHash || "").replace(/^#\/?/, "").trim();
+    if (!clean || clean.startsWith("ticket=")) return null;
+    const parts = clean.split("/").map((p) => {
+      try { return decodeURIComponent(p); } catch (_) { return p; }
+    }).filter(Boolean);
+    if (parts.length === 0) return null;
+    const rawTab = parts[0].toLowerCase();
+    const tab = rawTab === "setup" ? "settings" : rawTab;
+    if (!["overview", "requests", "rules", "activity", "settings"].includes(tab)) return null;
+    return { tab, seg1: parts[1] || "", seg2: parts[2] || "" };
+  }
+
+  function scrollAndFlash(elId) {
+    if (!elId) return;
+    requestAnimationFrame(() => {
+      const target = document.getElementById(elId);
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.classList.add("flash-target");
+      setTimeout(() => target.classList.remove("flash-target"), 1100);
+    });
+  }
+
+  function applyRoute(routeStr, opts = {}) {
+    const parsed = parseHashRoute(routeStr);
+    if (!parsed) return false;
+    const kids = state.overview?.children || [];
+    const hasKid = (u) => u && kids.some((k) => k.status.child.username.toLowerCase() === u.toLowerCase());
+    const canonicalKid = (u) => kids.find((k) => k.status.child.username.toLowerCase() === u.toLowerCase())?.status.child.username || "";
+    let focusId = "";
+
+    if (parsed.tab === "rules") {
+      if (parsed.seg1 && hasKid(parsed.seg1)) state.selectedKid = canonicalKid(parsed.seg1);
+      const sec = (parsed.seg2 || (!hasKid(parsed.seg1) ? parsed.seg1 : "")).toLowerCase();
+      if (["schedule", "focus", "apps", "web"].includes(sec)) focusId = `sec-rules-${sec}`;
+    } else if (parsed.tab === "activity") {
+      if (parsed.seg1) {
+        if (parsed.seg1.toLowerCase() === "all") {
+          state.auditScopeKid = false;
+        } else if (hasKid(parsed.seg1)) {
+          state.selectedKid = canonicalKid(parsed.seg1);
+          if (kids.length > 1) state.auditScopeKid = true;
+        } else if (AUDIT_CATEGORIES.some((c) => c.id === parsed.seg1.toLowerCase())) {
+          state.auditCategory = parsed.seg1.toLowerCase();
+          state.auditVisibleCount = 20;
+          focusId = "sec-activity-audit";
+        }
+      }
+      if (parsed.seg2 && AUDIT_CATEGORIES.some((c) => c.id === parsed.seg2.toLowerCase())) {
+        state.auditCategory = parsed.seg2.toLowerCase();
+        state.auditVisibleCount = 20;
+        focusId = "sec-activity-audit";
+      }
+    } else if (parsed.tab === "settings" && parsed.seg1) {
+      const sec = parsed.seg1.toLowerCase();
+      if (["access", "maint", "gliff", "alerts", "advanced"].includes(sec)) {
+        state.openSections[sec] = true;
+        focusId = `sec-settings-${sec}`;
+      } else if (["computers", "accounts"].includes(sec)) {
+        focusId = `sec-settings-${sec}`;
+      }
+    }
+
+    setTab(parsed.tab, { updateHash: !opts.fromHash, explicitHash: routeStr.replace(/^#\/?/, "") });
+    if (focusId) scrollAndFlash(focusId);
+    return true;
+  }
+
+  function navigate(routeStr) {
+    if (!state.overview) {
+      state.pendingRoute = routeStr;
+      return;
+    }
+    applyRoute(routeStr, { fromHash: false });
+  }
+
+  function setTab(tab, opts = {}) {
     state.tab = tab;
     const titles = {
       overview: ["Family Overview", "Tailscale Parent Console"],
@@ -479,6 +558,12 @@
     document.getElementById("topSub").textContent = sub;
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+    if (opts.updateHash !== false) {
+      const nextHash = `#${opts.explicitHash || tab}`;
+      if (window.location.hash !== nextHash) {
+        try { history.pushState(null, "", nextHash); } catch (_) { window.location.hash = nextHash; }
+      }
+    }
     if (tab === "activity" && state.selectedKid) loadReport(state.selectedKid);
     if (tab === "rules" && state.installedApps === null) loadInstalledApps(false);
     renderCurrentTab();
@@ -687,14 +772,14 @@
     );
     const tailscaleReady = Boolean(setup.tailscale?.serve_active);
     out.push(el("div", { class: "kpi-strip" },
-      kpi("Children", kids.length, "grad"),
+      kpi("Children", kids.length, "grad", "", "clickable", () => navigate("settings/accounts")),
       kpi("Active Now", activeCount, "", activeCount > 0 ? "color:var(--ok);" : ""),
-      kpi("Requests", reqs.length, "", reqs.length > 0 ? "color:var(--o1);" : "", reqs.length > 0 ? "hotp clickable" : "clickable", () => setTab("requests")),
+      kpi("Requests", reqs.length, "", reqs.length > 0 ? "color:var(--o1);" : "", reqs.length > 0 ? "hotp clickable" : "clickable", () => navigate("requests")),
       tailscaleReady && syncDevices.length > 0
         ? kpi("Computers", `${onlinePcs}/${syncDevices.length}`, "mono",
-            `font-size:18px;padding-top:3px;color:${onlinePcs > 0 ? "var(--ok)" : "var(--mute)"};`, "clickable", () => setTab("settings"))
+            `font-size:18px;padding-top:3px;color:${onlinePcs > 0 ? "var(--ok)" : "var(--mute)"};`, "clickable", () => navigate("settings/computers"))
         : kpi("Tailscale", tailscaleReady ? `:${setup.tailscale.serve_port || 8443}` : "Setup", "mono",
-            `font-size:16px;padding-top:4px;color:${tailscaleReady ? "var(--ok)" : "var(--o1)"};`, "clickable", () => setTab("settings"))
+            `font-size:16px;padding-top:4px;color:${tailscaleReady ? "var(--ok)" : "var(--o1)"};`, "clickable", () => navigate("settings/access"))
     ));
 
     if (unclaimed.length > 0) {
@@ -719,14 +804,14 @@
       const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
-          el("div", { style: "min-width:0;flex:1 1 260px;" },
+          el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
             makeEyebrow("Vesper Update Available", `v${release.latest_version}`),
             el("div", { class: "row-title", style: "margin-top:4px;" }, `Vesper v${release.latest_version} is ready`),
             el("div", { class: "kid-sub" }, `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`)
           ),
           el("div", { class: "btn-row gap-6" },
             anyMaintRunning
-              ? btn("Updating…", "sm", () => { state.openSections.maint = true; setTab("settings"); })
+              ? btn("Updating…", "sm", () => navigate("settings/maint"))
               : btn(label, "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${release.latest_version} update`))
           )
         )
@@ -741,7 +826,7 @@
       if (outdatedFleet.length > 0) {
         out.push(el("div", { class: "card hotp" },
           el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
-            el("div", { style: "min-width:0;flex:1 1 260px;" },
+            el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
               makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
               el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
               el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
@@ -812,7 +897,7 @@
         el("div", { class: "btn-row gap-6" },
           makePill(tsOn ? "ok" : "", tsOn ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
           makePill(lanOn ? "ok" : "warn", lanOn ? "Home Wi-Fi Discovery: ON" : "Home Wi-Fi Discovery: OFF"),
-          btn("Configure in Setup →", "sm ml-auto", () => setTab("settings"))
+          btn("Configure in Setup →", "sm ml-auto", () => navigate("settings/access"))
         )
       ));
     }
@@ -872,7 +957,7 @@
 
       grid.appendChild(el("div", { class: !access.allowed ? "card hotp" : "card" },
         el("div", { class: "card-head" },
-          el("div", { class: "kid-id" },
+          el("div", { class: "kid-id clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day activity & reports` },
             el("div", { class: "avatar" }, initials(child.display_name)),
             el("div", null,
               el("div", { class: "kid-name" }, child.display_name),
@@ -882,18 +967,18 @@
           el("div", { class: "btn-row gap-6" },
             st.time_bank_mins > 0 ? makePill("ok", `Bank ${st.time_bank_mins}m`) : null,
             st.holiday_today ? makePill("ok", "No School") : null,
-            focusMode ? makePill("plan", `${focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode"}${focusMode.scheduled ? " (Auto)" : ""}`) : null,
+            focusMode ? el("span", { class: "pill plan clickable", onClick: () => navigate(`rules/${uEnc}/focus`), title: "Manage Focus Mode & schedules" }, el("i"), `${focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode"}${focusMode.scheduled ? " (Auto)" : ""}`) : null,
             activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
             makePill(pillKind, pillText)
           )
         ),
         el("div", { class: "stats-row" },
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Until Bedtime (${access.window_ends_at})` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Web Filter"), el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${wp.enabled ? "var(--ok)" : "var(--dim)"};` }, wp.enabled ? (wp.dns_server || "Filtered") : "Off"))
+          el("div", { class: "stat clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day screen time` }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: `Edit ${child.display_name}'s daily schedule & bedtime` }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Until Bedtime (${access.window_ends_at})` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: `Configure ${child.display_name}'s Web & DNS filter` }, el("div", { class: "stat-label" }, "Web Filter"), el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${wp.enabled ? "var(--ok)" : "var(--dim)"};` }, wp.enabled ? (wp.dns_server || "Filtered") : "Off"))
         ),
         el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
-        topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row" }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
+        topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row clickable", onClick: () => navigate(`rules/${uEnc}/apps`), title: `Manage app rules for ${child.display_name}` }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
         el("div", { class: "btn-row" },
           btn("+15m", "ok sm", () => doGrant(15)),
           btn("+30m", "ok sm", () => doGrant(30)),
@@ -917,7 +1002,7 @@
             if (state.kidMoreMenu !== child.username) state.bankPickerKid = "";
             renderOverview();
           }, { title: "Rewards, Time Bank, No School & Remote Assist" }),
-          btn("Rules →", "sm ml-auto", () => { state.selectedKid = child.username; setTab("rules"); })
+          btn("Rules →", "sm ml-auto", () => navigate(`rules/${uEnc}`))
         ),
         state.kidMoreMenu === child.username
           ? el("div", { class: "sub-box" },
@@ -1017,6 +1102,7 @@
     const buildWin = (s, e) => (!limitHours.input.checked || !s || !e || s === e) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
 
     const schedForm = el("form", {
+      id: "sec-rules-schedule",
       class: "card",
       onSubmit: (e) => {
         e.preventDefault();
@@ -1058,7 +1144,7 @@
     const fwStart = el("input", { type: "time", value: "15:30", required: "true" });
     const fwEnd = el("input", { type: "time", value: "17:00", required: "true" });
     const fwPause = makeCheckbox(true, "Pause daily play-budget burn during this window");
-    const focusWinCard = el("div", { class: "card" },
+    const focusWinCard = el("div", { id: "sec-rules-focus", class: "card" },
       el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
         makeEyebrow("02", "Scheduled Focus Windows"),
         btn(state.showAddFocusWin ? "Close" : "+ Add Window", state.showAddFocusWin ? "sm" : "chip sm", () => {
@@ -1162,7 +1248,7 @@
     pickerSearch.addEventListener("input", () => { state.appSearch = pickerSearch.value; renderPickerRows(); });
     if (state.showAppPicker) renderPickerRows();
 
-    const appsCard = el("div", { class: "card" },
+    const appsCard = el("div", { id: "sec-rules-apps", class: "card" },
       makeEyebrow("03", "Apps, Steam & Flatpak Rules"),
       el("div", { class: "btn-row mb-12" },
         ...QUICK_APP_RULES.map((qr) => btn(`+ ${qr.label}`, "chip", () => addRule(qr.ruleLabel, qr.match_type, qr.match_value, qr.action, qr.daily_limit_mins, `Added "${qr.ruleLabel}"`))),
@@ -1236,6 +1322,7 @@
     wfDns.addEventListener("input", renderProviders);
 
     const webCard = el("form", {
+      id: "sec-rules-web",
       class: "card",
       onSubmit: (e) => {
         e.preventDefault();
@@ -1308,7 +1395,7 @@
             }, `${action === "block" ? "Blocked" : `Limited ${mins}m/d:`} ${a.app_label}`);
           };
           chartCard.appendChild(el("div", { class: "list-row" },
-            el("div", null, el("div", { class: "row-title" }, a.app_label), el("div", { class: "kid-sub mono" }, `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`)),
+            el("div", { style: "cursor:pointer;", onClick: () => navigate(`rules/${enc(state.selectedKid)}/apps`), title: "Open Apps & Games rules" }, el("div", { class: "row-title" }, a.app_label), el("div", { class: "kid-sub mono" }, `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`)),
             el("div", { class: "btn-row" }, btn("30m/d", "sm", () => quickApp("limit", 30)), btn("Block", "danger sm", () => quickApp("block", null)))
           ));
         }
@@ -1353,7 +1440,25 @@
         : null
     );
 
-    const auditCard = el("div", { class: "card" },
+    const auditTargetRoute = (e) => {
+      const a = String(e.action || "").toLowerCase();
+      const matchedKid = kids.find((k) => auditMatchesKid(e, k.status.child.username, k.status.child.display_name))?.status.child.username || state.selectedKid;
+      const kEnc = matchedKid ? enc(matchedKid) : "";
+      if (a.startsWith("maint_job") || a.startsWith("auto_update")) return "settings/maint";
+      if (a.startsWith("web_policy") && kEnc) return `rules/${kEnc}/web`;
+      if ((a === "app_blocked" || a.startsWith("app_rule")) && kEnc) return `rules/${kEnc}/apps`;
+      if (a.startsWith("focus_") && kEnc) return `rules/${kEnc}/focus`;
+      if ((a === "schedule_updated" || a.startsWith("holiday_")) && kEnc) return `rules/${kEnc}/schedule`;
+      if (a.startsWith("remote_")) return "settings/gliff";
+      if (a.startsWith("notifications_")) return "settings/alerts";
+      if (a.startsWith("spoke_") || a.startsWith("hub_pairing") || a.startsWith("sync_device")) return "settings/computers";
+      if (a.startsWith("tailscale_") || a.startsWith("web_lan") || a.startsWith("owner_") || a === "parent_pin_updated") return "settings/access";
+      if (a.startsWith("request_")) return "requests";
+      if (a === "child_added" || a === "child_removed") return "settings/accounts";
+      return "";
+    };
+
+    const auditCard = el("div", { id: "sec-activity-audit", class: "card" },
       el("div", { class: "audit-head" },
         makeEyebrow("Audit Trail", "Recent Activity"),
         filterChips
@@ -1367,7 +1472,12 @@
             const meta = [actor, when].filter(Boolean).join(" · ");
             const pillKind = e.severity === "severe" ? "danger" : e.severity === "warn" ? "warn" : "";
             const pillText = e.severity === "info" ? cat : e.severity;
-            return el("div", { class: "list-row" },
+            const targetRoute = auditTargetRoute(e);
+            return el("div", {
+              class: targetRoute ? "list-row clickable" : "list-row",
+              onClick: targetRoute ? () => navigate(targetRoute) : null,
+              title: targetRoute ? `Jump to #${targetRoute}` : "",
+            },
               el("div", { style: "min-width:0;" },
                 el("div", { class: "audit-row-title" },
                   el("span", null, formatAuditAction(e.action)),
@@ -1401,7 +1511,7 @@
 
     const collapsibleCard = (key, eyebrowLead, eyebrowRest, title, summaryRight, defaultOpen, ...bodyNodes) => {
       const isOpen = state.openSections[key] !== undefined ? state.openSections[key] : Boolean(defaultOpen);
-      return el("div", { class: "card" },
+      return el("div", { id: `sec-settings-${key}`, class: "card" },
         el("div", {
           class: "collapse-head",
           onClick: () => { state.openSections[key] = !isOpen; renderSettings(); },
@@ -1434,9 +1544,9 @@
     pairKid.addEventListener("input", syncPreview);
 
     const showPairDrawer = devices.length === 0 || unclaimed.length > 0 || state.showAddComputer;
-    out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
+    out.push(el("div", { id: "sec-settings-computers", class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.13"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.14"} · ${devices.length} paired`,
         el("div", { class: "btn-row gap-6" },
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"),
           sync.role !== "spoke" ? btn("Scan", "sm", () => { state.showAddComputer = true; scanForKidComputers(); }) : null,
@@ -1471,8 +1581,10 @@
         ),
         !webAccess.lan_enabled ? el("div", { class: "kid-sub mb-8" },
           ts.serve_active
-            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) under Access & Security."
-            : "Enable Tailscale Serve or Home Wi-Fi (LAN) under Access & Security so kid computers can discover this Hub."
+            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) under "
+            : "Enable Tailscale Serve or Home Wi-Fi (LAN) under ",
+          el("button", { type: "button", class: "inline-link", onClick: () => navigate("settings/access") }, "Access & Security"),
+          "."
         ) : null,
         webAccess.ufw_active ? codeLine(`sudo ufw allow ${webAccess.local_port || 8480}/tcp && sudo ufw allow 8481/udp`, "UFW LAN discovery command copied", "Copy UFW (Home Wi-Fi)", "mb-10") : null,
         unclaimed.length === 0
@@ -1507,7 +1619,7 @@
     const dInput = el("input", { type: "text", placeholder: "Display name (e.g. Alex)" });
     const localCands = setup.candidate_accounts || [];
     const showAccountDrawer = kids.length === 0 || localCands.length > 0 || state.showAddAccount;
-    out.push(el("div", { class: "card" },
+    out.push(el("div", { id: "sec-settings-accounts", class: "card" },
       el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
         makeEyebrow("02 · Household Accounts", `${kids.length} enrolled`),
         kids.length > 0 && localCands.length === 0
@@ -1519,8 +1631,8 @@
             const c = k.status.child;
             const confirming = state.confirmRemoveKid === c.username;
             return el("div", { class: "list-row" },
-              el("div", { class: "kid-id" }, el("div", { class: "avatar sm" }, initials(c.display_name)),
-                el("div", null, el("div", { style: "font-weight:500;" }, c.display_name), el("div", { class: "kid-sub mono" }, c.uid >= 1000000 ? `@${c.username} · remote device` : `@${c.username} · uid ${c.uid}`))),
+              el("div", { class: "kid-id clickable", onClick: () => navigate(`rules/${enc(c.username)}`), title: `Open rules for ${c.display_name}` }, el("div", { class: "avatar sm" }, initials(c.display_name)),
+                el("div", null, el("div", { class: "kid-name", style: "font-size:14px;" }, c.display_name), el("div", { class: "kid-sub mono" }, c.uid >= 1000000 ? `@${c.username} · remote device` : `@${c.username} · uid ${c.uid}`))),
               confirming ? el("div", { class: "btn-row" },
                 btn("Confirm Remove", "danger sm", () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined, `Unenrolled ${c.display_name}`, { onSuccess: () => { state.confirmRemoveKid = ""; } })),
                 btn("Cancel", "sm", () => { state.confirmRemoveKid = ""; renderSettings(); })
@@ -1862,13 +1974,16 @@
     });
   }
 
-  document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
+  document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.tab)));
   document.getElementById("refreshBtn").addEventListener("click", () => refreshOverview(false));
+  window.addEventListener("hashchange", () => {
+    if (state.overview) applyRoute(window.location.hash, { fromHash: true });
+  });
   document.addEventListener("keydown", (e) => {
     const tag = (e.target?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.metaKey || e.ctrlKey || e.altKey) return;
     const tabMap = { "1": "overview", "2": "requests", "3": "rules", "4": "activity", "5": "settings" };
-    if (tabMap[e.key]) setTab(tabMap[e.key]);
+    if (tabMap[e.key]) navigate(tabMap[e.key]);
     else if (e.key === "r" || e.key === "R") { refreshOverview(); showToast("Refreshed"); }
   });
 
@@ -1895,14 +2010,24 @@
 
   (async function bootstrap() {
     const hash = window.location.hash || "";
+    let initialRoute = "";
     if (hash.startsWith("#ticket=")) {
-      const ticket = decodeURIComponent(hash.slice("#ticket=".length));
-      try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {}
+      const rest = hash.slice("#ticket=".length);
+      const nextIdx = rest.indexOf("&next=");
+      const ticket = decodeURIComponent(nextIdx >= 0 ? rest.slice(0, nextIdx) : rest);
+      initialRoute = nextIdx >= 0 ? decodeURIComponent(rest.slice(nextIdx + "&next=".length)) : "";
+      const cleanUrl = window.location.pathname + window.location.search + (initialRoute ? `#${initialRoute.replace(/^#\/?/, "")}` : "");
+      try { history.replaceState(null, "", cleanUrl); } catch (_) {}
       if (ticket) {
         try { await api("POST", "/api/auth/ticket", { ticket }); }
         catch (err) { setAuthGate(true, err.message || "Launch ticket expired — sign in with Parent PIN"); return; }
       }
+    } else if (hash) {
+      initialRoute = hash;
     }
     await refreshOverview(false);
+    const routeToApply = state.pendingRoute || initialRoute;
+    state.pendingRoute = "";
+    if (routeToApply) applyRoute(routeToApply, { fromHash: true });
   })();
 })();

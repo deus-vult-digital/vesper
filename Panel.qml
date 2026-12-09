@@ -449,7 +449,7 @@ Ui.Panel {
           }
         }
 
-        // Calm household summary (parent view)
+        // Calm household summary (parent view — click any child to jump to their Activity report)
         Column {
           visible: root.isParentView && root.famState.daemonReachable && root.famState.children.length > 0
           width: parent.width
@@ -458,10 +458,36 @@ Ui.Panel {
           Ui.PanelSectionHeader { text: strings.t("parent.household"); foreground: root.barForeground; fontFamily: root.uiFont }
           Repeater {
             model: root.famState.children
-            delegate: InfoRow {
+            delegate: Rectangle {
+              id: kidRowItem
               required property var modelData
-              label: modelData.displayName
-              value: root.kidSummaryStatus(modelData)
+              width: parent.width
+              implicitHeight: kidInfoRow.implicitHeight + Style.space(6)
+              radius: Math.min(Style.space(4), Style.cornerRadius)
+              color: kidRowMa.containsMouse ? Qt.alpha(root.barForeground, 0.08) : "transparent"
+
+              InfoRow {
+                id: kidInfoRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(2)
+                anchors.rightMargin: Style.space(2)
+                label: kidRowItem.modelData.displayName
+                value: root.kidSummaryStatus(kidRowItem.modelData)
+              }
+
+              MouseArea {
+                id: kidRowMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  if (root.famService && kidRowItem.modelData.username) {
+                    if (root.famService.openDashboard("activity/" + kidRowItem.modelData.username)) root.close()
+                  }
+                }
+              }
             }
           }
           BodyLabel { visible: root.famState.childCount !== 1 && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
@@ -657,7 +683,10 @@ Ui.Panel {
             visible: root.setupState.loaded
             width: parent.width
             text: strings.t("admin.openDashboard")
-            onClicked: { if (root.famService && root.famService.openDashboard()) root.close() }
+            onClicked: {
+              const route = (root.famState && root.famState.pendingRequests > 0) ? "requests" : "overview"
+              if (root.famService && root.famService.openDashboard(route)) root.close()
+            }
           }
 
           Row {
