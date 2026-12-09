@@ -1,8 +1,8 @@
 use chrono::{Local, Utc};
 use vesper_common::db::NewGrant;
 use vesper_common::protocol::{
-    AuditSeverity, ChildPolicyBundle, ChildSyncUsage, Event, GrantKind, MaintJobStatus,
-    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
+    AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, Event, GrantKind,
+    MaintJobStatus, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -187,6 +187,17 @@ pub fn handle_hub_heartbeat(
                     &u.date,
                     u.active_secs,
                     u.idle_secs,
+                );
+            }
+        }
+
+        // Record remote device's per-app usage for today.
+        for au in &req.app_usage_today {
+            if au.usage.date == today_s && !au.username.trim().is_empty() && !au.usage.app_key.trim().is_empty() {
+                let _ = store.upsert_remote_app_usage(
+                    &au.username,
+                    req.device_id.trim(),
+                    &au.usage,
                 );
             }
         }
@@ -392,19 +403,26 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
+    let (usage_today, app_usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
         let store = state.lock_store();
 
         let children = store.list_children().unwrap_or_default();
         let mut usage_today = Vec::with_capacity(children.len());
+        let mut app_usage_today = Vec::new();
         for child in children {
-            let active_secs = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+            let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
             usage_today.push(ChildSyncUsage {
-                username: child.username,
+                username: child.username.clone(),
                 date: today_s.clone(),
                 active_secs,
-                idle_secs: 0,
+                idle_secs,
             });
+            for usage in store.app_usage_on_date(child.uid, today).unwrap_or_default() {
+                app_usage_today.push(ChildAppSyncUsage {
+                    username: child.username.clone(),
+                    usage,
+                });
+            }
         }
         let pending_requests = store.list_requests(false).unwrap_or_default();
         let existing_maint = store
@@ -425,7 +443,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             .list_maint_jobs_for_device(&state.sync.device_id, 15)
             .unwrap_or_default();
         let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
-        (usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions)
+        (usage_today, app_usage_today, pending_requests, maint_status, maint_job_updates, bank_redemptions)
     };
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
@@ -449,6 +467,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         gliff_ready,
         installed_apps,
         bank_redemptions,
+        app_usage_today,
     }
 }
 
@@ -571,12 +590,16 @@ mod tests {
             );
         }
 
-        // Hub used 20m locally; spoke used 25m locally -> pooled total should be 45m (15m remaining)!
+        // Hub used 20m locally; spoke used 25m locally (+ 15m in Minecraft) -> pooled total should be 45m (15m remaining)!
         let today = Local::now().date_naive();
         hub.lock_store().record_usage(2001, today, 20 * 60, 0).unwrap();
         spoke
             .lock_store()
-            .record_usage(2001, today, 25 * 60, 0)
+            .record_usage(2001, today, 25 * 60, 60)
+            .unwrap();
+        spoke
+            .lock_store()
+            .record_app_usage(2001, today, "flatpak:com.mojang.Minecraft", "Minecraft", Some("games"), 15 * 60)
             .unwrap();
 
         let hb = build_spoke_heartbeat(&spoke);
@@ -599,6 +622,24 @@ mod tests {
                 }
                 other => panic!("unexpected: {other:?}"),
             }
+        }
+
+        // Hub's 7-day Activity Report & App Usage also pool Spoke usage cleanly!
+        match hub.handle_request(&admin, Request::GetReport { username: "alex".to_string(), days: 7 }) {
+            Response::Ok { data: ResponseData::Report(rep) } => {
+                assert_eq!(rep.total_active_secs, 45 * 60);
+                assert_eq!(rep.total_idle_secs, 60);
+                assert_eq!(rep.days.last().unwrap().active_secs, 45 * 60);
+            }
+            other => panic!("unexpected report: {other:?}"),
+        }
+        match hub.handle_request(&admin, Request::GetAppUsage { username: "alex".to_string(), days: 7 }) {
+            Response::Ok { data: ResponseData::AppUsage { days, .. } } => {
+                assert_eq!(days.len(), 1);
+                assert_eq!(days[0].app_label, "Minecraft");
+                assert_eq!(days[0].active_secs, 15 * 60);
+            }
+            other => panic!("unexpected app usage: {other:?}"),
         }
     }
 }

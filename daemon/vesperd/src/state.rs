@@ -861,7 +861,7 @@ impl DaemonState {
             }
             Request::SetParentPin { pin } => self.handle_set_pin(peer, &pin),
             Request::GetReport { username, days } => self.with_child(&username, |store, c| {
-                store.usage_report(&c, days).map(ResponseData::Report)
+                store.usage_report_for_device(&c, days, Some(&self.sync.device_id)).map(ResponseData::Report)
             }),
             Request::GetAudit { limit } => {
                 self.lock_store().recent_audit(limit).map_or_else(db_err, |entries| Response::ok(ResponseData::Audit { entries }))
@@ -883,7 +883,7 @@ impl DaemonState {
                 store.list_app_rules(c.uid).map(|rules| ResponseData::AppRules { username: c.username, rules })
             }),
             Request::GetAppUsage { username, days } => self.with_child(&username, |store, c| {
-                store.app_usage_since(c.uid, days).map(|usage| ResponseData::AppUsage { username: c.username, days: usage })
+                store.pooled_app_usage_since(&c, days, &self.sync.device_id).map(|usage| ResponseData::AppUsage { username: c.username, days: usage })
             }),
             Request::DiscoverApps => self.handle_discover_apps(),
             Request::GetWebPolicy { username } => self.with_child(&username, |store, c| {
@@ -1061,7 +1061,7 @@ impl DaemonState {
         let now_utc: DateTime<Utc> = now_local.into();
         let active_grants = store.active_grants(child.uid, now_utc)?;
         let pending_requests = store.pending_request_count(child.uid)?;
-        let app_usage_today = store.app_usage_on_date(child.uid, today)?;
+        let app_usage_today = store.pooled_app_usage_on_date(child, today, &self.sync.device_id)?;
         let today_s = today.format("%Y-%m-%d").to_string();
         let holiday_today = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
         let access = evaluate_access_with_holiday(child, &schedules, active_secs, &active_grants, now_local, holiday_today);

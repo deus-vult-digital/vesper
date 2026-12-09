@@ -307,6 +307,7 @@
       badge.classList.toggle("hidden", count === 0);
       document.getElementById("setupDot").classList.toggle("hidden", setupProgress(data.setup).allDone);
       if (!fromBackground || !isEditingForm()) renderCurrentTab();
+      if (state.tab === "activity" && state.selectedKid && !fromBackground) loadReport(state.selectedKid);
       if (!state.sseConnected) connectSse();
     } catch (err) {
       if (err && err.authRequired) { setAuthGate(true, ""); return; }
@@ -1207,7 +1208,7 @@
 
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.10"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.11"} · ${devices.length} paired`,
         makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
       ...(devices.length === 0 ? [] : [
         el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),

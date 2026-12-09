@@ -164,6 +164,12 @@ impl Store {
                 active_secs INTEGER NOT NULL DEFAULT 0, idle_secs INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (username, device_id, date)
             );
+            CREATE TABLE IF NOT EXISTS sync_remote_app_usage (
+                username TEXT NOT NULL, device_id TEXT NOT NULL, date TEXT NOT NULL,
+                app_key TEXT NOT NULL, app_label TEXT NOT NULL, category TEXT,
+                active_secs INTEGER NOT NULL DEFAULT 0, blocked_attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (username, device_id, date, app_key)
+            );
             CREATE TABLE IF NOT EXISTS remote_keys (
                 id TEXT PRIMARY KEY, label TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
             );
@@ -699,6 +705,7 @@ impl Store {
         let affected = self.conn.execute("DELETE FROM sync_devices WHERE device_id = ?1", params![device_id])?;
         let _ = self.conn.execute("DELETE FROM device_maint_status WHERE device_id = ?1", params![device_id]);
         let _ = self.conn.execute("DELETE FROM sync_remote_usage WHERE device_id = ?1", params![device_id]);
+        let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE device_id = ?1", params![device_id]);
         Ok(affected > 0)
     }
 
@@ -746,13 +753,72 @@ impl Store {
         Ok(())
     }
 
-    pub fn other_devices_active_secs(&self, username: &str, exclude_device_id: &str, date: NaiveDate) -> DbResult<u64> {
-        let sum: Option<i64> = self.conn.query_row(
-            "SELECT SUM(active_secs) FROM sync_remote_usage WHERE username = ?1 AND device_id != ?2 AND date = ?3",
+    pub fn daily_usage_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<(u64, u64)> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT active_secs, idle_secs FROM usage_daily WHERE child_uid = ?1 AND date = ?2",
+                params![child_uid, date.format("%Y-%m-%d").to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (a, i) = row.unwrap_or((0, 0));
+        Ok((a.max(0) as u64, i.max(0) as u64))
+    }
+
+    pub fn other_devices_usage_on_date(&self, username: &str, exclude_device_id: &str, date: NaiveDate) -> DbResult<(u64, u64)> {
+        let (a, i): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT SUM(active_secs), SUM(idle_secs) FROM sync_remote_usage WHERE username = ?1 AND device_id != ?2 AND date = ?3",
             params![username, exclude_device_id, date.format("%Y-%m-%d").to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(sum.unwrap_or(0).max(0) as u64)
+        Ok((a.unwrap_or(0).max(0) as u64, i.unwrap_or(0).max(0) as u64))
+    }
+
+    pub fn other_devices_active_secs(&self, username: &str, exclude_device_id: &str, date: NaiveDate) -> DbResult<u64> {
+        Ok(self.other_devices_usage_on_date(username, exclude_device_id, date)?.0)
+    }
+
+    pub fn upsert_remote_app_usage(&self, username: &str, device_id: &str, u: &AppUsageDay) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO sync_remote_app_usage (username, device_id, date, app_key, app_label, category, active_secs, blocked_attempts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(username, device_id, date, app_key) DO UPDATE SET
+               app_label = excluded.app_label,
+               category = COALESCE(excluded.category, sync_remote_app_usage.category),
+               active_secs = excluded.active_secs,
+               blocked_attempts = excluded.blocked_attempts",
+            params![username, device_id, u.date, u.app_key, u.app_label, u.category, u.active_secs as i64, i64::from(u.blocked_attempts)],
+        )?;
+        Ok(())
+    }
+
+    pub fn pooled_app_usage_on_date(&self, child: &ChildRecord, date: NaiveDate, exclude_device_id: &str) -> DbResult<Vec<AppUsageDay>> {
+        let date_s = date.format("%Y-%m-%d").to_string();
+        let local = self.app_usage_on_date(child.uid, date)?;
+        let remote = self.query_vec(
+            "SELECT date, app_key, MAX(app_label), MAX(category), SUM(active_secs), SUM(blocked_attempts)
+             FROM sync_remote_app_usage
+             WHERE username = ?1 AND device_id != ?2 AND date = ?3
+             GROUP BY date, app_key",
+            params![child.username, exclude_device_id, date_s],
+            row_to_app_usage,
+        )?;
+        Ok(merge_app_usage_rows(local, remote, 32))
+    }
+
+    pub fn pooled_app_usage_since(&self, child: &ChildRecord, days: u32, exclude_device_id: &str) -> DbResult<Vec<AppUsageDay>> {
+        let start = (Local::now().date_naive() - Duration::days(i64::from(days.clamp(1, 90) - 1))).format("%Y-%m-%d").to_string();
+        let local = self.app_usage_since(child.uid, days)?;
+        let remote = self.query_vec(
+            "SELECT date, app_key, MAX(app_label), MAX(category), SUM(active_secs), SUM(blocked_attempts)
+             FROM sync_remote_app_usage
+             WHERE username = ?1 AND device_id != ?2 AND date >= ?3
+             GROUP BY date, app_key",
+            params![child.username, exclude_device_id, start],
+            row_to_app_usage,
+        )?;
+        Ok(merge_app_usage_rows(local, remote, 200))
     }
 
     pub fn upsert_synced_request(&self, child_uid: u32, req: &TimeRequest) -> DbResult<bool> {
@@ -800,17 +866,25 @@ impl Store {
     }
 
     pub fn usage_report(&self, child: &ChildRecord, days: u32) -> DbResult<UsageReport> {
+        self.usage_report_for_device(child, days, None)
+    }
+
+    pub fn usage_report_for_device(&self, child: &ChildRecord, days: u32, local_device_id: Option<&str>) -> DbResult<UsageReport> {
         let days = days.clamp(1, 90);
         let today = Local::now().date_naive();
+        let exclude_id = local_device_id.unwrap_or("");
         let (mut usage_days, mut total_active, mut total_idle) = (Vec::with_capacity(days as usize), 0u64, 0u64);
         for offset in (0..days).rev() {
-            let date_s = (today - Duration::days(i64::from(offset))).format("%Y-%m-%d").to_string();
+            let day = today - Duration::days(i64::from(offset));
+            let date_s = day.format("%Y-%m-%d").to_string();
             let (a, i, b): (i64, i64, i64) = self
                 .conn
                 .query_row("SELECT active_secs, idle_secs, bonus_mins FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child.uid, date_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?
                 .unwrap_or((0, 0, 0));
-            let (active_secs, idle_secs) = (a.max(0) as u64, i.max(0) as u64);
+            let (rem_a, rem_i) = self.other_devices_usage_on_date(&child.username, exclude_id, day).unwrap_or((0, 0));
+            let active_secs = (a.max(0) as u64).saturating_add(rem_a);
+            let idle_secs = (i.max(0) as u64).saturating_add(rem_i);
             total_active = total_active.saturating_add(active_secs);
             total_idle = total_idle.saturating_add(idle_secs);
             usage_days.push(UsageDay { date: date_s, active_secs, idle_secs, bonus_mins: b.max(0) as u32 });
@@ -1057,6 +1131,33 @@ fn row_to_app_usage(row: &Row<'_>) -> rusqlite::Result<AppUsageDay> {
         active_secs: row.get::<_, i64>(4)?.max(0) as u64,
         blocked_attempts: row.get::<_, i64>(5)?.max(0) as u32,
     })
+}
+
+fn merge_app_usage_rows(local: Vec<AppUsageDay>, remote: Vec<AppUsageDay>, limit: usize) -> Vec<AppUsageDay> {
+    let mut by_key: std::collections::HashMap<(String, String), AppUsageDay> = std::collections::HashMap::new();
+    for item in local.into_iter().chain(remote) {
+        let key = (item.date.clone(), item.app_key.clone());
+        by_key
+            .entry(key)
+            .and_modify(|e| {
+                e.active_secs = e.active_secs.saturating_add(item.active_secs);
+                e.blocked_attempts = e.blocked_attempts.saturating_add(item.blocked_attempts);
+                if e.category.is_none() {
+                    e.category = item.category.clone();
+                }
+            })
+            .or_insert(item);
+    }
+    let mut merged: Vec<AppUsageDay> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| b.active_secs.cmp(&a.active_secs))
+            .then_with(|| b.blocked_attempts.cmp(&a.blocked_attempts))
+            .then_with(|| a.app_key.cmp(&b.app_key))
+    });
+    merged.truncate(limit);
+    merged
 }
 
 fn row_to_maint_job(row: &Row<'_>) -> rusqlite::Result<MaintJob> {

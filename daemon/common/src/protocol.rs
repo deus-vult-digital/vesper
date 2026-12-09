@@ -349,6 +349,12 @@ pub struct ChildSyncUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildAppSyncUsage {
+    pub username: String,
+    pub usage: AppUsageDay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildPolicyBundle {
     pub username: String,
     pub display_name: String,
@@ -407,6 +413,8 @@ pub struct SyncHeartbeatRequest {
     pub installed_apps: Vec<InstalledApp>,
     #[serde(default)]
     pub bank_redemptions: Vec<BankRedemption>,
+    #[serde(default)]
+    pub app_usage_today: Vec<ChildAppSyncUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

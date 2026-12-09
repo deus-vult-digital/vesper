@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.11] — 2026-12-08
+
+### Fixed
+- **Activity & Reports showing `0m` for synced Spoke kids (`vesper-common`, `vesperd`, `web/app.js`)**:
+  - Updated `usage_report_for_device()` (powering **Activity & Reports**, CSV export, and `vesperctl report`) to pool synced `sync_remote_usage` from paired Spokes alongside local `usage_daily` — immediately surfacing all historical and today's synced screen time on the Hub.
+  - Added per-app usage syncing (`app_usage_today` in `SyncHeartbeatRequest` + `sync_remote_app_usage` table + `pooled_app_usage_on_date` / `pooled_app_usage_since`) so **Top apps today** on Overview and **Apps & Games (1-Click Rules)** on Activity & Reports populate for Spoke PCs as well.
+  - Updated the **Refresh** button in the Guardian Console to also reload the active child's 7-day report when on the Activity tab.
+
 ## [0.10.10] — 2026-12-08
 
 ### Added

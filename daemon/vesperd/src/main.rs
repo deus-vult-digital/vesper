@@ -576,6 +576,7 @@ mod tests {
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: true,
             installed_apps: vec![InstalledApp { label: "Hades II".into(), match_type: AppMatchType::SteamAppId, match_value: "1145350".into(), source: "steam".into(), category: Some("games".into()), device_name: None }],
             bank_redemptions: vec![],
+            app_usage_today: vec![],
         }).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1000,6 +1001,7 @@ mod tests {
             gliff_ready: false,
             installed_apps: vec![],
             bank_redemptions: vec![],
+            app_usage_today: vec![],
         })
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1041,7 +1043,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![],
         }).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1062,7 +1064,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![],
         }).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
