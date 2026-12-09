@@ -492,7 +492,7 @@ Ui.Panel {
           }
         }
 
-        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed; foreground: root.barForeground }
+        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1); foreground: root.barForeground }
 
         // Earned Time Bank self-redemption (kid view with saved chore minutes)
         Column {
@@ -640,15 +640,18 @@ Ui.Panel {
             }
           }
 
-          InfoRow { visible: root.setupState.loaded && root.setupState.ownerClaimed; label: strings.t("admin.owner"); value: root.setupState.ownerDisplayName }
+          // Show setup checklist rows only while first-run setup is incomplete
           InfoRow {
-            visible: root.setupState.loaded
+            visible: root.setupState.loaded && !root.setupState.ownerClaimed
             label: strings.t("admin.tailscale")
             value: root.setupState.serveActive ? (":" + root.setupState.servePort)
               : (root.setupState.tailscaleRunning ? strings.t("admin.notExposed") : strings.t("admin.offline"))
           }
-          InfoRow { visible: root.setupState.loaded; label: strings.t("admin.pin"); value: root.setupState.pinConfigured ? strings.t("admin.ready") : strings.t("admin.notSet") }
-          InfoRow { visible: root.setupState.loaded && root.setupState.ownerClaimed; label: strings.t("admin.children"); value: String(root.setupState.childCount) }
+          InfoRow {
+            visible: root.setupState.loaded && !root.setupState.pinConfigured
+            label: strings.t("admin.pin")
+            value: strings.t("admin.notSet")
+          }
 
           ActionBtn {
             visible: root.setupState.loaded
@@ -663,12 +666,13 @@ Ui.Panel {
             spacing: Style.space(8)
 
             ActionBtn {
-              width: (parent.width - Style.space(8)) / 2
+              width: root.famState.anyLocked ? (parent.width - Style.space(8)) / 2 : parent.width
               text: strings.t("admin.pauseDinner")
               enabled: !root.famService || !root.famService.actionBusy
               onClicked: { if (root.famService) root.famService.pauseFamily(60, "Dinner") }
             }
             ActionBtn {
+              visible: root.famState.anyLocked
               width: (parent.width - Style.space(8)) / 2
               text: strings.t("admin.resumeAll")
               enabled: !root.famService || !root.famService.actionBusy

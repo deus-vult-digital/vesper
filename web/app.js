@@ -159,6 +159,11 @@
     installedApps: null,
     loadingApps: false,
     showAppPicker: false,
+    showCustomAppRule: false,
+    showAddFocusWin: false,
+    showAddComputer: false,
+    showAddAccount: false,
+    kidMoreMenu: "",
     appFilterSource: "all",
     appSearch: "",
     auditCategory: "all",
@@ -674,16 +679,22 @@
     const prog = setupProgress(setup);
     const activeCount = kids.filter((k) => k.status.online && !k.status.session_locked && k.status.access.allowed).length;
 
+    const syncDevices = state.overview.sync?.devices || [];
+    const onlinePcs = syncDevices.filter((d) => d.online).length;
     const kpi = (label, val, valCls, valStyle, cardCls, onClick) => el("div", { class: `kpi${cardCls ? ` ${cardCls}` : ""}`, onClick },
       el("div", { class: "caps", style: "color:var(--dim);" }, label),
       el("div", { class: `kpi-val${valCls ? ` ${valCls}` : ""}`, style: valStyle }, String(val))
     );
+    const tailscaleReady = Boolean(setup.tailscale?.serve_active);
     out.push(el("div", { class: "kpi-strip" },
       kpi("Children", kids.length, "grad"),
       kpi("Active Now", activeCount, "", activeCount > 0 ? "color:var(--ok);" : ""),
       kpi("Requests", reqs.length, "", reqs.length > 0 ? "color:var(--o1);" : "", reqs.length > 0 ? "hotp clickable" : "clickable", () => setTab("requests")),
-      kpi("Tailscale", setup.tailscale?.serve_active ? `:${setup.tailscale.serve_port || 8443}` : "Setup", "mono",
-        `font-size:16px;padding-top:4px;color:${setup.tailscale?.serve_active ? "var(--ok)" : "var(--o1)"};`, "clickable", () => setTab("settings"))
+      tailscaleReady && syncDevices.length > 0
+        ? kpi("Computers", `${onlinePcs}/${syncDevices.length}`, "mono",
+            `font-size:18px;padding-top:3px;color:${onlinePcs > 0 ? "var(--ok)" : "var(--mute)"};`, "clickable", () => setTab("settings"))
+        : kpi("Tailscale", tailscaleReady ? `:${setup.tailscale.serve_port || 8443}` : "Setup", "mono",
+            `font-size:16px;padding-top:4px;color:${tailscaleReady ? "var(--ok)" : "var(--o1)"};`, "clickable", () => setTab("settings"))
     ));
 
     if (unclaimed.length > 0) {
@@ -700,7 +711,6 @@
     }
 
     const hubVer = state.overview.version || "";
-    const syncDevices = state.overview.sync?.devices || [];
     const maintDevs = state.overview.maint?.devices || [];
     const release = state.overview.maint?.release || null;
     const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
@@ -821,10 +831,10 @@
         btn(allHoliday ? "No School: ON" : "No School Today", allHoliday ? "ok sm" : "sm",
           () => act("POST", "/api/family/holiday", { enabled: !allHoliday }, !allHoliday ? "No School Today enabled (weekend schedule)" : "Returned to regular weekday schedule"),
           { title: "Use weekend schedule for today only without editing saved weekday rules" }),
-        btn("Pause 30m", "sm", () => doPause(30, "Break")),
         btn("Dinner (1h)", "sm", () => doPause(60, "Dinner")),
-        btn("Pause All", "danger sm", () => doPause(null, "Family Time")),
-        anyLocked ? btn("Resume All", "hot sm", () => act("POST", "/api/family/resume", {}, "Resumed all paused kids")) : null
+        anyLocked
+          ? btn("Resume All", "hot sm", () => act("POST", "/api/family/resume", {}, "Resumed all paused kids"))
+          : btn("Pause All", "danger sm", () => doPause(null, "Family Time"))
       )
     ));
 
@@ -888,27 +898,44 @@
           btn("+15m", "ok sm", () => doGrant(15)),
           btn("+30m", "ok sm", () => doGrant(30)),
           btn("+1h", "sm", () => doGrant(60)),
-          ...rewardPresets.slice(0, 3).map((rp) => btn(`${rp.label} +${rp.minutes}m`, "chip sm", () => doGrant(rp.minutes, rp.label), { title: `Grant +${rp.minutes}m (${rp.label})` })),
-          btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => {
-            state.bankPickerKid = state.bankPickerKid === child.username ? "" : child.username;
-            renderOverview();
-          }, { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
-          btn(focusMode ? "End Focus" : "Focus…", focusMode ? "hot sm" : "sm", () => {
+          btn(focusMode ? "End Focus" : "Focus", focusMode ? "hot sm" : "sm", () => {
             if (focusMode) act("POST", `/api/kids/${uEnc}/focus`, { minutes: null, pause_budget: false }, `Ended Focus Mode for ${child.display_name}`);
-            else { state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username; renderOverview(); }
-          }, { title: focusMode ? "End Homework / Focus Mode" : "Pick Focus Mode duration to block games & chat" }),
-          btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
-            () => act("POST", `/api/kids/${uEnc}/holiday`, { enabled: !st.holiday_today }, !st.holiday_today ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`),
-            { title: "Use weekend schedule for today only" }),
-          btn(access.lock_reason === "manual_lock" ? "Unlock" : "Lock Now", access.lock_reason === "manual_lock" ? "hot sm" : "danger sm", () => {
+            else {
+              state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username;
+              state.bankPickerKid = "";
+              state.kidMoreMenu = "";
+              renderOverview();
+            }
+          }, { title: focusMode ? "End Homework / Focus Mode" : "Start Homework / Focus Mode (blocks games & chat)" }),
+          btn(access.lock_reason === "manual_lock" ? "Unlock" : "Lock", access.lock_reason === "manual_lock" ? "hot sm" : "danger sm", () => {
             const ep = access.lock_reason === "manual_lock" ? "unlock" : "lock";
             act("POST", `/api/kids/${uEnc}/${ep}`, {}, ep === "lock" ? `Locked ${child.display_name}` : `Unlocked ${child.display_name}`);
           }),
-          st.remote_enabled ? btn(activeRemote ? "Viewing" : "Gliff Assist", activeRemote ? "hot sm" : "sm",
-            () => copyText(`gliff ${child.username}@${remoteHost}`, `Copied: gliff ${child.username}@${remoteHost}`),
-            { title: `Copy gliff ${child.username}@${remoteHost}` }) : null,
+          btn(state.kidMoreMenu === child.username ? "Less ▴" : "More ▾", state.kidMoreMenu === child.username ? "chip selected sm" : "sm", () => {
+            state.kidMoreMenu = state.kidMoreMenu === child.username ? "" : child.username;
+            state.focusPickerKid = "";
+            if (state.kidMoreMenu !== child.username) state.bankPickerKid = "";
+            renderOverview();
+          }, { title: "Rewards, Time Bank, No School & Remote Assist" }),
           btn("Rules →", "sm ml-auto", () => { state.selectedKid = child.username; setTab("rules"); })
         ),
+        state.kidMoreMenu === child.username
+          ? el("div", { class: "sub-box" },
+              el("div", { class: "btn-row gap-6" },
+                ...rewardPresets.slice(0, 3).map((rp) => btn(`${rp.label} +${rp.minutes}m`, "chip sm", () => doGrant(rp.minutes, rp.label), { title: `Grant +${rp.minutes}m (${rp.label})` })),
+                btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Time Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => {
+                  state.bankPickerKid = state.bankPickerKid === child.username ? "" : child.username;
+                  renderOverview();
+                }, { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
+                btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
+                  () => act("POST", `/api/kids/${uEnc}/holiday`, { enabled: !st.holiday_today }, !st.holiday_today ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`),
+                  { title: "Use weekend schedule for today only" }),
+                st.remote_enabled ? btn(activeRemote ? "Viewing" : "Gliff Assist", activeRemote ? "hot sm" : "sm",
+                  () => copyText(`gliff ${child.username}@${remoteHost}`, `Copied: gliff ${child.username}@${remoteHost}`),
+                  { title: `Copy gliff ${child.username}@${remoteHost}` }) : null
+              )
+            )
+          : null,
         !focusMode && state.focusPickerKid === child.username
           ? el("div", { class: "sub-box" },
               el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Start Homework / Focus Mode (blocks games & chat):"),
@@ -1021,7 +1048,7 @@
     const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : `mask ${m}`;
     const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
 
-    // 1b. Scheduled Focus Windows
+    // 2. Scheduled Focus Windows
     const fwLabel = el("input", { type: "text", placeholder: "e.g. Homework Focus", value: "Homework", required: "true" });
     const fwDays = el("select", null,
       el("option", { value: String(0b0011111) }, "Weekdays (Mon–Fri)"),
@@ -1032,10 +1059,15 @@
     const fwEnd = el("input", { type: "time", value: "17:00", required: "true" });
     const fwPause = makeCheckbox(true, "Pause daily play-budget burn during this window");
     const focusWinCard = el("div", { class: "card" },
-      makeEyebrow("01b", "Automatic Scheduled Focus Windows"),
-      el("div", { class: "kid-sub mb-10" }, "Automatically blocks games & chat during homework or study hours (skipped on \"No School Today\" holidays for weekday windows)."),
+      el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
+        makeEyebrow("02", "Scheduled Focus Windows"),
+        btn(state.showAddFocusWin ? "Close" : "+ Add Window", state.showAddFocusWin ? "sm" : "chip sm", () => {
+          state.showAddFocusWin = !state.showAddFocusWin;
+          renderRules();
+        })
+      ),
       ...((current.focus_windows || []).length === 0
-        ? [el("div", { class: "empty" }, "No scheduled Focus windows yet. Add a recurring Homework or Study window below.")]
+        ? [el("div", { class: "kid-sub" }, "No scheduled Focus windows. Click + Add Window to automatically block games & chat during homework hours.")]
         : current.focus_windows.map((fw) => el("div", { class: "list-row" },
             el("div", null,
               el("div", { class: "row-title" }, fw.label),
@@ -1043,14 +1075,14 @@
             ),
             btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
           ))),
-      el("form", {
+      state.showAddFocusWin ? el("form", {
         class: "divider",
         onSubmit: (e) => {
           e.preventDefault();
           act("POST", `/api/kids/${kidEnc}/focus-windows`, {
             label: fwLabel.value.trim(), day_mask: Number(fwDays.value),
             window: `${fwStart.value}-${fwEnd.value}`, pause_budget: fwPause.input.checked,
-          }, `Added Focus window "${fwLabel.value.trim()}"`);
+          }, `Added Focus window "${fwLabel.value.trim()}"`, { onSuccess: () => { state.showAddFocusWin = false; } });
         },
       },
         el("div", { class: "form-grid two" },
@@ -1060,7 +1092,7 @@
         ),
         el("div", { class: "mt-10" }, fwPause.row),
         el("div", { class: "btn-row mt-12" }, submitBtn("Add Focus Window", "hot sm"))
-      )
+      ) : null
     );
 
     // 2. Apps & Games Rules
@@ -1131,12 +1163,16 @@
     if (state.showAppPicker) renderPickerRows();
 
     const appsCard = el("div", { class: "card" },
-      makeEyebrow("02", "Apps, Steam & Flatpak Rules"),
+      makeEyebrow("03", "Apps, Steam & Flatpak Rules"),
       el("div", { class: "btn-row mb-12" },
         ...QUICK_APP_RULES.map((qr) => btn(`+ ${qr.label}`, "chip", () => addRule(qr.ruleLabel, qr.match_type, qr.match_value, qr.action, qr.daily_limit_mins, `Added "${qr.ruleLabel}"`))),
         btn(state.showAppPicker ? "Hide Installed Apps" : `Browse Installed Apps (${counts.all})`, `chip${state.showAppPicker ? " selected" : ""}`, () => {
           state.showAppPicker = !state.showAppPicker;
           if (state.showAppPicker && state.installedApps === null) loadInstalledApps(false); else renderRules();
+        }),
+        btn(state.showCustomAppRule ? "Hide Custom Rule" : "+ Custom Rule", `chip${state.showCustomAppRule ? " selected" : ""}`, () => {
+          state.showCustomAppRule = !state.showCustomAppRule;
+          renderRules();
         })
       ),
       state.showAppPicker ? el("div", { class: "app-picker-box" },
@@ -1149,7 +1185,7 @@
         pickerSearch, pickerListEl
       ) : null,
       ...(current.app_rules.length === 0
-        ? [el("div", { class: "empty" }, "No app rules yet. Click a quick preset above or add a custom Steam/Flatpak rule below.")]
+        ? [el("div", { class: "kid-sub" }, "No app rules yet. Pick a preset, browse installed apps, or click + Custom Rule.")]
         : current.app_rules.map((r) => el("div", { class: "list-row" },
             el("div", null,
               el("div", { style: "font-weight:500;" }, r.label),
@@ -1157,7 +1193,7 @@
             ),
             btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
           ))),
-      el("form", {
+      state.showCustomAppRule ? el("form", {
         class: "divider",
         onSubmit: (e) => {
           e.preventDefault();
@@ -1168,10 +1204,10 @@
       },
         el("div", { class: "form-grid two" }, field("Rule label", labelInput), field("Match type", matchTypeSel), field("Match value", matchValInput), field("Action", actionSel), limitWrap, appDaysWrap, appWinWrap),
         el("div", { class: "btn-row mt-14" }, submitBtn("Add App Rule", "hot"))
-      )
+      ) : null
     );
 
-    // 3. Web & DNS Filtering
+    // 4. Web & DNS Filtering
     const wp = current.web_policy || { enabled: false, dns_server: "", block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, blocked_domains: [], allowed_domains: [] };
     const wfEnabled = makeCheckbox(wp.enabled === true, "Enable per-UID nftables DNS filtering");
     const wfDns = el("input", { type: "text", value: wp.dns_server || "", placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
@@ -1179,6 +1215,8 @@
     const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Firefox managed policies (SafeSearch, No Incognito, Blocked Sites)");
     const wfSafe = makeCheckbox(wp.force_safe_search !== false, "Force SafeSearch & YouTube Restricted Mode");
     const wfIncog = makeCheckbox(wp.disable_incognito !== false, "Disable Incognito / Private windows");
+    const wfBrowserSub = el("div", { class: `form-grid${wp.apply_browser_policies === true ? "" : " hidden"}`, style: "margin-top:0;padding-left:26px;" }, wfSafe.row, wfIncog.row);
+    wfBrowser.input.addEventListener("change", () => { wfBrowserSub.classList.toggle("hidden", !wfBrowser.input.checked); });
     const wfBlocked = el("input", { type: "text", value: (wp.blocked_domains || []).join(", "), placeholder: "tiktok.com, instagram.com" });
     const parseDomains = (raw) => Array.from(new Set(raw.split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)));
 
@@ -1209,14 +1247,15 @@
         }, "Web & DNS policy saved");
       },
     },
-      makeEyebrow("03", "Web & DNS Filtering"),
+      makeEyebrow("04", "Web & DNS Filtering"),
       el("div", { class: "kid-sub mb-12" }, "Scoped strictly to this child's Linux UID via isolated nftables table (never affects parent accounts)."),
       el("div", { class: "form-grid" },
-        wfEnabled.row, providerGrid, field("Filtered DNS server IP", wfDns), wfDoh.row, wfBrowser.row, wfSafe.row, wfIncog.row,
+        wfEnabled.row, providerGrid, field("Filtered DNS server IP", wfDns), wfDoh.row, wfBrowser.row, wfBrowserSub,
         field("Blocked domains (comma-separated)", wfBlocked),
         el("div", { class: "btn-row" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => {
           wfBlocked.value = Array.from(new Set([...parseDomains(wfBlocked.value), ...b.domains])).join(", ");
           wfBrowser.input.checked = true;
+          wfBrowserSub.classList.remove("hidden");
         })))
       ),
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web Filter", "hot"))
@@ -1394,12 +1433,18 @@
     pairName.addEventListener("input", syncPreview);
     pairKid.addEventListener("input", syncPreview);
 
+    const showPairDrawer = devices.length === 0 || unclaimed.length > 0 || state.showAddComputer;
     out.push(el("div", { class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.12"} · ${devices.length} paired`,
-        makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"), true),
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.10.13"} · ${devices.length} paired`,
+        el("div", { class: "btn-row gap-6" },
+          makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"),
+          sync.role !== "spoke" ? btn("Scan", "sm", () => { state.showAddComputer = true; scanForKidComputers(); }) : null,
+          sync.role !== "spoke" && devices.length > 0 && unclaimed.length === 0
+            ? btn(state.showAddComputer ? "Close" : "+ Add Computer", state.showAddComputer ? "sm" : "chip sm", () => { state.showAddComputer = !state.showAddComputer; renderSettings(); })
+            : null
+        ), true),
       ...(devices.length === 0 ? [] : [
-        el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Paired Kids' Computers"),
         ...devices.map((d) => {
           const enrolledNames = new Set(kids.map((k) => k.status.child.username));
           const ownerU = (owner?.username || "").toLowerCase();
@@ -1416,12 +1461,9 @@
           );
         }),
       ]),
-      sync.role !== "spoke" ? el("div", { class: devices.length > 0 ? "divider" : "" },
-        el("div", { class: "card-head", style: "margin-bottom:8px;" },
-          el("div", null, el("div", { class: "row-title" }, "Add a Kid's Computer"),
-            el("div", { class: "kid-sub" }, "Install Vesper on the kid's PC (no flags) — click Claim here, then enter the code OR click Accept on the kid's PC.")),
-          btn("Scan", "sm", scanForKidComputers)
-        ),
+      sync.role !== "spoke" && showPairDrawer ? el("div", { class: devices.length > 0 ? "divider" : "" },
+        el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Add a Kid's Computer"),
+        el("div", { class: "kid-sub mb-8" }, "Install Vesper on the kid's PC (no flags) — click Claim here, then enter the code OR click Accept on the kid's PC."),
         codeLine(INSTALL_CMD, "Install command copied", "Copy", "mb-10"),
         el("div", { class: "btn-row gap-6 mb-10" },
           makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
@@ -1429,8 +1471,8 @@
         ),
         !webAccess.lan_enabled ? el("div", { class: "kid-sub mb-8" },
           ts.serve_active
-            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) below."
-            : "Enable Tailscale Serve or Home Wi-Fi (LAN) below so kid computers can discover this Hub."
+            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) under Access & Security."
+            : "Enable Tailscale Serve or Home Wi-Fi (LAN) under Access & Security so kid computers can discover this Hub."
         ) : null,
         webAccess.ufw_active ? codeLine(`sudo ufw allow ${webAccess.local_port || 8480}/tcp && sudo ufw allow 8481/udp`, "UFW LAN discovery command copied", "Copy UFW (Home Wi-Fi)", "mb-10") : null,
         unclaimed.length === 0
@@ -1463,9 +1505,16 @@
     // 2. Household Child Accounts
     const uInput = el("input", { type: "text", placeholder: "Linux username (e.g. alex)", required: "true" });
     const dInput = el("input", { type: "text", placeholder: "Display name (e.g. Alex)" });
+    const localCands = setup.candidate_accounts || [];
+    const showAccountDrawer = kids.length === 0 || localCands.length > 0 || state.showAddAccount;
     out.push(el("div", { class: "card" },
-      makeEyebrow("02 · Household Accounts", `${kids.length} enrolled`),
-      ...(kids.length === 0 ? [el("div", { class: "empty" }, "No enrolled child accounts yet (kids on separate PCs can be auto-enrolled when you Claim their PC above).")]
+      el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
+        makeEyebrow("02 · Household Accounts", `${kids.length} enrolled`),
+        kids.length > 0 && localCands.length === 0
+          ? btn(state.showAddAccount ? "Close" : "+ Add Account", state.showAddAccount ? "sm" : "chip sm", () => { state.showAddAccount = !state.showAddAccount; renderSettings(); })
+          : null
+      ),
+      ...(kids.length === 0 ? [el("div", { class: "empty" }, "No enrolled child accounts yet (kids on separate PCs are auto-enrolled when you Claim their PC above).")]
         : kids.map((k) => {
             const c = k.status.child;
             const confirming = state.confirmRemoveKid === c.username;
@@ -1478,29 +1527,30 @@
               ) : btn("Remove", "danger sm", () => { state.confirmRemoveKid = c.username; renderSettings(); })
             );
           })),
-      el("div", { class: "divider" },
+      showAccountDrawer ? el("div", { class: kids.length > 0 ? "divider" : "mt-8" },
         el("div", { class: "kid-sub mb-8" }, "Starter preset for new child accounts:"),
         presetChips(renderSettings),
-        candidateButtons(setup.candidate_accounts || []),
+        candidateButtons(localCands),
         el("form", {
-          onSubmit: async (e) => { e.preventDefault(); if (await enrollChildWithPreset(uInput.value, dInput.value, state.enrollPreset)) { uInput.value = ""; dInput.value = ""; } },
+          onSubmit: async (e) => { e.preventDefault(); if (await enrollChildWithPreset(uInput.value, dInput.value, state.enrollPreset)) { uInput.value = ""; dInput.value = ""; state.showAddAccount = false; } },
         }, el("div", { class: "form-grid two" }, field("Linux username", uInput), field("Display name", dInput)), el("div", { class: "btn-row mt-12" }, submitBtn("Enroll Child", "hot sm")))
-      )
+      ) : null
     ));
 
-    // 3. Combined Access, Ownership & Parent PIN (1 compact card instead of 4!)
+    // 3. Collapsible: Access, Ownership & Parent PIN
     const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
     const pinInput = pinInputEl("4–32 characters");
     const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
     const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
-    out.push(el("div", { class: !owner ? "card hotp" : "card" },
-      cardHead("03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale", owner ? owner.display_name : "Unclaimed Household",
-        owner ? `@${owner.username}${owner.tailscale_login ? ` · ${owner.tailscale_login}` : ""}` : "Claim ownership to bind this machine to your guardian account.",
-        el("div", { class: "btn-row gap-6" },
-          makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),
-          makePill(webAccess.lan_enabled ? "ok" : "", webAccess.lan_enabled ? "LAN On" : "Local"),
-          makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale On" : "Tailscale Off")
-        ), true),
+    const accessNeedsAttention = !owner || !setup.pin_configured || (!ts.serve_active && !webAccess.lan_enabled);
+    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale",
+      owner ? `${owner.display_name} (@${owner.username})` : "Unclaimed Household",
+      el("div", { class: "btn-row gap-6" },
+        makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),
+        webAccess.lan_enabled ? makePill("ok", "LAN On") : null,
+        makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale On" : "Tailscale Off")
+      ),
+      accessNeedsAttention,
       el("div", { class: "form-grid two" },
         el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false); } },
           field("Primary Guardian Name", ownerEdit),
@@ -1581,7 +1631,9 @@
               const r = res?.data?.payload;
               return r?.update_available ? `Vesper v${r.latest_version} is available!` : `Up to date (v${r?.current_version || hubVerSet})`;
             })),
-            relInfo.update_available ? btn("Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`)) : null
+            relInfo.update_available
+              ? btn(maintDevices.length > 1 ? `Update All (${maintDevices.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`))
+              : (maintDevices.length > 1 ? btn("Update All Machines", "sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null)
           )
         ),
         el("form", {
@@ -1599,7 +1651,6 @@
           el("div", { class: "btn-row" }, submitBtn("Save Auto-Update", "sm"))
         )
       ),
-      maintDevices.length > 1 ? el("div", { class: "btn-row mb-10" }, btn("Update All Machines", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines"))) : null,
       ...maintDevices.map((d) => {
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
         const sd = syncList.find((x) => x.device_id === d.device_id);
@@ -1654,11 +1705,13 @@
     out.push(collapsibleCard("gliff", "Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
       makePill(remoteReady ? "ok" : "warn", remoteReady ? `${(remote.keys || []).length} Key${(remote.keys || []).length === 1 ? "" : "s"}` : "Setup Needed"),
       false,
-      el("div", { class: "btn-row mb-12 gap-6" },
-        makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
-        makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
-        makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
-      ),
+      remoteReady
+        ? el("div", { class: "btn-row mb-12 gap-6" }, makePill("ok", "Gliff Ready"))
+        : el("div", { class: "btn-row mb-12 gap-6" },
+            makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
+            makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
+            makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
+          ),
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Child Remote Access"),
       ...((remote.children || []).length === 0 ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
         : remote.children.map((rk) => {

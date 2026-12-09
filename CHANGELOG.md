@@ -2,6 +2,15 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.13] — 2026-12-08
+
+### Changed
+- **UI streamlining & deduplication across Guardian Console and Omarchy bar (`web/app.js`, `Panel.qml`)**:
+  - **Overview**: Trimmed each child card from 12 inline buttons down to a crisp 6-button primary row (`+15m`, `+30m`, `+1h`, `Focus`, `Lock`, `More ▾`, `Rules →`) with rewards, Time Bank, per-child No School, and Gliff Assist tucked cleanly under `More ▾` — scaling cleanly to multi-child households. Simplified the Household bar (removed duplicate `Pause 30m`, toggling `Pause All` / `Resume All`) and switched the 4th KPI from static `Tailscale :8443` to live `Computers (online/total)` once configured.
+  - **Rules**: Renumbered cards cleanly (`01`–`04`, replacing `01b`), tucked the Add Focus Window and 7-field Custom App Rule forms behind `+ Add Window` / `+ Custom Rule` toggles, and hid sub-browser options when managed browser policies are disabled.
+  - **Setup & Settings**: Collapsed the pairing install box behind `+ Add Computer` once devices are paired (auto-opening whenever an unclaimed PC appears), collapsed manual account enrollment behind `+ Add Account`, made `03 · Access & Security` collapsible once configured, removed duplicate update buttons in Maintenance, and replaced 3 Gliff plumbing pills with a single `Gliff Ready` pill when ready.
+  - **Parent Omarchy bar popout (`Panel.qml`)**: Removed 4 redundant static config rows (`Owner`, `Tailscale PWA`, `Parent PIN`, `Enrolled kids`) once configured, fixed a double separator for multi-child households, and hid `Resume All` unless a child is currently paused.
+
 ## [0.10.12] — 2026-12-08
 
 ### Added
