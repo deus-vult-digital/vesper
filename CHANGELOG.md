@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.10] — 2026-12-08
+
+### Added
+- **Update toast & 1-click Omarchy shell reload in the bar popout (`Service.qml`, `Panel.qml`, `lib/Model.js`, `i18n/en.json`)**:
+  - Automatically detects when `vesperd` upgrades ahead of the QML plugin loaded in Quickshell (`Model.needsPluginReload`).
+  - Sends a single non-intrusive desktop notification (`Vesper updated to vX.Y.Z`) and displays a calm accent banner right inside the Vesper bar popout with a 1-click **Restart Omarchy Shell** button.
+  - Launches `omarchy-restart-shell` in an independent user systemd scope (`systemd-run --user --no-block --collect omarchy-restart-shell`) so the restart completes cleanly without being terminated when Quickshell exits.
+
 ## [0.10.9] — 2026-12-08
 
 ### Fixed

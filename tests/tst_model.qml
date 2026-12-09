@@ -434,4 +434,14 @@ TestCase {
     compare(evt.requestMins, 15)
     compare(evt.requestNote, "Please!")
   }
+
+  function test_needs_plugin_reload_semver() {
+    verify(Model.needsPluginReload("0.10.9", "0.10.10"))
+    verify(Model.needsPluginReload("0.9.2", "0.10.0"))
+    verify(Model.needsPluginReload("0.10.10", "1.0.0"))
+    verify(!Model.needsPluginReload("0.10.10", "0.10.10"))
+    verify(!Model.needsPluginReload("0.10.10", "0.10.9"))
+    verify(!Model.needsPluginReload("", "0.10.10"))
+    verify(!Model.needsPluginReload("0.10.10", ""))
+  }
 }

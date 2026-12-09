@@ -18,7 +18,9 @@ Item {
   property int configuredRefreshSeconds: 30
 
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
-  readonly property string pluginVersion: (familyState && familyState.daemonVersion) ? String(familyState.daemonVersion) : ((manifest && manifest.version) ? String(manifest.version) : "")
+  readonly property string loadedPluginVersion: (manifest && manifest.version) ? String(manifest.version).trim() : ""
+  readonly property string pluginVersion: (familyState && familyState.daemonVersion) ? String(familyState.daemonVersion) : loadedPluginVersion
+  readonly property bool shellReloadRecommended: Model.needsPluginReload(loadedPluginVersion, familyState ? familyState.daemonVersion : "")
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
   readonly property string helperCommand: {
     let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
@@ -42,6 +44,8 @@ Item {
   property bool busy: false
   property bool actionBusy: false
   property bool setupBusy: false
+  property bool shellRestarting: false
+  property string notifiedReloadVersion: ""
   property string actionStatus: ""
   property bool actionOk: false
   property int refreshGeneration: 0
@@ -127,6 +131,14 @@ Item {
       openProc.command = ["vesper-console"]
     }
     openProc.running = true
+    return true
+  }
+
+  function restartOmarchyShell() {
+    if (shellRestartProc.running || root.shellRestarting) return false
+    root.shellRestarting = true
+    shellRestartProc.command = ["systemd-run", "--user", "--no-block", "--collect", "omarchy-restart-shell"]
+    shellRestartProc.running = true
     return true
   }
 
@@ -322,6 +334,14 @@ Item {
         let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
         root.familyState = next
         root.statusUpdated(next)
+        if (Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion) && next.daemonVersion !== root.notifiedReloadVersion) {
+          root.notifiedReloadVersion = next.daemonVersion
+          root.sendNotification(
+            "Vesper updated to v" + next.daemonVersion,
+            "Open Vesper in the bar and click Restart Omarchy Shell to load the new tray UI.",
+            "normal"
+          )
+        }
         if (Model.isParentView(next) && next.pendingRequests > 0 && next.pendingRequestItems.length === 0) {
           root.refreshPendingRequestsFallback()
         }
@@ -524,6 +544,18 @@ Item {
   }
 
   Process { id: notifyProc }
+
+  Process {
+    id: shellRestartProc
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.shellRestarting = false
+        root.actionOk = false
+        root.actionStatus = "Could not restart Omarchy shell"
+        root.requestSent(false, root.actionStatus)
+      }
+    }
+  }
 
   Commons.ShellIpc {
     enabled: true

@@ -289,6 +289,45 @@ Ui.Panel {
           }
         }
 
+        // Reload suggestion when vesperd has updated ahead of the loaded QML plugin
+        Rectangle {
+          visible: root.famService && root.famService.shellReloadRecommended
+          width: parent.width
+          implicitHeight: reloadCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: Qt.alpha(Commons.Color.accent, 0.12)
+          border.width: 1
+          border.color: Qt.alpha(Commons.Color.accent, 0.45)
+
+          Column {
+            id: reloadCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(6)
+
+            BodyLabel {
+              font.bold: true
+              text: strings.t("update.reloadTitle").arg(root.pluginVersion)
+            }
+
+            BodyLabel {
+              opacity: 0.78
+              text: strings.t("update.reloadBody")
+            }
+
+            ActionBtn {
+              width: parent.width
+              enabled: !root.famService || !root.famService.shellRestarting
+              text: (root.famService && root.famService.shellRestarting) ? strings.t("update.reloading") : strings.t("update.reloadAction")
+              onClicked: {
+                if (root.famService) root.famService.restartOmarchyShell()
+              }
+            }
+          }
+        }
+
         // Gliff & Focus banners (kid view only)
         AccentBanner {
           visible: root.isKidView && root.remoteViewing
