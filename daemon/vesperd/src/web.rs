@@ -151,11 +151,20 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let req = match read_http_request(&mut reader).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err((status, msg)) => {
+    let req = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_http_request(&mut reader),
+    )
+    .await
+    {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) => return,
+        Ok(Err((status, msg))) => {
             let _ = write_json(&mut write_half, status, &json!({ "error": msg }), None).await;
+            return;
+        }
+        Err(_) => {
+            let _ = write_json(&mut write_half, 408, &json!({ "error": "request timeout" }), None).await;
             return;
         }
     };
@@ -277,7 +286,13 @@ async fn try_handle_download<W: AsyncWrite + Unpin>(
         }
     }
 
-    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    let decoded_segs: Vec<String> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .map(url_decode_segment)
+        .collect();
+    let segs: Vec<&str> = decoded_segs.iter().map(String::as_str).collect();
     if let ["api", "kids", username, "report.csv"] = segs.as_slice() {
         let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
         match state.handle_request(admin, Request::GetReport { username: (*username).to_string(), days }) {
@@ -509,7 +524,14 @@ async fn route_api(
     actor: &str,
     auth_mode: &str,
 ) -> (u16, Value) {
-    let segs: Vec<&str> = req.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let decoded_segs: Vec<String> = req
+        .path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(url_decode_segment)
+        .collect();
+    let segs: Vec<&str> = decoded_segs.iter().map(String::as_str).collect();
     let run = |r: Request| response_to_http(state.handle_request(admin, r));
     let bad = |e: String| (400, json!({ "error": e }));
 
@@ -674,9 +696,14 @@ async fn route_api(
         ("POST", ["api", "setup", "claim-owner"]) => {
             let v = json_body!();
             let ts_login: Option<String> = opt!(v, "tailscale_login");
+            let effective_ts_login = if auth_mode == "tailscale" {
+                ts_login.or_else(|| Some(actor.to_string()))
+            } else {
+                ts_login
+            };
             run(Request::ClaimOwner {
                 display_name: opt!(v, "display_name"),
-                tailscale_login: ts_login.or_else(|| Some(actor.to_string())),
+                tailscale_login: effective_ts_login,
                 pin: opt!(v, "pin"),
                 enable_tailscale: def!(v, "enable_tailscale", false),
                 https_port: def!(v, "https_port", 8443),
@@ -761,7 +788,7 @@ async fn route_api(
             let v = json_body!();
             run(Request::AddCoGuardian { login: field!(v, "login") })
         }
-        ("DELETE", ["api", "setup", "guardians", login]) => run(Request::RemoveCoGuardian { login: url_decode_segment(login) }),
+        ("DELETE", ["api", "setup", "guardians", login]) => run(Request::RemoveCoGuardian { login: (*login).to_string() }),
         ("PUT", ["api", "settings", "rewards"]) => {
             let v = json_body!();
             run(Request::SetRewardPresets { presets: field!(v, "presets") })
@@ -1066,6 +1093,7 @@ fn status_reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",

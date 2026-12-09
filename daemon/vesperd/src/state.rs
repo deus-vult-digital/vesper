@@ -517,11 +517,18 @@ impl DaemonState {
 
     pub fn get_web_access_status(&self) -> WebAccessStatus {
         let (lan_enabled, local_port) = self.tcp_web_binding();
+        let mut lan_urls: Vec<String> = probe_lan_ipv4_addrs()
+            .into_iter()
+            .map(|ip| format!("http://{ip}:{local_port}"))
+            .collect();
+        if lan_urls.is_empty() && self.dry_run && lan_enabled {
+            lan_urls.push(format!("http://127.0.0.1:{local_port}"));
+        }
         WebAccessStatus {
             local_port,
             local_url: format!("http://127.0.0.1:{local_port}"),
             lan_enabled,
-            lan_urls: probe_lan_ipv4_addrs().into_iter().map(|ip| format!("http://{ip}:{local_port}")).collect(),
+            lan_urls,
             ufw_active: probe_ufw_active(),
         }
     }
@@ -774,8 +781,18 @@ impl DaemonState {
                     }
                 }
                 pol.blocked_domains.sort();
-                if pol.enabled || !pol.blocked_domains.is_empty() {
-                    fp_parts.push(format!("{}:{}:{}:{}", child.uid, pol.enabled, pol.apply_browser_policies, pol.blocked_domains.join(",")));
+                if pol.enabled || pol.apply_browser_policies || !pol.blocked_domains.is_empty() {
+                    fp_parts.push(format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        child.uid,
+                        pol.enabled,
+                        pol.apply_browser_policies,
+                        pol.block_doh_dot,
+                        pol.force_safe_search,
+                        pol.disable_incognito,
+                        pol.disable_devtools,
+                        pol.blocked_domains.join(",")
+                    ));
                     out.push((child.uid, pol));
                 }
             }
@@ -1368,8 +1385,14 @@ impl DaemonState {
     ) -> Response {
         let existing = self.get_owner();
         let caller_ts = peer.username.strip_prefix("tailscale:").map(str::trim);
+        let caller_local = if caller_ts.is_none() {
+            Some(peer.username.strip_prefix("local:").unwrap_or(&peer.username).trim())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         if let Some(ref cur) = existing {
-            let same_local = !peer.username.starts_with("tailscale:") && (peer.uid == 0 || cur.username.eq_ignore_ascii_case(&peer.username));
+            let same_local = caller_local.is_some_and(|u| peer.uid == 0 || cur.username.eq_ignore_ascii_case(u));
             let same_ts = caller_ts.is_some_and(|t| cur.tailscale_login.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(t)));
             if !same_local && !same_ts {
                 return Response::err(ErrorCode::Forbidden, format!("household owner is already claimed by '{}' ({})", cur.display_name, cur.username));
@@ -1393,8 +1416,15 @@ impl DaemonState {
             .or_else(|| existing.as_ref().and_then(|o| o.tailscale_login.clone()))
             .or(ts_probe.login_name);
 
-        let (owner_username, owner_uid) = if !peer.username.starts_with("tailscale:") {
-            (peer.username.clone(), peer.uid)
+        let (owner_username, owner_uid) = if let Some(local_user) = caller_local {
+            let resolved_uid = if peer.uid != 0 {
+                peer.uid
+            } else {
+                uid_for_username(local_user)
+                    .or_else(|| existing.as_ref().filter(|o| o.username.eq_ignore_ascii_case(local_user)).map(|o| o.uid))
+                    .unwrap_or(0)
+            };
+            (local_user.to_string(), resolved_uid)
         } else if let Some(ref cur) = existing {
             (cur.username.clone(), cur.uid)
         } else {
@@ -1504,6 +1534,7 @@ impl DaemonState {
         };
         match res {
             Ok(()) => {
+                self.sync_web_policies();
                 self.sync_remote_authorized_keys();
                 Response::ok(ResponseData::Removed { username: username.to_string() })
             }
@@ -2604,6 +2635,7 @@ impl DaemonState {
                     schedules: store.get_schedules(kid.uid).unwrap_or_default(),
                     app_rules: store.list_app_rules(kid.uid).unwrap_or_default(),
                     web_policy: store.get_web_policy(kid.uid).unwrap_or_default(),
+                    web_rules: store.list_web_rules(kid.uid).unwrap_or_default(),
                     remote_enabled: store.is_child_remote_enabled(kid.uid).unwrap_or(false),
                     focus_windows: store.list_focus_windows(kid.uid).unwrap_or_default(),
                     time_bank_mins: store.get_time_bank_mins(kid.uid).unwrap_or(0),
@@ -2622,10 +2654,25 @@ impl DaemonState {
     }
 
     fn handle_import_config(&self, peer: &PeerIdentity, backup: ConfigBackup) -> Response {
+        let mut normalized_web_rules: Vec<Vec<vesper_common::protocol::WebRule>> = Vec::with_capacity(backup.children.len());
         for c in &backup.children {
             if let Err(msg) = validate_web_policy(&c.web_policy) {
                 return Response::err(ErrorCode::BadRequest, format!("invalid web policy for '{}': {msg}", c.username));
             }
+            let mut clean_rules = Vec::with_capacity(c.web_rules.len());
+            for rule in &c.web_rules {
+                let clean_domain = match normalize_rule_domain(&rule.domain) {
+                    Ok(d) => d,
+                    Err(msg) => return Response::err(ErrorCode::BadRequest, format!("invalid web rule for '{}': {msg}", c.username)),
+                };
+                if rule.action == WebRuleAction::Limit && rule.daily_limit_mins.is_none_or(|m| m == 0 || m > 1440) {
+                    return Response::err(ErrorCode::BadRequest, format!("invalid web rule daily_limit_mins for '{}' ({clean_domain})", c.username));
+                }
+                let mut r = rule.clone();
+                r.domain = clean_domain;
+                clean_rules.push(r);
+            }
+            normalized_web_rules.push(clean_rules);
         }
         if !backup.reward_presets.is_empty()
             && let err @ Response::Error { .. } = self.handle_set_reward_presets(peer, backup.reward_presets.clone())
@@ -2639,7 +2686,7 @@ impl DaemonState {
         let (mut children_updated, mut children_skipped) = (0usize, 0usize);
         {
             let store = self.lock_store();
-            for entry in &backup.children {
+            for (entry, web_rules) in backup.children.iter().zip(normalized_web_rules.iter()) {
                 let child = match store.get_child_by_username(&entry.username).ok().flatten() {
                     Some(c) => c,
                     None => match uid_for_username(&entry.username)
@@ -2658,6 +2705,7 @@ impl DaemonState {
                     &entry.app_rules, &store.active_grants(child.uid, Utc::now()).unwrap_or_default(),
                 );
                 let _ = store.set_web_policy(child.uid, &entry.web_policy);
+                let _ = store.replace_synced_web_rules(child.uid, web_rules);
                 let _ = store.set_child_remote_enabled(child.uid, entry.remote_enabled);
                 let _ = store.replace_focus_windows(child.uid, &entry.focus_windows);
                 let _ = store.set_time_bank_mins(child.uid, entry.time_bank_mins);
@@ -2942,8 +2990,18 @@ impl DaemonState {
                     }
                 }
                 pol.blocked_domains.sort();
-                if pol.enabled || !pol.blocked_domains.is_empty() {
-                    parts.push(format!("{}:{}:{}:{}", child.uid, pol.enabled, pol.apply_browser_policies, pol.blocked_domains.join(",")));
+                if pol.enabled || pol.apply_browser_policies || !pol.blocked_domains.is_empty() {
+                    parts.push(format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        child.uid,
+                        pol.enabled,
+                        pol.apply_browser_policies,
+                        pol.block_doh_dot,
+                        pol.force_safe_search,
+                        pol.disable_incognito,
+                        pol.disable_devtools,
+                        pol.blocked_domains.join(",")
+                    ));
                 }
             }
             parts.join("|")
@@ -2989,13 +3047,12 @@ impl DaemonState {
             let session_active = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked && !s.idle);
             let can_accrue = session_active && allowed_active_uids.contains(&uid);
 
-            let (rules, grants, used_before, holiday_today, focus) = {
+            let (rules, grants, holiday_today, focus) = {
                 let store = self.lock_store();
                 let holiday = store.get_child_holiday_date(uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 (
                     store.list_app_rules(uid).unwrap_or_default(),
                     store.active_grants(uid, now_utc).unwrap_or_default(),
-                    store.app_active_secs_on_date(uid, today, &app_key).unwrap_or(0),
                     holiday,
                     effective_focus(&store, uid, &now_local, holiday),
                 )
@@ -3005,6 +3062,16 @@ impl DaemonState {
             if !is_trackable_user_app(rep, matched_rule.is_some(), &known_desktop_bins) {
                 continue;
             }
+            let used_before = {
+                let store = self.lock_store();
+                if let Some(rule) = matched_rule
+                    && rule.match_type == AppMatchType::Category
+                {
+                    store.category_active_secs_on_date(uid, today, &rule.match_value).unwrap_or(0)
+                } else {
+                    store.app_active_secs_on_date(uid, today, &app_key).unwrap_or(0)
+                }
+            };
             let resolved_label = friendly_app_label(rep, &known_desktop_bins, &known_steam_names);
             let display_label = matched_rule.map_or(resolved_label.as_str(), |r| r.label.as_str());
             let focus_blocks = focus.active

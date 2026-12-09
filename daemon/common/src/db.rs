@@ -693,6 +693,15 @@ impl Store {
         Ok(secs.unwrap_or(0).max(0) as u64)
     }
 
+    pub fn category_active_secs_on_date(&self, child_uid: u32, date: NaiveDate, category: &str) -> DbResult<u64> {
+        let secs: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(active_secs), 0) FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 AND LOWER(COALESCE(category, '')) = LOWER(?3)",
+            params![child_uid, date.format("%Y-%m-%d").to_string(), category.trim()],
+            |r| r.get(0),
+        )?;
+        Ok(secs.max(0) as u64)
+    }
+
     pub fn app_usage_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<Vec<AppUsageDay>> {
         self.query_vec(
             "SELECT date, app_key, app_label, category, active_secs, blocked_attempts FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 ORDER BY active_secs DESC, blocked_attempts DESC LIMIT 32",

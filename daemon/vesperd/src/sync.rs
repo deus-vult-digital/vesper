@@ -398,6 +398,24 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             );
         }
 
+        // Remove local children that were deleted on the Hub so stale limits/policies do not linger.
+        let hub_usernames: std::collections::HashSet<&str> = resp.children.iter().map(|b| b.username.as_str()).collect();
+        if let Ok(local_children) = store.list_children() {
+            for existing in local_children {
+                if !hub_usernames.contains(existing.username.as_str())
+                    && store.remove_child(&existing.username).is_ok()
+                {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        "sync",
+                        "child_removed",
+                        &format!("removed {} (deleted on Hub)", existing.username),
+                    );
+                    info!(username = %existing.username, "removed local child deleted on Hub");
+                }
+            }
+        }
+
         if let Some(ref keys) = resp.remote_keys {
             let _ = store.replace_remote_keys(keys);
         }

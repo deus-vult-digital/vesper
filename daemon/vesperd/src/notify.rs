@@ -1,4 +1,4 @@
-use vesper_common::protocol::Event;
+use vesper_common::protocol::{Event, RequestKind, TimeRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -68,17 +68,15 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                     }
                     match evt {
                         Event::RequestCreated { request } if cfg.on_requests => {
-                            let title = format!("Vesper: {} asked for time", request.username);
-                            let note_part = request
-                                .note
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(|n| format!(" — \"{n}\""))
-                                .unwrap_or_default();
-                            let body = format!(
-                                "{} requested +{}m ({:?}){}",
-                                request.username, request.requested_mins, request.kind, note_part
-                            );
+                            let display_name = state
+                                .lock_store()
+                                .get_child_by_username(&request.username)
+                                .ok()
+                                .flatten()
+                                .map(|c| c.display_name)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| request.username.clone());
+                            let (title, body) = format_request_notification(&display_name, &request);
                             if let Err(e) =
                                 post_notification(&cfg, &title, &body, "high", Some("requests")).await
                             {
@@ -220,9 +218,87 @@ async fn post_notification(
         .map_err(|e| format!("webhook returned error: {e}"))
 }
 
+pub fn format_request_notification(display_name: &str, request: &TimeRequest) -> (String, String) {
+    let name = if display_name.trim().is_empty() {
+        request.username.as_str()
+    } else {
+        display_name.trim()
+    };
+    let mins = request.requested_mins;
+    let note_part = request
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!(" — \"{n}\""))
+        .unwrap_or_default();
+    match request.kind {
+        RequestKind::MoreTime => (
+            format!("Vesper: {name} asked for +{mins}m"),
+            format!("{name} requested +{mins}m of screen time{note_part}"),
+        ),
+        RequestKind::DowntimeBypass => (
+            format!("Vesper: {name} asked for +{mins}m bedtime bypass"),
+            format!("{name} requested +{mins}m past bedtime/downtime{note_part}"),
+        ),
+        RequestKind::UnlockApp => {
+            if let Some(target) = request.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                (
+                    format!("Vesper: {name} asked to unlock {target}"),
+                    format!("{name} requested +{mins}m for {target}{note_part}"),
+                )
+            } else {
+                (
+                    format!("Vesper: {name} asked to unlock an app"),
+                    format!("{name} requested +{mins}m to unlock an app{note_part}"),
+                )
+            }
+        }
+    }
+}
+
 fn sanitize_header(raw: &str) -> String {
     raw.chars()
         .filter(|c| !c.is_control())
         .take(180)
         .collect::<String>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use vesper_common::protocol::RequestStatus;
+
+    fn sample_req(kind: RequestKind, target: Option<&str>, note: Option<&str>) -> TimeRequest {
+        TimeRequest {
+            id: "req-1".into(),
+            child_uid: 1001,
+            username: "maya".into(),
+            kind,
+            target: target.map(ToOwned::to_owned),
+            requested_mins: 20,
+            note: note.map(ToOwned::to_owned),
+            status: RequestStatus::Pending,
+            created_at: Utc::now(),
+            resolved_at: None,
+            resolved_by: None,
+        }
+    }
+
+    #[test]
+    fn request_notifications_use_display_name_and_plain_english() {
+        let (t1, b1) = format_request_notification("Maya", &sample_req(RequestKind::MoreTime, None, Some("Finishing homework")));
+        assert_eq!(t1, "Vesper: Maya asked for +20m");
+        assert_eq!(b1, "Maya requested +20m of screen time — \"Finishing homework\"");
+        assert!(!b1.contains("MoreTime"));
+
+        let (t2, b2) = format_request_notification("Maya", &sample_req(RequestKind::DowntimeBypass, None, None));
+        assert_eq!(t2, "Vesper: Maya asked for +20m bedtime bypass");
+        assert_eq!(b2, "Maya requested +20m past bedtime/downtime");
+
+        let (t3, b3) = format_request_notification("Maya", &sample_req(RequestKind::UnlockApp, Some("Minecraft"), None));
+        assert_eq!(t3, "Vesper: Maya asked to unlock Minecraft");
+        assert_eq!(b3, "Maya requested +20m for Minecraft");
+    }
 }

@@ -201,11 +201,12 @@ pub fn render_firefox_policy(policy: &WebFilterPolicy) -> Value {
             filter.insert("Block".to_string(), json!(blocked));
         }
         if !policy.allowed_domains.is_empty() {
-            let allowed: Vec<String> = policy
-                .allowed_domains
-                .iter()
-                .map(|d| format!("*://*.{}/*", d.trim().to_ascii_lowercase()))
-                .collect();
+            let mut allowed: Vec<String> = Vec::new();
+            for d in &policy.allowed_domains {
+                let clean = d.trim().to_ascii_lowercase();
+                allowed.push(format!("*://{clean}/*"));
+                allowed.push(format!("*://*.{clean}/*"));
+            }
             filter.insert("Exceptions".to_string(), json!(allowed));
         }
         policies.insert("WebsiteFilter".to_string(), Value::Object(filter));
@@ -241,11 +242,11 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
         }
     }
 
-    // 2. System browser policies (enabled via apply_browser_policies OR whenever active blocked_domains exist).
+    // 2. System browser policies (enabled via apply_browser_policies, DoH blocking, OR active blocked_domains).
     let active_browser: Vec<&WebFilterPolicy> = entries
         .iter()
         .map(|(_, p)| p)
-        .filter(|p| p.apply_browser_policies || !p.blocked_domains.is_empty())
+        .filter(|p| p.apply_browser_policies || !p.blocked_domains.is_empty() || (p.enabled && p.block_doh_dot))
         .collect();
 
     if active_browser.is_empty() {
@@ -285,10 +286,14 @@ fn merge_browser_policies(policies: &[&WebFilterPolicy]) -> WebFilterPolicy {
         allowed_domains: Vec::new(),
     };
     for p in policies {
-        out.block_doh_dot |= p.block_doh_dot;
-        out.force_safe_search |= p.force_safe_search;
-        out.disable_incognito |= p.disable_incognito;
-        out.disable_devtools |= p.disable_devtools;
+        if p.enabled || p.apply_browser_policies {
+            out.block_doh_dot |= p.block_doh_dot;
+        }
+        if p.apply_browser_policies {
+            out.force_safe_search |= p.force_safe_search;
+            out.disable_incognito |= p.disable_incognito;
+            out.disable_devtools |= p.disable_devtools;
+        }
         for d in &p.blocked_domains {
             if !out.blocked_domains.contains(d) {
                 out.blocked_domains.push(d.clone());
@@ -395,6 +400,27 @@ mod tests {
             ff["policies"]["WebsiteFilter"]["Block"],
             json!(["*://tiktok.com/*", "*://*.tiktok.com/*"])
         );
+        assert_eq!(
+            ff["policies"]["WebsiteFilter"]["Exceptions"],
+            json!(["*://wikipedia.org/*", "*://*.wikipedia.org/*"])
+        );
+    }
+
+    #[test]
+    fn web_rule_only_policy_does_not_force_safesearch_or_incognito() {
+        // Default WebFilterPolicy has apply_browser_policies=false, force_safe_search=true, disable_incognito=true.
+        // Adding a blocked domain from a per-site WebRule must NOT implicitly turn on SafeSearch or No-Incognito.
+        let pol = WebFilterPolicy {
+            blocked_domains: vec!["youtube.com".to_string()],
+            ..WebFilterPolicy::default()
+        };
+
+        let merged = merge_browser_policies(&[&pol]);
+        assert!(!merged.force_safe_search);
+        assert!(!merged.disable_incognito);
+        assert!(!merged.disable_devtools);
+        assert!(!merged.block_doh_dot);
+        assert_eq!(merged.blocked_domains, vec!["youtube.com".to_string()]);
     }
 
     #[test]

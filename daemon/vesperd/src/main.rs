@@ -1280,4 +1280,142 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn tcp_claim_owner_preserves_clean_username_and_does_not_overwrite_tailscale_login() {
+        let state = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&state),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        let ticket = match state.handle_request(&admin, Request::IssueWebTicket) {
+            Response::Ok { data: ResponseData::WebTicket { ticket, .. } } => ticket,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let r_ex = raw_tcp_http(addr, &post_json_req("/api/auth/ticket", "", &format!("{{\"ticket\":\"{ticket}\"}}"))).await;
+        let cookie = r_ex.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).and_then(|v| v.split(';').next()).unwrap().to_string();
+
+        let claim = post_json_req("/api/setup/claim-owner", &format!("Cookie: {cookie}\r\n"), r#"{"display_name":"Parent","pin":"482910"}"#);
+        let r_claim = raw_tcp_http(addr, &claim).await;
+        assert!(r_claim.starts_with("HTTP/1.1 200 OK"), "claim failed: {r_claim}");
+
+        let owner = state.get_owner().expect("owner saved");
+        assert_eq!(owner.username, "parent", "must strip local: prefix");
+        assert_ne!(owner.tailscale_login.as_deref(), Some("parent"), "must not copy Linux username into tailscale_login");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn category_app_limit_sums_usage_across_different_games() {
+        let state = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 180);
+        assert!(matches!(
+            state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "All Games".into(),
+                match_type: AppMatchType::Category,
+                match_value: "games".into(),
+                action: AppAction::Limit,
+                daily_limit_mins: Some(1),
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let t0 = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+
+        // Play Game A (steam:100) for 4 × 10s = 40s -> allowed (40s < 60s).
+        let game_a = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(4001, 1001, "game_a".into(), "game_a".into(), None, Some("100".into()), None),
+        ]);
+        for step in 0..4 {
+            state.tick(&sess, &game_a, Duration::from_secs(10), t0 + chrono::Duration::seconds(step * 10));
+        }
+        assert!(game_a.signals.lock().unwrap().is_empty(), "Game A should be allowed at 40s");
+
+        // Switch to Game B (steam:200) for 2 × 10s = +20s -> pooled category total hits 60s -> terminated!
+        let game_b = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(4002, 1001, "game_b".into(), "game_b".into(), None, Some("200".into()), None),
+        ]);
+        state.tick(&sess, &game_b, Duration::from_secs(10), t0 + chrono::Duration::seconds(40));
+        assert!(game_b.signals.lock().unwrap().is_empty(), "Game B should still be allowed at 50s total");
+        state.tick(&sess, &game_b, Duration::from_secs(10), t0 + chrono::Duration::seconds(50));
+        assert_eq!(*game_b.signals.lock().unwrap(), vec![(4002, false)], "Game B must be terminated once pooled category total crosses 60s");
+    }
+
+    #[tokio::test]
+    async fn config_backup_roundtrips_web_rules_and_spoke_prunes_hub_removed_children() {
+        let mut hub = make_state(15);
+        hub.sync.role = SyncRole::Hub;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&hub, &admin, "alex", 2001, "Alex");
+        enroll(&hub, &admin, "maya", 2002, "Maya");
+
+        assert!(matches!(
+            hub.handle_request(&admin, Request::UpsertWebRule {
+                username: "alex".into(),
+                domain: "tiktok.com".into(),
+                action: vesper_common::protocol::WebRuleAction::Block,
+                daily_limit_mins: None,
+                pause_mins: None,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::UpsertWebRule {
+                username: "alex".into(),
+                domain: "youtube.com".into(),
+                action: vesper_common::protocol::WebRuleAction::Limit,
+                daily_limit_mins: Some(30),
+                pause_mins: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Export & import into fresh daemon preserves web_rules.
+        let backup = match hub.handle_request(&admin, Request::ExportConfig) {
+            Response::Ok { data: ResponseData::ConfigExport(b) } => *b,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let alex_backup = backup.children.iter().find(|c| c.username == "alex").expect("alex in backup");
+        assert_eq!(alex_backup.web_rules.len(), 2);
+
+        let fresh = make_state(15);
+        enroll(&fresh, &admin, "alex", 2001, "Alex");
+        assert!(matches!(fresh.handle_request(&admin, Request::ImportConfig { backup: Box::new(backup) }), Response::Ok { .. }));
+        match fresh.handle_request(&admin, Request::ListWebRules { username: "alex".into() }) {
+            Response::Ok { data: ResponseData::WebRules { rules, .. } } => {
+                assert_eq!(rules.len(), 2);
+                assert!(rules.iter().any(|r| r.domain == "tiktok.com" && r.action == vesper_common::protocol::WebRuleAction::Block));
+                assert!(rules.iter().any(|r| r.domain == "youtube.com" && r.daily_limit_mins == Some(30)));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Hub removes maya -> Spoke sync prunes maya locally.
+        let mut spoke = make_state(15);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kid-laptop".into();
+        enroll(&spoke, &admin, "alex", 2001, "Alex");
+        enroll(&spoke, &admin, "maya", 2002, "Maya");
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        assert!(matches!(hub.handle_request(&admin, Request::RemoveChild { username: "maya".into() }), Response::Ok { .. }));
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        match spoke.handle_request(&admin, Request::ListChildren) {
+            Response::Ok { data: ResponseData::Children { children } } => {
+                assert_eq!(children.len(), 1);
+                assert_eq!(children[0].username, "alex");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }

@@ -766,6 +766,8 @@ pub struct ChildBackupEntry {
     pub app_rules: Vec<AppRule>,
     pub web_policy: WebFilterPolicy,
     #[serde(default)]
+    pub web_rules: Vec<WebRule>,
+    #[serde(default)]
     pub remote_enabled: bool,
     #[serde(default)]
     pub focus_windows: Vec<FocusWindow>,

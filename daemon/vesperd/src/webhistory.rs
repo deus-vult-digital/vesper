@@ -3,6 +3,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tracing::debug;
 use vesper_common::protocol::{WebDomainUsageDay, WebVisitRecord};
 
@@ -44,7 +46,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     for (browser, root) in &chromium_roots {
         for hist_path in find_profile_files(root, "History") {
             idx += 1;
-            if let Ok(rows) = read_chromium_history(&hist_path, uid, idx, cutoff_utc) {
+            if let Ok(rows) = read_chromium_history(&hist_path, uid, idx, cutoff_utc, &today_s) {
                 for (url_raw, title_raw, visited_at, visit_secs) in rows {
                     ingest_row(
                         browser,
@@ -72,7 +74,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     for (browser, root) in &firefox_roots {
         for places_path in find_profile_files(root, "places.sqlite") {
             idx += 1;
-            if let Ok(rows) = read_firefox_history(&places_path, uid, idx, cutoff_utc) {
+            if let Ok(rows) = read_firefox_history(&places_path, uid, idx, cutoff_utc, &today_s) {
                 for (url_raw, title_raw, visited_at) in rows {
                     ingest_row(
                         browser,
@@ -211,12 +213,50 @@ fn cleanup_snapshot(tmp: &Path) {
 
 type ChromiumVisitRow = (String, String, DateTime<Utc>, u64);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    wal_len: Option<u64>,
+    wal_mtime: Option<SystemTime>,
+    day_key: String,
+}
+
+fn file_stamp(src: &Path, day_key: &str) -> Option<FileStamp> {
+    let meta = fs::metadata(src).ok()?;
+    let wal_path = PathBuf::from(format!("{}-wal", src.display()));
+    let wal_meta = fs::metadata(&wal_path).ok();
+    Some(FileStamp {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+        wal_len: wal_meta.as_ref().map(|m| m.len()),
+        wal_mtime: wal_meta.and_then(|m| m.modified().ok()),
+        day_key: day_key.to_string(),
+    })
+}
+
+type HistoryCache = HashMap<PathBuf, (FileStamp, Vec<ChromiumVisitRow>)>;
+
+fn history_cache() -> &'static Mutex<HistoryCache> {
+    static CACHE: OnceLock<Mutex<HistoryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn read_chromium_history(
     src: &Path,
     uid: u32,
     idx: usize,
     cutoff_utc: DateTime<Utc>,
+    day_key: &str,
 ) -> Result<Vec<ChromiumVisitRow>, String> {
+    let stamp = file_stamp(src, day_key);
+    if let Some(ref st) = stamp
+        && let Ok(cache) = history_cache().lock()
+        && let Some((cached_stamp, rows)) = cache.get(src)
+        && cached_stamp == st
+    {
+        return Ok(rows.clone());
+    }
     let tmp = copy_sqlite_snapshot(src, uid, idx)?;
     let res = (|| -> Result<Vec<ChromiumVisitRow>, String> {
         let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -253,8 +293,18 @@ fn read_chromium_history(
         Ok(out)
     })();
     cleanup_snapshot(&tmp);
-    if let Err(ref e) = res {
-        debug!(path = %src.display(), error = %e, "skipped chromium history db");
+    match &res {
+        Ok(rows) => {
+            if let Some(st) = stamp
+                && let Ok(mut cache) = history_cache().lock()
+            {
+                if cache.len() >= 64 && !cache.contains_key(src) {
+                    cache.clear();
+                }
+                cache.insert(src.to_path_buf(), (st, rows.clone()));
+            }
+        }
+        Err(e) => debug!(path = %src.display(), error = %e, "skipped chromium history db"),
     }
     res
 }
@@ -264,7 +314,16 @@ fn read_firefox_history(
     uid: u32,
     idx: usize,
     cutoff_utc: DateTime<Utc>,
+    day_key: &str,
 ) -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
+    let stamp = file_stamp(src, day_key);
+    if let Some(ref st) = stamp
+        && let Ok(cache) = history_cache().lock()
+        && let Some((cached_stamp, rows)) = cache.get(src)
+        && cached_stamp == st
+    {
+        return Ok(rows.iter().map(|(u, t, dt, _)| (u.clone(), t.clone(), *dt)).collect());
+    }
     let tmp = copy_sqlite_snapshot(src, uid, idx)?;
     let res = (|| -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
         let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -295,8 +354,19 @@ fn read_firefox_history(
         Ok(out)
     })();
     cleanup_snapshot(&tmp);
-    if let Err(ref e) = res {
-        debug!(path = %src.display(), error = %e, "skipped firefox history db");
+    match &res {
+        Ok(rows) => {
+            if let Some(st) = stamp
+                && let Ok(mut cache) = history_cache().lock()
+            {
+                if cache.len() >= 64 && !cache.contains_key(src) {
+                    cache.clear();
+                }
+                let cached: Vec<ChromiumVisitRow> = rows.iter().map(|(u, t, dt)| (u.clone(), t.clone(), *dt, 0)).collect();
+                cache.insert(src.to_path_buf(), (st, cached));
+            }
+        }
+        Err(e) => debug!(path = %src.display(), error = %e, "skipped firefox history db"),
     }
     res
 }
@@ -363,8 +433,8 @@ pub fn normalize_url(raw: &str) -> Option<(String, String)> {
     };
 
     let mut clean = format!("{scheme}{host}{clean_pq}");
-    if clean.len() > MAX_URL_LEN {
-        clean.truncate(MAX_URL_LEN);
+    if clean.chars().count() > MAX_URL_LEN {
+        clean = clean.chars().take(MAX_URL_LEN).collect();
     }
     Some((domain, clean))
 }
@@ -391,6 +461,12 @@ mod tests {
         assert!(normalize_url("chrome://settings").is_none());
         assert!(normalize_url("http://127.0.0.1:8480/").is_none());
         assert!(normalize_url("https://host.example.ts.net:8443/").is_none());
+
+        // Multi-byte UTF-8 characters near the 240-char cap must truncate cleanly without panicking.
+        let long_utf8 = format!("https://en.wikipedia.org/wiki/{}", "日本語テスト".repeat(60));
+        let (d_u, u_u) = normalize_url(&long_utf8).unwrap();
+        assert_eq!(d_u, "en.wikipedia.org");
+        assert_eq!(u_u.chars().count(), MAX_URL_LEN);
     }
 
     #[test]
