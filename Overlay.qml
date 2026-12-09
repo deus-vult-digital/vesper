@@ -16,6 +16,11 @@ Item {
   property bool opened: false
 
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
+  readonly property color surfaceBackground: Commons.Color.menu.background
+  readonly property color surfaceForeground: Commons.Color.menu.text
+  readonly property color surfaceScrim: Commons.Color.menu.scrim
+  readonly property color surfaceAccent: Commons.Color.accent
+  readonly property color surfaceUrgent: Commons.Color.urgent
   readonly property var famService: {
     if (!root.shell) return null
     var map = root.shell.services
@@ -166,7 +171,7 @@ Item {
       // Fullscreen scrim; clicking outside dismisses only when not hard-enforced.
       Rectangle {
         anchors.fill: parent
-        color: Commons.Color.menu.scrim
+        color: root.surfaceScrim
         opacity: root.opened ? 1 : 0
         Behavior on opacity {
           NumberAnimation {
@@ -182,16 +187,18 @@ Item {
       }
 
       // Centered themed dialog card; blocks backdrop click-through.
-      Rectangle {
+      Ui.BorderSurface {
         id: card
         anchors.centerIn: parent
         width: Math.min(Style.space(root.mode === "pair_request" ? 440 : 420), parent.width - Style.gapsOut * 2)
-        implicitHeight: cardColumn.implicitHeight + Style.space(44)
+        implicitHeight: cardColumn.implicitHeight + contentTopInset + contentBottomInset
         height: Math.min(implicitHeight, parent.height - Style.gapsOut * 2)
         radius: Style.cornerRadius
-        color: Commons.Color.menu.background
-        border.color: root.mode === "pair_request" ? Qt.alpha(Commons.Color.accent, 0.45) : Commons.Color.menu.border
-        border.width: Math.max(1, Style.space(1))
+        color: root.surfaceBackground
+        padding: Style.spacing.panelPadding
+        borderSpec: root.mode === "pair_request"
+          ? Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+          : Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
         scale: root.opened ? 1 : 0.96
         opacity: root.opened ? 1 : 0
 
@@ -219,7 +226,9 @@ Item {
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: parent.top
-          anchors.margins: Style.space(22)
+          anchors.leftMargin: card.contentLeftInset
+          anchors.rightMargin: card.contentRightInset
+          anchors.topMargin: card.contentTopInset
           spacing: Style.space(16)
 
           // Header
@@ -232,16 +241,16 @@ Item {
               width: Style.space(40)
               height: Style.space(40)
               radius: Style.cornerRadius
-              color: Qt.alpha(Commons.Color.accent, 0.14)
-              border.width: 1
-              border.color: Qt.alpha(Commons.Color.accent, 0.45)
+              color: Qt.alpha(root.surfaceAccent, 0.14)
+              border.width: Math.max(1, Style.normalBorderWidth)
+              border.color: Qt.alpha(root.surfaceAccent, 0.45)
               anchors.top: parent.top
 
               Text {
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
                 text: "\u{F0498}"
-                color: Commons.Color.accent
+                color: root.surfaceAccent
                 font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.title
               }
@@ -256,7 +265,7 @@ Item {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: strings.t("admin.pairEyebrow")
-                color: Commons.Color.accent
+                color: root.surfaceAccent
                 font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.bodySmall
                 font.bold: true
@@ -278,7 +287,7 @@ Item {
                   return strings.t("lock.dailyLimit")
                 }
                 wrapMode: Text.WordWrap
-                color: Commons.Color.menu.text
+                color: root.surfaceForeground
                 font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.title
                 font.bold: true
@@ -294,7 +303,7 @@ Item {
                     ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
                     : root.message)
                 wrapMode: Text.WordWrap
-                color: Commons.Color.menu.text
+                color: root.surfaceForeground
                 opacity: 0.72
                 font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.bodySmall
@@ -312,9 +321,9 @@ Item {
               width: parent.width
               implicitHeight: codeBoxCol.implicitHeight + Style.space(28)
               radius: Style.cornerRadius
-              color: Qt.alpha(Commons.Color.accent, 0.10)
-              border.width: 1
-              border.color: Qt.alpha(Commons.Color.accent, 0.42)
+              color: Qt.alpha(root.surfaceAccent, 0.10)
+              border.width: Math.max(1, Style.normalBorderWidth)
+              border.color: Qt.alpha(root.surfaceAccent, 0.42)
 
               Column {
                 id: codeBoxCol
@@ -330,8 +339,8 @@ Item {
                   textFormat: Text.PlainText
                   horizontalAlignment: Text.AlignHCenter
                   text: strings.t("admin.pairCodeLabel")
-                  color: Commons.Color.menu.text
-                  opacity: 0.58
+                  color: root.surfaceForeground
+                  opacity: 0.68
                   font.family: Style.font.menuFamily
                   font.pixelSize: Style.font.bodySmall
                   font.bold: true
@@ -343,7 +352,7 @@ Item {
                   textFormat: Text.PlainText
                   horizontalAlignment: Text.AlignHCenter
                   text: root.pairCode
-                  color: Commons.Color.menu.text
+                  color: root.surfaceForeground
                   font.family: Style.font.menuFamily
                   font.pixelSize: Math.max(Style.font.display + 6, Style.space(32))
                   font.bold: true
@@ -352,26 +361,19 @@ Item {
               }
             }
 
-            Rectangle {
-              width: parent.width
-              height: 1
-              color: Commons.Color.menu.border
-              opacity: 0.55
+            Ui.PanelSeparator {
+              foreground: root.surfaceForeground
             }
 
             Row {
               width: parent.width
               spacing: Style.space(10)
 
-              Ui.Button {
+              OverlayBtn {
                 width: Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairAccept")
-                bordered: true
                 active: true
-                focusable: true
                 enabled: !root.famService || !root.famService.actionBusy
-                foreground: Commons.Color.menu.text
-                fontFamily: Style.font.menuFamily
                 onClicked: {
                   if (root.famService && root.famService.acceptPairChallenge()) {
                     root.feedbackOk = true
@@ -380,14 +382,10 @@ Item {
                 }
               }
 
-              Ui.Button {
+              OverlayBtn {
                 width: parent.width - Style.space(10) - Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairDecline")
-                bordered: true
-                focusable: true
                 enabled: !root.famService || !root.famService.actionBusy
-                foreground: Commons.Color.menu.text
-                fontFamily: Style.font.menuFamily
                 onClicked: {
                   if (root.famService) root.famService.rejectPairChallenge()
                   root.dismiss()
@@ -404,15 +402,11 @@ Item {
 
             Repeater {
               model: [15, 30, 60]
-              delegate: Ui.Button {
+              delegate: OverlayBtn {
                 required property int modelData
                 width: (parent.width - Style.space(16)) / 3
                 text: modelData === 60 ? "+1h" : ("+" + modelData + "m")
-                bordered: true
-                focusable: true
                 selected: root.selectedMinutes === modelData
-                foreground: Commons.Color.menu.text
-                fontFamily: Style.font.menuFamily
                 onClicked: root.selectedMinutes = modelData
               }
             }
@@ -429,20 +423,17 @@ Item {
               width: parent.width
               placeholderText: strings.t("request.notePlaceholder")
               maximumLength: Model.MAX_NOTE_LEN
-              foreground: Commons.Color.menu.text
+              foreground: root.surfaceForeground
+              accent: root.surfaceAccent
               font.family: Style.font.menuFamily
               onAccepted: root.submitRequest()
             }
 
-            Ui.Button {
+            OverlayBtn {
               width: parent.width
               text: strings.t("request.send")
-              bordered: true
               active: true
-              focusable: true
               enabled: !root.waitingApproval && (!root.famService || !root.famService.actionBusy)
-              foreground: Commons.Color.menu.text
-              fontFamily: Style.font.menuFamily
               onClicked: root.submitRequest()
             }
           }
@@ -459,20 +450,17 @@ Item {
               password: true
               maximumLength: 32
               placeholderText: strings.t("pin.placeholder")
-              foreground: Commons.Color.menu.text
+              foreground: root.surfaceForeground
+              accent: root.surfaceAccent
               font.family: Style.font.menuFamily
               onAccepted: root.submitPin()
             }
 
-            Ui.Button {
+            OverlayBtn {
               width: parent.width
               text: strings.t("pin.submit")
-              bordered: true
               active: true
-              focusable: true
               enabled: !root.famService || !root.famService.actionBusy
-              foreground: Commons.Color.menu.text
-              fontFamily: Style.font.menuFamily
               onClicked: root.submitPin()
             }
           }
@@ -484,8 +472,7 @@ Item {
             textFormat: Text.PlainText
             text: root.feedbackText
             wrapMode: Text.WordWrap
-            color: root.feedbackOk ? Commons.Color.accent : Commons.Color.menu.text
-            opacity: root.feedbackOk ? 1 : 0.85
+            color: root.feedbackOk ? root.surfaceAccent : root.surfaceUrgent
             font.family: Style.font.menuFamily
             font.pixelSize: Style.font.bodySmall
           }
@@ -496,13 +483,9 @@ Item {
             width: parent.width
             spacing: Style.space(8)
 
-            Ui.Button {
+            OverlayBtn {
               width: (!root.enforced || root.famState.allowed) ? (parent.width - Style.space(8)) / 2 : parent.width
               text: root.showPinForm ? strings.t("request.section") : strings.t("pin.open")
-              bordered: true
-              focusable: true
-              foreground: Commons.Color.menu.text
-              fontFamily: Style.font.menuFamily
               onClicked: {
                 root.showPinForm = !root.showPinForm
                 root.feedbackText = ""
@@ -510,19 +493,24 @@ Item {
               }
             }
 
-            Ui.Button {
+            OverlayBtn {
               visible: !root.enforced || root.famState.allowed
               width: (parent.width - Style.space(8)) / 2
               text: strings.t("action.close")
-              bordered: true
-              focusable: true
-              foreground: Commons.Color.menu.text
-              fontFamily: Style.font.menuFamily
               onClicked: root.dismiss()
             }
           }
         }
       }
     }
+  }
+
+  component OverlayBtn: Ui.Button {
+    bordered: true
+    focusable: true
+    foreground: root.surfaceForeground
+    accent: root.surfaceAccent
+    fontFamily: Style.font.menuFamily
+    opacity: enabled ? 1.0 : 0.5
   }
 }

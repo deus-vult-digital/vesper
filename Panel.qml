@@ -15,6 +15,13 @@ Ui.Panel {
   readonly property bool showRemainingText: setting("showRemainingText", true) !== false
   readonly property bool hideWhenUnmanaged: setting("hideWhenUnmanaged", true) !== false
   readonly property string uiFont: root.bar ? root.bar.fontFamily : Style.font.family
+  // Popout cards paint Commons.Color.popups.background, so popout content must
+  // use popup surface tokens — never root.barForeground, which adapts to
+  // wallpaper luminance when the bar is transparent.
+  readonly property color panelForeground: Commons.Color.popups.text
+  readonly property color panelAccent: Commons.Color.accent
+  readonly property color panelUrgent: Commons.Color.urgent
+  readonly property color panelWarning: Commons.Color.warning
 
   readonly property var famService: {
     var sh = root.bar ? root.bar.shell : null
@@ -191,7 +198,7 @@ Ui.Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(320))
+    contentWidth: panel.fittedContentWidth(Style.space(340))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
     Ui.PanelKeyCatcher {
@@ -205,20 +212,20 @@ Ui.Panel {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        spacing: Style.space(12)
+        spacing: Style.spacing.panelGap
 
         // Hero
         Item {
           width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
+          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroRemaining.visible ? heroRemaining.implicitHeight : 0)
 
           Text {
             id: heroIcon
             textFormat: Text.PlainText
             text: root.shieldGlyph
             color: (root.isUrgent || (root.isParentView && root.famState.pendingRequests > 0))
-              ? (root.isUrgent && root.bar ? root.bar.urgent : Commons.Color.accent)
-              : root.barForeground
+              ? (root.isUrgent ? root.panelUrgent : root.panelAccent)
+              : (root.isWarning ? root.panelWarning : root.panelForeground)
             font.family: root.uiFont
             font.pixelSize: Style.font.display
             anchors.left: parent.left
@@ -228,8 +235,9 @@ Ui.Panel {
           Column {
             id: heroLabels
             anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(10)
+            anchors.leftMargin: typeof Style.heroTitleInset === "function" ? Style.heroTitleInset(heroIcon.width) : Style.space(12)
             anchors.right: heroRemaining.visible ? heroRemaining.left : parent.right
+            anchors.rightMargin: heroRemaining.visible ? Style.space(8) : 0
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
 
@@ -238,14 +246,23 @@ Ui.Panel {
               textFormat: Text.PlainText
               text: root.isParentView ? strings.t("app.title") : (root.famState.displayName || strings.t("app.title"))
               elide: Text.ElideRight
-              color: root.barForeground
+              color: root.panelForeground
               font.family: root.uiFont
               font.pixelSize: Style.font.title
               font.bold: true
             }
 
-            BodyLabel {
-              opacity: 0.72
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.isUrgent ? root.panelUrgent : root.panelForeground
+              opacity: root.isUrgent ? 0.92 : 0.65
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.capitalization: Font.AllUppercase
+              font.letterSpacing: 1.2
               text: {
                 if (!root.famState.daemonReachable) return strings.t("status.offline")
                 if (root.isParentView) {
@@ -280,7 +297,7 @@ Ui.Panel {
             visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.remainingLabel !== ""
             textFormat: Text.PlainText
             text: root.remainingLabel
-            color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : root.barForeground
+            color: root.isUrgent ? root.panelUrgent : (root.isWarning ? root.panelWarning : root.panelForeground)
             font.family: root.uiFont
             font.pixelSize: Style.font.title
             font.bold: true
@@ -295,9 +312,9 @@ Ui.Panel {
           width: parent.width
           implicitHeight: reloadCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
-          color: Qt.alpha(Commons.Color.accent, 0.12)
-          border.width: 1
-          border.color: Qt.alpha(Commons.Color.accent, 0.45)
+          color: Qt.alpha(root.panelAccent, 0.12)
+          border.width: Math.max(1, Style.normalBorderWidth)
+          border.color: Qt.alpha(root.panelAccent, 0.45)
 
           Column {
             id: reloadCol
@@ -319,6 +336,7 @@ Ui.Panel {
 
             ActionBtn {
               width: parent.width
+              active: true
               enabled: !root.famService || !root.famService.shellRestarting
               text: (root.famService && root.famService.shellRestarting) ? strings.t("update.reloading") : strings.t("update.reloadAction")
               onClicked: {
@@ -347,15 +365,20 @@ Ui.Panel {
           width: parent.width
           height: Style.space(6)
           radius: Math.min(Style.space(3), Style.cornerRadius)
-          color: Qt.alpha(root.barForeground, 0.16)
+          color: Qt.alpha(root.panelForeground, 0.16)
 
           Rectangle {
             width: Math.max(0, Math.min(parent.width, parent.width * root.progress))
             height: parent.height
             radius: parent.radius
-            color: root.isUrgent ? (root.bar ? root.bar.urgent : Commons.Color.accent) : Commons.Color.accent
+            color: root.isUrgent ? root.panelUrgent : (root.isWarning ? root.panelWarning : root.panelAccent)
             Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
           }
+        }
+
+        Ui.PanelSeparator {
+          visible: root.isParentView && root.famState.daemonReachable && (root.famState.pendingRequestItems.length > 0 || root.famState.children.length > 0)
+          foreground: root.panelForeground
         }
 
         // Pending time/app requests (parent view — Approve / Deny right from the bar)
@@ -364,7 +387,7 @@ Ui.Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.PanelSectionHeader { text: strings.t("parent.requests"); foreground: root.barForeground; fontFamily: root.uiFont }
+          SectionHeader { text: strings.t("parent.requests") }
           Repeater {
             model: root.famState.pendingRequestItems
             delegate: Rectangle {
@@ -373,9 +396,9 @@ Ui.Panel {
               width: parent.width
               implicitHeight: reqCol.implicitHeight + Style.space(16)
               radius: Style.cornerRadius
-              color: Qt.alpha(Commons.Color.accent, 0.10)
-              border.width: 1
-              border.color: Qt.alpha(Commons.Color.accent, 0.40)
+              color: Qt.alpha(root.panelAccent, 0.10)
+              border.width: Math.max(1, Style.normalBorderWidth)
+              border.color: Qt.alpha(root.panelAccent, 0.40)
 
               Column {
                 id: reqCol
@@ -393,18 +416,21 @@ Ui.Panel {
                     id: reqName
                     textFormat: Text.PlainText
                     text: reqCard.modelData.displayName
-                    color: root.barForeground
+                    elide: Text.ElideRight
+                    color: root.panelForeground
                     font.family: root.uiFont
                     font.pixelSize: Style.font.bodySmall
                     font.bold: true
                     anchors.left: parent.left
+                    anchors.right: reqAsk.left
+                    anchors.rightMargin: Style.space(8)
                   }
 
                   Text {
                     id: reqAsk
                     textFormat: Text.PlainText
                     text: root.requestSummary(reqCard.modelData)
-                    color: Commons.Color.accent
+                    color: root.panelAccent
                     font.family: root.uiFont
                     font.pixelSize: Style.font.bodySmall
                     font.bold: true
@@ -425,6 +451,7 @@ Ui.Panel {
                   ActionBtn {
                     width: (parent.width - Style.space(6)) / 2
                     text: strings.t("parent.approve")
+                    active: true
                     enabled: !root.famService || !root.famService.actionBusy
                     onClicked: {
                       if (root.famService && root.famService.approveRequest(reqCard.modelData.id)) {
@@ -453,28 +480,32 @@ Ui.Panel {
         Column {
           visible: root.isParentView && root.famState.daemonReachable && root.famState.children.length > 0
           width: parent.width
-          spacing: Style.space(4)
+          spacing: Style.space(6)
 
-          Ui.PanelSectionHeader { text: strings.t("parent.household"); foreground: root.barForeground; fontFamily: root.uiFont }
+          SectionHeader { text: strings.t("parent.household") }
           Repeater {
             model: root.famState.children
-            delegate: Rectangle {
+            delegate: Ui.CursorSurface {
               id: kidRowItem
               required property var modelData
               width: parent.width
-              implicitHeight: kidInfoRow.implicitHeight + Style.space(6)
-              radius: Math.min(Style.space(4), Style.cornerRadius)
-              color: kidRowMa.containsMouse ? Qt.alpha(root.barForeground, 0.08) : "transparent"
+              implicitHeight: kidInfoRow.implicitHeight + Style.space(10)
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              hasCursor: kidRowMa.containsMouse
 
               InfoRow {
                 id: kidInfoRow
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(2)
-                anchors.rightMargin: Style.space(2)
+                anchors.leftMargin: Style.space(6)
+                anchors.rightMargin: Style.space(6)
                 label: kidRowItem.modelData.displayName
                 value: root.kidSummaryStatus(kidRowItem.modelData)
+                valueColor: !kidRowItem.modelData.allowed
+                  ? root.panelUrgent
+                  : (kidRowItem.modelData.focusActive ? root.panelAccent : root.panelForeground)
               }
 
               MouseArea {
@@ -518,7 +549,7 @@ Ui.Panel {
           }
         }
 
-        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1); foreground: root.barForeground }
+        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1); foreground: root.panelForeground }
 
         // Earned Time Bank self-redemption (kid view with saved chore minutes)
         Column {
@@ -526,10 +557,8 @@ Ui.Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.PanelSectionHeader {
+          SectionHeader {
             text: strings.t("bank.section").arg(root.famState.timeBankMins)
-            foreground: root.barForeground
-            fontFamily: root.uiFont
           }
 
           Row {
@@ -559,10 +588,8 @@ Ui.Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.PanelSectionHeader {
+          SectionHeader {
             text: (root.famState.isAdmin && !root.famState.callerIsChild) ? strings.t("grant.section") : strings.t("request.section")
-            foreground: root.barForeground
-            fontFamily: root.uiFont
           }
 
           Row {
@@ -584,18 +611,19 @@ Ui.Panel {
           BodyLabel { visible: root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
+        Ui.PanelSeparator {
+          visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView
+          foreground: root.panelForeground
+        }
+
         // Guardian console & onboarding (parent/admin sessions only; hidden from kids)
         Column {
           visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView
           width: parent.width
           spacing: Style.space(8)
 
-          Ui.PanelSeparator { foreground: root.barForeground }
-
-          Ui.PanelSectionHeader {
+          SectionHeader {
             text: (root.setupState.loaded && !root.setupState.ownerClaimed) ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
-            foreground: root.barForeground
-            fontFamily: root.uiFont
           }
 
           BodyLabel {
@@ -607,6 +635,7 @@ Ui.Panel {
           ActionBtn {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed
             width: parent.width
+            active: true
             text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp") : strings.t("admin.claimOwner")
             enabled: !root.famService || !root.famService.setupBusy
             onClicked: { if (root.famService) root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning, 8443) }
@@ -618,9 +647,9 @@ Ui.Panel {
             width: parent.width
             implicitHeight: pairCodeCol.implicitHeight + Style.space(12)
             radius: Style.cornerRadius
-            color: Qt.alpha(Commons.Color.accent, 0.12)
-            border.width: 1
-            border.color: Qt.alpha(Commons.Color.accent, 0.4)
+            color: Qt.alpha(root.panelAccent, 0.12)
+            border.width: Math.max(1, Style.normalBorderWidth)
+            border.color: Qt.alpha(root.panelAccent, 0.4)
 
             Column {
               id: pairCodeCol
@@ -636,7 +665,7 @@ Ui.Panel {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: root.setupState.pairCode
-                color: root.barForeground
+                color: root.panelForeground
                 font.family: root.uiFont
                 font.pixelSize: Style.font.title
                 font.bold: true
@@ -649,6 +678,7 @@ Ui.Panel {
                 ActionBtn {
                   width: (parent.width - Style.space(6)) / 2
                   text: strings.t("admin.pairAccept")
+                  active: true
                   enabled: !root.famService || !root.famService.actionBusy
                   onClicked: {
                     if (root.famService && root.famService.acceptPairChallenge()) {
@@ -682,6 +712,7 @@ Ui.Panel {
           ActionBtn {
             visible: root.setupState.loaded
             width: parent.width
+            active: root.setupState.ownerClaimed
             text: strings.t("admin.openDashboard")
             onClicked: {
               const route = (root.famState && root.famState.pendingRequests > 0) ? "requests" : "overview"
@@ -729,6 +760,7 @@ Ui.Panel {
           ActionBtn {
             visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && !root.famState.allowed
             width: parent.width
+            active: true
             text: strings.t("pin.open")
             onClicked: root.openParentUnlock()
           }
@@ -757,8 +789,8 @@ Ui.Panel {
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
             text: strings.t("pin.open")
-            color: root.barForeground
-            opacity: parentUnlockArea.containsMouse ? 0.85 : 0.45
+            color: root.panelForeground
+            opacity: parentUnlockArea.containsMouse ? 0.95 : 0.62
             font.family: root.uiFont
             font.pixelSize: Style.font.bodySmall
 
@@ -777,8 +809,8 @@ Ui.Panel {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
-            opacity: 0.45
-            color: root.barForeground
+            opacity: 0.58
+            color: root.panelForeground
             font.family: root.uiFont
             font.pixelSize: Style.font.bodySmall
             text: strings.t("app.title") + " v" + root.pluginVersion
@@ -788,18 +820,30 @@ Ui.Panel {
     }
   }
 
+  component SectionHeader: Ui.PanelSectionHeader {
+    foreground: root.panelForeground
+    fontFamily: root.uiFont
+    font.capitalization: Font.AllUppercase
+    font.letterSpacing: 0.6
+  }
+
   component ActionBtn: Ui.Button {
     bordered: true
     focusable: true
-    foreground: root.barForeground
+    foreground: root.panelForeground
+    accent: root.panelAccent
     fontFamily: root.uiFont
+    fontSize: Style.font.bodySmall
+    horizontalPadding: Style.spacing.controlPaddingX
+    verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+    opacity: enabled ? 1.0 : 0.5
   }
 
   component BodyLabel: Text {
     width: parent ? parent.width : 0
     textFormat: Text.PlainText
     wrapMode: Text.WordWrap
-    color: root.barForeground
+    color: root.panelForeground
     font.family: root.uiFont
     font.pixelSize: Style.font.bodySmall
   }
@@ -809,9 +853,9 @@ Ui.Panel {
     width: parent ? parent.width : 0
     implicitHeight: bannerLbl.implicitHeight + Style.space(12)
     radius: Style.cornerRadius
-    color: Qt.alpha(Commons.Color.accent, 0.16)
-    border.width: 1
-    border.color: Qt.alpha(Commons.Color.accent, 0.5)
+    color: Qt.alpha(root.panelAccent, 0.16)
+    border.width: Math.max(1, Style.normalBorderWidth)
+    border.color: Qt.alpha(root.panelAccent, 0.5)
 
     BodyLabel {
       id: bannerLbl
@@ -825,6 +869,7 @@ Ui.Panel {
   component InfoRow: Item {
     property string label: ""
     property string value: ""
+    property color valueColor: root.panelForeground
     width: parent ? parent.width : 0
     implicitHeight: Math.max(leftLabel.implicitHeight, rightValue.implicitHeight)
 
@@ -832,21 +877,26 @@ Ui.Panel {
       id: leftLabel
       textFormat: Text.PlainText
       text: parent.label
-      color: root.barForeground
+      elide: Text.ElideRight
+      color: root.panelForeground
       opacity: 0.65
       font.family: root.uiFont
       font.pixelSize: Style.font.bodySmall
       anchors.left: parent.left
+      anchors.right: rightValue.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
     }
 
     Text {
       id: rightValue
       textFormat: Text.PlainText
       text: parent.value
-      color: root.barForeground
+      color: parent.valueColor
       font.family: root.uiFont
       font.pixelSize: Style.font.bodySmall
       anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
     }
   }
 }

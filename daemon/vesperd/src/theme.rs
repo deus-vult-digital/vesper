@@ -13,34 +13,44 @@ pub fn load_active_omarchy_theme(owner_username: Option<&str>) -> OmarchyTheme {
     OmarchyTheme::spritehawk_default()
 }
 
-/// Finds `<home>/.local/state/omarchy/current` for the owner or the most recently updated home dir.
+/// Finds `<home>/.local/state/omarchy/current` (or legacy `<home>/.config/omarchy/current`)
+/// for the owner or the most recently updated home dir.
 fn find_omarchy_state_dir(owner_username: Option<&str>) -> Option<PathBuf> {
     if let Some(user) = owner_username
         && let Some(home) = home_dir_for_user(user)
+        && let Some(p) = find_omarchy_dir_in_home(&home)
     {
-        let p = home.join(".local/state/omarchy/current");
-        if p.join("theme/colors.toml").is_file() {
-            return Some(p);
-        }
+        return Some(p);
     }
 
     // Fallback: scan /home/* for an Omarchy theme state dir, preferring most recently modified colors.toml.
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir("/home") {
         for entry in entries.flatten() {
-            let cur = entry.path().join(".local/state/omarchy/current");
-            let colors = cur.join("theme/colors.toml");
-            if let Ok(meta) = fs::metadata(&colors)
-                && meta.is_file()
-            {
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                    best = Some((mtime, cur));
+            if let Some(cur) = find_omarchy_dir_in_home(&entry.path()) {
+                let colors = cur.join("theme/colors.toml");
+                if let Ok(meta) = fs::metadata(&colors)
+                    && meta.is_file()
+                {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                        best = Some((mtime, cur));
+                    }
                 }
             }
         }
     }
     best.map(|(_, p)| p)
+}
+
+fn find_omarchy_dir_in_home(home: &Path) -> Option<PathBuf> {
+    for rel in [".local/state/omarchy/current", ".config/omarchy/current"] {
+        let p = home.join(rel);
+        if p.join("theme/colors.toml").is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn home_dir_for_user(username: &str) -> Option<PathBuf> {
@@ -58,17 +68,24 @@ fn home_dir_for_user(username: &str) -> Option<PathBuf> {
 }
 
 pub fn load_theme_from_dir(current_dir: &Path) -> Option<OmarchyTheme> {
-    let raw = fs::read_to_string(current_dir.join("theme/colors.toml")).ok()?;
+    let theme_dir = current_dir.join("theme");
+    let raw = fs::read_to_string(theme_dir.join("colors.toml")).ok()?;
     let name = fs::read_to_string(current_dir.join("theme.name"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "omarchy".to_string());
-    Some(parse_omarchy_colors_toml(&name, &raw))
+    let has_light_marker = theme_dir.join("light.mode").exists();
+    Some(parse_omarchy_colors_toml_with_hint(&name, &raw, has_light_marker))
 }
 
 /// Parses an Omarchy `colors.toml` into an `OmarchyTheme` preserving the 3-stop gradient style.
+#[cfg(test)]
 pub fn parse_omarchy_colors_toml(name: &str, raw: &str) -> OmarchyTheme {
+    parse_omarchy_colors_toml_with_hint(name, raw, false)
+}
+
+fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: bool) -> OmarchyTheme {
     let mut map: HashMap<String, String> = HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -77,18 +94,33 @@ pub fn parse_omarchy_colors_toml(name: &str, raw: &str) -> OmarchyTheme {
         }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+            let val = parse_toml_scalar(v);
             if !key.is_empty() && !val.is_empty() {
                 map.insert(key, val);
             }
         }
     }
 
-    let get = |k: &str, fallback: &str| -> String {
-        map.get(k)
-            .filter(|v| is_hex_color(v))
-            .cloned()
-            .unwrap_or_else(|| fallback.to_string())
+    let get_any = |keys: &[&str], fallback: &str| -> String {
+        for &k in keys {
+            if let Some(v) = map.get(k)
+                && let Some(hex) = normalize_hex_color(v)
+            {
+                return hex;
+            }
+        }
+        fallback.to_string()
+    };
+
+    let get_opt = |keys: &[&str]| -> Option<String> {
+        for &k in keys {
+            if let Some(v) = map.get(k)
+                && let Some(hex) = normalize_hex_color(v)
+            {
+                return Some(hex);
+            }
+        }
+        None
     };
 
     let mode = map
@@ -96,7 +128,10 @@ pub fn parse_omarchy_colors_toml(name: &str, raw: &str) -> OmarchyTheme {
         .map(|m| m.to_ascii_lowercase())
         .filter(|m| m == "light" || m == "dark")
         .unwrap_or_else(|| {
-            let bg_guess = get("background", "#09080a");
+            if has_light_marker {
+                return "light".to_string();
+            }
+            let bg_guess = get_any(&["background", "bg", "color0"], "#09080a");
             if relative_luminance(&bg_guess) > 0.45 {
                 "light".to_string()
             } else {
@@ -105,66 +140,81 @@ pub fn parse_omarchy_colors_toml(name: &str, raw: &str) -> OmarchyTheme {
         });
 
     let is_light = mode == "light";
+    let base_bg = get_any(
+        &["background", "bg", "color0"],
+        if is_light { "#eff1f5" } else { "#181519" },
+    );
+    let fg = get_any(
+        &["foreground", "fg", "color7"],
+        if is_light { "#1f2330" } else { "#f5f0ea" },
+    );
 
-    let bg = if is_light {
-        get("background", "#eff1f5")
+    let (bg, panel, surface, panel2) = if is_light {
+        let surface_color = "#ffffff".to_string();
+        // Pure-white light themes (like Omarchy's `white`) share `#ffffff` for background;
+        // step the page canvas down to `dark_background` so elevated cards stay distinct.
+        let canvas_bg = if base_bg.eq_ignore_ascii_case("#ffffff") {
+            get_opt(&["dark_background", "dark_bg"])
+                .unwrap_or_else(|| mix_hex(&base_bg, &fg, 0.04))
+        } else {
+            base_bg.clone()
+        };
+        let panel_color = get_opt(&["dark_background", "dark_bg"])
+            .unwrap_or_else(|| mix_hex(&canvas_bg, &fg, 0.05));
+        let panel2_color = get_opt(&["lighter_background", "lighter_bg"])
+            .unwrap_or_else(|| mix_hex(&canvas_bg, &fg, 0.08));
+        (canvas_bg, panel_color, surface_color, panel2_color)
     } else {
-        map.get("darker_background")
-            .or_else(|| map.get("dark_background"))
-            .or_else(|| map.get("background"))
-            .filter(|v| is_hex_color(v))
-            .cloned()
-            .unwrap_or_else(|| "#09080a".to_string())
+        let canvas_bg = get_opt(&["darker_background", "darker_bg", "dark_background", "dark_bg", "background", "bg", "color0"])
+            .unwrap_or_else(|| "#09080a".to_string());
+        let panel_color = get_opt(&["dark_background", "dark_bg", "background", "bg", "color0"])
+            .unwrap_or_else(|| "#131113".to_string());
+        let panel2_color = get_opt(&["lighter_background", "lighter_bg"])
+            .unwrap_or_else(|| mix_hex(&base_bg, &fg, 0.08));
+        // On ultra-dark themes like `vantablack`, `background` (#000000) can be darker than
+        // `darker_background` (#070707); lift `surface` above `canvas_bg` so cards separate cleanly.
+        let surface_color = if relative_luminance(&base_bg) + 0.002 < relative_luminance(&canvas_bg) {
+            if relative_luminance(&panel_color) > relative_luminance(&canvas_bg) {
+                panel_color.clone()
+            } else {
+                mix_hex(&canvas_bg, &fg, 0.07)
+            }
+        } else {
+            base_bg.clone()
+        };
+        (canvas_bg, panel_color, surface_color, panel2_color)
     };
 
-    let panel = if is_light {
-        get("dark_background", "#e3e4e8")
+    let raw_mute = get_opt(&["light_foreground", "light_fg", "muted", "color8"])
+        .unwrap_or_else(|| mix_hex(&fg, &surface, 0.30));
+    let mute_seed = if raw_mute.eq_ignore_ascii_case(&fg) {
+        mix_hex(&fg, &surface, 0.28)
     } else {
-        map.get("dark_background")
-            .or_else(|| map.get("background"))
-            .filter(|v| is_hex_color(v))
-            .cloned()
-            .unwrap_or_else(|| "#131113".to_string())
+        raw_mute
     };
+    let mute = ensure_readable_tone(&mute_seed, &bg, &surface, &fg, 4.5);
 
-    let surface = if is_light {
-        "#ffffff".to_string()
+    let raw_dim = get_opt(&["muted", "color8", "dark_foreground", "dark_fg"])
+        .unwrap_or_else(|| mix_hex(&fg, &surface, 0.45));
+    let dim_seed = if raw_dim.eq_ignore_ascii_case(&fg) {
+        mix_hex(&fg, &surface, 0.42)
     } else {
-        get("background", "#181519")
+        raw_dim
     };
+    let dim = ensure_readable_tone(&dim_seed, &bg, &surface, &fg, 3.0);
 
-    let panel2 = if is_light {
-        get("lighter_background", "#dce0e8")
-    } else {
-        get("lighter_background", "#1f1b20")
-    };
-
-    let fg = get("foreground", if is_light { "#1f2330" } else { "#f5f0ea" });
-    let mute = map
-        .get("light_foreground")
-        .or_else(|| map.get("muted"))
-        .filter(|v| is_hex_color(v))
-        .cloned()
-        .unwrap_or_else(|| if is_light { "#5c5f77" } else { "#aaa29b" }.to_string());
-    let dim = map
-        .get("muted")
-        .or_else(|| map.get("dark_foreground"))
-        .filter(|v| is_hex_color(v))
-        .cloned()
-        .unwrap_or_else(|| if is_light { "#8c8fa1" } else { "#7c746d" }.to_string());
-
-    let accent = get("accent", "#ff5a1f");
+    let accent = get_any(&["accent", "color4"], "#ff5a1f");
     let (o1, o2, o3) = derive_gradient_stops(&accent, is_light);
-    let on_accent = if relative_luminance(&o2) > 0.36 {
+    let on_accent = if contrast_ratio(&o2, "#141013") >= contrast_ratio(&o2, "#fbf8f5") {
         "#141013".to_string()
     } else {
         "#fbf8f5".to_string()
     };
 
-    let ok = get("green", if is_light { "#2d8a4e" } else { "#3ee07a" });
-    let warn = get("yellow", if is_light { "#c87d14" } else { "#ffb020" });
-    let danger = get("red", if is_light { "#d20f39" } else { "#ff4b5c" });
-    let plan = get("magenta", "#8a7dff");
+    let ok = get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" });
+    let warn = get_any(&["yellow", "color3"], if is_light { "#c87d14" } else { "#ffb020" });
+    let danger = get_any(&["red", "color1"], if is_light { "#d20f39" } else { "#ff4b5c" });
+    let plan = get_any(&["magenta", "color5"], "#8a7dff");
 
     OmarchyTheme {
         name: name.to_string(),
@@ -187,6 +237,45 @@ pub fn parse_omarchy_colors_toml(name: &str, raw: &str) -> OmarchyTheme {
     }
 }
 
+fn parse_toml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(quote) = s.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &s[quote.len_utf8()..];
+        if let Some(end) = rest.find(quote) {
+            return rest[..end].trim().to_string();
+        }
+        return rest.trim().to_string();
+    }
+    // Unquoted scalar: strip trailing `# comment` unless `#` starts a hex color at byte 0.
+    let stripped = if let Some(after_hash) = s.strip_prefix('#') {
+        let hex_end = after_hash
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .map(|i| i + 1)
+            .unwrap_or(s.len());
+        &s[..hex_end]
+    } else {
+        s.split('#').next().unwrap_or(s)
+    };
+    stripped.trim().to_string()
+}
+
+fn normalize_hex_color(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'#') {
+        return None;
+    }
+    if bytes.len() == 7 && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
+        return Some(s.to_ascii_lowercase());
+    }
+    if bytes.len() == 4 && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
+        let r = s.as_bytes()[1] as char;
+        let g = s.as_bytes()[2] as char;
+        let b = s.as_bytes()[3] as char;
+        return Some(format!("#{r}{r}{g}{g}{b}{b}").to_ascii_lowercase());
+    }
+    None
+}
+
 fn is_hex_color(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
@@ -204,6 +293,54 @@ fn parse_rgb(hex: &str) -> (u8, u8, u8) {
 
 fn format_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn mix_hex(a: &str, b: &str, t: f64) -> String {
+    let t = t.clamp(0.0, 1.0);
+    let (ar, ag, ab) = parse_rgb(a);
+    let (br, bg, bb) = parse_rgb(b);
+    let blend = |x: u8, y: u8| -> u8 {
+        (f64::from(x) + (f64::from(y) - f64::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    format_hex(blend(ar, br), blend(ag, bg), blend(ab, bb))
+}
+
+fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn min_surface_contrast(color: &str, bg: &str, surface: &str) -> f64 {
+    contrast_ratio(color, bg).min(contrast_ratio(color, surface))
+}
+
+/// Blends `candidate` toward `fg` only when needed so muted/dim text remains readable
+/// against both the canvas (`bg`) and elevated cards (`surface`) on any theme.
+fn ensure_readable_tone(candidate: &str, bg: &str, surface: &str, fg: &str, min_contrast: f64) -> String {
+    if min_surface_contrast(candidate, bg, surface) >= min_contrast {
+        return candidate.to_string();
+    }
+    if min_surface_contrast(fg, bg, surface) < min_contrast {
+        return fg.to_string();
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let mut best = fg.to_string();
+    for _ in 0..12 {
+        let mid = (lo + hi) * 0.5;
+        let probe = mix_hex(candidate, fg, mid);
+        if min_surface_contrast(&probe, bg, surface) >= min_contrast {
+            best = probe;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
 }
 
 fn relative_luminance(hex: &str) -> f64 {
@@ -360,5 +497,192 @@ magenta = "#ea76cb"
         assert_eq!(t.surface, "#ffffff");
         assert_eq!(t.o2, "#1e66f5");
         assert_eq!(t.on_accent, "#fbf8f5");
+        assert!(min_surface_contrast(&t.mute, &t.bg, &t.surface) >= 4.5);
+        assert!(min_surface_contrast(&t.dim, &t.bg, &t.surface) >= 3.0);
+    }
+
+    #[test]
+    fn maintains_readable_contrast_across_tricky_omarchy_themes() {
+        let cases = [
+            (
+                "everforest",
+                r##"
+mode = "dark"
+accent = "#7fbbb3"
+muted = "#475258"
+background = "#2d353b"
+dark_background = "#21272c"
+darker_background = "#181d20"
+lighter_background = "#343f44"
+foreground = "#d3c6aa"
+light_foreground = "#9da9a0"
+red = "#e67e80"
+yellow = "#dbbc7f"
+green = "#a7c080"
+magenta = "#d699b6"
+"##,
+                "dark",
+                "#141013",
+            ),
+            (
+                "nord",
+                r##"
+mode = "dark"
+accent = "#81a1c1"
+muted = "#4c566a"
+background = "#2e3440"
+dark_background = "#222730"
+darker_background = "#191c23"
+lighter_background = "#3b4252"
+foreground = "#d8dee9"
+light_foreground = "#adb5c4"
+"##,
+                "dark",
+                "#141013",
+            ),
+            (
+                "vantablack",
+                r##"
+mode = "dark"
+accent = "#8d8d8d"
+muted = "#7a7a7a"
+background = "#000000"
+dark_background = "#090909"
+darker_background = "#070707"
+lighter_background = "#1a1a1a"
+foreground = "#ffffff"
+light_foreground = "#ececec"
+"##,
+                "dark",
+                "#141013",
+            ),
+            (
+                "matte-black",
+                r##"
+mode = "dark"
+accent = "#e68e0d"
+muted = "#333333"
+background = "#121212"
+dark_background = "#0d0d0d"
+darker_background = "#090909"
+lighter_background = "#1e1e1e"
+foreground = "#bebebe"
+light_foreground = "#8a8a8d"
+"##,
+                "dark",
+                "#141013",
+            ),
+            (
+                "rose-pine",
+                r##"
+mode = "light"
+accent = "#56949f"
+muted = "#cecacd"
+background = "#faf4ed"
+dark_background = "#ede7e1"
+lighter_background = "#f2e9e1"
+foreground = "#575279"
+light_foreground = "#6e6a86"
+"##,
+                "light",
+                "#141013",
+            ),
+            (
+                "white",
+                r##"
+mode = "light"
+accent = "#6e6e6e"
+muted = "#808080"
+background = "#ffffff"
+dark_background = "#f5f5f5"
+lighter_background = "#c0c0c0"
+foreground = "#000000"
+light_foreground = "#000000"
+"##,
+                "light",
+                "#fbf8f5",
+            ),
+            (
+                "flexoki-light",
+                r##"
+mode = "light"
+accent = "#205EA6"
+muted = "#B7B5AC"
+background = "#FFFCF0"
+dark_background = "#f2efe4"
+lighter_background = "#E6E4D9"
+foreground = "#100F0F"
+light_foreground = "#403E3C"
+"##,
+                "light",
+                "#fbf8f5",
+            ),
+        ];
+
+        for (name, raw, expected_mode, expected_on_accent) in cases {
+            let t = parse_omarchy_colors_toml(name, raw);
+            assert_eq!(t.mode, expected_mode, "{name} mode");
+            assert_eq!(t.on_accent, expected_on_accent, "{name} on_accent");
+            assert!(
+                min_surface_contrast(&t.fg, &t.bg, &t.surface) >= 4.5,
+                "{name} fg contrast too low: fg={} bg={} surface={}",
+                t.fg,
+                t.bg,
+                t.surface
+            );
+            assert!(
+                min_surface_contrast(&t.mute, &t.bg, &t.surface) >= 4.5,
+                "{name} mute contrast too low: mute={} bg={} surface={}",
+                t.mute,
+                t.bg,
+                t.surface
+            );
+            assert!(
+                min_surface_contrast(&t.dim, &t.bg, &t.surface) >= 3.0,
+                "{name} dim contrast too low: dim={} bg={} surface={}",
+                t.dim,
+                t.bg,
+                t.surface
+            );
+            assert!(
+                contrast_ratio(&t.o2, &t.on_accent) >= 4.5,
+                "{name} on_accent contrast too low: o2={} on_accent={}",
+                t.o2,
+                t.on_accent
+            );
+            if name == "white" {
+                assert_ne!(t.bg, t.surface, "white theme must separate canvas from cards");
+                assert_ne!(t.mute, t.fg, "white theme mute should step down from pure fg");
+            }
+            if name == "vantablack" {
+                assert!(
+                    relative_luminance(&t.surface) >= relative_luminance(&t.bg),
+                    "vantablack cards should not be darker than canvas"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_inline_comments_legacy_aliases_and_light_marker() {
+        let raw = r##"
+bg = "#fffcf0" # warm paper
+fg = "#100f0f" # charcoal ink
+color4 = "#205ea6" # accent fallback
+color1 = "#d14d41" # danger
+color2 = "#879a39"
+color3 = "#d0a215"
+color5 = "#ce5d97"
+color8 = "#878580"
+"##;
+        let t = parse_omarchy_colors_toml_with_hint("legacy-light", raw, true);
+        assert_eq!(t.mode, "light");
+        assert_eq!(t.bg, "#fffcf0");
+        assert_eq!(t.fg, "#100f0f");
+        assert_eq!(t.o2, "#205ea6");
+        assert_eq!(t.danger, "#d14d41");
+        assert_eq!(t.ok, "#879a39");
+        assert_eq!(t.warn, "#d0a215");
+        assert_eq!(t.plan, "#ce5d97");
     }
 }
