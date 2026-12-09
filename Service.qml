@@ -192,6 +192,24 @@ Item {
     return runAction("pair_reject", ["setup", "pair-reject"])
   }
 
+  function approveRequest(requestId) {
+    if (!Model.isValidRequestId(requestId)) return false
+    return runAction("approve_request", ["requests", "approve", String(requestId).trim()])
+  }
+
+  function denyRequest(requestId) {
+    if (!Model.isValidRequestId(requestId)) return false
+    return runAction("deny_request", ["requests", "deny", String(requestId).trim()])
+  }
+
+  function refreshPendingRequestsFallback() {
+    if (requestsProc.running) return false
+    requestsProc.command = ctlArgs(["requests", "list"])
+    requestsTimeout.restart()
+    requestsProc.running = true
+    return true
+  }
+
   function pauseFamily(minutes, reason) {
     var args = ["pause"]
     var mins = Math.round(Number(minutes) || 0)
@@ -237,7 +255,26 @@ Item {
       sendNotification("Vesper", evt.message, "critical")
       summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, enforced: true })
       refresh()
-    } else if (evt.event === "status_changed" || evt.event === "request_resolved" || evt.event === "request_created") {
+    } else if (evt.event === "request_created") {
+      if (Model.isParentView(root.familyState)) {
+        let who = evt.username || "Child"
+        const kids = root.familyState && Array.isArray(root.familyState.children) ? root.familyState.children : []
+        for (let i = 0; i < kids.length; i++) {
+          if (kids[i] && kids[i].username === evt.username && kids[i].displayName) {
+            who = kids[i].displayName
+            break
+          }
+        }
+        const ask = evt.requestKind === "unlock_app" && evt.requestTarget
+          ? ("to unlock " + evt.requestTarget + " (+" + evt.requestMins + "m)")
+          : (evt.requestKind === "downtime_bypass"
+            ? ("for +" + evt.requestMins + "m during downtime")
+            : ("for +" + evt.requestMins + "m"))
+        const body = who + " asked " + ask + (evt.requestNote ? (" — \"" + evt.requestNote + "\"") : "")
+        sendNotification("Vesper Time Request", body, "normal")
+      }
+      refresh()
+    } else if (evt.event === "status_changed" || evt.event === "request_resolved") {
       refresh()
     } else if (evt.event === "remote_session_changed") {
       let g = evt.guardianName || "Guardian"
@@ -268,7 +305,7 @@ Item {
 
   Component.onCompleted: { refresh(); startWatch() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc]) {
+    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc]) {
       if (p.running) p.running = false
     }
   }
@@ -285,6 +322,9 @@ Item {
         let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
         root.familyState = next
         root.statusUpdated(next)
+        if (Model.isParentView(next) && next.pendingRequests > 0 && next.pendingRequestItems.length === 0) {
+          root.refreshPendingRequestsFallback()
+        }
         if (next.daemonReachable && next.isAdmin && !next.callerIsChild && !root.setupState.loaded) root.refreshSetup()
         if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
           let label = next.focusReason ? (" (" + next.focusReason + ")") : ""
@@ -312,6 +352,28 @@ Item {
   Timer { id: statusTimeout; interval: 2500; onTriggered: { root.busy = false; if (statusProc.running) statusProc.signal(9) } }
 
   Process {
+    id: requestsProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        requestsTimeout.stop()
+        if (!root.familyState || !Model.isParentView(root.familyState)) return
+        let items = Model.parseRequestsResponse(this.text, root.familyState.children)
+        if (items.length > 0 || root.familyState.pendingRequestItems.length > 0) {
+          let updated = Object.assign({}, root.familyState, {
+            pendingRequestItems: items,
+            pendingRequests: Math.max(root.familyState.pendingRequests, items.length)
+          })
+          root.familyState = updated
+          root.statusUpdated(updated)
+        }
+      }
+    }
+    onExited: { requestsTimeout.stop() }
+  }
+
+  Timer { id: requestsTimeout; interval: 2500; onTriggered: { if (requestsProc.running) requestsProc.signal(9) } }
+
+  Process {
     id: watchProc
     stdout: SplitParser { onRead: function(data) { root.reconnectBackoffMs = 2000; root.handleWatchLine(data) } }
     onExited: {
@@ -337,7 +399,7 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined" }
+            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined" }
             msg = okMsgs[actionProc.actionKind] || "Request sent"
             if (actionProc.actionKind === "pair_accept" || actionProc.actionKind === "pair_reject") {
               root.hideOverlay()

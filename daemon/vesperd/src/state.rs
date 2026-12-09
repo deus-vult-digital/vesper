@@ -1111,9 +1111,9 @@ impl DaemonState {
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s] })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s], pending_requests: Vec::new() })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new() }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new(), pending_requests: Vec::new() }),
                 Err(e) => db_err(e),
             };
         }
@@ -1135,7 +1135,12 @@ impl DaemonState {
                 Err(e) => return db_err(e),
             }
         }
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses })
+        let pending_requests = if caller_is_child {
+            Vec::new()
+        } else {
+            store.list_requests(false).unwrap_or_default()
+        };
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses, pending_requests })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {

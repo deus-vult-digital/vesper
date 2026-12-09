@@ -1201,5 +1201,20 @@ mod tests {
             spoke.handle_request(&root, Request::ListChildren),
             Response::Ok { .. }
         ));
+        // Admin GetStatus includes pending_requests, while child GetStatus hides them.
+        match spoke.handle_request(&root, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { pending_requests, .. } } => {
+                assert_eq!(pending_requests.len(), 1);
+                assert_eq!(pending_requests[0].username, "alex");
+                assert_eq!(pending_requests[0].requested_mins, 15);
+            }
+            other => panic!("unexpected admin status: {other:?}"),
+        }
+        match spoke.handle_request(&wheel_kid, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { pending_requests, .. } } => {
+                assert!(pending_requests.is_empty());
+            }
+            other => panic!("unexpected kid status: {other:?}"),
+        }
     }
 }

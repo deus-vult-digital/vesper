@@ -57,6 +57,13 @@ Ui.Panel {
     return strings.t("status.unlimited")
   }
 
+  function requestSummary(req) {
+    if (!req) return ""
+    if (req.kind === "unlock_app" && req.target) return strings.t("parent.requestUnlockApp").arg(req.target)
+    if (req.kind === "downtime_bypass") return strings.t("parent.requestDowntime").arg(req.requestedMins)
+    return strings.t("parent.requestMoreTime").arg(req.requestedMins)
+  }
+
   property string localFeedback: ""
 
   function syncServiceSettings() {
@@ -300,6 +307,97 @@ Ui.Panel {
           }
         }
 
+        // Pending time/app requests (parent view — Approve / Deny right from the bar)
+        Column {
+          visible: root.isParentView && root.famState.daemonReachable && root.famState.pendingRequestItems.length > 0
+          width: parent.width
+          spacing: Style.space(8)
+
+          Ui.PanelSectionHeader { text: strings.t("parent.requests"); foreground: root.barForeground; fontFamily: root.uiFont }
+          Repeater {
+            model: root.famState.pendingRequestItems
+            delegate: Rectangle {
+              id: reqCard
+              required property var modelData
+              width: parent.width
+              implicitHeight: reqCol.implicitHeight + Style.space(16)
+              radius: Style.cornerRadius
+              color: Qt.alpha(Commons.Color.accent, 0.10)
+              border.width: 1
+              border.color: Qt.alpha(Commons.Color.accent, 0.40)
+
+              Column {
+                id: reqCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(8)
+                spacing: Style.space(6)
+
+                Item {
+                  width: parent.width
+                  implicitHeight: Math.max(reqName.implicitHeight, reqAsk.implicitHeight)
+
+                  Text {
+                    id: reqName
+                    textFormat: Text.PlainText
+                    text: reqCard.modelData.displayName
+                    color: root.barForeground
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    anchors.left: parent.left
+                  }
+
+                  Text {
+                    id: reqAsk
+                    textFormat: Text.PlainText
+                    text: root.requestSummary(reqCard.modelData)
+                    color: Commons.Color.accent
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    anchors.right: parent.right
+                  }
+                }
+
+                BodyLabel {
+                  visible: reqCard.modelData.note !== ""
+                  opacity: 0.78
+                  text: "\u201C" + reqCard.modelData.note + "\u201D"
+                }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  ActionBtn {
+                    width: (parent.width - Style.space(6)) / 2
+                    text: strings.t("parent.approve")
+                    enabled: !root.famService || !root.famService.actionBusy
+                    onClicked: {
+                      if (root.famService && root.famService.approveRequest(reqCard.modelData.id)) {
+                        root.localFeedback = strings.t("parent.requestApproved").arg(reqCard.modelData.displayName)
+                      }
+                    }
+                  }
+
+                  ActionBtn {
+                    width: (parent.width - Style.space(6)) / 2
+                    text: strings.t("parent.deny")
+                    enabled: !root.famService || !root.famService.actionBusy
+                    onClicked: {
+                      if (root.famService && root.famService.denyRequest(reqCard.modelData.id)) {
+                        root.localFeedback = strings.t("parent.requestDenied").arg(reqCard.modelData.displayName)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Calm household summary (parent view)
         Column {
           visible: root.isParentView && root.famState.daemonReachable && root.famState.children.length > 0
@@ -315,6 +413,7 @@ Ui.Panel {
               value: root.kidSummaryStatus(modelData)
             }
           }
+          BodyLabel { visible: root.famState.childCount !== 1 && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
         // Usage breakdown (kid view: simple 1-line summary)

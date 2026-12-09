@@ -1145,6 +1145,8 @@ pub enum ResponseData {
         #[serde(default)]
         daemon_version: Option<String>,
         children: Vec<ChildStatus>,
+        #[serde(default)]
+        pending_requests: Vec<TimeRequest>,
     },
     Login(LoginDecision),
     Subscribed,

@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.10.8] — 2026-12-08
+
+### Added
+- **Approve & Deny time requests right from the Parent Omarchy bar popout (`Panel.qml`, `Service.qml`, `lib/Model.js`, `vesperd`)**:
+  - Included pending `TimeRequest` items directly in admin `GetStatus` responses (with automatic `vesperctl requests list` fallback for older daemons) while keeping them hidden from child sessions.
+  - Added a **Pending requests** section at the top of the parent bar popout with child name, requested time/app unlock, optional note, and 1-click **Approve** / **Deny** buttons.
+  - Added real-time desktop notifications (`notify-send`) on the parent's desktop whenever a child sends a time or app unlock request (`request_created`).
+
 ## [0.10.7] — 2026-12-08
 
 ### Changed

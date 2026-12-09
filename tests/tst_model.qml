@@ -351,4 +351,83 @@ TestCase {
     var stKid = Model.parseStatusResponse(rawKid)
     verify(!Model.isParentView(stKid))
   }
+
+  function test_pending_requests_parsing_and_validation() {
+    verify(Model.isValidRequestId("req-abc_123"))
+    verify(!Model.isValidRequestId(""))
+    verify(!Model.isValidRequestId("../bad id"))
+
+    var rawStatus = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          daemon_version: "0.10.8",
+          managed: true,
+          is_admin: true,
+          caller_is_child: false,
+          children: [
+            {
+              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+              online: true,
+              pending_requests: 1,
+              access: { allowed: false, active_secs_today: 7200, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 0, warning_level: "locked", lock_reason: "daily_limit_reached" }
+            }
+          ],
+          pending_requests: [
+            {
+              id: "req-123",
+              username: "alex",
+              kind: "more_time",
+              requested_mins: 30,
+              note: "<b>Finishing level</b>",
+              status: "pending"
+            },
+            {
+              id: "bad id with spaces",
+              username: "alex",
+              kind: "more_time",
+              requested_mins: 15,
+              status: "pending"
+            }
+          ]
+        }
+      }
+    })
+    var st = Model.parseStatusResponse(rawStatus)
+    compare(st.pendingRequests, 1)
+    compare(st.pendingRequestItems.length, 1)
+    compare(st.pendingRequestItems[0].id, "req-123")
+    compare(st.pendingRequestItems[0].displayName, "Alex")
+    compare(st.pendingRequestItems[0].requestedMins, 30)
+    compare(st.pendingRequestItems[0].note, "bFinishing level/b")
+
+    var rawList = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "requests",
+        payload: {
+          requests: [
+            { id: "req-456", username: "alex", kind: "unlock_app", target: "Minecraft", requested_mins: 20, status: "pending" }
+          ]
+        }
+      }
+    })
+    var list = Model.parseRequestsResponse(rawList, st.children)
+    compare(list.length, 1)
+    compare(list[0].id, "req-456")
+    compare(list[0].displayName, "Alex")
+    compare(list[0].kind, "unlock_app")
+    compare(list[0].target, "Minecraft")
+
+    var evt = Model.parseEventLine(JSON.stringify({
+      event: "request_created",
+      request: { id: "req-789", username: "alex", kind: "more_time", requested_mins: 15, note: "Please!" }
+    }))
+    compare(evt.event, "request_created")
+    compare(evt.username, "alex")
+    compare(evt.requestId, "req-789")
+    compare(evt.requestMins, 15)
+    compare(evt.requestNote, "Please!")
+  }
 }
