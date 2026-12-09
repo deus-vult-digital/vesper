@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.11.1] — 2026-12-09
+
+### Added
+- **Router / Network DNS Mode (`web/app.js`, `web/app.css`, `webfilter.rs`)**:
+  - Added **Router / Network DNS** as the first-class default option in **Rules → 04 · Web & DNS Filtering** (and for newly enrolled child presets), preserving existing router/network DNS (UniFi UDM, Pi-hole, AdGuard) without forcing a port-53 nftables redirect.
+  - Optional **Block encrypted DNS bypass (DoT port 853 & browser DoH)** now works cleanly in Router / Network DNS mode without rewriting port 53, and managed browser policies (SafeSearch, No Incognito, Website Rules) apply independently of DNS overrides.
+
 ## [0.11.0] — 2026-12-09
 
 ### Added

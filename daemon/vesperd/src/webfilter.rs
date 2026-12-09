@@ -245,7 +245,7 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
     let active_browser: Vec<&WebFilterPolicy> = entries
         .iter()
         .map(|(_, p)| p)
-        .filter(|p| (p.enabled && p.apply_browser_policies) || !p.blocked_domains.is_empty())
+        .filter(|p| p.apply_browser_policies || !p.blocked_domains.is_empty())
         .collect();
 
     if active_browser.is_empty() {
@@ -395,5 +395,38 @@ mod tests {
             ff["policies"]["WebsiteFilter"]["Block"],
             json!(["*://tiktok.com/*", "*://*.tiktok.com/*"])
         );
+    }
+
+    #[test]
+    fn router_dns_mode_keeps_existing_dns_without_dnat_redirect() {
+        // Router/Network DNS with DoT bypass blocking: rejects port 853, NEVER redirects port 53.
+        let router_with_dot_block = WebFilterPolicy {
+            enabled: true,
+            dns_server: None,
+            block_doh_dot: true,
+            apply_browser_policies: false,
+            force_safe_search: false,
+            disable_incognito: false,
+            disable_devtools: false,
+            blocked_domains: vec![],
+            allowed_domains: vec![],
+        };
+        let nft = render_nftables_rules(&[(1001, router_with_dot_block)]).expect("dot filter script");
+        assert!(!nft.contains("dnat"), "router DNS mode must not DNAT port 53");
+        assert!(nft.contains("meta skuid 1001 tcp dport 853 reject"));
+
+        // Router/Network DNS with everything off: produces no nftables table at all.
+        let passthrough = WebFilterPolicy {
+            enabled: false,
+            dns_server: None,
+            block_doh_dot: false,
+            apply_browser_policies: true,
+            force_safe_search: true,
+            disable_incognito: true,
+            disable_devtools: false,
+            blocked_domains: vec![],
+            allowed_domains: vec![],
+        };
+        assert!(render_nftables_rules(&[(1001, passthrough)]).is_none());
     }
 }

@@ -2,17 +2,18 @@
   "use strict";
 
   const SCHEDULE_PRESETS = [
-    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", dns: "1.1.1.3" },
-    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", dns: "1.1.1.3" },
-    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", dns: "1.1.1.3" },
+    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", dns: null },
+    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", dns: null },
+    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", dns: null },
     { id: "unlimited", label: "Unlimited", wd: null, we: null, wdStart: "00:00", wdEnd: "23:59", weStart: "00:00", weEnd: "23:59", dns: null },
   ];
 
   const DNS_PROVIDERS = [
+    { id: "network", label: "Router / Network DNS", sub: "Use existing DNS (UDM, Pi-hole)", ip: null },
     { id: "cloudflare", label: "Cloudflare Family", sub: "1.1.1.3 · Malware + Adult", ip: "1.1.1.3" },
     { id: "opendns", label: "OpenDNS Family", sub: "208.67.222.123 · Safe", ip: "208.67.222.123" },
     { id: "quad9", label: "Quad9", sub: "9.9.9.9 · Malware", ip: "9.9.9.9" },
-    { id: "custom", label: "Custom / AdGuard", sub: "Local DNS IP", ip: "" },
+    { id: "custom", label: "Custom DNS IP", sub: "Specific IPv4 / IPv6", ip: "" },
   ];
 
   const QUICK_APP_RULES = [
@@ -986,7 +987,14 @@
         el("div", { class: "stats-row" },
           el("div", { class: "stat clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day screen time` }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
           el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: `Edit ${child.display_name}'s daily schedule & bedtime` }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Until Bedtime (${access.window_ends_at})` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:#ff7b89;" }, fmtSecs(access.remaining_secs))),
-          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: `Configure ${child.display_name}'s Web & DNS filter` }, el("div", { class: "stat-label" }, "Web Filter"), el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${wp.enabled ? "var(--ok)" : "var(--dim)"};` }, wp.enabled ? (wp.dns_server || "Filtered") : "Off"))
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: `Configure ${child.display_name}'s Web & DNS filter` }, el("div", { class: "stat-label" }, "Web Filter"), (() => {
+            const ruleCnt = (item.web_rules || []).length;
+            const label = wp.enabled && wp.dns_server
+              ? wp.dns_server
+              : (ruleCnt > 0 ? `Router · ${ruleCnt} rule${ruleCnt === 1 ? "" : "s"}` : "Router DNS");
+            const active = Boolean((wp.enabled && (wp.dns_server || wp.block_doh_dot)) || wp.apply_browser_policies || ruleCnt > 0);
+            return el("div", { class: "stat-value mono", style: `font-size:13px;padding-top:2px;color:${active ? "var(--ok)" : "var(--mute)"};` }, label);
+          })())
         ),
         el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
         topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row clickable", onClick: () => navigate(`rules/${uEnc}/apps`), title: `Manage app rules for ${child.display_name}` }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
@@ -1368,9 +1376,13 @@
       el("div", { class: "btn-row mt-10" }, submitBtn("Add Website Rule", "hot sm"))
     );
 
-    const wfEnabled = makeCheckbox(wp.enabled === true, "Enable per-UID nftables DNS filtering");
-    const wfDns = el("input", { type: "text", value: wp.dns_server || "", placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
-    const wfDoh = makeCheckbox(wp.block_doh_dot !== false, "Block encrypted DNS bypass (DoT port 853 & browser DoH)");
+    const initialDns = (wp.enabled && wp.dns_server) ? wp.dns_server.trim() : "";
+    let dnsMode = !initialDns
+      ? "network"
+      : (DNS_PROVIDERS.find((p) => p.ip && p.ip === initialDns)?.id || "custom");
+    const wfDns = el("input", { type: "text", value: initialDns, placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
+    const wfDnsWrap = field("Filtered DNS server IP", wfDns);
+    const wfDoh = makeCheckbox(Boolean(wp.enabled && wp.block_doh_dot !== false), "Block encrypted DNS bypass (DoT port 853 & browser DoH — keeps kids on your DNS)");
     const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Firefox managed policies (SafeSearch, No Incognito, Blocked Sites)");
     const wfSafe = makeCheckbox(wp.force_safe_search !== false, "Force SafeSearch & YouTube Restricted Mode");
     const wfIncog = makeCheckbox(wp.disable_incognito !== false, "Disable Incognito / Private windows");
@@ -1380,36 +1392,53 @@
     const parseDomains = (raw) => Array.from(new Set(raw.split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)));
 
     const providerGrid = el("div", { class: "provider-grid" });
-    const renderProviders = () => {
+    const syncDnsUi = () => {
+      wfDnsWrap.classList.toggle("hidden", dnsMode === "network");
       clear(providerGrid);
-      const val = wfDns.value.trim();
       for (const p of DNS_PROVIDERS) {
-        const isSel = p.ip ? val === p.ip : (val !== "" && !DNS_PROVIDERS.some((x) => x.ip === val));
+        const isSel = dnsMode === p.id;
         providerGrid.appendChild(el("button", {
           class: `provider-btn${isSel ? " selected" : ""}`, type: "button",
-          onClick: () => { if (p.ip) { wfDns.value = p.ip; wfEnabled.input.checked = true; } else wfDns.focus(); renderProviders(); },
+          onClick: () => {
+            dnsMode = p.id;
+            if (p.id === "network") {
+              wfDns.value = "";
+            } else if (p.ip) {
+              wfDns.value = p.ip;
+            } else {
+              wfDns.focus();
+            }
+            syncDnsUi();
+          },
         }, el("div", { class: "provider-title" }, p.label), el("div", { class: "provider-sub" }, p.sub)));
       }
     };
-    renderProviders();
-    wfDns.addEventListener("input", renderProviders);
+    syncDnsUi();
+    wfDns.addEventListener("input", () => {
+      const val = wfDns.value.trim();
+      dnsMode = !val ? "network" : (DNS_PROVIDERS.find((p) => p.ip && p.ip === val)?.id || "custom");
+      syncDnsUi();
+    });
 
     const dnsForm = el("form", {
       class: "divider",
       onSubmit: (e) => {
         e.preventDefault();
+        const dnsVal = dnsMode === "network" ? null : (wfDns.value.trim() || null);
+        const doh = wfDoh.input.checked;
+        const enabled = Boolean(dnsVal || doh);
         act("PUT", `/api/kids/${kidEnc}/web-filter`, {
-          enabled: wfEnabled.input.checked, dns_server: wfDns.value.trim() || null, block_doh_dot: wfDoh.input.checked,
+          enabled, dns_server: dnsVal, block_doh_dot: doh,
           apply_browser_policies: wfBrowser.input.checked, force_safe_search: wfSafe.input.checked,
           disable_incognito: wfIncog.input.checked, disable_devtools: false,
           blocked_domains: parseDomains(wfBlocked.value), allowed_domains: wp.allowed_domains || [],
-        }, "Web & DNS policy saved");
+        }, dnsVal ? `DNS set to ${dnsVal}` : (doh ? "Using Router / Network DNS (DoT/DoH bypass blocked)" : "Using Router / Network DNS (unchanged)"));
       },
     },
       el("div", { class: "row-title", style: "margin-bottom:4px;" }, "DNS & Browser Safety"),
-      el("div", { class: "kid-sub mb-12" }, "Scoped strictly to this child's Linux UID via isolated nftables table (never affects parent accounts)."),
+      el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (never affects parent accounts)."),
       el("div", { class: "form-grid" },
-        wfEnabled.row, providerGrid, field("Filtered DNS server IP", wfDns), wfDoh.row, wfBrowser.row, wfBrowserSub,
+        providerGrid, wfDnsWrap, wfDoh.row, wfBrowser.row, wfBrowserSub,
         field("Additional blocked domains (comma-separated)", wfBlocked),
         el("div", { class: "btn-row" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => {
           wfBlocked.value = Array.from(new Set([...parseDomains(wfBlocked.value), ...b.domains])).join(", ");
@@ -1417,7 +1446,7 @@
           wfBrowserSub.classList.remove("hidden");
         })))
       ),
-      el("div", { class: "btn-row mt-14" }, submitBtn("Save Web Filter", "hot"))
+      el("div", { class: "btn-row mt-14" }, submitBtn("Save Web & DNS Settings", "hot"))
     );
 
     const webCard = el("div", { id: "sec-rules-web", class: "card" },
@@ -1834,7 +1863,7 @@
     const showPairDrawer = devices.length === 0 || unclaimed.length > 0 || state.showAddComputer;
     out.push(el("div", { id: "sec-settings-computers", class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.11.0"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.11.1"} · ${devices.length} paired`,
         el("div", { class: "btn-row gap-6" },
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"),
           sync.role !== "spoke" ? btn("Scan", "sm", () => { state.showAddComputer = true; scanForKidComputers(); }) : null,
