@@ -2,6 +2,40 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.12.0] — 2026-12-09
+
+### Added
+- **Multi-Device Pooled App Limits (`common`, `vesperd`)**:
+  - Added `other_devices_app_usage` to `ChildPolicyBundle` so the Hub pools per-app and category daily usage across Spokes, enforcing per-app and category limits household-wide instead of per machine.
+- **Optional Per-Day Schedule Overrides (`web/app.js`, `policy.rs`)**:
+  - Added compact single-day schedule overrides (`+ Add Day Override`, defaulting to Friday) in **Rules → 01 · Daily Schedule & Bedtime** without cluttering the Weekday/Weekend default.
+- **Calm Household Alerts (`notify.rs`, `web/app.js`)**:
+  - Added optional quiet hours (supporting overnight windows) and per-child request alert cooldown pacing in **Setup → 06 · Alerts**, plus humanized child display names on outbound push alerts.
+- **Vivaldi Managed Policies & Firefox Dwell Estimation (`webfilter.rs`, `webhistory.rs`, `packaging/`)**:
+  - Extended managed Chromium-family browser policies to Vivaldi (`/etc/vivaldi/policies/managed/vesper.json`) with updated `vesperd.service` sandbox paths and package installers.
+  - Replaced flat 30-second Firefox/Zen/LibreWolf per-visit estimates with chronological inter-visit dwell calculation (zeroing instant redirects and capping idle gaps cleanly).
+- **Rules Ergonomics & Headless UI Smoke Suite (`web/app.js`, `tests/ui-smoke.mjs`, `.github/workflows/ci.yml`)**:
+  - Added inline **Edit** for Focus windows, app rules, and website rules, plus **Copy Rules to Siblings** for multi-child households.
+  - Added a zero-dependency headless Chromium UI smoke suite (`tests/ui-smoke.mjs`) wired into GitHub Actions CI.
+
+### Changed
+- **Guardian Console Polish for Multi-Child Households (`web/app.js`, `web/app.css`, `i18n/en.json`)**:
+  - Unified **Rules → 04 · Web & DNS Filtering** so quick bundles (`+ Video & Streams`, `+ Social Media`, `+ Gaming Portals`) write `WebRule` entries directly, removed the duplicate blocked-domains input while offering one-click migration for legacy entries, and clarified live Chromium vs Firefox restart policy timing and shared-PC scope.
+  - Sorted Overview child cards by attention and activity priority, kept all card action buttons on a single line at desktop width, aligned stat baselines, calmed routine Fleet Update banners, floated mobile nav badges, replaced remaining `window.confirm()` dialogs with inline confirmations, auto-expanded **04 · System Maintenance** when a Spoke is outdated, and refined light-mode borders and contrast.
+  - Upgraded **Activity & Reports** with weekday labels, hover tooltips, and a daily budget reference line on the 7-day chart, plus active rule pills and one-click `Unblock` / `Remove Limit` controls in **Apps & Games**.
+  - Unified Setup section numbering (`01`–`07`) and pruned 10 unused keys from `i18n/en.json`.
+
+### Fixed
+- **Omarchy Theme Tokens & Contrast (`Panel.qml`, `Overlay.qml`, `daemon/vesperd/src/theme.rs`)**:
+  - Switched `Panel.qml` to Omarchy popup surface tokens (`Commons.Color.popups.*`) so popout text stays readable when a transparent bar flips ink over light or dark wallpapers, and aligned `Panel.qml` and `Overlay.qml` framing, separators, typography, and button states with built-in Omarchy panels.
+  - Hardened `theme.rs` with WCAG contrast floors for muted/dim/accent text, legacy and ANSI key fallbacks, inline comment parsing, `light.mode` detection, and canvas/card separation on pure white or black themes.
+- **Daemon Correctness & Web Filtering (`vesperd`, `common`)**:
+  - Preserved clean local usernames and existing `tailscale_login` on TCP `POST /api/setup/claim-owner`.
+  - Pooled daily active time across all apps in a category when evaluating `Category` app limits.
+  - Kept SafeSearch and No-Incognito off when only per-site `WebRule` entries are active, and added apex `*://{domain}/*` patterns to Firefox `Exceptions`.
+  - Fixed a UTF-8 truncation panic on multi-byte URLs and added `mtime`/size SQLite history caching in `webhistory.rs`.
+  - Synced web policies on child removal, pruned Hub-deleted children during Spoke sync, included `web_rules` in `ConfigBackup` export/import, URL-decoded dynamic API path segments, and added a 15-second HTTP read timeout in `web.rs`.
+
 ## [0.11.1] — 2026-12-09
 
 ### Added
