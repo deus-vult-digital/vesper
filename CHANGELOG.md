@@ -2,6 +2,15 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.12.1] — 2026-12-10
+
+### Fixed
+- **Omarchy Shell Reload Detection & Version Display (`Service.qml`, `Panel.qml`, `lib/Model.js`, `i18n/en.json`)**:
+  - Watch the plugin's on-disk `manifest.json` via `Commons.WatchedFile` so Vesper only prompts to restart the Omarchy shell when newer plugin files are already present on disk.
+  - Show a clear version-mismatch diagnostic notice when `vesperd` is ahead of stale on-disk plugin files (such as an unpulled local checkout or un-updated plugin copy) instead of looping on a shell-restart prompt that cannot clear.
+  - Display the actual loaded plugin version in the popout footer (appending `· daemon vX.Y.Z` when mismatched) rather than masking an older loaded UI behind the daemon version.
+  - Add a 20-second fallback reset timer on `shellRestarting` and expose `openPanel`, `closePanel`, `togglePanel`, and `versionInfo` IPC methods on `Service.qml`.
+
 ## [0.12.0] — 2026-12-09
 
 ### Added
