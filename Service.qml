@@ -18,9 +18,17 @@ Item {
   property int configuredRefreshSeconds: 30
 
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
+  readonly property string pluginSourceDir: (manifest && manifest.__sourceDir) ? String(manifest.__sourceDir).trim() : ""
   readonly property string loadedPluginVersion: (manifest && manifest.version) ? String(manifest.version).trim() : ""
-  readonly property string pluginVersion: (familyState && familyState.daemonVersion) ? String(familyState.daemonVersion) : loadedPluginVersion
-  readonly property bool shellReloadRecommended: Model.needsPluginReload(loadedPluginVersion, familyState ? familyState.daemonVersion : "")
+  readonly property string diskPluginVersion: Model.parseManifestVersion(diskManifestFile.text)
+  readonly property string daemonVersion: (familyState && familyState.daemonVersion) ? String(familyState.daemonVersion).trim() : ""
+  readonly property string pluginVersion: loadedPluginVersion || daemonVersion
+  readonly property string updateState: Model.pluginUpdateState(loadedPluginVersion, diskPluginVersion, daemonVersion)
+  readonly property bool shellReloadRecommended: updateState === "reload_shell"
+  readonly property bool pluginFilesOutdated: updateState === "update_plugin"
+  readonly property string targetReloadVersion: (diskPluginVersion !== "" && Model.needsPluginReload(loadedPluginVersion, diskPluginVersion))
+    ? diskPluginVersion
+    : daemonVersion
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
   readonly property string helperCommand: {
     let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
@@ -55,6 +63,12 @@ Item {
   signal statusUpdated(var nextState)
   signal requestSent(bool ok, string message)
   signal pinUnlockFinished(bool ok, string message)
+  signal panelCommand(string action)
+
+  Commons.WatchedFile {
+    id: diskManifestFile
+    path: root.pluginSourceDir !== "" ? (root.pluginSourceDir.replace(/\/$/, "") + "/manifest.json") : ""
+  }
 
   onSocketPathChanged: scheduleReconfigure()
   onHelperCommandChanged: scheduleReconfigure()
@@ -140,6 +154,7 @@ Item {
   function restartOmarchyShell() {
     if (shellRestartProc.running || root.shellRestarting) return false
     root.shellRestarting = true
+    shellRestartTimeout.restart()
     shellRestartProc.command = ["systemd-run", "--user", "--no-block", "--collect", "omarchy-restart-shell"]
     shellRestartProc.running = true
     return true
@@ -349,12 +364,14 @@ Item {
         let next = Model.parseStatusResponse(this.text)
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
         let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
+        if (root.pluginSourceDir !== "") diskManifestFile.reread()
         root.familyState = next
         root.statusUpdated(next)
-        if (Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion) && next.daemonVersion !== root.notifiedReloadVersion) {
-          root.notifiedReloadVersion = next.daemonVersion
+        if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion)
+            && root.targetReloadVersion !== "" && root.targetReloadVersion !== root.notifiedReloadVersion) {
+          root.notifiedReloadVersion = root.targetReloadVersion
           root.sendNotification(
-            "Vesper updated to v" + next.daemonVersion,
+            "Vesper updated to v" + root.targetReloadVersion,
             "Open Vesper in the bar and click Restart Omarchy Shell to load the new tray UI.",
             "normal"
           )
@@ -564,10 +581,17 @@ Item {
 
   Process { id: notifyProc }
 
+  Timer {
+    id: shellRestartTimeout
+    interval: 20000
+    onTriggered: root.shellRestarting = false
+  }
+
   Process {
     id: shellRestartProc
     onExited: function(exitCode) {
       if (exitCode !== 0) {
+        shellRestartTimeout.stop()
         root.shellRestarting = false
         root.actionOk = false
         root.actionStatus = "Could not restart Omarchy shell"
@@ -581,6 +605,19 @@ Item {
     target: root.pluginId
     function refresh(): void { root.refresh() }
     function status(): string { return JSON.stringify(root.familyState) }
+    function versionInfo(): string {
+      return JSON.stringify({
+        loadedPluginVersion: root.loadedPluginVersion,
+        diskPluginVersion: root.diskPluginVersion,
+        daemonVersion: root.daemonVersion,
+        updateState: root.updateState,
+        shellReloadRecommended: root.shellReloadRecommended,
+        pluginFilesOutdated: root.pluginFilesOutdated
+      })
+    }
+    function openPanel(): void { root.panelCommand("open") }
+    function closePanel(): void { root.panelCommand("close") }
+    function togglePanel(): void { root.panelCommand("toggle") }
     function showOverlay(): void { root.summonOverlay({ mode: "pin", targetUser: root.familyState ? root.familyState.username : "", enforced: false }) }
     function hideOverlay(): void { root.hideOverlay() }
   }

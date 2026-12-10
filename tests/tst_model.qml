@@ -444,4 +444,25 @@ TestCase {
     verify(!Model.needsPluginReload("", "0.10.10"))
     verify(!Model.needsPluginReload("0.10.10", ""))
   }
+
+  function test_plugin_update_state_distinguishes_reload_vs_outdated_disk_files() {
+    compare(Model.parseManifestVersion('{"version":"0.12.0"}'), "0.12.0")
+    compare(Model.parseManifestVersion('{"version":" 0.12.1 "}'), "0.12.1")
+    compare(Model.parseManifestVersion('not json'), "")
+    compare(Model.parseManifestVersion('{}'), "")
+
+    // Normal pacman upgrade through symlink: disk is already 0.12.0, shell holds 0.11.1
+    compare(Model.pluginUpdateState("0.11.1", "0.12.0", "0.12.0"), "reload_shell")
+    // Stale checkout or copied plugin: disk is still 0.11.1 while daemon is 0.12.0
+    compare(Model.pluginUpdateState("0.11.1", "0.11.1", "0.12.0"), "update_plugin")
+    // Everything up to date after shell restart
+    compare(Model.pluginUpdateState("0.12.0", "0.12.0", "0.12.0"), "none")
+    // Dev plugin ahead of daemon
+    compare(Model.pluginUpdateState("0.12.1", "0.12.1", "0.12.0"), "none")
+    // Disk manifest bumped ahead of both loaded and daemon
+    compare(Model.pluginUpdateState("0.12.0", "0.12.1", "0.12.0"), "reload_shell")
+    // Fallback when disk manifest is unreadable
+    compare(Model.pluginUpdateState("0.11.1", "", "0.12.0"), "reload_shell")
+    compare(Model.pluginUpdateState("0.12.0", "", "0.12.0"), "none")
+  }
 }

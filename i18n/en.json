@@ -35,6 +35,8 @@
   "update.reloadBody": "Restart Omarchy shell to load the updated tray UI.",
   "update.reloadAction": "Restart Omarchy Shell",
   "update.reloading": "Restarting shell…",
+  "update.outdatedTitle": "Tray plugin v%1 · daemon v%2",
+  "update.outdatedBody": "The installed plugin files are behind the daemon. Update the plugin (or pull your checkout), then restart Omarchy shell.",
   "admin.section": "Guardian console",
   "admin.onboardingTitle": "Parent onboarding",
   "admin.onboardingReady": "First-run setup ready",

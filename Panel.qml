@@ -33,6 +33,14 @@ Ui.Panel {
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
   readonly property string pluginVersion: famService && famService.pluginVersion ? String(famService.pluginVersion) : ""
+  readonly property string daemonVersion: famService && famService.daemonVersion ? String(famService.daemonVersion) : ""
+  readonly property string footerVersionLabel: {
+    if (pluginVersion === "") return ""
+    if (daemonVersion !== "" && daemonVersion !== pluginVersion) {
+      return strings.t("app.title") + " v" + pluginVersion + " · daemon v" + daemonVersion
+    }
+    return strings.t("app.title") + " v" + pluginVersion
+  }
   readonly property bool isParentView: Model.isParentView(famState)
   readonly property bool isKidView: famState.managed && !isParentView
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
@@ -100,6 +108,16 @@ Ui.Panel {
     ignoreUnknownSignals: true
     function onRequestSent(ok, message) {
       root.localFeedback = Model.sanitizePlainText(message, 120)
+    }
+    function onPanelCommand(action) {
+      if (action === "close") {
+        root.close()
+      } else if (action === "open") {
+        if (root.shouldShowButton) root.open()
+      } else if (action === "toggle") {
+        if (root.opened) root.close()
+        else if (root.shouldShowButton) root.open()
+      }
     }
   }
 
@@ -306,7 +324,7 @@ Ui.Panel {
           }
         }
 
-        // Reload suggestion when vesperd has updated ahead of the loaded QML plugin
+        // Reload suggestion when newer plugin files are already on disk waiting for a shell restart
         Rectangle {
           visible: root.famService && root.famService.shellReloadRecommended
           width: parent.width
@@ -326,7 +344,7 @@ Ui.Panel {
 
             BodyLabel {
               font.bold: true
-              text: strings.t("update.reloadTitle").arg(root.pluginVersion)
+              text: strings.t("update.reloadTitle").arg(root.famService ? (root.famService.targetReloadVersion || root.daemonVersion || root.pluginVersion) : root.pluginVersion)
             }
 
             BodyLabel {
@@ -342,6 +360,36 @@ Ui.Panel {
               onClicked: {
                 if (root.famService) root.famService.restartOmarchyShell()
               }
+            }
+          }
+        }
+
+        // Diagnostic notice when vesperd is ahead of the plugin files on disk (restarting shell alone won't update them)
+        Rectangle {
+          visible: root.famService && root.famService.pluginFilesOutdated
+          width: parent.width
+          implicitHeight: outdatedCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: Qt.alpha(root.panelWarning, 0.12)
+          border.width: Math.max(1, Style.normalBorderWidth)
+          border.color: Qt.alpha(root.panelWarning, 0.45)
+
+          Column {
+            id: outdatedCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(4)
+
+            BodyLabel {
+              font.bold: true
+              text: strings.t("update.outdatedTitle").arg(root.pluginVersion).arg(root.daemonVersion)
+            }
+
+            BodyLabel {
+              opacity: 0.78
+              text: strings.t("update.outdatedBody")
             }
           }
         }
@@ -805,7 +853,7 @@ Ui.Panel {
 
           Text {
             id: versionFooterText
-            visible: root.pluginVersion !== ""
+            visible: root.footerVersionLabel !== ""
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
@@ -813,7 +861,7 @@ Ui.Panel {
             color: root.panelForeground
             font.family: root.uiFont
             font.pixelSize: Style.font.bodySmall
-            text: strings.t("app.title") + " v" + root.pluginVersion
+            text: root.footerVersionLabel
           }
         }
       }
