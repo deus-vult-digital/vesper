@@ -101,11 +101,12 @@ Item {
       feedbackText = strings.t("status.offline")
       return
     }
-    var kind = mode === "app_blocked"
+    var isAppRequest = (mode === "app_blocked" || mode === "request") && appKey !== ""
+    var kind = isAppRequest
       ? "unlock-app"
-      : ((reason === "outside_allowed_hours" || famState.lockReason === "outside_allowed_hours")
+      : ((reason === "outside_allowed_hours" || Model.generalRequestKind(famState) === "downtime-bypass")
         ? "downtime-bypass" : "more-time")
-    var target = mode === "app_blocked" ? appKey : ""
+    var target = isAppRequest ? appKey : ""
     if (famService.submitTimeRequest(selectedMinutes, kind, noteInput.text, target)) {
       waitingApproval = true
       feedbackOk = true
@@ -126,7 +127,7 @@ Item {
       feedbackText = strings.t("status.offline")
       return
     }
-    var target = mode === "app_blocked" ? appKey : ""
+    var target = appKey !== "" ? appKey : ""
     famService.submitPinUnlock(candidate, selectedMinutes, targetUser, target)
   }
 
@@ -278,7 +279,12 @@ Item {
                 textFormat: Text.PlainText
                 text: {
                   if (root.mode === "pair_request") return strings.t("admin.pairCodeTitle").arg(root.hubName !== "" ? root.hubName : "Vesper Hub")
-                  if (root.showPinForm && !root.enforced) return strings.t("pin.section")
+                  if (root.showPinForm && !root.enforced) {
+                    return root.appLabel !== "" ? strings.t("pin.unlockAppTitle").arg(root.appLabel) : strings.t("pin.section")
+                  }
+                  if (root.mode === "request" && root.appLabel !== "") {
+                    return strings.t("request.appTitle").arg(root.appLabel)
+                  }
                   if (root.mode === "app_blocked") {
                     return strings.t("lock.appBlocked").arg(root.appLabel !== "" ? root.appLabel : strings.t("app.title"))
                   }

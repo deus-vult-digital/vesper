@@ -143,7 +143,17 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                                 .map(|c| c.display_name)
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or_else(|| request.username.clone());
-                            let (title, body) = format_request_notification(&display_name, &request);
+                            let target_override = request
+                                .target
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|t| state.resolve_target_label(Some(request.child_uid), t));
+                            let (title, body) = format_request_notification_with_target(
+                                &display_name,
+                                &request,
+                                target_override.as_deref(),
+                            );
                             if let Err(e) =
                                 post_notification(&cfg, &title, &body, "high", Some("requests")).await
                             {
@@ -285,7 +295,72 @@ async fn post_notification(
         .map_err(|e| format!("webhook returned error: {e}"))
 }
 
+/// Formats a raw request/grant target (e.g. `category:games`, `flatpak:org.vinegarhq.Sober`,
+/// `bin:steam`, `steam:413150`) into a parent-readable app or category label.
+pub fn format_request_target(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(cat) = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:")) {
+        return match cat.trim().to_ascii_lowercase().as_str() {
+            "games" => "All Games".to_string(),
+            "chat" => "Chat & Social Apps".to_string(),
+            "browsers" => "Web Browsers".to_string(),
+            "terminals" => "Terminals".to_string(),
+            other if !other.is_empty() => title_case_token(other),
+            _ => "Apps".to_string(),
+        };
+    }
+    if let Some(fp) = t.strip_prefix("flatpak:") {
+        let tail = fp.rsplit('.').next().unwrap_or(fp).trim();
+        if !tail.is_empty() {
+            return title_case_token(tail);
+        }
+    }
+    if let Some(bin) = t.strip_prefix("bin:") {
+        let clean = bin.trim();
+        if !clean.is_empty() {
+            return title_case_token(clean);
+        }
+    }
+    if let Some(dt) = t.strip_prefix("desktop:") {
+        let tail = dt.trim().trim_end_matches(".desktop");
+        let tail = tail.rsplit('.').next().unwrap_or(tail);
+        if !tail.is_empty() {
+            return title_case_token(tail);
+        }
+    }
+    if let Some(sid) = t.strip_prefix("steam:") {
+        let clean = sid.trim();
+        if !clean.is_empty() {
+            return format!("Steam Game #{clean}");
+        }
+    }
+    t.to_string()
+}
+
+fn title_case_token(s: &str) -> String {
+    s.split(['-', '_', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
 pub fn format_request_notification(display_name: &str, request: &TimeRequest) -> (String, String) {
+    format_request_notification_with_target(display_name, request, None)
+}
+
+pub fn format_request_notification_with_target(
+    display_name: &str,
+    request: &TimeRequest,
+    resolved_target_label: Option<&str>,
+) -> (String, String) {
     let name = if display_name.trim().is_empty() {
         request.username.as_str()
     } else {
@@ -310,9 +385,14 @@ pub fn format_request_notification(display_name: &str, request: &TimeRequest) ->
         ),
         RequestKind::UnlockApp => {
             if let Some(target) = request.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let label = resolved_target_label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format_request_target(target));
                 (
-                    format!("Vesper: {name} asked to unlock {target}"),
-                    format!("{name} requested +{mins}m for {target}{note_part}"),
+                    format!("Vesper: {name} asked to unlock {label}"),
+                    format!("{name} requested +{mins}m for {label}{note_part}"),
                 )
             } else {
                 (
@@ -367,6 +447,19 @@ mod tests {
         let (t3, b3) = format_request_notification("Maya", &sample_req(RequestKind::UnlockApp, Some("Minecraft"), None));
         assert_eq!(t3, "Vesper: Maya asked to unlock Minecraft");
         assert_eq!(b3, "Maya requested +20m for Minecraft");
+
+        let (t4, b4) = format_request_notification(
+            "Maya",
+            &sample_req(RequestKind::UnlockApp, Some("category:games"), Some("Finished chores")),
+        );
+        assert_eq!(t4, "Vesper: Maya asked to unlock All Games");
+        assert_eq!(b4, "Maya requested +20m for All Games — \"Finished chores\"");
+
+        let (t5, _) = format_request_notification(
+            "Maya",
+            &sample_req(RequestKind::UnlockApp, Some("flatpak:org.vinegarhq.Sober"), None),
+        );
+        assert_eq!(t5, "Vesper: Maya asked to unlock Sober");
     }
 
     #[test]
