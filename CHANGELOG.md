@@ -2,6 +2,25 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.13.0] — 2026-12-11
+
+### Added
+- **Unlimited General Daytime Screen Time (`Open Daytime`)**:
+  - Support `daily_limit_mins: null` alongside enforced bedtime/downtime windows, Focus Mode, app/category rules, and website rules across `vesper-common`, `vesperd`, `vesperctl`, the Omarchy bar popout, and the Guardian Console.
+  - Added `Open Daytime (Bedtime Only)` and `No Limits (24/7)` presets, an `Unlimited general daytime` toggle, a 1-click `+ Block Games & Social Media` helper, and non-duplicating `Copy Rules to Siblings…` in the Guardian Console.
+  - Replaced empty 0% progress bars on Overview cards with an interactive `OPEN DAYTIME` / `DOWNTIME` rule summary strip, routed `+15m/+30m/+1h` and Time Bank redemptions to extend bedtime when bedtime is the active cap, and kept the kid bar icon calm until within 2 hours of bedtime.
+  - Accepted `unlimited`, `none`, and `off` in `vesperctl schedule set --weekday/--weekend`.
+- **Per-App, Category & Installed-Game Unlock Requests**:
+  - Kids can click any blocked or limited rule under `App & site rules` in the Omarchy bar popout — or expand `Ask for a specific game…` to pick an individual installed Steam, Flatpak, or desktop game — to request temporary time or unlock with the Parent PIN.
+  - Blocking a game launcher (Steam, Lutris, Heroic, PrismLauncher, etc.) under `All Games` targets `category:games`, while individual games/apps preserve their specific app key and friendly name.
+  - Approving a specific Steam game (`steam:<appid>`) allows the Steam client to host that game for the grant duration while keeping all other games blocked.
+  - Stacked repeated `AppUnlock` grants onto active unlock time, capped outside-schedule unlock grants strictly to granted minutes, woke Spoke sync immediately on request creation, and resolved friendly game/category labels in the Guardian Console, bar popout, and outbound phone alerts.
+  - Added an inline `Temporary Game & App Time` drawer on Overview cards (with per-game `+30m` chips) and quick `+30m` unlock buttons in Rules → `03 Apps`.
+
+### Fixed
+- **Browser History Discovery & Multi-Kid Sync (`vesperd`)**:
+  - Discover Brave Origin and Brave Browser profiles across native, Flatpak, and Snap paths (plus Chrome Beta/Unstable and Vivaldi Flatpak), read WAL-mode SQLite histories cleanly, scan local children on startup and post-logout, and cap Hub web-history imports per child so multi-kid Spokes do not truncate other children's URLs.
+
 ## [0.12.2] — 2026-12-11
 
 ### Fixed

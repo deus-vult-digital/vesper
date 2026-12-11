@@ -2711,7 +2711,7 @@
     const showPairDrawer = devices.length === 0 || unclaimed.length > 0 || state.showAddComputer;
     out.push(el("div", { id: "sec-settings-computers", class: unclaimed.length > 0 ? "card hotp" : "card" },
       cardHead("01 · Kid's Computers", "1-Click Claim & Multi-Machine Sync", sync.device_name || "This Host",
-        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.12.2"} · ${devices.length} paired`,
+        `role: ${sync.role || "standalone"} · v${state.overview.version || "0.13.0"} · ${devices.length} paired`,
         el("div", { class: "btn-row gap-6" },
           makePill(sync.role === "standalone" ? "" : "ok", sync.role || "standalone"),
           sync.role !== "spoke" ? btn("Scan", "sm", () => { state.showAddComputer = true; scanForKidComputers(); }) : null,
