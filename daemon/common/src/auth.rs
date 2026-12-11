@@ -403,6 +403,7 @@ mod tests {
                     pin: "9999".to_string(),
                     grant_mins: 15,
                     username: None,
+                    target: None,
                 }
             )
             .is_ok()
@@ -414,6 +415,7 @@ mod tests {
                     pin: "9999".to_string(),
                     grant_mins: 15,
                     username: Some("maya".to_string()),
+                    target: None,
                 }
             )
             .is_err()

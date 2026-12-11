@@ -307,7 +307,14 @@ enum RequestAction {
 #[derive(Debug, Subcommand)]
 enum PinAction {
     Set,
-    Unlock { #[arg(long, default_value_t = 30)] minutes: u32, #[arg(long)] user: Option<String> },
+    Unlock {
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -405,7 +412,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Pin { action } => match action {
             PinAction::Set => Request::SetParentPin { pin: read_pin_from_stdin("Enter new Parent PIN: ")? },
-            PinAction::Unlock { minutes, user } => Request::VerifyPinUnlock { pin: read_pin_from_stdin("Enter Parent PIN: ")?, grant_mins: minutes, username: user },
+            PinAction::Unlock { minutes, user, target } => Request::VerifyPinUnlock { pin: read_pin_from_stdin("Enter Parent PIN: ")?, grant_mins: minutes, username: user, target },
         },
         Commands::Report { username, days } => Request::GetReport { username, days },
         Commands::Audit { limit } => Request::GetAudit { limit },
@@ -758,7 +765,17 @@ fn print_human(data: &ResponseData) {
             for r in requests { println!("{} | {} | {:?} +{}m | {:?} | {}", r.id, r.username, r.kind, r.requested_mins, r.status, r.note.as_deref().unwrap_or("")); }
         }
         ResponseData::PinUpdated => println!("Parent PIN updated."),
-        ResponseData::PinUnlocked { grant } => println!("Session unlocked (+{}m granted).", grant.delta_mins),
+        ResponseData::PinUnlocked { grant } => {
+            if grant.kind == GrantKind::AppUnlock {
+                println!(
+                    "Unlocked {} (+{}m granted).",
+                    grant.target.as_deref().unwrap_or("app"),
+                    grant.delta_mins
+                );
+            } else {
+                println!("Session unlocked (+{}m granted).", grant.delta_mins);
+            }
+        }
         ResponseData::Report(rep) => {
             println!("Report for {} ({}) — total active: {}", rep.child.display_name, rep.child.username, fmt_secs(rep.total_active_secs));
             for d in &rep.days { println!("  {} | active {:>7} | idle {:>7} | bonus +{}m", d.date, fmt_secs(d.active_secs), fmt_secs(d.idle_secs), d.bonus_mins); }

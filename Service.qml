@@ -251,7 +251,7 @@ Item {
 
   function resumeFamily() { return runAction("resume", ["resume"]) }
 
-  function submitPinUnlock(pin, grantMins, targetUser) {
+  function submitPinUnlock(pin, grantMins, targetUser, targetApp) {
     if (pinProc.running) return false
     if (!Model.validatePinInput(pin)) {
       actionOk = false; actionStatus = "PIN must be 4-32 characters"
@@ -263,8 +263,14 @@ Item {
     if (safeUser && root.familyState && root.familyState.isAdmin && !root.familyState.callerIsChild) {
       args.push("--user"); args.push(safeUser)
     }
+    let safeTarget = Model.sanitizePlainText(targetApp || "", 96)
+    if (safeTarget) {
+      args.push("--target"); args.push(safeTarget)
+    }
     actionBusy = true; actionStatus = ""; actionOk = false
+    pinProc.lastStderr = ""
     pinProc.pendingPin = String(pin).trim()
+    pinProc.stdinEnabled = true
     pinProc.command = ctlArgs(args)
     pinTimeout.restart()
     pinProc.running = true
@@ -492,6 +498,7 @@ Item {
   Process {
     id: pinProc
     property string pendingPin: ""
+    property string lastStderr: ""
     stdinEnabled: true
     onStarted: {
       var secret = pendingPin; pendingPin = ""
@@ -500,10 +507,12 @@ Item {
     }
     stdout: StdioCollector {
       onStreamFinished: {
+        var raw = (this.text || "").trim()
+        if (raw.length === 0) return
         pinTimeout.stop(); pinProc.pendingPin = ""; root.actionBusy = false
         var ok = false, msg = "Incorrect parent PIN"
         try {
-          let parsed = JSON.parse(this.text || "{}")
+          let parsed = JSON.parse(raw)
           if (parsed && parsed.type === "ok") { ok = true; msg = "Session unlocked" }
           else if (parsed && parsed.message) { msg = Model.sanitizePlainText(parsed.message, 160) }
         } catch (e) { msg = "Unable to verify PIN" }
@@ -512,17 +521,24 @@ Item {
         if (ok) { root.hideOverlay(); root.refresh() }
       }
     }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        pinProc.lastStderr = Model.sanitizePlainText(this.text || "", 160)
+      }
+    }
     onExited: function(exitCode) {
       pinTimeout.stop(); pinProc.pendingPin = ""; pinProc.stdinEnabled = true
       if (root.actionBusy) {
         root.actionBusy = false
-        if (exitCode !== 0) { root.actionOk = false; root.actionStatus = "Unable to verify PIN"; root.pinUnlockFinished(false, root.actionStatus) }
+        var msg = pinProc.lastStderr !== "" ? pinProc.lastStderr : "Unable to verify PIN"
+        root.actionOk = false; root.actionStatus = msg
+        root.pinUnlockFinished(false, msg)
       }
     }
   }
 
   Timer {
-    id: pinTimeout; interval: 4000
+    id: pinTimeout; interval: 8000
     onTriggered: {
       pinProc.pendingPin = ""; root.actionBusy = false
       if (pinProc.running) pinProc.signal(9)

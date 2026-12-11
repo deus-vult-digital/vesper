@@ -464,6 +464,16 @@ pub struct ChildPolicyBundle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpokePinUnlock {
+    pub id: String,
+    pub username: String,
+    pub grants: Vec<Grant>,
+    #[serde(default)]
+    pub cleared_manual_lock_until: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncHeartbeatRequest {
     pub device_id: String,
     pub device_name: String,
@@ -497,6 +507,8 @@ pub struct SyncHeartbeatRequest {
     pub web_usage_today: Vec<ChildWebSyncUsage>,
     #[serde(default)]
     pub recent_web_visits: Vec<ChildWebSyncVisit>,
+    #[serde(default)]
+    pub pin_unlocks: Vec<SpokePinUnlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,6 +521,9 @@ pub struct SyncHeartbeatResponse {
     /// Authorized Guardian SSH keys synced from Hub to Spokes for Gliff screen assist (`None` on older hubs).
     #[serde(default)]
     pub remote_keys: Option<Vec<RemoteKey>>,
+    /// IDs of `SpokePinUnlock` records accepted and persisted by the Hub.
+    #[serde(default)]
+    pub acked_pin_unlock_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,6 +950,8 @@ pub enum Request {
         grant_mins: u32,
         #[serde(default)]
         username: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
     },
 
     // --- Admin-only operations ---
@@ -1555,5 +1572,25 @@ mod tests {
             let json2 = serde_json::to_string(&parsed).expect("re-serialize");
             assert_eq!(json, json2);
         }
+
+        // Legacy wire payloads without pin_unlocks / acked_pin_unlock_ids / target must still deserialize.
+        let legacy_pin: Request = serde_json::from_str(
+            r#"{"cmd":"verify_pin_unlock","pin":"1234","grant_mins":30}"#,
+        )
+        .expect("legacy verify_pin_unlock");
+        assert!(matches!(
+            legacy_pin,
+            Request::VerifyPinUnlock { grant_mins: 30, username: None, target: None, .. }
+        ));
+        let legacy_hb: SyncHeartbeatRequest = serde_json::from_str(
+            r#"{"device_id":"kid-pc","device_name":"Kid PC","version":"0.12.1","usage_today":[]}"#,
+        )
+        .expect("legacy heartbeat request");
+        assert!(legacy_hb.pin_unlocks.is_empty());
+        let legacy_resp: SyncHeartbeatResponse = serde_json::from_str(
+            r#"{"hub_time":"2026-12-11T12:00:00Z","parent_pin_hash":null,"children":[]}"#,
+        )
+        .expect("legacy heartbeat response");
+        assert!(legacy_resp.acked_pin_unlock_ids.is_empty());
     }
 }

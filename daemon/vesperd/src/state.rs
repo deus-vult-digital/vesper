@@ -22,8 +22,8 @@ use vesper_common::protocol::{
     ErrorCode, Event, FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision,
     MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset,
-    SetupStatus, SpokePairCodeInfo, SyncRole, TimeWindow, UnclaimedDevice, VesperReleaseInfo,
-    WarningLevel, WebAccessStatus, WebRuleAction,
+    SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole, TimeWindow, UnclaimedDevice,
+    VesperReleaseInfo, WarningLevel, WebAccessStatus, WebRuleAction,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
@@ -238,13 +238,21 @@ impl DaemonState {
         Ok(())
     }
 
+    pub(crate) fn clear_grace_deadline(&self, child_uid: u32) {
+        self.grace_deadlines.lock().expect("grace lock").remove(&child_uid);
+    }
+
+    pub(crate) fn build_child_status_event(&self, store: &Store, child: &ChildRecord) -> Option<Event> {
+        self.build_child_status(store, child, Local::now()).ok().map(|status| Event::StatusChanged {
+            child_uid: child.uid,
+            username: child.username.clone(),
+            access: status.access,
+        })
+    }
+
     fn emit_child_status(&self, store: &Store, child: &ChildRecord) {
-        if let Ok(status) = self.build_child_status(store, child, Local::now()) {
-            self.emit(Event::StatusChanged {
-                child_uid: child.uid,
-                username: child.username.clone(),
-                access: status.access,
-            });
+        if let Some(event) = self.build_child_status_event(store, child) {
+            self.emit(event);
         }
     }
 
@@ -893,8 +901,8 @@ impl DaemonState {
             Request::SubmitRequest { kind, target, requested_mins, note } => {
                 self.handle_submit_request(peer, kind, target, requested_mins, note)
             }
-            Request::VerifyPinUnlock { pin, grant_mins, username } => {
-                self.handle_verify_pin_unlock(peer, &pin, grant_mins, username.as_deref())
+            Request::VerifyPinUnlock { pin, grant_mins, username, target } => {
+                self.handle_verify_pin_unlock(peer, &pin, grant_mins, username.as_deref(), target.as_deref())
             }
             Request::AddChild { username, uid, display_name } => self.handle_add_child(peer, &username, uid, display_name),
             Request::RemoveChild { username } => self.handle_remove_child(peer, &username),
@@ -1314,63 +1322,121 @@ impl DaemonState {
         Response::ok(ResponseData::Request(req))
     }
 
-    fn handle_verify_pin_unlock(&self, peer: &PeerIdentity, pin: &str, grant_mins: u32, target_username: Option<&str>) -> Response {
+    fn handle_verify_pin_unlock(
+        &self,
+        peer: &PeerIdentity,
+        pin: &str,
+        grant_mins: u32,
+        target_username: Option<&str>,
+        target_app: Option<&str>,
+    ) -> Response {
         if grant_mins == 0 || grant_mins > MAX_GRANT_MINUTES {
             return Response::err(ErrorCode::BadRequest, format!("grant_mins must be between 1 and {MAX_GRANT_MINUTES}"));
         }
+        let target_app = target_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if target_app.as_ref().is_some_and(|t| t.len() > MAX_TEXT_LEN) {
+            return Response::err(ErrorCode::BadRequest, format!("target exceeds {MAX_TEXT_LEN} bytes"));
+        }
+        let is_spoke = self.effective_sync_role() == SyncRole::Spoke;
         let now = Utc::now();
-        let store = self.lock_store();
-        let child = if let Some(uname) = target_username.filter(|s| !s.trim().is_empty()) {
-            match require_child(&store, uname.trim()) { Ok(c) => c, Err(r) => return *r }
-        } else {
-            match store.get_child_by_uid(peer.uid) {
-                Ok(Some(c)) => c,
-                Ok(None) => return Response::err(ErrorCode::NotFound, "caller is not an enrolled child account"),
+        let grant = {
+            let store = self.lock_store();
+            let child = if let Some(uname) = target_username.filter(|s| !s.trim().is_empty()) {
+                match require_child(&store, uname.trim()) { Ok(c) => c, Err(r) => return *r }
+            } else {
+                match store.get_child_by_uid(peer.uid) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Response::err(ErrorCode::NotFound, "caller is not an enrolled child account"),
+                    Err(e) => return db_err(e),
+                }
+            };
+
+            match store.pin_cooldown_remaining_secs(child.uid, now) {
+                Ok(rem) if rem > 0 => return Response::err(ErrorCode::RateLimited, format!("Too many failed PIN attempts. Try again in {rem}s.")),
                 Err(e) => return db_err(e),
+                Ok(_) => {}
             }
-        };
 
-        match store.pin_cooldown_remaining_secs(child.uid, now) {
-            Ok(rem) if rem > 0 => return Response::err(ErrorCode::RateLimited, format!("Too many failed PIN attempts. Try again in {rem}s.")),
-            Err(e) => return db_err(e),
-            Ok(_) => {}
-        }
+            let Some(stored_hash) = (match store.get_setting(SETTING_PARENT_PIN_HASH) { Ok(v) => v, Err(e) => return db_err(e) }) else {
+                return Response::err(ErrorCode::PinNotConfigured, "Parent PIN has not been configured yet.");
+            };
 
-        let Some(stored_hash) = (match store.get_setting(SETTING_PARENT_PIN_HASH) { Ok(v) => v, Err(e) => return db_err(e) }) else {
-            return Response::err(ErrorCode::PinNotConfigured, "Parent PIN has not been configured yet.");
-        };
-
-        if !verify_pin(pin, &stored_hash) {
-            let outcome = match store.record_pin_failure(child.uid, now) { Ok(o) => o, Err(e) => return db_err(e) };
-            let sev = if outcome.escalated_severe { AuditSeverity::Severe } else { AuditSeverity::Warn };
-            let msg = format!("Failed parent PIN attempt for {} ({} recent failures)", child.username, outcome.recent_failures);
-            let _ = store.append_audit(sev, &child.username, "pin_unlock_failed", &msg);
-            if outcome.escalated_severe {
-                self.emit(Event::SecurityAlert { child_uid: Some(child.uid), severity: AuditSeverity::Severe, action: "pin_unlock_failed".to_string(), message: msg });
+            if !verify_pin(pin, &stored_hash) {
+                let outcome = match store.record_pin_failure(child.uid, now) { Ok(o) => o, Err(e) => return db_err(e) };
+                let sev = if outcome.escalated_severe { AuditSeverity::Severe } else { AuditSeverity::Warn };
+                let msg = format!("Failed parent PIN attempt for {} ({} recent failures)", child.username, outcome.recent_failures);
+                let _ = store.append_audit(sev, &child.username, "pin_unlock_failed", &msg);
+                if outcome.escalated_severe {
+                    self.emit(Event::SecurityAlert { child_uid: Some(child.uid), severity: AuditSeverity::Severe, action: "pin_unlock_failed".to_string(), message: msg });
+                }
+                return Response::err(ErrorCode::InvalidPin, "Incorrect parent PIN.");
             }
-            return Response::err(ErrorCode::InvalidPin, "Incorrect parent PIN.");
-        }
 
-        let _ = store.clear_pin_failures(child.uid);
-        let _ = store.set_manual_lock(child.uid, None);
-        let now_local = Local::now();
-        let expires_at = self.downtime_bypass_expires_at(&store, &child, grant_mins, now_local);
-        let end_of_day = end_of_local_day_utc(now_local);
-        let effective_mins = self.effective_screen_time_grant_mins(&store, &child, grant_mins, now_local);
-        let _ = store.add_grant(NewGrant {
-            child_uid: child.uid, kind: GrantKind::DowntimeBypass, delta_mins: grant_mins, target: None,
-            granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at,
-        });
-        let grant = match store.add_grant(NewGrant {
-            child_uid: child.uid, kind: GrantKind::ScreenTime, delta_mins: effective_mins, target: None,
-            granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at: end_of_day.max(expires_at),
-        }) {
-            Ok(g) => g,
-            Err(e) => return db_err(e),
+            let _ = store.clear_pin_failures(child.uid);
+            let (child, grant, synced_grants, cleared_manual_lock_until, audit_detail) = if let Some(app_target) = target_app {
+                let expires_at = now + ChronoDuration::minutes(i64::from(grant_mins));
+                let app_grant = match store.add_grant(NewGrant {
+                    child_uid: child.uid,
+                    kind: GrantKind::AppUnlock,
+                    delta_mins: grant_mins,
+                    target: Some(app_target.clone()),
+                    granted_by: "local-pin",
+                    reason: Some("Parent local PIN unlock".to_string()),
+                    expires_at,
+                }) {
+                    Ok(g) => g,
+                    Err(e) => return db_err(e),
+                };
+                let detail = format!("+{grant_mins}m for {app_target} granted via local Parent PIN");
+                (child, app_grant.clone(), vec![app_grant], None, detail)
+            } else {
+                let cleared_manual_lock_until = child.manual_lock_until.filter(|&until| until > now);
+                let child = store.set_manual_lock(child.uid, None).unwrap_or(child);
+                let now_local = Local::now();
+                let expires_at = self.downtime_bypass_expires_at(&store, &child, grant_mins, now_local);
+                let end_of_day = end_of_local_day_utc(now_local);
+                let effective_mins = self.effective_screen_time_grant_mins(&store, &child, grant_mins, now_local);
+                let downtime_grant = match store.add_grant(NewGrant {
+                    child_uid: child.uid, kind: GrantKind::DowntimeBypass, delta_mins: grant_mins, target: None,
+                    granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at,
+                }) {
+                    Ok(g) => g,
+                    Err(e) => return db_err(e),
+                };
+                let screen_grant = match store.add_grant(NewGrant {
+                    child_uid: child.uid, kind: GrantKind::ScreenTime, delta_mins: effective_mins, target: None,
+                    granted_by: "local-pin", reason: Some("Parent local PIN unlock".to_string()), expires_at: end_of_day.max(expires_at),
+                }) {
+                    Ok(g) => g,
+                    Err(e) => return db_err(e),
+                };
+                self.clear_grace_deadline(child.uid);
+                let detail = format!("+{grant_mins}m granted via local Parent PIN");
+                (child, screen_grant.clone(), vec![downtime_grant, screen_grant], cleared_manual_lock_until, detail)
+            };
+
+            if is_spoke {
+                let _ = store.record_spoke_pin_unlock(
+                    &SpokePinUnlock {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        username: child.username.clone(),
+                        grants: synced_grants,
+                        cleared_manual_lock_until,
+                        created_at: now,
+                    },
+                    false,
+                );
+            }
+            let _ = store.append_audit(AuditSeverity::Info, &child.username, "pin_unlock_granted", &audit_detail);
+            self.emit_child_status(&store, &child);
+            grant
         };
-        let _ = store.append_audit(AuditSeverity::Info, &child.username, "pin_unlock_granted", &format!("+{grant_mins}m granted via local Parent PIN"));
-        self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
-        self.emit_child_status(&store, &child);
+        if is_spoke {
+            self.wake_spoke_sync();
+        }
         Response::ok(ResponseData::PinUnlocked { grant })
     }
 
@@ -3078,7 +3144,18 @@ impl DaemonState {
             };
             let resolved_label = friendly_app_label(rep, &known_desktop_bins, &known_steam_names);
             let display_label = matched_rule.map_or(resolved_label.as_str(), |r| r.label.as_str());
+            let app_unlocked = grants.iter().any(|g| {
+                g.kind == GrantKind::AppUnlock
+                    && g.expires_at > now_utc
+                    && g.target.as_deref().is_some_and(|t| {
+                        t.eq_ignore_ascii_case(&app_key)
+                            || matched_rule.is_some_and(|r| {
+                                t == r.id || t.eq_ignore_ascii_case(&r.match_value)
+                            })
+                    })
+            });
             let focus_blocks = focus.active
+                && !app_unlocked
                 && matches!(rep.category.as_deref(), Some("games" | "chat"))
                 && !matches!(matched_rule.map(|r| r.action), Some(AppAction::Allow));
 
