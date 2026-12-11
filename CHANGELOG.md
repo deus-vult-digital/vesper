@@ -2,6 +2,16 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.12.2] — 2026-12-11
+
+### Fixed
+- **Spoke Parent PIN Unlock Persistence & Hub Sync (`vesperd`, `common`, `vesperctl`, `Overlay.qml`, `Service.qml`)**:
+  - Sync local Parent PIN unlocks (their grants and any cleared manual lock) from Spokes to the Hub via `spoke_pin_unlocks` and `SyncHeartbeatRequest.pin_unlocks`, waking sync immediately and acknowledging accepted unlocks in `acked_pin_unlock_ids` so the 30-second Hub heartbeat no longer wipes local PIN grants or restores an old lock.
+  - Preserve unexpired unsynced PIN unlocks and cleared manual locks inside `apply_spoke_bundle` so in-flight heartbeats and older Hubs cannot overwrite active unlocks, while newer Hub pauses still take effect.
+  - Emit `StatusChanged` with the refreshed child record after clearing `manual_lock_until` on PIN unlock.
+  - Pass `--target` when unlocking an `app_blocked` overlay with the Parent PIN so `AppUnlock` grants are created, synced, and honored during Focus Mode.
+  - Harden `Service.qml` `pinProc` to reset `stdinEnabled` before launch, capture `stderr` instead of misreporting empty-stdout failures as an incorrect PIN, and raise `pinTimeout` to 8 seconds.
+
 ## [0.12.1] — 2026-12-10
 
 ### Fixed
