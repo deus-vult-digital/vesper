@@ -1,0 +1,20 @@
+import QtQuick.tooling 1.2
+
+Module {
+    Component {
+        file: "wlrlayershell.h"
+        name: "WlrLayershellAttached"
+        prototype: "QObject"
+        Property { name: "namespace"; type: "QString" }
+        Property { name: "layer"; type: "int" }
+        Property { name: "keyboardFocus"; type: "int" }
+    }
+    Component {
+        file: "wlrlayershell.h"
+        name: "WlrLayershell"
+        prototype: "QObject"
+        attachedType: "WlrLayershellAttached"
+        exports: ["Quickshell.Wayland/WlrLayershell 1.0"]
+        exportMetaObjectRevisions: [256]
+    }
+}

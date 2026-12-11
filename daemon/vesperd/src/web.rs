@@ -198,6 +198,21 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
+    // Reject CORS preflight requests explicitly without Access-Control-Allow-* headers.
+    if req.method == "OPTIONS" {
+        let _ = write_json(&mut write_half, 405, &json!({ "error": "method not allowed" }), None).await;
+        return;
+    }
+
+    // Protect all state-changing Guardian Console and auth requests against cross-site CSRF
+    // (critical on Tailscale Serve UnixSocket where identity comes from proxy headers, not SameSite cookies).
+    if !matches!(req.method.as_str(), "GET" | "HEAD")
+        && let Err((status, payload)) = validate_csrf(&req, transport)
+    {
+        let _ = write_json(&mut write_half, status, &payload, None).await;
+        return;
+    }
+
     if req.path.starts_with("/api/auth/") {
         handle_auth_endpoint(&mut write_half, &req, transport, &state, &config).await;
         return;
@@ -410,6 +425,104 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
             let _ = write_json(w, 404, &json!({ "error": "not found" }), None).await;
         }
     }
+}
+
+fn normalize_host_port(raw: &str, scheme: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        Some("443")
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some("80")
+    } else {
+        None
+    };
+    let Some(port) = default_port else {
+        return lower;
+    };
+    if lower.starts_with('[') {
+        let suffix = format!("]:{port}");
+        if let Some(prefix) = lower.strip_suffix(&suffix) {
+            return format!("{prefix}]");
+        }
+        return lower;
+    }
+    if let Some((host, p)) = lower.split_once(':')
+        && !host.is_empty()
+        && !p.contains(':')
+        && p == port
+    {
+        return host.to_string();
+    }
+    lower
+}
+
+fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16, Value)> {
+    // 1. Fetch Metadata: reject any browser request explicitly marked non-same-origin.
+    if let Some(sfs) = req.headers.get("sec-fetch-site")
+        && !sfs.trim().eq_ignore_ascii_case("same-origin")
+    {
+        return Err((403, json!({ "error": "cross-site request blocked" })));
+    }
+
+    // 2. Origin header: when present, must strictly match the effective request host (and forwarded proto).
+    if let Some(raw_origin) = req.headers.get("origin") {
+        let origin = raw_origin.trim();
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return Err((403, json!({ "error": "cross-origin request blocked" })));
+        };
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || authority.is_empty()
+            || authority.contains(['/', '?', '#', '@'])
+            || authority.chars().any(char::is_whitespace)
+        {
+            return Err((403, json!({ "error": "cross-origin request blocked" })));
+        }
+        if transport == WebTransport::UnixSocket
+            && let Some(proto) = req
+                .headers
+                .get("x-forwarded-proto")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            && !scheme.eq_ignore_ascii_case(proto)
+        {
+            return Err((403, json!({ "error": "cross-origin scheme mismatch" })));
+        }
+        // `tailscale serve` rewrites `Host` to `localhost` on Unix sockets and puts the external
+        // Tailnet host in `X-Forwarded-Host` (`ipn/ipnlocal/serve.go`). On unproxied TCP, trust only `Host`.
+        let expected_host = match transport {
+            WebTransport::UnixSocket => req
+                .headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| req.headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty())),
+            WebTransport::Tcp => req.headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty()),
+        };
+        let Some(expected_host) = expected_host else {
+            return Err((403, json!({ "error": "cross-origin request blocked: missing Host" })));
+        };
+        if normalize_host_port(authority, scheme) != normalize_host_port(expected_host, scheme) {
+            return Err((403, json!({ "error": "cross-origin request blocked" })));
+        }
+    }
+
+    // 3. Enforce non-simple `Content-Type: application/json` on body-bearing mutations so browsers
+    //    cannot issue CORS-safelisted `text/plain`, form-encoded, or headerless `POST` requests
+    //    without triggering a blocked CORS preflight.
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
+        let is_json = req
+            .headers
+            .get("content-type")
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return Err((415, json!({ "error": "Content-Type must be application/json" })));
+        }
+    }
+
+    Ok(())
 }
 
 fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<String> {
@@ -1093,9 +1206,11 @@ fn status_reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",

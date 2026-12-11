@@ -54,5 +54,19 @@ jobs:
           node --check web/app.js
           node --check web/sw.js
           node --check tests/ui-smoke.mjs
+      - name: Install Qt6 QML lint & test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            qt6-declarative-dev-tools \
+            qml6-module-qtqml \
+            qml6-module-qtquick \
+            qml6-module-qtquick-window \
+            qml6-module-qttest \
+            qt6-qpa-plugins
+      - name: Lint and test QML components
+        run: |
+          /usr/lib/qt6/bin/qmllint -I tests/qml-stubs Service.qml Panel.qml Overlay.qml
+          QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= /usr/lib/qt6/bin/qmltestrunner -import tests/qml-stubs -input tests/
       - name: Run headless Chromium UI smoke tests
         run: node tests/ui-smoke.mjs

@@ -687,14 +687,9 @@ Ui.Panel {
               readonly property bool canAsk: Model.appLimitTargetKey(modelData) !== ""
               width: parent.width
               implicitHeight: appLimitContent.implicitHeight + Style.space(8)
-              radius: Style.cornerRadius
-              cursorShape: canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
-              hoverEnabled: canAsk
-              color: (canAsk && hovered) ? Qt.alpha(root.panelForeground, 0.08) : "transparent"
-
-              onClicked: {
-                if (canAsk) root.openAppRequest(modelData)
-              }
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              hasCursor: appLimitRow.canAsk && appLimitMa.containsMouse
 
               Item {
                 id: appLimitContent
@@ -736,6 +731,17 @@ Ui.Panel {
                   anchors.verticalCenter: parent.verticalCenter
                 }
               }
+
+              MouseArea {
+                id: appLimitMa
+                anchors.fill: parent
+                enabled: appLimitRow.canAsk
+                hoverEnabled: appLimitRow.canAsk
+                cursorShape: appLimitRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                  if (appLimitRow.canAsk) root.openAppRequest(appLimitRow.modelData)
+                }
+              }
             }
           }
 
@@ -745,11 +751,10 @@ Ui.Panel {
             visible: root.famState.requestableGames.length > 0
             width: parent.width
             implicitHeight: pickGameToggleRow.implicitHeight + Style.space(8)
-            radius: Style.cornerRadius
-            cursorShape: Qt.PointingHandCursor
-            hoverEnabled: true
-            color: hovered ? Qt.alpha(root.panelForeground, 0.08) : Qt.alpha(root.panelAccent, root.showGamePicker ? 0.10 : 0.0)
-            onClicked: root.showGamePicker = !root.showGamePicker
+            foreground: root.panelForeground
+            accent: root.panelAccent
+            current: root.showGamePicker
+            hasCursor: pickGameMa.containsMouse
 
             Item {
               id: pickGameToggleRow
@@ -787,6 +792,14 @@ Ui.Panel {
                 anchors.verticalCenter: parent.verticalCenter
               }
             }
+
+            MouseArea {
+              id: pickGameMa
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.showGamePicker = !root.showGamePicker
+            }
           }
 
           Rectangle {
@@ -818,11 +831,9 @@ Ui.Panel {
                     required property var modelData
                     width: parent.width
                     implicitHeight: gameRowInner.implicitHeight + Style.space(6)
-                    radius: Style.cornerRadius
-                    cursorShape: Qt.PointingHandCursor
-                    hoverEnabled: true
-                    color: hovered ? Qt.alpha(root.panelForeground, 0.08) : "transparent"
-                    onClicked: root.openSpecificGameRequest(modelData)
+                    foreground: root.panelForeground
+                    accent: root.panelAccent
+                    hasCursor: gameRowMa.containsMouse
 
                     Item {
                       id: gameRowInner
@@ -863,6 +874,14 @@ Ui.Panel {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                       }
+                    }
+
+                    MouseArea {
+                      id: gameRowMa
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.openSpecificGameRequest(gameRow.modelData)
                     }
                   }
                 }

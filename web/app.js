@@ -308,7 +308,15 @@
 
   async function api(method, path, body) {
     const opts = { method, headers: {} };
-    if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+    if (method !== "GET" && method !== "HEAD") {
+      opts.headers["X-Vesper-Requested-With"] = "fetch";
+    }
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    } else if (method === "POST" || method === "PUT" || method === "PATCH") {
+      opts.headers["Content-Type"] = "application/json";
+    }
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {

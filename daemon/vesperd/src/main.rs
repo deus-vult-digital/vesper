@@ -783,10 +783,19 @@ mod tests {
         // Unchallenged local-accept MUST be rejected (prevents rogue PC from pairing uninvited!)
         let unchal_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"123456\"}}");
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &unchal_body)).await.starts_with("HTTP/1.1 403"));
-        // Once Hub clicks Claim (challenge), local-accept succeeds and returns the encrypted grant immediately!
+        // Once Hub clicks Claim (challenge), local-accept requires a committed code first (409),
+        // then succeeds once the Spoke announces its commitment and returns the encrypted grant!
         assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true }), Response::Ok { .. }));
         let (code2, _, _) = spoke2.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
         let acc_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"{code2}\"}}");
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await.starts_with("HTTP/1.1 409"));
+        let ann2_commit = serde_json::to_string(&PairAnnounceBody {
+            device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
+            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.43".into()),
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
+            nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
+        }).unwrap();
+        assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2_commit)).await.starts_with("HTTP/1.1 200 OK"));
         let r_acc = raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await;
         assert!(r_acc.starts_with("HTTP/1.1 200 OK"));
         let acc_resp: PairPollResponse = serde_json::from_str(r_acc.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -2210,5 +2219,162 @@ mod tests {
         assert!(!sig.contains(&9402), "Unlocked Stardew Valley must run");
         assert!(sig.contains(&9403), "Non-unlocked Steam game must stay blocked");
         assert!(sig.contains(&9404), "Non-unlocked Flatpak game must stay blocked");
+    }
+
+    #[test]
+    fn tick_apps_handles_multibyte_utf8_app_unlock_target_when_steam_runs() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        let now_local = Local.with_ymd_and_hms(2026, 4, 8, 16, 0, 0).unwrap();
+
+        // Block all games by category so Steam triggers `steam_game_unlock_until`.
+        assert!(matches!(
+            state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "All Games".into(),
+                match_type: AppMatchType::Category,
+                match_value: "games".into(),
+                action: AppAction::Block,
+                daily_limit_mins: None,
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Active AppUnlock grants whose byte index 6 splits a multi-byte UTF-8 char ("abcdeé", "🎮🎮")
+        // plus an empty "steam:" prefix must not panic and must not unlock Steam.
+        for target in ["abcdeé", "🎮🎮", "steam:"] {
+            assert!(matches!(
+                state.handle_request(&admin, Request::GrantTime {
+                    username: "alex".into(),
+                    kind: GrantKind::AppUnlock,
+                    minutes: 30,
+                    target: Some(target.into()),
+                    reason: None,
+                }),
+                Response::Ok { .. }
+            ));
+        }
+
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9501, 1001, "steam".into(), "steam".into(), None, None, None),
+        ]);
+        state.tick(&sess, &procs, Duration::from_secs(10), now_local);
+        let sig: Vec<u32> = procs.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(sig.contains(&9501), "non-Steam UTF-8 targets must not panic or unlock Steam");
+
+        // Adding a real Steam game unlock alongside the UTF-8 targets still allows Steam cleanly.
+        assert!(matches!(
+            state.handle_request(&admin, Request::GrantTime {
+                username: "alex".into(),
+                kind: GrantKind::AppUnlock,
+                minutes: 30,
+                target: Some("STEAM:413150".into()),
+                reason: None,
+            }),
+            Response::Ok { .. }
+        ));
+        let procs2 = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9502, 1001, "steam".into(), "steam".into(), None, None, None),
+        ]);
+        state.tick(&sess, &procs2, Duration::from_secs(10), now_local);
+        let sig2: Vec<u32> = procs2.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(!sig2.contains(&9502), "valid steam:<id> unlock must allow Steam alongside UTF-8 grants");
+    }
+
+    #[tokio::test]
+    async fn guardian_console_blocks_cross_site_csrf_over_tailscale_serve_and_tcp() {
+        let state = Arc::new(make_state(0));
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("web-csrf.sock");
+        let unix_cfg = Arc::new(WebConfig { allowed_parents: vec!["parent@example.com".into()], allow_dev_unauth: false });
+        let unix_srv = tokio::spawn(serve_web(
+            bind_web_socket(&sock).await.unwrap(),
+            Arc::clone(&state),
+            unix_cfg,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp_srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&state),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: true }),
+        ));
+
+        let pin_body = r#"{"pin":"482910"}"#;
+        // 1. Cross-site CORS simple POST (text/plain + Sec-Fetch-Site: cross-site + evil Origin) -> 403!
+        let cross_site_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &cross_site_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 2. Same-site (non-same-origin) Sec-Fetch-Site -> 403!
+        let same_site_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: https://hub.family.ts.net:8443\r\nSec-Fetch-Site: same-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &same_site_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 3. Missing Sec-Fetch-Site with mismatched Origin (or Origin: null) -> 403!
+        let bad_origin_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &bad_origin_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+        let null_origin_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &null_origin_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 4. Scheme mismatch against X-Forwarded-Proto -> 403!
+        let bad_scheme_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: http://hub.family.ts.net:8443\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &bad_scheme_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 5. CORS simple POST with text/plain or missing Content-Type (even without Origin/Sec-Fetch-Site) -> 415!
+        let text_plain_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: parent@example.com\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &text_plain_req).await.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+        let no_ct_req = "POST /api/family/resume HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: parent@example.com\r\nContent-Length: 0\r\n\r\n";
+        assert!(raw_unix_http(&sock, no_ct_req).await.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+        // 6. CORS preflight OPTIONS -> 405 without Access-Control-Allow-Origin.
+        let opts_resp = raw_unix_http(&sock, "OPTIONS /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n").await;
+        assert!(opts_resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
+        assert!(!opts_resp.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // Confirm none of the blocked attacks configured the Parent PIN.
+        assert!(!state.build_setup_status().pin_configured);
+
+        // 7. Legitimate Tailscale Serve UnixSocket POST (Host=localhost, X-Forwarded-Host=hub.family.ts.net:8443) -> 200 OK!
+        let legit_ts_req = format!(
+            "POST /api/settings/pin HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:8443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: https://hub.family.ts.net:8443\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        assert!(raw_unix_http(&sock, &legit_ts_req).await.starts_with("HTTP/1.1 200 OK"));
+        assert!(state.build_setup_status().pin_configured);
+
+        // 8. Default port normalization (:443 omitted in Origin, present in X-Forwarded-Host) -> 200 OK!
+        let legit_443_req = "POST /api/family/resume HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: hub.family.ts.net:443\r\nX-Forwarded-Proto: https\r\nTailscale-User-Login: parent@example.com\r\nOrigin: https://hub.family.ts.net\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n";
+        assert!(raw_unix_http(&sock, legit_443_req).await.starts_with("HTTP/1.1 200 OK"));
+
+        // 9. On unproxied TCP, spoofed X-Forwarded-Host must NOT bypass Origin vs Host verification.
+        let tcp_spoof_req = format!(
+            "POST /api/family/resume HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Forwarded-Host: evil.example\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n",
+            addr.port()
+        );
+        assert!(raw_tcp_http(addr, &tcp_spoof_req).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        unix_srv.abort();
+        tcp_srv.abort();
     }
 }
