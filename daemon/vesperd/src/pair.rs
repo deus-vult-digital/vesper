@@ -125,8 +125,9 @@ impl HubPairingRegistry {
         if device_id.is_empty() || device_id.len() > 96 {
             return Err("invalid device_id".to_string());
         }
-        let has_commit = !body.commitment.trim().is_empty();
-        if !is_hex_len(&body.nonce, 16, 64) || (has_commit && !is_hex_len(&body.commitment, 64, 64)) {
+        let commitment = body.commitment.trim().to_string();
+        let has_commit = !commitment.is_empty();
+        if !is_hex_len(&body.nonce, 16, 64) || (has_commit && !is_hex_len(&commitment, 64, 64)) {
             return Err("invalid pairing nonce or commitment".to_string());
         }
         let now = Utc::now();
@@ -150,7 +151,11 @@ impl HubPairingRegistry {
         let mut notify_change = is_new;
         if let Some(existing) = self.entries.get_mut(device_id) {
             let nonce_changed = existing.nonce != body.nonce;
-            let commit_changed = existing.commitment != body.commitment;
+            let commit_changed = existing.commitment != commitment;
+            let challenge_active = existing.challenge_expires_at.is_some_and(|exp| exp > now);
+            if !nonce_changed && commit_changed && challenge_active && !existing.commitment.is_empty() && !has_commit {
+                return Err("cannot clear pairing commitment during active challenge".to_string());
+            }
             existing.device.hostname = clean_hostname;
             existing.device.version = clean_version;
             existing.device.distro = clean_distro;
@@ -163,7 +168,7 @@ impl HubPairingRegistry {
             existing.device.last_seen = now;
             if nonce_changed {
                 existing.nonce = body.nonce;
-                existing.commitment = body.commitment;
+                existing.commitment = commitment;
                 existing.failed_attempts = 0;
                 existing.challenge_hub_name = None;
                 existing.challenge_pending_poll = false;
@@ -174,10 +179,18 @@ impl HubPairingRegistry {
                 existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
                 notify_change = true;
             } else if commit_changed {
-                existing.commitment = body.commitment;
+                let had_commit = !existing.commitment.is_empty();
+                existing.commitment = commitment;
                 existing.failed_attempts = 0;
+                existing.approved_grant = None;
                 existing.device.code_ready = has_commit;
                 existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
+                if had_commit {
+                    existing.challenge_hub_name = None;
+                    existing.challenge_pending_poll = false;
+                    existing.challenge_expires_at = None;
+                    existing.device.challenged = false;
+                }
                 notify_change = true;
             }
         } else {
@@ -200,7 +213,7 @@ impl HubPairingRegistry {
                         code_ready: has_commit,
                     },
                     nonce: body.nonce,
-                    commitment: body.commitment,
+                    commitment,
                     failed_attempts: 0,
                     challenge_hub_name: None,
                     challenge_pending_poll: false,
@@ -308,11 +321,16 @@ impl HubPairingRegistry {
                 format!("unclaimed computer '{device_id}' not found or expired"),
             ));
         };
+        entry.commitment.clear();
+        entry.failed_attempts = 0;
+        entry.approved_grant = None;
         entry.challenge_hub_name = Some(sanitize_label(hub_name, "Vesper Hub", 64));
         entry.challenge_pending_poll = true;
         entry.challenge_expires_at = Some(now + chrono::Duration::seconds(CHALLENGE_TTL_SECS));
         entry.challenge_options = options;
         entry.device.challenged = true;
+        entry.device.code_ready = false;
+        entry.device.attempts_remaining = MAX_CODE_ATTEMPTS;
         let visible = self
             .entries
             .values()
@@ -340,7 +358,7 @@ impl HubPairingRegistry {
         let digits = normalize_pair_code(raw_code)
             .ok_or_else(|| (400, "invalid 6-digit code in local acceptance".to_string()))?;
         let key = device_id.trim();
-        let Some(entry) = self.entries.get(key) else {
+        let Some(entry) = self.entries.get_mut(key) else {
             return Err((404, "no active pairing request for this computer".to_string()));
         };
         if entry.challenge_expires_at.is_none_or(|exp| exp <= now) {
@@ -349,11 +367,31 @@ impl HubPairingRegistry {
         if !constant_time_eq(&entry.nonce, nonce.trim()) {
             return Err((403, "pairing nonce mismatch".to_string()));
         }
-        if !entry.commitment.is_empty() {
-            let expected = compute_commitment(&entry.nonce, &digits);
-            if !constant_time_eq(&expected, &entry.commitment) {
-                return Err((403, "pairing code commitment mismatch".to_string()));
+        if entry.failed_attempts >= MAX_CODE_ATTEMPTS {
+            return Err((
+                429,
+                "too many wrong pair codes — request a new pairing challenge from the Hub"
+                    .to_string(),
+            ));
+        }
+        if entry.commitment.is_empty() {
+            return Err((
+                409,
+                "waiting for the kid's computer to commit its 6-digit code — try again in 2 seconds"
+                    .to_string(),
+            ));
+        }
+        let expected = compute_commitment(&entry.nonce, &digits);
+        if !constant_time_eq(&expected, &entry.commitment) {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            entry.device.attempts_remaining = MAX_CODE_ATTEMPTS.saturating_sub(entry.failed_attempts);
+            if entry.failed_attempts >= MAX_CODE_ATTEMPTS {
+                entry.challenge_hub_name = None;
+                entry.challenge_pending_poll = false;
+                entry.challenge_expires_at = None;
+                entry.device.challenged = false;
             }
+            return Err((403, "pairing code commitment mismatch".to_string()));
         }
         let hub_nonce = random_hex(16);
         let sealed = seal_pairing_grant(&entry.nonce, &hub_nonce, &digits, &payload)
@@ -1375,5 +1413,114 @@ mod tests {
 
         // Second poll returns pending (single-use!).
         assert_eq!(reg.poll("kid-pc-1", &nonce).status, "pending");
+    }
+
+    #[test]
+    fn accept_local_requires_commitment_and_blocks_commitment_clearing_or_swap() {
+        let mut reg = HubPairingRegistry::default();
+        let nonce = "0123456789abcdef0123456789abcdef".to_string();
+        let make_announce = |commitment: String| PairAnnounceBody {
+            device_id: "kid-pc-sec".to_string(),
+            hostname: "alex-laptop".to_string(),
+            version: "0.13.0".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            transport: "lan".to_string(),
+            address: Some("192.168.1.42".to_string()),
+            candidate_users: vec![CandidateAccount {
+                username: "alex".to_string(),
+                uid: 1001,
+                display_name: "Alex".to_string(),
+            }],
+            nonce: nonce.clone(),
+            commitment,
+        };
+        let grant = PairingGrantPayload {
+            hub_url: "http://192.168.1.10:8480".to_string(),
+            sync_token: "secret-hub-sync-token-0123456789".to_string(),
+            device_name: "Alex Laptop".to_string(),
+            kids: vec!["alex".to_string()],
+        };
+
+        // 1. Idle announce (empty commitment) + Hub challenge: accept_local MUST fail until committed.
+        reg.record_announcement(make_announce(String::new())).expect("idle announce");
+        reg.challenge("kid-pc-sec", "parent-hub", ChallengeOptions::default()).expect("challenge");
+        let err = reg.accept_local("kid-pc-sec", &nonce, "123456", grant.clone()).unwrap_err();
+        assert_eq!(err.0, 409);
+
+        // 2. Spoke posts its legitimate on-demand commitment while challenge is active.
+        let spoke_code = "482917";
+        let spoke_commit = compute_commitment(&nonce, spoke_code);
+        reg.record_announcement(make_announce(spoke_commit)).expect("commit announce");
+
+        // 3. Attacker tries to clear existing.commitment to "" during the active challenge -> rejected!
+        assert!(reg.record_announcement(make_announce(String::new())).is_err());
+        // Attacker trying an arbitrary code still fails with 403 commitment mismatch.
+        let err = reg.accept_local("kid-pc-sec", &nonce, "999999", grant.clone()).unwrap_err();
+        assert_eq!(err.0, 403);
+
+        // 4. Attacker tries to swap commitment to their own code -> invalidates the active challenge!
+        let attacker_code = "111222";
+        let attacker_commit = compute_commitment(&nonce, attacker_code);
+        reg.record_announcement(make_announce(attacker_commit)).expect("commit swap clears challenge");
+        let err = reg.accept_local("kid-pc-sec", &nonce, attacker_code, grant.clone()).unwrap_err();
+        assert_eq!(err.0, 403);
+
+        // 5. Fresh challenge clears stale commitment, then legitimate commit + matching code succeeds.
+        reg.challenge("kid-pc-sec", "parent-hub", ChallengeOptions::default()).expect("re-challenge");
+        assert_eq!(reg.accept_local("kid-pc-sec", &nonce, attacker_code, grant.clone()).unwrap_err().0, 409);
+        let fresh_code = "739204";
+        reg.record_announcement(make_announce(compute_commitment(&nonce, fresh_code))).expect("fresh commit");
+        let (sealed, name, rem) = reg.accept_local("kid-pc-sec", &nonce, fresh_code, grant.clone()).expect("legit accept");
+        assert_eq!((name.as_str(), rem), ("Alex Laptop", 0));
+        assert_eq!(open_pairing_grant(&nonce, fresh_code, &sealed).expect("open"), grant);
+    }
+
+    #[test]
+    fn accept_local_rate_limits_wrong_codes_and_revokes_challenge() {
+        let mut reg = HubPairingRegistry::default();
+        let nonce = "fedcba9876543210fedcba9876543210".to_string();
+        let code = "551199";
+        let grant = PairingGrantPayload {
+            hub_url: "http://192.168.1.10:8480".to_string(),
+            sync_token: "secret-hub-sync-token-abcdef".to_string(),
+            device_name: "Sam PC".to_string(),
+            kids: vec!["sam".to_string()],
+        };
+        reg.record_announcement(PairAnnounceBody {
+            device_id: "kid-pc-rl".to_string(),
+            hostname: "sam-pc".to_string(),
+            version: "0.13.0".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            transport: "lan".to_string(),
+            address: Some("192.168.1.43".to_string()),
+            candidate_users: vec![],
+            nonce: nonce.clone(),
+            commitment: String::new(),
+        })
+        .expect("announce");
+        reg.challenge("kid-pc-rl", "parent-hub", ChallengeOptions::default()).expect("challenge");
+        reg.record_announcement(PairAnnounceBody {
+            device_id: "kid-pc-rl".to_string(),
+            hostname: "sam-pc".to_string(),
+            version: "0.13.0".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            transport: "lan".to_string(),
+            address: Some("192.168.1.43".to_string()),
+            candidate_users: vec![],
+            nonce: nonce.clone(),
+            commitment: compute_commitment(&nonce, code),
+        })
+        .expect("commit");
+
+        for _ in 0..MAX_CODE_ATTEMPTS {
+            let err = reg.accept_local("kid-pc-rl", &nonce, "000000", grant.clone()).unwrap_err();
+            assert_eq!(err.0, 403);
+        }
+        // After MAX_CODE_ATTEMPTS wrong guesses, challenge is revoked even for the real code.
+        let err = reg.accept_local("kid-pc-rl", &nonce, code, grant).unwrap_err();
+        assert_eq!(err.0, 403);
     }
 }

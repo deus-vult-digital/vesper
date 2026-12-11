@@ -3410,7 +3410,11 @@ impl DaemonState {
                         g.target
                             .as_deref()
                             .map(str::trim)
-                            .is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case("steam:"))
+                            .is_some_and(|t| {
+                                t.get(..6)
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("steam:"))
+                                    && t.get(6..).is_some_and(|rest| !rest.trim().is_empty())
+                            })
                     })
                     .map(|g| g.expires_at)
                     .max()
