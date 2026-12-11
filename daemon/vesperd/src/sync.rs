@@ -1,9 +1,8 @@
 use chrono::{DateTime, Local, Utc};
-use vesper_common::db::NewGrant;
 use vesper_common::protocol::{
     AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, Event, Grant, GrantKind, MaintJobStatus, SpokePinUnlock,
-    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
+    ChildWebSyncVisit, Event, Grant, GrantKind, MaintJobStatus, RequestStatus, SpokePinUnlock,
+    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, SyncedRequestResolution,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -16,7 +15,7 @@ use vesper_common::auth::uid_for_username;
 
 use crate::maint::{describe_job_action, probe_local_maint_status};
 use crate::setup::discover_spoke_accounts;
-use crate::state::DaemonState;
+use crate::state::{DaemonState, end_of_local_day_utc};
 
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
@@ -100,8 +99,11 @@ pub fn handle_hub_heartbeat(
         pending_maint_jobs,
         remote_keys,
         acked_pin_unlock_ids,
-        pin_unlocked_uids,
-        pin_status_events,
+        resolved_requests,
+        acked_bank_redemption_ids,
+        acked_maint_job_ids,
+        status_changed_uids,
+        status_events,
     ) = {
         let store = state.lock_store();
 
@@ -145,21 +147,27 @@ pub fn handle_hub_heartbeat(
 
         // Merge progress/results for maintenance jobs originally queued on this Hub for this spoke.
         let mut updated_jobs = Vec::new();
+        let mut acked_maint_job_ids = Vec::new();
         for remote_job in &req.maint_job_updates {
             if remote_job.device_id != req.device_id.trim() {
                 continue;
             }
+            let is_terminal = matches!(
+                remote_job.status,
+                MaintJobStatus::Succeeded | MaintJobStatus::Failed
+            );
             let Ok(Some(existing)) = store.get_maint_job(&remote_job.id) else {
+                // Ack orphaned terminal jobs so the Spoke stops resending them indefinitely.
+                if is_terminal {
+                    acked_maint_job_ids.push(remote_job.id.clone());
+                }
                 continue;
             };
             if existing.device_id != req.device_id.trim() {
                 continue;
             }
             if existing.status != remote_job.status || existing.log_tail != remote_job.log_tail {
-                let transitioned_done = matches!(
-                    remote_job.status,
-                    MaintJobStatus::Succeeded | MaintJobStatus::Failed
-                ) && existing.status != remote_job.status;
+                let transitioned_done = is_terminal && existing.status != remote_job.status;
                 if let Ok(saved) = store.update_maint_job(
                     &remote_job.id,
                     remote_job.status,
@@ -190,8 +198,13 @@ pub fn handle_hub_heartbeat(
                             ),
                         );
                     }
+                    if is_terminal {
+                        acked_maint_job_ids.push(remote_job.id.clone());
+                    }
                     updated_jobs.push(saved);
                 }
+            } else if is_terminal {
+                acked_maint_job_ids.push(remote_job.id.clone());
             }
         }
 
@@ -250,55 +263,134 @@ pub fn handle_hub_heartbeat(
             }
         }
 
-        // Idempotently import pending requests created on the spoke.
+        // Idempotently import pending requests created on the spoke and return any
+        // Hub-side resolutions so the Spoke clears them locally and emits RequestResolved.
         let mut imported = Vec::new();
-        for pending in &req.pending_requests {
-            if let Ok(Some(child)) = store.get_child_by_username(&pending.username)
-                && store.upsert_synced_request(child.uid, pending).unwrap_or(false)
-            {
-                let _ = store.append_audit(
-                    AuditSeverity::Info,
-                    &pending.username,
-                    "request_synced",
-                    &format!(
-                        "synced request {} (+{}m) from {}",
-                        pending.id, pending.requested_mins, req.device_name
-                    ),
-                );
-                imported.push(pending.clone());
+        let mut resolved_requests = Vec::new();
+        let mut seen_resolved_ids: HashSet<String> = HashSet::new();
+        for pending in req.pending_requests.iter().take(50) {
+            if let Ok(Some(child)) = store.get_child_by_username(&pending.username) {
+                if store.upsert_synced_request(child.uid, pending).unwrap_or(false) {
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &pending.username,
+                        "request_synced",
+                        &format!(
+                            "synced request {} (+{}m) from {}",
+                            pending.id, pending.requested_mins, req.device_name
+                        ),
+                    );
+                    imported.push(pending.clone());
+                }
+                if let Ok(Some(hub_req)) = store.get_request(&pending.id)
+                    && hub_req.status != RequestStatus::Pending
+                    && seen_resolved_ids.insert(hub_req.id.clone())
+                {
+                    resolved_requests.push(SyncedRequestResolution {
+                        id: hub_req.id,
+                        status: hub_req.status,
+                        resolved_at: hub_req.resolved_at,
+                        resolved_by: hub_req.resolved_by,
+                    });
+                }
             }
         }
 
-        // Idempotently apply earned time-bank redemptions made on the spoke.
-        for red in &req.bank_redemptions {
-            if let Ok(Some(child)) = store.get_child_by_username(&red.username)
-                && store.record_bank_redemption(red, true).unwrap_or(false)
-            {
-                let _ = store.adjust_time_bank_mins(child.uid, -(red.minutes as i32));
-                let reason = format!("Redeemed {}m on {}", red.minutes, req.device_name);
-                state.maybe_extend_downtime_for_grant(&store, &child, red.minutes, Local::now(), "time_bank", Some(reason.clone()));
-                let _ = store.add_grant(NewGrant {
-                    child_uid: child.uid,
-                    kind: GrantKind::ScreenTime,
-                    delta_mins: red.minutes,
-                    target: None,
-                    granted_by: "time_bank",
-                    reason: Some(reason),
-                    expires_at: now + chrono::Duration::hours(12),
-                });
-                let _ = store.append_audit(
-                    AuditSeverity::Info,
-                    &red.username,
-                    "time_bank_synced",
-                    &format!("synced {}m bank redemption from {}", red.minutes, req.device_name),
-                );
+        // Idempotently apply earned time-bank redemptions made on the spoke, capping each
+        // redemption to the Hub's available balance so concurrent Spokes cannot double-spend.
+        let mut acked_bank_redemption_ids = Vec::new();
+        let mut status_changed_uids: HashSet<u32> = HashSet::new();
+        for red in req.bank_redemptions.iter().take(50) {
+            let red_id = red.id.trim();
+            if red_id.is_empty() || red_id.len() > 64 {
+                continue;
+            }
+            if red.minutes == 0 || red.minutes > MAX_GRANT_MINUTES {
+                acked_bank_redemption_ids.push(red_id.to_string());
+                continue;
+            }
+            let Ok(Some(child)) = store.get_child_by_username(red.username.trim()) else {
+                continue;
+            };
+            match store.record_bank_redemption(red, true) {
+                Ok(true) => {
+                    let Ok((granted_mins, remaining_mins)) =
+                        store.redeem_up_to_time_bank_mins(child.uid, red.minutes)
+                    else {
+                        continue;
+                    };
+                    if granted_mins > 0 {
+                        let now_local = Local::now();
+                        let reason = format!("Redeemed {granted_mins}m on {}", req.device_name);
+                        let _ = state.maybe_extend_downtime_for_grant(
+                            &store,
+                            &child,
+                            granted_mins,
+                            now_local,
+                            "time_bank",
+                            Some(reason.clone()),
+                        );
+                        let effective_mins = state.effective_screen_time_grant_mins(
+                            &store,
+                            &child,
+                            granted_mins,
+                            now_local,
+                        );
+                        let expires_at = end_of_local_day_utc(now_local)
+                            .max(now + chrono::Duration::minutes(i64::from(granted_mins)));
+                        let grant = Grant {
+                            id: red_id.to_string(),
+                            child_uid: child.uid,
+                            kind: GrantKind::ScreenTime,
+                            target: None,
+                            delta_mins: effective_mins,
+                            expires_at,
+                            granted_by: "time_bank".to_string(),
+                            reason: Some(reason),
+                            created_at: red.created_at,
+                        };
+                        let _ = store.insert_synced_grant(child.uid, &grant);
+                        let detail = if granted_mins < red.minutes {
+                            format!(
+                                "synced {}m bank redemption from {} (capped from {}m; {}m left in bank)",
+                                granted_mins, req.device_name, red.minutes, remaining_mins
+                            )
+                        } else {
+                            format!(
+                                "synced {}m bank redemption from {} ({}m left in bank)",
+                                granted_mins, req.device_name, remaining_mins
+                            )
+                        };
+                        let _ = store.append_audit(
+                            AuditSeverity::Info,
+                            &child.username,
+                            "time_bank_synced",
+                            &detail,
+                        );
+                        status_changed_uids.insert(child.uid);
+                    } else {
+                        let _ = store.append_audit(
+                            AuditSeverity::Warn,
+                            &child.username,
+                            "time_bank_redemption_rejected",
+                            &format!(
+                                "rejected {}m bank redemption from {} (0m available in time bank)",
+                                red.minutes, req.device_name
+                            ),
+                        );
+                    }
+                    acked_bank_redemption_ids.push(red_id.to_string());
+                }
+                Ok(false) => {
+                    acked_bank_redemption_ids.push(red_id.to_string());
+                }
+                Err(_) => {}
             }
         }
 
         // Idempotently apply local Parent PIN unlocks made on the spoke so the Hub persists
         // their grants (and clears matching manual locks) instead of overwriting them on sync.
         let mut acked_pin_unlock_ids = Vec::new();
-        let mut pin_unlocked_uids: HashSet<u32> = HashSet::new();
         let max_expiry = now + chrono::Duration::hours(48);
         let max_delta = MAX_GRANT_MINUTES.saturating_mul(2);
         for unlock in req.pin_unlocks.iter().take(25) {
@@ -362,7 +454,7 @@ pub fn handle_hub_heartbeat(
                     {
                         let _ = store.set_manual_lock(child.uid, None);
                     }
-                    pin_unlocked_uids.insert(child.uid);
+                    status_changed_uids.insert(child.uid);
                     acked_pin_unlock_ids.push(unlock_id.to_string());
                 }
                 Ok(false) => {
@@ -373,13 +465,13 @@ pub fn handle_hub_heartbeat(
         }
 
         let children = store.list_children().map_err(|e| e.to_string())?;
-        let mut pin_status_events = Vec::new();
+        let mut status_events = Vec::new();
         let mut bundles = Vec::with_capacity(children.len());
         for child in children {
-            if pin_unlocked_uids.contains(&child.uid)
+            if status_changed_uids.contains(&child.uid)
                 && let Some(ev) = state.build_child_status_event(&store, &child)
             {
-                pin_status_events.push(ev);
+                status_events.push(ev);
             }
             let schedules = store.get_schedules(child.uid).unwrap_or_default();
             let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
@@ -435,15 +527,18 @@ pub fn handle_hub_heartbeat(
             pending_maint,
             remote_keys,
             acked_pin_unlock_ids,
-            pin_unlocked_uids,
-            pin_status_events,
+            resolved_requests,
+            acked_bank_redemption_ids,
+            acked_maint_job_ids,
+            status_changed_uids,
+            status_events,
         )
     };
 
-    for uid in pin_unlocked_uids {
+    for uid in status_changed_uids {
         state.clear_grace_deadline(uid);
     }
-    for ev in pin_status_events {
+    for ev in status_events {
         state.emit_event(ev);
     }
     for r in newly_imported_requests {
@@ -460,6 +555,9 @@ pub fn handle_hub_heartbeat(
         pending_maint_jobs,
         remote_keys,
         acked_pin_unlock_ids,
+        resolved_requests,
+        acked_bank_redemption_ids,
+        acked_maint_job_ids,
     })
 }
 
@@ -469,7 +567,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    {
+    let newly_resolved_requests = {
         let store = state.lock_store();
         if let Some(ref hash) = resp.parent_pin_hash {
             let _ = store.set_setting("parent_pin_hash", hash);
@@ -477,7 +575,27 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
         if !resp.acked_pin_unlock_ids.is_empty() {
             let _ = store.mark_spoke_pin_unlocks_synced(&resp.acked_pin_unlock_ids);
         }
+        if !resp.acked_bank_redemption_ids.is_empty() {
+            let _ = store.mark_bank_redemptions_synced(&resp.acked_bank_redemption_ids);
+        }
+        if !resp.acked_maint_job_ids.is_empty() {
+            let _ = store.mark_maint_jobs_hub_synced(&resp.acked_maint_job_ids);
+        }
+        let mut resolved_events = Vec::new();
+        for res in &resp.resolved_requests {
+            if let Ok(Some(updated)) = store.apply_synced_request_resolution(
+                &res.id,
+                res.status,
+                res.resolved_at,
+                res.resolved_by.as_deref(),
+            ) {
+                resolved_events.push(updated);
+            }
+        }
         let unsynced_pin_unlocks = store.list_unsynced_spoke_pin_unlocks().unwrap_or_default();
+        let unsynced_bank_redemptions = store
+            .list_unsynced_bank_redemptions_with_grants()
+            .unwrap_or_default();
 
         for bundle in &resp.children {
             let local_child = match store.get_child_by_username(&bundle.username).ok().flatten() {
@@ -507,8 +625,8 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 }
             };
 
-            // Preserve any local Parent PIN unlock that hasn't been acknowledged by the Hub yet
-            // (e.g. entered while a heartbeat was in flight, or paired with an older Hub).
+            // Preserve any local Parent PIN unlock or Time Bank redemption that hasn't been
+            // acknowledged by the Hub yet (e.g. triggered while a heartbeat was in flight).
             let mut effective_manual_lock_until = bundle.manual_lock_until;
             let mut merged_grants = bundle.active_grants.clone();
             let mut seen_grant_ids: HashSet<String> =
@@ -521,6 +639,34 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 }
                 for g in &u.grants {
                     if g.expires_at > now && seen_grant_ids.insert(g.id.clone()) {
+                        merged_grants.push(g.clone());
+                    }
+                }
+            }
+            let child_unsynced_banks: Vec<_> = unsynced_bank_redemptions
+                .iter()
+                .filter(|(r, _)| r.username == bundle.username)
+                .collect();
+            let mut pending_bank_mins: u32 = 0;
+            if !child_unsynced_banks.is_empty() {
+                let need_local_fallback = child_unsynced_banks.iter().any(|(_, gs)| gs.is_empty());
+                let existing_local_grants = if need_local_fallback {
+                    store.active_grants(local_child.uid, now).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                for (red, local_grants) in child_unsynced_banks {
+                    pending_bank_mins = pending_bank_mins.saturating_add(red.minutes);
+                    if !local_grants.is_empty() {
+                        for g in local_grants {
+                            if g.expires_at > now && seen_grant_ids.insert(g.id.clone()) {
+                                merged_grants.push(g.clone());
+                            }
+                        }
+                    } else if let Some(g) = existing_local_grants.iter().find(|g| g.id == red.id)
+                        && g.expires_at > now
+                        && seen_grant_ids.insert(g.id.clone())
+                    {
                         merged_grants.push(g.clone());
                     }
                 }
@@ -548,7 +694,8 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             );
             let _ = store.set_child_holiday_date(local_child.uid, bundle.holiday_date.as_deref());
             let _ = store.replace_focus_windows(local_child.uid, &bundle.focus_windows);
-            let _ = store.set_time_bank_mins(local_child.uid, bundle.time_bank_mins);
+            let effective_time_bank_mins = bundle.time_bank_mins.saturating_sub(pending_bank_mins);
+            let _ = store.set_time_bank_mins(local_child.uid, effective_time_bank_mins);
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",
@@ -596,8 +743,12 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 let _ = store.create_maint_job(&job);
             }
         }
-    }
+        resolved_events
+    };
 
+    for request in newly_resolved_requests {
+        state.emit_event(Event::RequestResolved { request });
+    }
     state.sync_web_policies();
     state.sync_remote_authorized_keys();
     Ok(())
@@ -658,7 +809,12 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         let recent_events = store
             .recent_spoke_activity_events(&state.sync.device_id, 20)
             .unwrap_or_default();
-        let pending_requests = store.list_requests(false).unwrap_or_default();
+        let pending_requests: Vec<_> = store
+            .list_requests(false)
+            .unwrap_or_default()
+            .into_iter()
+            .take(50)
+            .collect();
         let existing_maint = store
             .get_device_maint_status(&state.sync.device_id)
             .ok()
@@ -674,7 +830,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             running_job_id,
         ));
         let maint_job_updates = store
-            .list_maint_jobs_for_device(&state.sync.device_id, 15)
+            .list_unsynced_maint_jobs_for_device(&state.sync.device_id, 5)
             .unwrap_or_default();
         let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
         let mut pin_unlocks = Vec::new();
@@ -1073,5 +1229,273 @@ mod tests {
                 other => panic!("unexpected web activity for {uname}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn spoke_requests_clear_and_emit_resolved_event_after_hub_resolution() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-req".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-req-1234567890".into()),
+            interval_secs: 15,
+        };
+        let spoke_store = Store::open_in_memory().unwrap();
+        let mut spoke = DaemonState::new(spoke_store, 0, 60);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "spoke-req".into(),
+            device_name: "Kids PC".into(),
+            hub_url: Some("http://127.0.0.1:1".into()),
+            sync_token: Some("tok-req-1234567890".into()),
+            interval_secs: 15,
+        };
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let kid = PeerIdentity::synthetic(2001, "alex", false);
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
+
+        let req1_id = match spoke.handle_request(
+            &kid,
+            Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::MoreTime,
+                target: None,
+                requested_mins: 15,
+                note: Some("almost done".into()),
+            },
+        ) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected Request, got {other:?}"),
+        };
+        let req2_id = match spoke.handle_request(
+            &kid,
+            Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::MoreTime,
+                target: None,
+                requested_mins: 30,
+                note: None,
+            },
+        ) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected Request, got {other:?}"),
+        };
+
+        // Heartbeat 1: requests sync to Hub and remain Pending on both sides.
+        let hb1 = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb1.pending_requests.len(), 2);
+        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        assert!(resp1.resolved_requests.is_empty());
+        apply_spoke_bundle(&spoke, resp1).unwrap();
+        assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 2);
+
+        // Parent approves req1 and denies req2 on the Hub.
+        assert!(matches!(
+            hub.handle_request(&admin, Request::ResolveRequest { request_id: req1_id.clone(), approve: true, override_mins: None }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::ResolveRequest { request_id: req2_id.clone(), approve: false, override_mins: None }),
+            Response::Ok { .. }
+        ));
+
+        // Subscribe to Spoke events and run Heartbeat 2.
+        let mut rx = spoke.subscribe();
+        let hb2 = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb2.pending_requests.len(), 2);
+        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        assert_eq!(resp2.resolved_requests.len(), 2);
+        apply_spoke_bundle(&spoke, resp2).unwrap();
+
+        // Spoke clears pending count and stops resending resolved requests.
+        assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 0);
+        assert!(build_spoke_heartbeat(&spoke).pending_requests.is_empty());
+        assert_eq!(spoke.lock_store().get_request(&req1_id).unwrap().unwrap().status, RequestStatus::Approved);
+        assert_eq!(spoke.lock_store().get_request(&req2_id).unwrap().unwrap().status, RequestStatus::Denied);
+
+        // Both Event::RequestResolved notifications were emitted on the Spoke.
+        let mut resolved_seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::RequestResolved { request } = ev {
+                resolved_seen.push((request.id, request.status));
+            }
+        }
+        assert!(resolved_seen.contains(&(req1_id, RequestStatus::Approved)));
+        assert!(resolved_seen.contains(&(req2_id, RequestStatus::Denied)));
+    }
+
+    #[test]
+    fn terminal_maint_jobs_are_acked_and_bounded_per_heartbeat() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-maint".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-maint-1234567890".into()),
+            interval_secs: 15,
+        };
+        let spoke_store = Store::open_in_memory().unwrap();
+        let mut spoke = DaemonState::new(spoke_store, 0, 60);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "spoke-maint".into(),
+            device_name: "Kids PC".into(),
+            hub_url: Some("http://127.0.0.1:1".into()),
+            sync_token: Some("tok-maint-1234567890".into()),
+            interval_secs: 15,
+        };
+        let now = Utc::now();
+        for idx in 0..7u32 {
+            let job = vesper_common::protocol::MaintJob {
+                id: format!("job-{idx}"),
+                device_id: "spoke-maint".into(),
+                device_name: "Kids PC".into(),
+                action: vesper_common::protocol::MaintAction::CheckUpdates,
+                source: None,
+                package_name: None,
+                requested_by: "parent".into(),
+                status: MaintJobStatus::Queued,
+                exit_code: None,
+                summary: None,
+                log_tail: String::new(),
+                created_at: now + chrono::Duration::seconds(i64::from(idx)),
+                started_at: None,
+                finished_at: None,
+            };
+            hub.lock_store().create_maint_job(&job).unwrap();
+            spoke.lock_store().create_maint_job(&job).unwrap();
+            let big_log = "x".repeat(4096);
+            spoke
+                .lock_store()
+                .update_maint_job(
+                    &job.id,
+                    MaintJobStatus::Succeeded,
+                    Some(0),
+                    Some("ok"),
+                    &big_log,
+                    Some(now),
+                    Some(now),
+                )
+                .unwrap();
+        }
+
+        // First heartbeat caps at 5 jobs and Hub acks all 5 terminal jobs.
+        let hb1 = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb1.maint_job_updates.len(), 5);
+        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        assert_eq!(resp1.acked_maint_job_ids.len(), 5);
+        apply_spoke_bundle(&spoke, resp1).unwrap();
+
+        // Second heartbeat sends only the remaining 2 unacked jobs.
+        let hb2 = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb2.maint_job_updates.len(), 2);
+        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        assert_eq!(resp2.acked_maint_job_ids.len(), 2);
+        apply_spoke_bundle(&spoke, resp2).unwrap();
+
+        // Third heartbeat sends 0 maint jobs (no more repeated 8 KB log_tails).
+        let hb3 = build_spoke_heartbeat(&spoke);
+        assert!(hb3.maint_job_updates.is_empty());
+    }
+
+    #[test]
+    fn time_bank_prevents_double_spend_and_preserves_inflight_redemption() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-bank".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-bank-1234567890".into()),
+            interval_secs: 15,
+        };
+        let make_spoke = |id: &str, name: &str| {
+            let store = Store::open_in_memory().unwrap();
+            let mut s = DaemonState::new(store, 0, 60);
+            s.sync = SyncConfig {
+                role: SyncRole::Spoke,
+                device_id: id.into(),
+                device_name: name.into(),
+                hub_url: Some("http://127.0.0.1:1".into()),
+                sync_token: Some("tok-bank-1234567890".into()),
+                interval_secs: 15,
+            };
+            s.lock_store().add_child(2001, "alex", "Alex").unwrap();
+            s
+        };
+        let spoke_a = make_spoke("spoke-a", "Laptop A");
+        let spoke_b = make_spoke("spoke-b", "Desktop B");
+        let spoke_c = make_spoke("spoke-c", "Tablet C");
+
+        let kid_peer = PeerIdentity::synthetic(2001, "alex", false);
+        let sched = vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: Some(60), allowed_windows: vec![] }];
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().set_schedules(1001, &sched).unwrap();
+        hub.lock_store().set_time_bank_mins(1001, 30).unwrap();
+
+        // Initial sync gives all three Spokes the 30m balance and schedule.
+        for s in [&spoke_a, &spoke_b, &spoke_c] {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            apply_spoke_bundle(s, resp).unwrap();
+            assert_eq!(s.lock_store().get_time_bank_mins(2001).unwrap(), 30);
+        }
+
+        // 1. In-flight heartbeat race on Spoke A: capture stale response before kid redeems 15m.
+        let inflight_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        assert!(matches!(
+            spoke_a.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 15 }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 15, .. } }
+        ));
+        // Applying the stale in-flight Hub bundle must NOT wipe the local grant or restore 30m.
+        apply_spoke_bundle(&spoke_a, inflight_resp).unwrap();
+        assert_eq!(spoke_a.lock_store().get_time_bank_mins(2001).unwrap(), 15);
+        assert_eq!(spoke_a.lock_store().active_grants(2001, Utc::now()).unwrap().len(), 1);
+
+        // Give kid a 10m overshoot deficit on Hub before Spoke A syncs its 15m redemption,
+        // verifying Hub applies effective_screen_time_grant_mins (15 + 10 = 25m).
+        let today = Local::now().date_naive();
+        hub.lock_store().record_usage(1001, today, 70 * 60, 0).unwrap();
+        let resp_a2 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        assert_eq!(resp_a2.acked_bank_redemption_ids.len(), 1);
+        apply_spoke_bundle(&spoke_a, resp_a2).unwrap();
+        assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 15);
+        let hub_grants_after_a = hub.lock_store().active_grants(1001, Utc::now()).unwrap();
+        assert_eq!(hub_grants_after_a.len(), 1);
+        assert_eq!(hub_grants_after_a[0].delta_mins, 25);
+
+        // 2. Partial cap on Spoke B: offline Spoke B still thinks balance is 30m and redeems 30m,
+        // but Hub only has 15m left -> Hub caps grant to 15m and zeroes balance.
+        assert!(matches!(
+            spoke_b.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 30 }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 0, .. } }
+        ));
+        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        assert_eq!(resp_b.acked_bank_redemption_ids.len(), 1);
+        apply_spoke_bundle(&spoke_b, resp_b).unwrap();
+        assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 0);
+        let hub_grants_after_b = hub.lock_store().active_grants(1001, Utc::now()).unwrap();
+        assert_eq!(hub_grants_after_b.len(), 2);
+        let b_grant = hub_grants_after_b.iter().find(|g| g.id != hub_grants_after_a[0].id).unwrap();
+        assert_eq!(b_grant.delta_mins, 15);
+
+        // 3. Full double-spend rejection on Spoke C: Hub balance is now 0m; Spoke C redeems 15m offline.
+        // Hub rejects (0m granted), acks the redemption ID, and Spoke C converges to Hub's grants.
+        assert!(matches!(
+            spoke_c.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 15 }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 15, .. } }
+        ));
+        let resp_c = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_c)).unwrap();
+        assert_eq!(resp_c.acked_bank_redemption_ids.len(), 1);
+        apply_spoke_bundle(&spoke_c, resp_c).unwrap();
+        assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 0);
+        assert_eq!(spoke_c.lock_store().get_time_bank_mins(2001).unwrap(), 0);
+        assert_eq!(hub.lock_store().active_grants(1001, Utc::now()).unwrap().len(), 2);
+        assert_eq!(spoke_c.lock_store().active_grants(2001, Utc::now()).unwrap().len(), 2);
+        assert!(build_spoke_heartbeat(&spoke_c).bank_redemptions.is_empty());
     }
 }

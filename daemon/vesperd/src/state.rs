@@ -20,7 +20,7 @@ use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     AuditSeverity, AutoUpdatePolicy,
     BankRedemption, ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus,
-    ErrorCode, Event, FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision,
+    ErrorCode, Event, FocusModeState, Grant, GrantKind, InstalledApp, LockReason, LoginDecision,
     MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestKind, RequestableGame, Response, ResponseData,
     RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole, TimeWindow,
@@ -2296,7 +2296,7 @@ impl DaemonState {
     /// When a child's `active_secs_today` already exceeds `daily_limit + bonus` (e.g. after lowering
     /// a schedule mid-day or an earlier overshoot), top up a ScreenTime grant by the deficit so
     /// granting `+30m` always gives the child a full 30 minutes of usable time from right now.
-    fn effective_screen_time_grant_mins(
+    pub(crate) fn effective_screen_time_grant_mins(
         &self,
         store: &Store,
         child: &ChildRecord,
@@ -2368,7 +2368,7 @@ impl DaemonState {
         now_local: DateTime<Local>,
         granted_by: &str,
         reason: Option<String>,
-    ) {
+    ) -> Option<Grant> {
         let now_utc: DateTime<Utc> = now_local.to_utc();
         let today = now_local.date_naive();
         let today_s = today.format("%Y-%m-%d").to_string();
@@ -2380,9 +2380,7 @@ impl DaemonState {
             .flatten()
             .as_deref()
             == Some(today_s.as_str());
-        let Some(window_secs) = effective_window_remaining_secs(&schedules, &grants, now_local, holiday) else {
-            return;
-        };
+        let window_secs = effective_window_remaining_secs(&schedules, &grants, now_local, holiday)?;
         let active_secs = store
             .active_secs_on_date(child.uid, today)
             .unwrap_or(0)
@@ -2402,17 +2400,19 @@ impl DaemonState {
             // Daily budget ran out shortly before bedtime: ensure the full requested_mins are usable now.
             now_utc + ChronoDuration::minutes(i64::from(requested_mins))
         } else {
-            return;
+            return None;
         };
-        let _ = store.add_grant(NewGrant {
-            child_uid: child.uid,
-            kind: GrantKind::DowntimeBypass,
-            delta_mins: requested_mins,
-            target: None,
-            granted_by,
-            reason,
-            expires_at,
-        });
+        store
+            .add_grant(NewGrant {
+                child_uid: child.uid,
+                kind: GrantKind::DowntimeBypass,
+                delta_mins: requested_mins,
+                target: None,
+                granted_by,
+                reason,
+                expires_at,
+            })
+            .ok()
     }
 
     fn handle_grant_time(&self, peer: &PeerIdentity, username: &str, kind: GrantKind, minutes: u32, target: Option<String>, reason: Option<String>) -> Response {
@@ -2610,12 +2610,18 @@ impl DaemonState {
                 Ok(b) => b,
                 Err(e) => return db_err(e),
             };
-            let end_of_day = Local
-                .from_local_datetime(&now_local.date_naive().and_hms_opt(23, 59, 59).expect("valid"))
-                .single()
-                .map_or_else(|| Utc::now() + ChronoDuration::hours(12), DateTime::<Utc>::from);
+            let now = Utc::now();
+            let end_of_day = end_of_local_day_utc(now_local)
+                .max(now + ChronoDuration::minutes(i64::from(minutes)));
             let reason = format!("Redeemed {minutes}m from earned time bank");
-            self.maybe_extend_downtime_for_grant(&store, &child, minutes, now_local, "time_bank", Some(reason.clone()));
+            let downtime_grant = self.maybe_extend_downtime_for_grant(
+                &store,
+                &child,
+                minutes,
+                now_local,
+                "time_bank",
+                Some(reason.clone()),
+            );
             let effective_mins = self.effective_screen_time_grant_mins(&store, &child, minutes, now_local);
             let grant = match store.add_grant(NewGrant {
                 child_uid: child.uid,
@@ -2630,12 +2636,20 @@ impl DaemonState {
                 Err(e) => return db_err(e),
             };
             if is_spoke {
-                let _ = store.record_bank_redemption(&BankRedemption {
-                    id: grant.id.clone(),
-                    username: child.username.clone(),
-                    minutes,
-                    created_at: Utc::now(),
-                }, false);
+                let mut local_grants = vec![grant.clone()];
+                if let Some(dg) = downtime_grant {
+                    local_grants.push(dg);
+                }
+                let _ = store.record_bank_redemption_with_grants(
+                    &BankRedemption {
+                        id: grant.id.clone(),
+                        username: child.username.clone(),
+                        minutes,
+                        created_at: now,
+                    },
+                    &local_grants,
+                    false,
+                );
             }
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "time_bank_redeemed", &format!("redeemed {minutes}m for {} ({balance_mins}m left in bank)", child.username));
             let access = self.build_child_status(&store, &child, now_local).map(|s| s.access).ok();
@@ -3650,7 +3664,7 @@ fn effective_focus<Tz: TimeZone>(
     FocusModeState::default()
 }
 
-fn end_of_local_day_utc(now_local: DateTime<Local>) -> DateTime<Utc> {
+pub(crate) fn end_of_local_day_utc(now_local: DateTime<Local>) -> DateTime<Utc> {
     (now_local.date_naive() + ChronoDuration::days(1))
         .and_hms_opt(0, 0, 0)
         .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())

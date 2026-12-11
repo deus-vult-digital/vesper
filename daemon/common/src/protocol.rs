@@ -512,6 +512,16 @@ pub struct SyncHeartbeatRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedRequestResolution {
+    pub id: String,
+    pub status: RequestStatus,
+    #[serde(default)]
+    pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncHeartbeatResponse {
     pub hub_time: DateTime<Utc>,
     pub parent_pin_hash: Option<String>,
@@ -524,6 +534,15 @@ pub struct SyncHeartbeatResponse {
     /// IDs of `SpokePinUnlock` records accepted and persisted by the Hub.
     #[serde(default)]
     pub acked_pin_unlock_ids: Vec<String>,
+    /// Resolutions (approved/denied) for Spoke-originated `pending_requests` resolved on the Hub.
+    #[serde(default)]
+    pub resolved_requests: Vec<SyncedRequestResolution>,
+    /// IDs of `BankRedemption` records accepted and persisted by the Hub.
+    #[serde(default)]
+    pub acked_bank_redemption_ids: Vec<String>,
+    /// IDs of terminal maintenance jobs (`succeeded`/`failed`) persisted by the Hub.
+    #[serde(default)]
+    pub acked_maint_job_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1621,6 +1640,9 @@ mod tests {
         )
         .expect("legacy heartbeat response");
         assert!(legacy_resp.acked_pin_unlock_ids.is_empty());
+        assert!(legacy_resp.resolved_requests.is_empty());
+        assert!(legacy_resp.acked_bank_redemption_ids.is_empty());
+        assert!(legacy_resp.acked_maint_job_ids.is_empty());
 
         let legacy_child_status: ChildStatus = serde_json::from_str(
             r#"{"child":{"uid":1001,"username":"alex","display_name":"Alex","enabled":true,"manual_lock_until":null,"created_at":"2026-12-11T12:00:00Z"},"online":true,"session_locked":false,"idle":false,"access":{"allowed":true,"active_secs_today":600,"daily_limit_secs":null,"bonus_secs_today":0,"remaining_secs":3600,"lock_reason":null,"next_allowed":null,"warning_level":"none","limited_by_window":true,"window_ends_at":"20:30"},"active_grants":[],"pending_requests":0}"#,

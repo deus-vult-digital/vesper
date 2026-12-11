@@ -2377,4 +2377,79 @@ mod tests {
         unix_srv.abort();
         tcp_srv.abort();
     }
+
+    #[tokio::test]
+    async fn sync_heartbeat_accepts_large_multi_kid_body_while_api_keeps_256kb_cap() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync = sync::SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-big".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("sync-secret-token-123456".into()),
+            interval_secs: 15,
+        };
+        let state = Arc::new(hub);
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("web-sync-size.sock");
+        let cfg = Arc::new(WebConfig { allowed_parents: vec!["parent@example.com".into()], allow_dev_unauth: false });
+        let handle = tokio::spawn(serve_web(bind_web_socket(&sock).await.unwrap(), Arc::clone(&state), cfg));
+
+        // Build a >300 KB valid SyncHeartbeatRequest (exceeds the 256 KB general HTTP cap).
+        let big_apps: Vec<vesper_common::protocol::InstalledApp> = (0..1800)
+            .map(|i| vesper_common::protocol::InstalledApp {
+                label: format!("Example Application {i:04}"),
+                match_type: AppMatchType::DesktopId,
+                match_value: format!("org.example.app{i:04}.desktop"),
+                source: "desktop".into(),
+                category: Some("games".into()),
+                device_name: None,
+            })
+            .collect();
+        let hb = vesper_common::protocol::SyncHeartbeatRequest {
+            device_id: "spoke-big".into(),
+            device_name: "Kids PC".into(),
+            version: "0.13.0".into(),
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: None,
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: None,
+            active_users: vec![],
+            local_users: vec![],
+            gliff_ready: false,
+            installed_apps: big_apps,
+            bank_redemptions: vec![],
+            app_usage_today: vec![],
+            recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
+            pin_unlocks: vec![],
+        };
+        let hb_json = serde_json::to_string(&hb).unwrap();
+        assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
+
+        let sync_resp = raw_unix_http(
+            &sock,
+            &post_json_req(
+                "/api/sync/heartbeat",
+                "Authorization: Bearer sync-secret-token-123456\r\n",
+                &hb_json,
+            ),
+        )
+        .await;
+        assert!(sync_resp.starts_with("HTTP/1.1 200 OK"), "expected 200 for large sync heartbeat, got: {}", &sync_resp[..sync_resp.len().min(120)]);
+
+        // Regular non-sync endpoints still enforce the 256 KB cap.
+        let other_resp = raw_unix_http(
+            &sock,
+            "POST /api/kids HTTP/1.1\r\nHost: local\r\nTailscale-User-Login: parent@example.com\r\nContent-Type: application/json\r\nContent-Length: 276480\r\n\r\n",
+        )
+        .await;
+        assert!(other_resp.starts_with("HTTP/1.1 413"), "expected 413 for oversized non-sync POST, got: {}", &other_resp[..other_resp.len().min(120)]);
+
+        handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
 }
