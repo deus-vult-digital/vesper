@@ -1,10 +1,11 @@
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use vesper_common::db::NewGrant;
 use vesper_common::protocol::{
     AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, Event, GrantKind, MaintJobStatus, SyncHeartbeatRequest,
-    SyncHeartbeatResponse, SyncRole,
+    ChildWebSyncVisit, Event, Grant, GrantKind, MaintJobStatus, SpokePinUnlock,
+    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
 };
+use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -73,6 +74,11 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "omarchy-host".to_string())
 }
 
+fn is_pin_unlock_relevant(u: &SpokePinUnlock, now: DateTime<Utc>) -> bool {
+    u.grants.iter().any(|g| g.expires_at > now)
+        || u.cleared_manual_lock_until.is_some_and(|until| until > now)
+}
+
 /// Processes a spoke's heartbeat on the Hub: stores spoke device metadata,
 /// merges spoke usage and pending requests, and returns the authoritative policy bundle.
 pub fn handle_hub_heartbeat(
@@ -86,7 +92,17 @@ pub fn handle_hub_heartbeat(
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let (parent_pin_hash, bundles, newly_imported_requests, updated_maint_jobs, pending_maint_jobs, remote_keys) = {
+    let (
+        parent_pin_hash,
+        bundles,
+        newly_imported_requests,
+        updated_maint_jobs,
+        pending_maint_jobs,
+        remote_keys,
+        acked_pin_unlock_ids,
+        pin_unlocked_uids,
+        pin_status_events,
+    ) = {
         let store = state.lock_store();
 
         store
@@ -263,9 +279,92 @@ pub fn handle_hub_heartbeat(
             }
         }
 
+        // Idempotently apply local Parent PIN unlocks made on the spoke so the Hub persists
+        // their grants (and clears matching manual locks) instead of overwriting them on sync.
+        let mut acked_pin_unlock_ids = Vec::new();
+        let mut pin_unlocked_uids: HashSet<u32> = HashSet::new();
+        let max_expiry = now + chrono::Duration::hours(48);
+        let max_delta = MAX_GRANT_MINUTES.saturating_mul(2);
+        for unlock in req.pin_unlocks.iter().take(25) {
+            let unlock_id = unlock.id.trim();
+            if unlock_id.is_empty() || unlock_id.len() > 64 || unlock.username.trim().is_empty() {
+                continue;
+            }
+            let Ok(Some(child)) = store.get_child_by_username(unlock.username.trim()) else {
+                continue;
+            };
+            match store.record_spoke_pin_unlock(unlock, true) {
+                Ok(true) => {
+                    for g in unlock.grants.iter().take(5) {
+                        let gid = g.id.trim();
+                        if gid.is_empty()
+                            || gid.len() > 64
+                            || g.expires_at <= now
+                            || g.expires_at > max_expiry
+                            || g.delta_mins == 0
+                            || g.delta_mins > max_delta
+                        {
+                            continue;
+                        }
+                        if !matches!(
+                            g.kind,
+                            GrantKind::ScreenTime | GrantKind::DowntimeBypass | GrantKind::AppUnlock
+                        ) {
+                            continue;
+                        }
+                        let clean_target = g
+                            .target
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| t.chars().take(MAX_TEXT_LEN).collect::<String>());
+                        if g.kind == GrantKind::AppUnlock && clean_target.is_none() {
+                            continue;
+                        }
+                        let clean_reason = g
+                            .reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .map(|r| r.chars().take(MAX_TEXT_LEN).collect::<String>())
+                            .unwrap_or_else(|| format!("Parent PIN unlock on {}", req.device_name));
+                        let sanitized = Grant {
+                            id: gid.to_string(),
+                            child_uid: child.uid,
+                            kind: g.kind,
+                            target: clean_target,
+                            delta_mins: g.delta_mins,
+                            expires_at: g.expires_at,
+                            granted_by: "local-pin".to_string(),
+                            reason: Some(clean_reason),
+                            created_at: g.created_at,
+                        };
+                        let _ = store.insert_synced_grant(child.uid, &sanitized);
+                    }
+                    if unlock.cleared_manual_lock_until.is_some()
+                        && child.manual_lock_until == unlock.cleared_manual_lock_until
+                    {
+                        let _ = store.set_manual_lock(child.uid, None);
+                    }
+                    pin_unlocked_uids.insert(child.uid);
+                    acked_pin_unlock_ids.push(unlock_id.to_string());
+                }
+                Ok(false) => {
+                    acked_pin_unlock_ids.push(unlock_id.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+
         let children = store.list_children().map_err(|e| e.to_string())?;
+        let mut pin_status_events = Vec::new();
         let mut bundles = Vec::with_capacity(children.len());
         for child in children {
+            if pin_unlocked_uids.contains(&child.uid)
+                && let Some(ev) = state.build_child_status_event(&store, &child)
+            {
+                pin_status_events.push(ev);
+            }
             let schedules = store.get_schedules(child.uid).unwrap_or_default();
             let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
             let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
@@ -312,9 +411,25 @@ pub fn handle_hub_heartbeat(
             .list_queued_maint_jobs_for_device(req.device_id.trim())
             .unwrap_or_default();
         let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
-        (pin_hash, bundles, imported, updated_jobs, pending_maint, remote_keys)
+        (
+            pin_hash,
+            bundles,
+            imported,
+            updated_jobs,
+            pending_maint,
+            remote_keys,
+            acked_pin_unlock_ids,
+            pin_unlocked_uids,
+            pin_status_events,
+        )
     };
 
+    for uid in pin_unlocked_uids {
+        state.clear_grace_deadline(uid);
+    }
+    for ev in pin_status_events {
+        state.emit_event(ev);
+    }
     for r in newly_imported_requests {
         state.emit_event(Event::RequestCreated { request: r });
     }
@@ -328,11 +443,13 @@ pub fn handle_hub_heartbeat(
         children: bundles,
         pending_maint_jobs,
         remote_keys,
+        acked_pin_unlock_ids,
     })
 }
 
 /// Applies the Hub's authoritative policy bundle locally on a Spoke node.
 pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> Result<(), String> {
+    let now = Utc::now();
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
@@ -341,6 +458,10 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
         if let Some(ref hash) = resp.parent_pin_hash {
             let _ = store.set_setting("parent_pin_hash", hash);
         }
+        if !resp.acked_pin_unlock_ids.is_empty() {
+            let _ = store.mark_spoke_pin_unlocks_synced(&resp.acked_pin_unlock_ids);
+        }
+        let unsynced_pin_unlocks = store.list_unsynced_spoke_pin_unlocks().unwrap_or_default();
 
         for bundle in &resp.children {
             let local_child = match store.get_child_by_username(&bundle.username).ok().flatten() {
@@ -370,13 +491,32 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 }
             };
 
+            // Preserve any local Parent PIN unlock that hasn't been acknowledged by the Hub yet
+            // (e.g. entered while a heartbeat was in flight, or paired with an older Hub).
+            let mut effective_manual_lock_until = bundle.manual_lock_until;
+            let mut merged_grants = bundle.active_grants.clone();
+            let mut seen_grant_ids: HashSet<String> =
+                merged_grants.iter().map(|g| g.id.clone()).collect();
+            for u in unsynced_pin_unlocks.iter().filter(|u| u.username == bundle.username) {
+                if effective_manual_lock_until.is_some()
+                    && u.cleared_manual_lock_until == effective_manual_lock_until
+                {
+                    effective_manual_lock_until = None;
+                }
+                for g in &u.grants {
+                    if g.expires_at > now && seen_grant_ids.insert(g.id.clone()) {
+                        merged_grants.push(g.clone());
+                    }
+                }
+            }
+
             let _ = store.apply_synced_child_fields(
                 local_child.uid,
                 &bundle.display_name,
                 bundle.enabled,
-                bundle.manual_lock_until,
+                effective_manual_lock_until,
                 &bundle.app_rules,
-                &bundle.active_grants,
+                &merged_grants,
             );
             if !bundle.schedules.is_empty() {
                 let _ = store.set_schedules(local_child.uid, &bundle.schedules);
@@ -449,10 +589,22 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
 
 /// Builds a spoke heartbeat payload from local SQLite state.
 pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
+    let now = Utc::now();
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (usage_today, app_usage_today, web_usage_today, recent_web_visits, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions) = {
+    let (
+        usage_today,
+        app_usage_today,
+        web_usage_today,
+        recent_web_visits,
+        recent_events,
+        pending_requests,
+        maint_status,
+        maint_job_updates,
+        bank_redemptions,
+        pin_unlocks,
+    ) = {
         let store = state.lock_store();
 
         let children = store.list_children().unwrap_or_default();
@@ -509,7 +661,30 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
             .list_maint_jobs_for_device(&state.sync.device_id, 15)
             .unwrap_or_default();
         let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
-        (usage_today, app_usage_today, web_usage_today, recent_web_visits, recent_events, pending_requests, maint_status, maint_job_updates, bank_redemptions)
+        let mut pin_unlocks = Vec::new();
+        let mut stale_unlock_ids = Vec::new();
+        for u in store.list_unsynced_spoke_pin_unlocks().unwrap_or_default() {
+            if is_pin_unlock_relevant(&u, now) {
+                pin_unlocks.push(u);
+            } else {
+                stale_unlock_ids.push(u.id);
+            }
+        }
+        if !stale_unlock_ids.is_empty() {
+            let _ = store.mark_spoke_pin_unlocks_synced(&stale_unlock_ids);
+        }
+        (
+            usage_today,
+            app_usage_today,
+            web_usage_today,
+            recent_web_visits,
+            recent_events,
+            pending_requests,
+            maint_status,
+            maint_job_updates,
+            bank_redemptions,
+            pin_unlocks,
+        )
     };
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
@@ -537,6 +712,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         recent_events,
         web_usage_today,
         recent_web_visits,
+        pin_unlocks,
     }
 }
 

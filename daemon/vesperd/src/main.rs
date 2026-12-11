@@ -307,10 +307,10 @@ mod tests {
 
         let mut rx = state.subscribe();
         for _ in 0..3 {
-            assert!(matches!(state.handle_request(&kid, Request::VerifyPinUnlock { pin: "0000".into(), grant_mins: 30, username: None }), Response::Error { code: ErrorCode::InvalidPin, .. }));
+            assert!(matches!(state.handle_request(&kid, Request::VerifyPinUnlock { pin: "0000".into(), grant_mins: 30, username: None, target: None }), Response::Error { code: ErrorCode::InvalidPin, .. }));
         }
         assert!(matches!(rx.try_recv().expect("SecurityAlert"), Event::SecurityAlert { .. }));
-        assert!(matches!(state.handle_request(&kid, Request::VerifyPinUnlock { pin: "8642".into(), grant_mins: 30, username: None }), Response::Error { code: ErrorCode::RateLimited, .. }));
+        assert!(matches!(state.handle_request(&kid, Request::VerifyPinUnlock { pin: "8642".into(), grant_mins: 30, username: None, target: None }), Response::Error { code: ErrorCode::RateLimited, .. }));
 
         let provider = FakeProvider::new(vec![active_session("sess-1", 1001, "leo")]);
         let proc_provider = FakeProcessProvider::new(vec![]);
@@ -581,6 +581,7 @@ mod tests {
             recent_events: vec![],
             web_usage_today: vec![],
             recent_web_visits: vec![],
+            pin_unlocks: vec![],
         }).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1009,6 +1010,7 @@ mod tests {
             recent_events: vec![],
             web_usage_today: vec![],
             recent_web_visits: vec![],
+            pin_unlocks: vec![],
         })
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1050,7 +1052,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![],
         }).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1071,7 +1073,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![],
         }).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -1480,5 +1482,281 @@ mod tests {
         assert!(game_b.signals.lock().unwrap().is_empty(), "50s pooled should still be allowed");
         spoke_b.tick(&sess, &game_b, Duration::from_secs(10), now_local + chrono::Duration::seconds(50));
         assert_eq!(*game_b.signals.lock().unwrap(), vec![(5002, false)], "60s pooled across Spokes must enforce category limit");
+    }
+
+    #[tokio::test]
+    async fn spoke_pin_unlock_persists_across_hub_sync_manual_lock_and_stale_responses() {
+        let mut hub = make_state(15);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub-pc".into();
+        let mut spoke = make_state(0);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kid-laptop".into();
+
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        // Deliberately use distinct UIDs on Hub (synthetic remote UID) vs Spoke (local UID).
+        enroll(&hub, &admin, "alex", 900_001, "Alex");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into() }),
+            Response::Ok { data: ResponseData::PinUpdated }
+        ));
+        set_daily_limit(&hub, &admin, "alex", 60);
+
+        // Initial Hub -> Spoke sync delivers parent_pin_hash and 60m daily limit.
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+
+        // 1. Exhaust 60m daily limit on Spoke -> tick locks session and emits LockOverlay.
+        let today = Local::now().date_naive();
+        spoke.lock_store().record_usage(1001, today, 60 * 60, 0).unwrap();
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![]);
+        let now_local = Local::now();
+        let mut spoke_rx = spoke.subscribe();
+        spoke.tick(&sess, &procs, Duration::from_secs(5), now_local);
+        assert_eq!(sess.locked_ids.lock().unwrap().as_slice(), &["s1"]);
+        assert!(matches!(spoke_rx.try_recv().ok(), Some(Event::LockOverlay { .. })));
+
+        // Re-open session and unlock locally via Parent PIN (+30m) on Spoke.
+        sess.sessions.lock().unwrap()[0].locked = false;
+        sess.locked_ids.lock().unwrap().clear();
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::VerifyPinUnlock {
+                pin: "482910".into(),
+                grant_mins: 30,
+                username: None,
+                target: None,
+            }),
+            Response::Ok { data: ResponseData::PinUnlocked { grant } } if grant.delta_mins == 30
+        ));
+
+        // Heartbeat carries the unsynced PIN unlock to Hub, Hub persists & acks it, and returns it in active_grants.
+        let hb1 = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb1.pin_unlocks.len(), 1);
+        let unlock_id = hb1.pin_unlocks[0].id.clone();
+        let resp1 = handle_hub_heartbeat(&hub, hb1.clone()).unwrap();
+        assert_eq!(resp1.acked_pin_unlock_ids, vec![unlock_id.clone()]);
+        apply_spoke_bundle(&spoke, resp1).unwrap();
+
+        // Replaying the exact same heartbeat to Hub must be idempotent (no duplicate grants).
+        let resp_replay = handle_hub_heartbeat(&hub, hb1).unwrap();
+        assert_eq!(resp_replay.acked_pin_unlock_ids, vec![unlock_id]);
+        apply_spoke_bundle(&spoke, resp_replay).unwrap();
+
+        // Next heartbeat must have cleared the synced PIN unlock queue.
+        let hb2 = build_spoke_heartbeat(&spoke);
+        assert!(hb2.pin_unlocks.is_empty());
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, hb2).unwrap()).unwrap();
+
+        // Both Hub and Spoke must show Alex allowed with 30m remaining (no duplicate bonus!).
+        for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
+            match node.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+                Response::Ok { data: ResponseData::Status { children, .. } } => {
+                    assert!(children[0].access.allowed, "{label} must stay unlocked after sync");
+                    assert_eq!(children[0].access.remaining_secs, Some(30 * 60), "{label} remaining time");
+                    let st_grants: Vec<_> = children[0].active_grants.iter().filter(|g| g.kind == GrantKind::ScreenTime).collect();
+                    assert_eq!(st_grants.len(), 1, "{label} must not duplicate ScreenTime grant");
+                }
+                other => panic!("unexpected {label} status: {other:?}"),
+            }
+        }
+
+        // Subsequent ticks on Spoke (e.g. 60s later) must NOT re-trigger LockOverlay or re-lock session.
+        while spoke_rx.try_recv().is_ok() {}
+        for step in 1..=6 {
+            spoke.tick(&sess, &procs, Duration::from_secs(10), now_local + chrono::Duration::seconds(step * 10));
+        }
+        assert!(sess.locked_ids.lock().unwrap().is_empty(), "session must not re-lock after PIN unlock");
+        while let Ok(ev) = spoke_rx.try_recv() {
+            assert!(!matches!(ev, Event::LockOverlay { .. }), "unexpected LockOverlay after PIN unlock: {ev:?}");
+        }
+
+        // 2. Manual lock set on Hub -> synced to Spoke -> unlocked via PIN on Spoke -> survives sync & clears on Hub.
+        assert!(matches!(
+            hub.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: Some(60) }),
+            Response::Ok { .. }
+        ));
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(!children[0].access.allowed);
+                assert_eq!(children[0].access.lock_reason, Some(vesper_common::protocol::LockReason::ManualLock));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Capture a stale Hub response (as if an in-flight heartbeat or older Hub lacked pin_unlocks support).
+        let stale_hub_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+
+        while spoke_rx.try_recv().is_ok() {}
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::VerifyPinUnlock {
+                pin: "482910".into(),
+                grant_mins: 15,
+                username: None,
+                target: None,
+            }),
+            Response::Ok { data: ResponseData::PinUnlocked { .. } }
+        ));
+        // Immediate StatusChanged event on Spoke must already report allowed=true (not stale ManualLock).
+        let status_ev = spoke_rx.try_recv().expect("StatusChanged after PIN unlock");
+        assert!(matches!(status_ev, Event::StatusChanged { ref access, .. } if access.allowed));
+
+        // Applying a stale/older-Hub response MUST preserve the unsynced PIN unlock & cleared manual lock!
+        apply_spoke_bundle(&spoke, stale_hub_resp).unwrap();
+        match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(children[0].access.allowed, "stale/older-hub sync must not wipe unsynced PIN unlock");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Now complete real sync to Hub -> Hub clears manual_lock_until and persists grants.
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
+            match node.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+                Response::Ok { data: ResponseData::Status { children, .. } } => {
+                    assert!(children[0].access.allowed, "{label} manual lock must stay cleared after sync");
+                    assert_eq!(children[0].child.manual_lock_until, None);
+                }
+                other => panic!("unexpected {label} status: {other:?}"),
+            }
+        }
+
+        // A NEW manual lock issued on the Hub AFTER the PIN unlock must still lock the Spoke.
+        assert!(matches!(
+            hub.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: Some(45) }),
+            Response::Ok { .. }
+        ));
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(!children[0].access.allowed, "newer Hub manual lock must take effect on Spoke");
+                assert_eq!(children[0].access.lock_reason, Some(vesper_common::protocol::LockReason::ManualLock));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn spoke_pin_unlock_during_bedtime_and_app_block_survives_hub_sync() {
+        use chrono::Timelike;
+
+        let mut hub = make_state(15);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub-pc".into();
+        let mut spoke = make_state(0);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kid-laptop".into();
+
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into() }),
+            Response::Ok { data: ResponseData::PinUpdated }
+        ));
+
+        // Configure an allowed window strictly in the past (2h..1h ago) so right now is downtime/bedtime.
+        let now_local = Local::now();
+        let win_start = (now_local - chrono::Duration::minutes(120)).time();
+        let win_end = (now_local - chrono::Duration::minutes(60)).time();
+        let sched = DaySchedule {
+            day_mask: ALL_DAYS_MASK,
+            daily_limit_mins: Some(240),
+            allowed_windows: vec![vesper_common::protocol::TimeWindow {
+                start: chrono::NaiveTime::from_hms_opt(win_start.hour(), win_start.minute(), 0).unwrap(),
+                end: chrono::NaiveTime::from_hms_opt(win_end.hour(), win_end.minute(), 0).unwrap(),
+            }],
+        };
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetSchedule { username: "alex".into(), schedules: vec![sched] }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "TF2".into(),
+                match_type: AppMatchType::SteamAppId,
+                match_value: "440".into(),
+                action: AppAction::Block,
+                daily_limit_mins: None,
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetFocusMode {
+                username: "alex".into(),
+                minutes: Some(60),
+                pause_budget: true,
+                reason: Some("Homework".into()),
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Sync to Spoke -> Alex is locked out for bedtime.
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(!children[0].access.allowed);
+                assert_eq!(children[0].access.lock_reason, Some(vesper_common::protocol::LockReason::OutsideAllowedHours));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Parent PIN unlock (+30m) during bedtime on Spoke -> survives repeated Hub syncs!
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::VerifyPinUnlock {
+                pin: "482910".into(),
+                grant_mins: 30,
+                username: None,
+                target: None,
+            }),
+            Response::Ok { data: ResponseData::PinUnlocked { .. } }
+        ));
+        for _ in 0..2 {
+            apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        }
+        for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
+            match node.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+                Response::Ok { data: ResponseData::Status { children, .. } } => {
+                    assert!(children[0].access.allowed, "{label} must stay unlocked past bedtime after sync");
+                    assert!(children[0].active_grants.iter().any(|g| g.kind == GrantKind::DowntimeBypass));
+                }
+                other => panic!("unexpected {label} status: {other:?}"),
+            }
+        }
+
+        // Targeted Parent PIN unlock for a blocked game (steam:440) during Focus Mode -> allows steam:440
+        // across Hub sync while keeping other games (steam:730) blocked by Focus Mode.
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::VerifyPinUnlock {
+                pin: "482910".into(),
+                grant_mins: 30,
+                username: None,
+                target: Some("steam:440".into()),
+            }),
+            Response::Ok { data: ResponseData::PinUnlocked { grant } }
+                if grant.kind == GrantKind::AppUnlock && grant.target.as_deref() == Some("steam:440")
+        ));
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let games = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(8001, 1001, "hl2_linux".into(), "hl2_linux".into(), None, Some("440".into()), None),
+            RunningApp::from_metadata(8002, 1001, "cs2".into(), "cs2".into(), None, Some("730".into()), None),
+        ]);
+        spoke.tick(&sess, &games, Duration::from_secs(5), Local::now());
+        assert_eq!(
+            *games.signals.lock().unwrap(),
+            vec![(8002, false)],
+            "PIN-unlocked steam:440 must stay running while other games stay blocked by Focus Mode"
+        );
     }
 }

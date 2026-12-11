@@ -12,9 +12,9 @@ use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity,
     BankRedemption, CandidateAccount, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
     FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
-    PackageSource, RemoteKey, RequestKind, RequestStatus, SyncRole, SyncedAuditEvent, TimeRequest,
-    TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction,
-    WebVisitRecord,
+    PackageSource, RemoteKey, RequestKind, RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent,
+    TimeRequest, TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule,
+    WebRuleAction, WebVisitRecord,
 };
 
 #[derive(Debug, Error)]
@@ -266,6 +266,13 @@ impl Store {
                 created_at TEXT NOT NULL,
                 synced INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS spoke_pin_unlocks (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            );
             "#,
         )?;
         for (tbl, col, def) in [
@@ -432,6 +439,33 @@ impl Store {
             )?;
         }
         Ok(Grant { id, child_uid: g.child_uid, kind: g.kind, target: g.target, delta_mins: g.delta_mins, expires_at: g.expires_at, granted_by: g.granted_by.to_string(), reason: g.reason, created_at: now })
+    }
+
+    /// Idempotently inserts a grant synced from a Spoke (preserving its UUID) and records
+    /// ScreenTime bonus minutes on the first insert only.
+    pub fn insert_synced_grant(&self, child_uid: u32, g: &Grant) -> DbResult<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO grants (id, child_uid, kind, target, delta_mins, expires_at, granted_by, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                g.id,
+                child_uid,
+                serde_json::to_string(&g.kind)?,
+                g.target,
+                i64::from(g.delta_mins),
+                g.expires_at.to_rfc3339(),
+                g.granted_by,
+                g.reason,
+                g.created_at.to_rfc3339(),
+            ],
+        )?;
+        if n > 0 && g.kind == GrantKind::ScreenTime {
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            self.conn.execute(
+                "INSERT INTO usage_daily (child_uid, date, active_secs, idle_secs, bonus_mins) VALUES (?1, ?2, 0, 0, ?3) ON CONFLICT(child_uid, date) DO UPDATE SET bonus_mins = bonus_mins + excluded.bonus_mins",
+                params![child_uid, today, i64::from(g.delta_mins)],
+            )?;
+        }
+        Ok(n > 0)
     }
 
     pub fn active_grants(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<Vec<Grant>> {
@@ -663,6 +697,30 @@ impl Store {
     pub fn mark_bank_redemptions_synced(&self, ids: &[String]) -> DbResult<()> {
         for id in ids {
             self.conn.execute("UPDATE bank_redemptions SET synced = 1 WHERE id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    pub fn record_spoke_pin_unlock(&self, u: &SpokePinUnlock, synced: bool) -> DbResult<bool> {
+        let payload = serde_json::to_string(u)?;
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO spoke_pin_unlocks (id, username, payload_json, created_at, synced) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![u.id, u.username, payload, u.created_at.to_rfc3339(), i64::from(synced)],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_unsynced_spoke_pin_unlocks(&self) -> DbResult<Vec<SpokePinUnlock>> {
+        self.query_vec(
+            "SELECT payload_json FROM spoke_pin_unlocks WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            [],
+            |r| parse_json_col(r, 0),
+        )
+    }
+
+    pub fn mark_spoke_pin_unlocks_synced(&self, ids: &[String]) -> DbResult<()> {
+        for id in ids {
+            self.conn.execute("UPDATE spoke_pin_unlocks SET synced = 1 WHERE id = ?1", params![id])?;
         }
         Ok(())
     }

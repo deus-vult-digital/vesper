@@ -126,7 +126,8 @@ Item {
       feedbackText = strings.t("status.offline")
       return
     }
-    famService.submitPinUnlock(candidate, selectedMinutes, targetUser)
+    var target = mode === "app_blocked" ? appKey : ""
+    famService.submitPinUnlock(candidate, selectedMinutes, targetUser, target)
   }
 
   Connections {
