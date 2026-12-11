@@ -2,6 +2,24 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.13.1] — 2026-12-11
+
+### Fixed
+- **Omarchy Bar Widget QML Regression & CI Verification (`Panel.qml`, `tests/`, `.github/workflows/ci.yml`)**:
+  - Replaced invalid `cursorShape`, `hoverEnabled`, `hovered`, and `onClicked` bindings on `Ui.CursorSurface` in the app-rule rows and installed-game picker with proper child `MouseArea` controls and `hasCursor` bindings so `Panel.qml` loads cleanly in Omarchy Shell.
+  - Added symlink-free Omarchy/Quickshell QML stubs, component instantiation tests (`tests/tst_components.qml`), and `qmllint` verification in CI.
+- **Steam Multi-Byte UTF-8 AppUnlock Slice Panic (`vesperd`)**:
+  - Replaced unchecked `t[..6]` byte slicing in `tick_apps` with char-boundary-safe slicing so multi-byte UTF-8 `AppUnlock` targets cannot panic the background enforcement loop while Steam is running.
+- **Guardian Console CSRF & LAN Pairing Security Hardening (`vesperd`, `web/app.js`)**:
+  - Enforced cross-site CSRF protection (`Sec-Fetch-Site`, `Origin` vs `Host`/`X-Forwarded-Host` and `X-Forwarded-Proto`, JSON `Content-Type` on `POST`/`PUT`/`PATCH`, and explicit `405` on `OPTIONS`) across Tailscale Serve and TCP Guardian Console endpoints.
+  - Required a non-empty commitment in `/api/pair/local-accept` with attempt rate-limiting, blocked clearing an existing commitment during an active challenge, invalidated active challenges on commitment replacement, and cleared stale commitments on new challenges.
+- **Thread-Safe NSS Lookups (`vesper-common`)**:
+  - Replaced non-thread-safe `libc::getpwnam`, `getpwuid`, and `getgrnam` calls in `auth.rs` with reentrant `getpwnam_r`, `getpwuid_r`, and `getgrnam_r` helpers using dynamic `ERANGE` buffer growth.
+- **Multi-Kid Hub/Spoke Sync & Time Bank Reliability (`vesper-common`, `vesperd`)**:
+  - Synced Hub request resolutions (`resolved_requests`) back to Spokes so resolved requests transition out of `Pending` locally, stop resending every heartbeat, and emit `Event::RequestResolved`.
+  - Raised the `/api/sync/heartbeat` HTTP body limit to 2 MiB (keeping 256 KiB for other routes), added Hub acknowledgements (`acked_maint_job_ids`) so completed maintenance jobs stop resending 8 KB log tails every 30s, and bounded per-heartbeat maintenance updates and pending requests.
+  - Prevented multi-Spoke Time Bank double-spending by capping Hub redemptions to available balance, applied `effective_screen_time_grant_mins` and local end-of-day expiry consistently on Hub and Spoke, and preserved unsynced Time Bank grants and deductions across in-flight heartbeats.
+
 ## [0.13.0] — 2026-12-11
 
 ### Added
