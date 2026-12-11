@@ -54,6 +54,10 @@ const BROWSER_BINARIES: &[&str] = &[
     "firefox",
     "firefox-esr",
     "brave",
+    "brave-browser",
+    "brave-origin",
+    "brave-origin-beta",
+    "brave-origin-nightly",
     "chromium",
     "chrome",
     "google-chrome",
@@ -353,7 +357,8 @@ pub fn friendly_app_label(
         return name.clone();
     }
     match bin.to_ascii_lowercase().as_str() {
-        "brave" => "Brave".to_string(),
+        "brave" | "brave-browser" => "Brave".to_string(),
+        "brave-origin" | "brave-origin-beta" | "brave-origin-nightly" => "Brave Origin".to_string(),
         "chromium" => "Chromium".to_string(),
         "chrome" | "google-chrome" => "Google Chrome".to_string(),
         "firefox" | "firefox-esr" => "Firefox".to_string(),
@@ -453,6 +458,14 @@ pub fn infer_category(
         }
         if fp_low.contains("discord") || fp_low.contains("signal") || fp_low.contains("telegram") {
             return Some("chat".to_string());
+        }
+        if fp_low.contains("brave")
+            || fp_low.contains("firefox")
+            || fp_low.contains("chromium")
+            || fp_low.contains("chrome")
+            || fp_low.contains("vivaldi")
+        {
+            return Some("browsers".to_string());
         }
     }
     None
@@ -881,6 +894,16 @@ mod tests {
         let brave = RunningApp::from_metadata(200, 1001, "brave".into(), "brave".into(), None, None, None);
         assert!(is_trackable_user_app(&brave, false, &known));
         assert_eq!(friendly_app_label(&brave, &known, &steam_names), "Brave");
+
+        let brave_origin = RunningApp::from_metadata(204, 1001, "brave-origin".into(), "brave-origin".into(), None, None, None);
+        assert!(is_trackable_user_app(&brave_origin, false, &known));
+        assert_eq!(brave_origin.category.as_deref(), Some("browsers"));
+        assert_eq!(friendly_app_label(&brave_origin, &known, &steam_names), "Brave Origin");
+
+        let brave_origin_fp = RunningApp::from_metadata(
+            205, 1001, "zypak-helper".into(), "zypak-helper".into(), Some("com.brave.Origin".into()), None, None,
+        );
+        assert_eq!(brave_origin_fp.category.as_deref(), Some("browsers"));
 
         // Steam game is tracked and resolved via Steam manifest map
         let game = RunningApp::from_metadata(

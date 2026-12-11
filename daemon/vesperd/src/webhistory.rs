@@ -33,15 +33,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     let mut visits_by_domain_today: HashMap<String, u32> = HashMap::new();
     let mut latest_by_domain_today: HashMap<String, (DateTime<Utc>, String, String)> = HashMap::new();
 
-    let chromium_roots = [
-        ("Brave", home_dir.join(".config/BraveSoftware/Brave-Browser")),
-        ("Chromium", home_dir.join(".config/chromium")),
-        ("Chrome", home_dir.join(".config/google-chrome")),
-        ("Vivaldi", home_dir.join(".config/vivaldi")),
-        ("Brave", home_dir.join(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser")),
-        ("Chromium", home_dir.join(".var/app/org.chromium.Chromium/config/chromium")),
-        ("Chrome", home_dir.join(".var/app/com.google.Chrome/config/google-chrome")),
-    ];
+    let chromium_roots = discover_chromium_roots(home_dir);
 
     let mut idx = 0usize;
     for (browser, root) in &chromium_roots {
@@ -208,17 +200,75 @@ fn ingest_row(
     });
 }
 
+fn discover_chromium_roots(home_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut roots = Vec::new();
+    collect_brave_roots(&home_dir.join(".config/BraveSoftware"), &mut roots);
+    collect_brave_roots(&home_dir.join("snap/brave/current/.config/BraveSoftware"), &mut roots);
+
+    // Discover Flatpak Brave / Brave Origin installations (official or community app IDs).
+    let flatpak_var = home_dir.join(".var/app");
+    if let Ok(entries) = fs::read_dir(&flatpak_var) {
+        let mut app_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        app_dirs.sort();
+        for app_dir in app_dirs {
+            let brave_sw = app_dir.join("config/BraveSoftware");
+            if brave_sw.is_dir() {
+                collect_brave_roots(&brave_sw, &mut roots);
+            }
+        }
+    }
+
+    roots.extend([
+        ("Chromium", home_dir.join(".config/chromium")),
+        ("Chrome", home_dir.join(".config/google-chrome")),
+        ("Chrome", home_dir.join(".config/google-chrome-beta")),
+        ("Chrome", home_dir.join(".config/google-chrome-unstable")),
+        ("Vivaldi", home_dir.join(".config/vivaldi")),
+        ("Chromium", home_dir.join(".var/app/org.chromium.Chromium/config/chromium")),
+        ("Chrome", home_dir.join(".var/app/com.google.Chrome/config/google-chrome")),
+        ("Vivaldi", home_dir.join(".var/app/com.vivaldi.Vivaldi/config/vivaldi")),
+    ]);
+    roots
+}
+
+fn collect_brave_roots(brave_software_dir: &Path, out: &mut Vec<(&'static str, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(brave_software_dir) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+        .collect();
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in subdirs {
+        if name.starts_with("Brave-Origin") {
+            out.push(("Brave Origin", path));
+        } else if name.starts_with("Brave-Browser") {
+            out.push(("Brave", path));
+        }
+    }
+}
+
 fn find_profile_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
         return found;
     };
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let p = entry.path().join(filename);
         if p.is_file() {
             found.push(p);
         }
     }
+    found.sort();
     found
 }
 
@@ -228,16 +278,21 @@ fn copy_sqlite_snapshot(src: &Path, uid: u32, idx: usize) -> Result<PathBuf, Str
         return Err("history db empty or too large".to_string());
     }
     let tmp = std::env::temp_dir().join(format!("vesper-hist-{uid}-{idx}.sqlite"));
+    cleanup_snapshot(&tmp);
     fs::copy(src, &tmp).map_err(|e| format!("copy failed: {e}"))?;
-    // Copy WAL/SHM if present so uncommitted browser visits are included cleanly.
-    for ext in ["-wal", "-shm"] {
-        let sidecar_src = PathBuf::from(format!("{}{ext}", src.display()));
-        if sidecar_src.is_file() {
-            let sidecar_dst = PathBuf::from(format!("{}{ext}", tmp.display()));
-            let _ = fs::copy(&sidecar_src, &sidecar_dst);
-        }
+    // Copy WAL if present so uncommitted browser visits are included cleanly;
+    // skip copying the live browser's -shm so SQLite rebuilds a consistent index on our temp copy.
+    let wal_src = PathBuf::from(format!("{}-wal", src.display()));
+    if wal_src.is_file() {
+        let wal_dst = PathBuf::from(format!("{}-wal", tmp.display()));
+        let _ = fs::copy(&wal_src, &wal_dst);
     }
     Ok(tmp)
+}
+
+fn open_snapshot_connection(tmp: &Path) -> Result<Connection, rusqlite::Error> {
+    Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_ONLY))
 }
 
 fn cleanup_snapshot(tmp: &Path) {
@@ -295,7 +350,7 @@ fn read_chromium_history(
     }
     let tmp = copy_sqlite_snapshot(src, uid, idx)?;
     let res = (|| -> Result<Vec<ChromiumVisitRow>, String> {
-        let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open chromium db: {e}"))?;
         let cutoff_chrome_us = cutoff_utc.timestamp().saturating_add(CHROME_EPOCH_OFFSET_SECS).saturating_mul(1_000_000);
         let mut stmt = conn
@@ -362,7 +417,7 @@ fn read_firefox_history(
     }
     let tmp = copy_sqlite_snapshot(src, uid, idx)?;
     let res = (|| -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
-        let conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open firefox db: {e}"))?;
         let cutoff_us = cutoff_utc.timestamp().saturating_mul(1_000_000);
         let mut stmt = conn
@@ -528,6 +583,69 @@ mod tests {
         assert_eq!(scanned.domains_today[0].active_secs, 120);
         assert_eq!(scanned.recent_visits.len(), 1);
         assert_eq!(scanned.recent_visits[0].title, "Cool Video");
+        assert_eq!(scanned.recent_visits[0].browser, "Brave");
+    }
+
+    #[test]
+    fn reads_brave_origin_native_flatpak_and_live_wal_histories() {
+        let tmp_home = tempfile::tempdir().unwrap();
+        let now_local = Local::now();
+        let chrome_now_us = (now_local.to_utc().timestamp() + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+
+        let create_history_db = |dir: &Path, url: &str, title: &str, offset_secs: i64, wal_mode: bool| -> Connection {
+            fs::create_dir_all(dir).unwrap();
+            let conn = Connection::open(dir.join("History")).unwrap();
+            if wal_mode {
+                conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+                conn.pragma_update(None, "wal_autocheckpoint", 0i64).unwrap();
+            }
+            conn.execute_batch(
+                "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+                 CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, visit_duration INTEGER);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO urls VALUES (1, ?1, ?2)", rusqlite::params![url, title]).unwrap();
+            conn.execute(
+                "INSERT INTO visits VALUES (1, 1, ?1, ?2)",
+                rusqlite::params![chrome_now_us - offset_secs * 1_000_000, 90_000_000i64],
+            )
+            .unwrap();
+            conn
+        };
+
+        // Native Brave Origin with an open live WAL connection (uncheckpointed visits in History-wal).
+        let _native_conn = create_history_db(
+            &tmp_home.path().join(".config/BraveSoftware/Brave-Origin/Default"),
+            "https://www.khanacademy.org/math/algebra",
+            "Algebra",
+            10,
+            true,
+        );
+        // Native Brave Origin Beta secondary profile.
+        let _beta_conn = create_history_db(
+            &tmp_home.path().join(".config/BraveSoftware/Brave-Origin-Beta/Profile 1"),
+            "https://scratch.mit.edu/projects/123",
+            "Scratch Project",
+            20,
+            false,
+        );
+        // Flatpak Brave Origin.
+        let _flatpak_conn = create_history_db(
+            &tmp_home.path().join(".var/app/com.brave.Origin/config/BraveSoftware/Brave-Origin/Default"),
+            "https://en.wikipedia.org/wiki/Linux",
+            "Linux - Wikipedia",
+            30,
+            false,
+        );
+
+        let scanned = scan_user_browser_history(tmp_home.path(), 1002, now_local);
+        let urls: Vec<&str> = scanned.recent_visits.iter().map(|v| v.url.as_str()).collect();
+        assert_eq!(urls.len(), 3, "expected all 3 Brave Origin visits, got {urls:?}");
+        assert!(urls.contains(&"https://www.khanacademy.org/math/algebra"));
+        assert!(urls.contains(&"https://scratch.mit.edu/projects/123"));
+        assert!(urls.contains(&"https://en.wikipedia.org/wiki/Linux"));
+        assert!(scanned.recent_visits.iter().all(|v| v.browser == "Brave Origin"));
+        assert_eq!(scanned.domains_today.len(), 3);
     }
 
     #[test]

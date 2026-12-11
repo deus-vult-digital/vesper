@@ -147,6 +147,7 @@ pub struct DaemonState {
     release_cache: Mutex<Option<CachedRelease>>,
     release_wakeup: watch::Sender<u64>,
     last_web_scan: Mutex<Option<Instant>>,
+    web_scan_seen: Mutex<HashMap<u32, bool>>,
     last_web_blocked_fingerprint: Mutex<String>,
 }
 
@@ -197,6 +198,7 @@ impl DaemonState {
             release_cache: Mutex::new(None),
             release_wakeup,
             last_web_scan: Mutex::new(None),
+            web_scan_seen: Mutex::new(HashMap::new()),
             last_web_blocked_fingerprint: Mutex::new(String::new()),
         }
     }
@@ -3018,7 +3020,15 @@ impl DaemonState {
             if child.uid >= REMOTE_UID_BASE {
                 continue;
             }
-            if !sessions_by_uid.contains_key(&child.uid) {
+            let has_session = sessions_by_uid.contains_key(&child.uid);
+            let prev_had_session = self
+                .web_scan_seen
+                .lock()
+                .expect("web scan seen lock")
+                .insert(child.uid, has_session);
+            // Scan while active, once on first observation (e.g. daemon restart while logged out),
+            // and once after a session ends so visits made right before logout are not missed.
+            if !has_session && prev_had_session == Some(false) {
                 continue;
             }
             if let Some(home) = home_dir_for_uid(child.uid) {
