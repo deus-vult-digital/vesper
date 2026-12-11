@@ -51,11 +51,12 @@ Ui.Panel {
   readonly property string remainingLabel: famState.daemonReachable && famState.managed
     ? (!famState.allowed ? "0m" : (famState.remainingSecs >= 0 ? Model.formatDurationCompact(famState.remainingSecs) : ""))
     : ""
+  readonly property string barRemainingLabel: Model.kidBarRemainingLabel(famState)
   readonly property string barLabel: isParentView
     ? (famState.pendingRequests > 0 ? String(famState.pendingRequests) : "")
     : (remoteViewing
       ? strings.t("remote.viewingShort").arg(remoteGuardianName)
-      : (focusActive ? strings.t("focus.short") : remainingLabel))
+      : (focusActive ? strings.t("focus.short") : barRemainingLabel))
   readonly property bool isUrgent: isParentView ? !famState.daemonReachable : Model.isUrgentState(famState)
   readonly property bool isWarning: isParentView ? false : Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
@@ -68,6 +69,15 @@ Ui.Panel {
       return strings.t("parent.statusTimeUp")
     }
     if (kid.focusActive) return strings.t("parent.statusFocus")
+    if (Model.isUnlimitedDaytime(kid)) {
+      if (kid.limitedByWindow && kid.windowEndsAt !== "") {
+        if (kid.remainingSecs >= 0 && kid.remainingSecs <= 3600) {
+          return strings.t("parent.statusUntilBedtime").arg(Model.formatDurationCompact(kid.remainingSecs)).arg(kid.windowEndsAt)
+        }
+        return strings.t("parent.statusOpenUntilBedtime").arg(kid.windowEndsAt)
+      }
+      return strings.t("status.unlimited")
+    }
     if (kid.remainingSecs >= 0) {
       const compact = Model.formatDurationCompact(kid.remainingSecs)
       if (kid.limitedByWindow && kid.windowEndsAt !== "") {
@@ -78,14 +88,35 @@ Ui.Panel {
     return strings.t("status.unlimited")
   }
 
+  function appLimitStatusText(lim) {
+    if (!lim) return ""
+    if (!lim.allowedNow) {
+      if (lim.action === "block") return strings.t("rules.blocked")
+      if (lim.action === "limit" && lim.dailyLimitSecs > 0 && lim.usedSecsToday >= lim.dailyLimitSecs) {
+        return strings.t("rules.limitReached")
+      }
+      return strings.t("rules.notNow")
+    }
+    if (lim.remainingSecs >= 0) {
+      return strings.t("status.remaining").arg(Model.formatDurationCompact(lim.remainingSecs))
+    }
+    return strings.t("rules.allowed")
+  }
+
   function requestSummary(req) {
     if (!req) return ""
-    if (req.kind === "unlock_app" && req.target) return strings.t("parent.requestUnlockApp").arg(req.target)
+    if (req.kind === "unlock_app" && req.target) {
+      return strings.t("parent.requestUnlockAppMins").arg(Model.formatAppTarget(req.target, root.famState)).arg(req.requestedMins)
+    }
     if (req.kind === "downtime_bypass") return strings.t("parent.requestDowntime").arg(req.requestedMins)
     return strings.t("parent.requestMoreTime").arg(req.requestedMins)
   }
 
   property string localFeedback: ""
+  property bool showGamePicker: false
+  onOpenedChanged: {
+    if (!opened) showGamePicker = false
+  }
 
   function syncServiceSettings() {
     if (!famService || typeof famService.configure !== "function") return
@@ -127,7 +158,7 @@ Ui.Panel {
 
   function triggerRequest(minutes) {
     if (!famService) { localFeedback = strings.t("status.offline"); return }
-    var isDowntime = !famState.allowed && famState.lockReason === "outside_allowed_hours"
+    var isDowntime = Model.generalRequestKind(famState) === "downtime-bypass"
     if (famState.isAdmin && !famState.callerIsChild && famState.username !== "") {
       famService.submitAdminGrant(famState.username, minutes, isDowntime ? "downtime-bypass" : "screen-time")
     } else {
@@ -146,6 +177,37 @@ Ui.Panel {
         enforced: false
       })
     }
+  }
+
+  function openAppRequest(lim) {
+    if (!lim || !famService) return
+    var targetKey = Model.appLimitTargetKey(lim)
+    if (!targetKey) return
+    var label = lim.label || Model.formatAppTarget(targetKey, famState)
+    root.close()
+    famService.summonOverlay({
+      mode: "request",
+      appKey: targetKey,
+      appLabel: label,
+      targetUser: famState.username,
+      message: lim.reason !== "" ? lim.reason : strings.t("request.appMessage").arg(label),
+      enforced: false
+    })
+  }
+
+  function openSpecificGameRequest(game) {
+    if (!game || !famService || !game.appKey) return
+    var label = game.label || Model.formatAppTarget(game.appKey, famState)
+    root.showGamePicker = false
+    root.close()
+    famService.summonOverlay({
+      mode: "request",
+      appKey: game.appKey,
+      appLabel: label,
+      targetUser: famState.username,
+      message: strings.t("request.appMessage").arg(label),
+      enforced: false
+    })
   }
 
   Ui.BarIconButton {
@@ -188,6 +250,12 @@ Ui.Panel {
         return Model.sanitizePlainText(strings.t("status.unmanaged"), 120)
       }
       if (!root.famState.allowed) return Model.sanitizePlainText(strings.t("tooltip.locked"), 120)
+      if (Model.isUnlimitedDaytime(root.famState)) {
+        if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
+          return Model.sanitizePlainText(strings.t("tooltip.openUntilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
+        }
+        return Model.sanitizePlainText(strings.t("tooltip.openUnlimited"), 120)
+      }
       if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
         return Model.sanitizePlainText(strings.t("tooltip.untilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
       }
@@ -300,6 +368,12 @@ Ui.Panel {
                   return strings.t("lock.dailyLimit")
                 }
                 if (root.isKidView) {
+                  if (Model.isUnlimitedDaytime(root.famState)) {
+                    if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "") {
+                      return strings.t("status.openUntilBedtime").arg(root.famState.windowEndsAt)
+                    }
+                    return strings.t("status.openNoCap")
+                  }
                   if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
                     return strings.t("status.untilBedtime").arg(root.famState.windowEndsAt)
                   }
@@ -597,7 +671,219 @@ Ui.Panel {
           }
         }
 
-        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1); foreground: root.panelForeground }
+        // Active app, game & website rules (kid view — especially helpful during open daytime)
+        Column {
+          visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && (root.famState.activeAppLimits.length > 0 || root.famState.requestableGames.length > 0 || root.famState.activeWebRulesCount > 0)
+          width: parent.width
+          spacing: Style.space(4)
+
+          SectionHeader { text: strings.t("rules.section") }
+
+          Repeater {
+            model: root.famState.activeAppLimits
+            delegate: Ui.CursorSurface {
+              id: appLimitRow
+              required property var modelData
+              readonly property bool canAsk: Model.appLimitTargetKey(modelData) !== ""
+              width: parent.width
+              implicitHeight: appLimitContent.implicitHeight + Style.space(8)
+              radius: Style.cornerRadius
+              cursorShape: canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
+              hoverEnabled: canAsk
+              color: (canAsk && hovered) ? Qt.alpha(root.panelForeground, 0.08) : "transparent"
+
+              onClicked: {
+                if (canAsk) root.openAppRequest(modelData)
+              }
+
+              Item {
+                id: appLimitContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                implicitHeight: Math.max(appLimitLabel.implicitHeight, appLimitVal.implicitHeight)
+
+                Text {
+                  id: appLimitLabel
+                  textFormat: Text.PlainText
+                  text: appLimitRow.modelData.label
+                  elide: Text.ElideRight
+                  color: root.panelForeground
+                  opacity: 0.78
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.bodySmall
+                  anchors.left: parent.left
+                  anchors.right: appLimitVal.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  id: appLimitVal
+                  textFormat: Text.PlainText
+                  text: !appLimitRow.modelData.allowedNow && appLimitRow.canAsk
+                    ? strings.t("rules.askAction").arg(root.appLimitStatusText(appLimitRow.modelData))
+                    : root.appLimitStatusText(appLimitRow.modelData)
+                  color: !appLimitRow.modelData.allowedNow
+                    ? (appLimitRow.modelData.action === "limit" ? root.panelUrgent : root.panelAccent)
+                    : (appLimitRow.modelData.remainingSecs >= 0 && appLimitRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+            }
+          }
+
+          // Pick a specific installed game (e.g. Stardew Valley, Sober) to request individually
+          Ui.CursorSurface {
+            id: pickGameToggle
+            visible: root.famState.requestableGames.length > 0
+            width: parent.width
+            implicitHeight: pickGameToggleRow.implicitHeight + Style.space(8)
+            radius: Style.cornerRadius
+            cursorShape: Qt.PointingHandCursor
+            hoverEnabled: true
+            color: hovered ? Qt.alpha(root.panelForeground, 0.08) : Qt.alpha(root.panelAccent, root.showGamePicker ? 0.10 : 0.0)
+            onClicked: root.showGamePicker = !root.showGamePicker
+
+            Item {
+              id: pickGameToggleRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(4)
+              anchors.rightMargin: Style.space(4)
+              implicitHeight: Math.max(pickGameLbl.implicitHeight, pickGameCount.implicitHeight)
+
+              Text {
+                id: pickGameLbl
+                textFormat: Text.PlainText
+                text: root.showGamePicker ? strings.t("rules.hideGames") : strings.t("rules.pickGame")
+                elide: Text.ElideRight
+                color: root.panelAccent
+                font.family: root.uiFont
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                anchors.left: parent.left
+                anchors.right: pickGameCount.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                id: pickGameCount
+                textFormat: Text.PlainText
+                text: strings.tn("rules.gamesCount", root.famState.requestableGames.length).arg(Commons.I18n.formatNumber(root.famState.requestableGames.length)) + (root.showGamePicker ? " \u25B4" : " \u25BE")
+                color: root.panelForeground
+                opacity: 0.72
+                font.family: root.uiFont
+                font.pixelSize: Style.font.bodySmall
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+          }
+
+          Rectangle {
+            visible: root.showGamePicker && root.famState.requestableGames.length > 0
+            width: parent.width
+            implicitHeight: Math.min(gamePickerCol.implicitHeight, Style.space(180)) + Style.space(8)
+            radius: Style.cornerRadius
+            color: Qt.alpha(root.panelForeground, 0.04)
+            border.width: Math.max(1, Style.normalBorderWidth)
+            border.color: Qt.alpha(root.panelForeground, 0.12)
+
+            Flickable {
+              anchors.fill: parent
+              anchors.margins: Style.space(4)
+              contentWidth: width
+              contentHeight: gamePickerCol.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+
+              Column {
+                id: gamePickerCol
+                width: parent.width
+                spacing: Style.space(2)
+
+                Repeater {
+                  model: root.famState.requestableGames
+                  delegate: Ui.CursorSurface {
+                    id: gameRow
+                    required property var modelData
+                    width: parent.width
+                    implicitHeight: gameRowInner.implicitHeight + Style.space(6)
+                    radius: Style.cornerRadius
+                    cursorShape: Qt.PointingHandCursor
+                    hoverEnabled: true
+                    color: hovered ? Qt.alpha(root.panelForeground, 0.08) : "transparent"
+                    onClicked: root.openSpecificGameRequest(modelData)
+
+                    Item {
+                      id: gameRowInner
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.leftMargin: Style.space(6)
+                      anchors.rightMargin: Style.space(6)
+                      implicitHeight: Math.max(gameNameTxt.implicitHeight, gameStatusTxt.implicitHeight)
+
+                      Text {
+                        id: gameNameTxt
+                        textFormat: Text.PlainText
+                        text: gameRow.modelData.label
+                        elide: Text.ElideRight
+                        color: root.panelForeground
+                        opacity: 0.88
+                        font.family: root.uiFont
+                        font.pixelSize: Style.font.bodySmall
+                        anchors.left: parent.left
+                        anchors.right: gameStatusTxt.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      Text {
+                        id: gameStatusTxt
+                        textFormat: Text.PlainText
+                        text: gameRow.modelData.allowedNow && gameRow.modelData.remainingSecs >= 0
+                          ? strings.t("status.remaining").arg(Model.formatDurationCompact(gameRow.modelData.remainingSecs))
+                          : strings.t("rules.gameAsk")
+                        color: gameRow.modelData.allowedNow
+                          ? (gameRow.modelData.remainingSecs >= 0 && gameRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
+                          : root.panelAccent
+                        font.family: root.uiFont
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          BodyLabel {
+            visible: root.famState.activeAppLimits.length > 0 && root.famState.requestableGames.length === 0
+            opacity: 0.52
+            text: strings.t("rules.tapToAsk")
+          }
+
+          InfoRow {
+            visible: root.famState.activeWebRulesCount > 0
+            label: strings.t("rules.webSites")
+            value: strings.tn("rules.webSitesCount", root.famState.activeWebRulesCount).arg(Commons.I18n.formatNumber(root.famState.activeWebRulesCount))
+          }
+        }
+
+        Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && ((root.isKidView && (root.famState.timeBankMins > 0 || Model.canRequestGeneralTime(root.famState))) || (root.famState.childCount === 1 && Model.canRequestGeneralTime(root.famState))); foreground: root.panelForeground }
 
         // Earned Time Bank self-redemption (kid view with saved chore minutes)
         Column {
@@ -632,12 +918,18 @@ Ui.Panel {
 
         // Quick request / grant buttons (in parent view, show when 1 child so target is unambiguous)
         Column {
-          visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1)
+          visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1) && Model.canRequestGeneralTime(root.famState)
           width: parent.width
           spacing: Style.space(8)
 
           SectionHeader {
-            text: (root.famState.isAdmin && !root.famState.callerIsChild) ? strings.t("grant.section") : strings.t("request.section")
+            text: {
+              var bedtimeMode = Model.generalRequestKind(root.famState) === "downtime-bypass"
+              if (root.famState.isAdmin && !root.famState.callerIsChild) {
+                return bedtimeMode ? strings.t("grant.bedtimeSection") : strings.t("grant.section")
+              }
+              return bedtimeMode ? strings.t("request.bedtimeSection") : strings.t("request.section")
+            }
           }
 
           Row {

@@ -14,22 +14,24 @@ use vesper_common::auth::{
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
-    evaluate_access_with_holiday, evaluate_app_rule_at, window_end_utc,
+    evaluate_access_with_holiday, evaluate_app_rule_at, grant_target_matches_app, window_end_utc,
 };
 use vesper_common::protocol::{
-    ActiveRemoteSession, AppAction, AppDecision, AppMatchType, AuditSeverity, AutoUpdatePolicy,
+    ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
+    AuditSeverity, AutoUpdatePolicy,
     BankRedemption, ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus,
     ErrorCode, Event, FocusModeState, GrantKind, InstalledApp, LockReason, LoginDecision,
     MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
-    RemoteChildAccess, RemoteStatus, Request, RequestKind, Response, ResponseData, RewardPreset,
-    SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole, TimeWindow, UnclaimedDevice,
-    VesperReleaseInfo, WarningLevel, WebAccessStatus, WebRuleAction,
+    RemoteChildAccess, RemoteStatus, Request, RequestKind, RequestableGame, Response, ResponseData,
+    RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole, TimeWindow,
+    UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus, WebRuleAction,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
 use crate::apps::{
     LEGACY_INFRA_APP_KEYS, ProcessProvider, RunningApp, build_installed_app_maps,
-    discover_installed_apps, find_matching_rule, friendly_app_label, is_trackable_user_app,
+    canonical_installed_app_key, discover_installed_apps, find_matching_rule, friendly_app_label,
+    is_game_launcher, is_generic_game_store, is_steam_client, is_trackable_user_app,
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release, is_newer_semver,
@@ -714,6 +716,45 @@ impl DaemonState {
         fresh
     }
 
+    #[cfg(test)]
+    pub fn set_installed_apps_cache_for_test(&self, apps: Vec<InstalledApp>) {
+        *self.installed_apps_cache.lock().expect("installed apps cache lock") = Some((Instant::now(), apps));
+    }
+
+    /// Resolves a raw grant/request target (e.g. `steam:413150`, `category:games`,
+    /// `flatpak:org.vinegarhq.Sober`) to a friendly display name using the child's
+    /// app rules and discovered/synced installed apps.
+    pub fn resolve_target_label(&self, child_uid: Option<u32>, target: &str) -> String {
+        let raw = target.trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+        if let Some(uid) = child_uid {
+            let rules = self.lock_store().list_app_rules(uid).unwrap_or_default();
+            for r in &rules {
+                let key = canonical_rule_app_key(r);
+                if raw.eq_ignore_ascii_case(&key)
+                    || raw == r.id
+                    || raw.eq_ignore_ascii_case(&r.match_value)
+                {
+                    return r.label.clone();
+                }
+            }
+        }
+        for app in self.cached_local_installed_apps() {
+            if canonical_installed_app_key(&app).eq_ignore_ascii_case(raw) {
+                return app.label;
+            }
+        }
+        let synced = self.lock_store().list_synced_installed_apps().unwrap_or_default();
+        for app in synced {
+            if canonical_installed_app_key(&app).eq_ignore_ascii_case(raw) {
+                return app.label;
+            }
+        }
+        crate::notify::format_request_target(raw)
+    }
+
     pub fn build_setup_status(&self) -> SetupStatus { self.build_setup_status_for(None) }
 
     pub fn build_setup_status_for(&self, current_user: Option<&str>) -> SetupStatus {
@@ -1205,8 +1246,20 @@ impl DaemonState {
         let remote_enabled = store.is_child_remote_enabled(child.uid).unwrap_or(false);
         let active_remote_session = self.remote_sessions.lock().expect("remote sessions lock").get(&child.uid).cloned();
         let focus_state = effective_focus(store, child.uid, &now_local, holiday_today);
-        let focus_mode = focus_state.active.then_some(focus_state);
+        let focus_active = focus_state.active;
+        let focus_mode = focus_active.then_some(focus_state);
         let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
+        let active_app_limits = self.build_active_app_limits(store, child, today, &active_grants, now_local, holiday_today);
+        let requestable_games = self.build_requestable_games(store, child, today, &active_grants, now_local, holiday_today, focus_active);
+        let active_web_rules_count = store
+            .list_web_rules(child.uid)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| match r.action {
+                WebRuleAction::Block | WebRuleAction::Limit => true,
+                WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
+            })
+            .count();
 
         let (mut online, mut active_device_name, mut active_ssh_host) = (snap.online, None, None);
         if snap.online && !snap.locked {
@@ -1236,7 +1289,178 @@ impl DaemonState {
             focus_mode,
             holiday_today,
             time_bank_mins,
+            active_app_limits,
+            active_web_rules_count,
+            requestable_games,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_requestable_games(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        today: chrono::NaiveDate,
+        active_grants: &[vesper_common::protocol::Grant],
+        now_local: DateTime<Local>,
+        holiday_today: bool,
+        focus_active: bool,
+    ) -> Vec<RequestableGame> {
+        let rules = store.list_app_rules(child.uid).unwrap_or_default();
+        let games_rule = rules
+            .iter()
+            .find(|r| r.match_type == AppMatchType::Category && r.match_value.eq_ignore_ascii_case("games"));
+        let games_cat_restricted = games_rule.is_some_and(|r| {
+            r.action != AppAction::Allow || r.allowed_day_mask.is_some() || r.allowed_window.is_some()
+        });
+        let has_specific_restricted = rules.iter().any(|r| {
+            r.match_type != AppMatchType::Category
+                && (r.action != AppAction::Allow || r.allowed_day_mask.is_some() || r.allowed_window.is_some())
+        });
+        if !focus_active && !games_cat_restricted && !has_specific_restricted {
+            return Vec::new();
+        }
+
+        let is_spoke = self.sync.role == SyncRole::Spoke
+            || (self.sync.role == SyncRole::Standalone
+                && store.get_setting(SETTING_SPOKE_ENABLED).ok().flatten().as_deref() == Some("true"));
+        let mut candidates = self.cached_local_installed_apps();
+        if !is_spoke {
+            candidates.extend(store.list_synced_installed_apps().unwrap_or_default());
+        }
+
+        let now_utc: DateTime<Utc> = now_local.into();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<RequestableGame> = Vec::new();
+
+        for app in candidates {
+            if app.category.as_deref() != Some("games") || is_generic_game_store(&app) {
+                continue;
+            }
+            let app_key = canonical_installed_app_key(&app);
+            let norm_key = app_key.to_ascii_lowercase();
+            if !seen.insert(norm_key) {
+                continue;
+            }
+
+            let specific_rule = rules.iter().find(|r| {
+                r.match_type == app.match_type
+                    && canonical_rule_app_key(r).eq_ignore_ascii_case(&app_key)
+            });
+            let matched_rule = specific_rule.or(games_rule);
+
+            let app_unlocked_until = active_grants
+                .iter()
+                .filter(|g| g.kind == GrantKind::AppUnlock && g.expires_at > now_utc)
+                .filter(|g| {
+                    g.target
+                        .as_deref()
+                        .is_some_and(|t| grant_target_matches_app(t, &app_key, matched_rule, Some("games")))
+                })
+                .map(|g| g.expires_at)
+                .max();
+
+            let (allowed_now, remaining_secs) = if focus_active
+                && app_unlocked_until.is_none()
+                && !matches!(matched_rule.map(|r| r.action), Some(AppAction::Allow))
+            {
+                (false, Some(0))
+            } else if let Some(rule) = matched_rule {
+                let used_secs = if rule.match_type == AppMatchType::Category {
+                    store
+                        .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
+                        .unwrap_or(0)
+                } else {
+                    store
+                        .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
+                        .unwrap_or(0)
+                };
+                let dec = evaluate_app_rule_at(rule, &app_key, used_secs, active_grants, now_local, holiday_today);
+                (dec.allowed, dec.remaining_secs)
+            } else if let Some(until) = app_unlocked_until {
+                (true, Some((until - now_utc).num_seconds().max(0) as u64))
+            } else {
+                continue;
+            };
+
+            if allowed_now && remaining_secs.is_none() {
+                continue;
+            }
+
+            out.push(RequestableGame {
+                app_key,
+                label: app.label,
+                source: app.source,
+                allowed_now,
+                remaining_secs,
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.allowed_now
+                .cmp(&a.allowed_now)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        out.truncate(32);
+        out
+    }
+
+    fn build_active_app_limits(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        today: chrono::NaiveDate,
+        active_grants: &[vesper_common::protocol::Grant],
+        now_local: DateTime<Local>,
+        holiday_today: bool,
+    ) -> Vec<AppLimitStatus> {
+        let rules = store.list_app_rules(child.uid).unwrap_or_default();
+        let mut out = Vec::new();
+        for rule in &rules {
+            if rule.action == AppAction::Allow
+                && rule.allowed_day_mask.is_none()
+                && rule.allowed_window.is_none()
+            {
+                continue;
+            }
+            let app_key = canonical_rule_app_key(rule);
+            let used_secs_today = if rule.match_type == AppMatchType::Category {
+                store
+                    .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
+                    .unwrap_or(0)
+            } else {
+                store
+                    .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
+                    .unwrap_or(0)
+            };
+            let decision = evaluate_app_rule_at(rule, &app_key, used_secs_today, active_grants, now_local, holiday_today);
+            out.push(AppLimitStatus {
+                label: rule.label.clone(),
+                match_type: rule.match_type,
+                match_value: rule.match_value.clone(),
+                action: rule.action,
+                used_secs_today,
+                daily_limit_secs: rule.daily_limit_mins.map(|m| u64::from(m) * 60),
+                remaining_secs: decision.remaining_secs,
+                allowed_now: decision.allowed,
+                reason: decision.reason,
+            });
+        }
+        out.sort_by(|a, b| {
+            let rank = |s: &AppLimitStatus| match (s.action, s.allowed_now) {
+                (AppAction::Limit, false) => 0,
+                (AppAction::Limit, true) => 1,
+                (AppAction::Block, false) => 2,
+                (AppAction::Block, true) => 3,
+                (AppAction::Allow, false) => 4,
+                (AppAction::Allow, true) => 5,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.remaining_secs.unwrap_or(u64::MAX).cmp(&b.remaining_secs.unwrap_or(u64::MAX)))
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        out
     }
 
     fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
@@ -1314,13 +1538,17 @@ impl DaemonState {
         if note.as_ref().is_some_and(|n| n.len() > MAX_TEXT_LEN) || target.as_ref().is_some_and(|t| t.len() > MAX_TEXT_LEN) {
             return Response::err(ErrorCode::BadRequest, format!("request text exceeds {MAX_TEXT_LEN} bytes"));
         }
-        let store = self.lock_store();
-        let req = match store.create_request(peer.uid, kind, target, requested_mins, note) {
-            Ok(r) => r,
-            Err(e) => return db_err(e),
+        let req = {
+            let store = self.lock_store();
+            let req = match store.create_request(peer.uid, kind, target, requested_mins, note) {
+                Ok(r) => r,
+                Err(e) => return db_err(e),
+            };
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "request_created", &format!("{:?} +{}m (id={})", req.kind, req.requested_mins, req.id));
+            req
         };
-        let _ = store.append_audit(AuditSeverity::Info, &peer.username, "request_created", &format!("{:?} +{}m (id={})", req.kind, req.requested_mins, req.id));
         self.emit(Event::RequestCreated { request: req.clone() });
+        self.wake_spoke_sync();
         Response::ok(ResponseData::Request(req))
     }
 
@@ -1379,7 +1607,7 @@ impl DaemonState {
 
             let _ = store.clear_pin_failures(child.uid);
             let (child, grant, synced_grants, cleared_manual_lock_until, audit_detail) = if let Some(app_target) = target_app {
-                let expires_at = now + ChronoDuration::minutes(i64::from(grant_mins));
+                let expires_at = self.app_unlock_expires_at(&store, &child, Some(app_target.as_str()), grant_mins, now);
                 let app_grant = match store.add_grant(NewGrant {
                     child_uid: child.uid,
                     kind: GrantKind::AppUnlock,
@@ -2132,7 +2360,7 @@ impl DaemonState {
     /// When a parent grants `ScreenTime` right before or during bedtime/downtime, adds a
     /// companion `DowntimeBypass` so the granted minutes actually take effect immediately.
     /// Does nothing mid-day when bedtime is farther away than `requested_mins`.
-    fn maybe_extend_downtime_for_grant(
+    pub(crate) fn maybe_extend_downtime_for_grant(
         &self,
         store: &Store,
         child: &ChildRecord,
@@ -2206,6 +2434,7 @@ impl DaemonState {
         let expires_at = match kind {
             GrantKind::ScreenTime => end_of_local_day_utc(now_local).max(now + ChronoDuration::minutes(i64::from(minutes))),
             GrantKind::DowntimeBypass => self.downtime_bypass_expires_at(&store, &child, minutes, now_local),
+            GrantKind::AppUnlock => self.app_unlock_expires_at(&store, &child, target.as_deref(), minutes, now),
             _ => now + ChronoDuration::minutes(i64::from(minutes)),
         };
         if kind == GrantKind::ScreenTime {
@@ -2265,7 +2494,13 @@ impl DaemonState {
                     );
                     (GrantKind::DowntimeBypass, exp)
                 }
-                RequestKind::UnlockApp => (GrantKind::AppUnlock, now + dur),
+                RequestKind::UnlockApp => {
+                    let exp = child_opt.as_ref().map_or_else(
+                        || now + dur,
+                        |c| self.app_unlock_expires_at(&store, c, resolved.target.as_deref(), mins, now),
+                    );
+                    (GrantKind::AppUnlock, exp)
+                }
             };
             let grant_reason = Some(format!("Approved request {}", resolved.id));
             let effective_mins = if kind == GrantKind::ScreenTime
@@ -2379,6 +2614,8 @@ impl DaemonState {
                 .from_local_datetime(&now_local.date_naive().and_hms_opt(23, 59, 59).expect("valid"))
                 .single()
                 .map_or_else(|| Utc::now() + ChronoDuration::hours(12), DateTime::<Utc>::from);
+            let reason = format!("Redeemed {minutes}m from earned time bank");
+            self.maybe_extend_downtime_for_grant(&store, &child, minutes, now_local, "time_bank", Some(reason.clone()));
             let effective_mins = self.effective_screen_time_grant_mins(&store, &child, minutes, now_local);
             let grant = match store.add_grant(NewGrant {
                 child_uid: child.uid,
@@ -2386,7 +2623,7 @@ impl DaemonState {
                 delta_mins: effective_mins,
                 target: None,
                 granted_by: "time_bank",
-                reason: Some(format!("Redeemed {minutes}m from earned time bank")),
+                reason: Some(reason),
                 expires_at: end_of_day,
             }) {
                 Ok(g) => g,
@@ -2974,9 +3211,18 @@ impl DaemonState {
                     last_warn.insert(child.uid, decision.warning_level);
                     if decision.warning_level != WarningLevel::None {
                         let rem = decision.remaining_secs.unwrap_or(0);
+                        let mins = rem.div_ceil(60);
+                        let message = if decision.limited_by_window {
+                            match decision.window_ends_at.as_deref() {
+                                Some(end) => format!("{mins} minute(s) until bedtime ({end})."),
+                                None => format!("{mins} minute(s) until downtime."),
+                            }
+                        } else {
+                            format!("{mins} minute(s) of screen time remaining.")
+                        };
                         self.emit(Event::Warning {
                             child_uid: child.uid, username: child.username.clone(), level: decision.warning_level,
-                            remaining_secs: rem, message: format!("{} minute(s) of screen time remaining.", rem.div_ceil(60)),
+                            remaining_secs: rem, message,
                         });
                     }
                 }
@@ -3154,16 +3400,31 @@ impl DaemonState {
             };
             let resolved_label = friendly_app_label(rep, &known_desktop_bins, &known_steam_names);
             let display_label = matched_rule.map_or(resolved_label.as_str(), |r| r.label.as_str());
-            let app_unlocked = grants.iter().any(|g| {
-                g.kind == GrantKind::AppUnlock
-                    && g.expires_at > now_utc
-                    && g.target.as_deref().is_some_and(|t| {
-                        t.eq_ignore_ascii_case(&app_key)
-                            || matched_rule.is_some_and(|r| {
-                                t == r.id || t.eq_ignore_ascii_case(&r.match_value)
-                            })
+            let steam_game_unlock_until = if is_steam_client(rep)
+                && matched_rule.is_none_or(|r| r.match_type == AppMatchType::Category)
+            {
+                grants
+                    .iter()
+                    .filter(|g| g.kind == GrantKind::AppUnlock && g.expires_at > now_utc)
+                    .filter(|g| {
+                        g.target
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case("steam:"))
                     })
-            });
+                    .map(|g| g.expires_at)
+                    .max()
+            } else {
+                None
+            };
+            let app_unlocked = steam_game_unlock_until.is_some()
+                || grants.iter().any(|g| {
+                    g.kind == GrantKind::AppUnlock
+                        && g.expires_at > now_utc
+                        && g.target.as_deref().is_some_and(|t| {
+                            grant_target_matches_app(t, &app_key, matched_rule, rep.category.as_deref())
+                        })
+                });
             let focus_blocks = focus.active
                 && !app_unlocked
                 && matches!(rep.category.as_deref(), Some("games" | "chat"))
@@ -3176,6 +3437,14 @@ impl DaemonState {
                         || "Blocked during Homework / Focus Mode.".to_string(),
                         |r| format!("Blocked during Focus Mode ({r})."),
                     )),
+                })
+            } else if let Some(until) = steam_game_unlock_until {
+                let rem = (until - now_utc).num_seconds().max(0) as u64;
+                Some(AppDecision {
+                    allowed: true,
+                    remaining_secs: Some(rem),
+                    warning_level: WarningLevel::None,
+                    reason: None,
                 })
             } else {
                 matched_rule.map(|r| evaluate_app_rule_at(r, &app_key, used_before, &grants, now_local.clone(), holiday_today))
@@ -3190,8 +3459,8 @@ impl DaemonState {
                 used_before
             };
 
-            let decision = if focus_blocks {
-                decision_before.expect("focus decision")
+            let decision = if focus_blocks || steam_game_unlock_until.is_some() {
+                decision_before.expect("focus or steam host decision")
             } else if let Some(rule) = matched_rule {
                 evaluate_app_rule_at(rule, &app_key, used_after, &grants, now_local.clone(), holiday_today)
             } else {
@@ -3236,18 +3505,91 @@ impl DaemonState {
             }
 
             if newly_signaled {
-                let reason = decision.reason.unwrap_or_else(|| format!("{display_label} is not allowed right now."));
+                let (blocked_app_key, blocked_app_label) = if focus_blocks {
+                    if is_game_launcher(rep) {
+                        ("category:games".to_string(), "All Games".to_string())
+                    } else {
+                        (app_key.clone(), resolved_label.clone())
+                    }
+                } else if let Some(rule) = matched_rule {
+                    if rule.match_type == AppMatchType::Category {
+                        if is_game_launcher(rep) {
+                            (canonical_rule_app_key(rule), rule.label.clone())
+                        } else {
+                            (app_key.clone(), resolved_label.clone())
+                        }
+                    } else {
+                        (app_key.clone(), rule.label.clone())
+                    }
+                } else {
+                    (app_key.clone(), resolved_label.clone())
+                };
+                let reason = decision.reason.unwrap_or_else(|| format!("{blocked_app_label} is not allowed right now."));
                 {
                     let store = self.lock_store();
                     let _ = store.record_app_blocked(uid, today, &app_key, display_label, rep.category.as_deref());
-                    let _ = store.append_audit(AuditSeverity::Info, &child.username, "app_blocked", &format!("{app_key} ({display_label}): {reason}"));
+                    let _ = store.append_audit(AuditSeverity::Info, &child.username, "app_blocked", &format!("{app_key} ({blocked_app_label}): {reason}"));
                 }
                 self.emit(Event::AppBlocked {
-                    child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
-                    app_label: display_label.to_string(), reason: reason.clone(), message: reason,
+                    child_uid: uid, username: child.username.clone(), app_key: blocked_app_key,
+                    app_label: blocked_app_label, reason: reason.clone(), message: reason,
                 });
             }
         }
+    }
+
+    /// Computes the expiry timestamp for an `AppUnlock` grant so granting additional
+    /// minutes for the same app/category extends an active unexpired unlock instead of
+    /// resetting it back to `now + minutes`.
+    fn app_unlock_expires_at(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        target: Option<&str>,
+        minutes: u32,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        let dur = ChronoDuration::minutes(i64::from(minutes));
+        let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return now + dur;
+        };
+        let t_cat = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:"));
+        let active_until = store
+            .active_grants(child.uid, now)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| g.kind == GrantKind::AppUnlock && g.expires_at > now)
+            .filter(|g| {
+                g.target.as_deref().map(str::trim).is_some_and(|gt| {
+                    if gt.eq_ignore_ascii_case(t) {
+                        return true;
+                    }
+                    let gt_cat = gt.strip_prefix("category:").or_else(|| gt.strip_prefix("CATEGORY:"));
+                    match (gt_cat, t_cat) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (Some(a), None) => a.eq_ignore_ascii_case(t),
+                        (None, Some(b)) => gt.eq_ignore_ascii_case(b),
+                        (None, None) => false,
+                    }
+                })
+            })
+            .map(|g| g.expires_at)
+            .max();
+        active_until.map_or(now + dur, |u| u + dur)
+    }
+}
+
+fn canonical_rule_app_key(rule: &AppRule) -> String {
+    let val = rule.match_value.trim();
+    match rule.match_type {
+        AppMatchType::SteamAppId => format!("steam:{}", val.strip_prefix("steam:").unwrap_or(val)),
+        AppMatchType::Flatpak => format!("flatpak:{}", val.strip_prefix("flatpak:").unwrap_or(val)),
+        AppMatchType::DesktopId => format!(
+            "desktop:{}",
+            val.strip_prefix("desktop:").unwrap_or(val).trim_end_matches(".desktop")
+        ),
+        AppMatchType::Binary => format!("bin:{}", val.strip_prefix("bin:").unwrap_or(val).to_ascii_lowercase()),
+        AppMatchType::Category => format!("category:{}", val.strip_prefix("category:").unwrap_or(val).to_ascii_lowercase()),
     }
 }
 

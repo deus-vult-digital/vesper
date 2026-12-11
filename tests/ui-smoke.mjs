@@ -99,6 +99,7 @@ function buildFixture() {
     notifications: { webhook_url: 'https://ntfy.family.ts.net/vesper', pwa_url: 'https://hub.family.ts.net:8443', on_requests: true, on_security_alerts: true, weekly_digest: true, quiet_start: '21:30', quiet_end: '07:00', min_request_interval_mins: 5 },
     pending_requests: [
       { id: 'req-1', username: 'maya', kind: 'more_time', requested_mins: 20, note: 'Finishing art project', status: 'pending', created_at: iso(4) },
+      { id: 'req-2', username: 'sam', kind: 'unlock_app', target: 'steam:413150', requested_mins: 30, note: 'Finished math homework — can I play Stardew?', status: 'pending', created_at: iso(2) },
     ],
     children: [
       {
@@ -154,15 +155,36 @@ function buildFixture() {
       {
         status: {
           child: { uid: 1000004, username: 'sam', display_name: 'Sam', enabled: true },
-          online: false, session_locked: false, idle: false, active_device_name: 'sam-laptop',
+          online: true, session_locked: false, idle: false, active_device_name: 'sam-laptop',
           time_bank_mins: 15, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
-          access: { allowed: true, active_secs_today: 1800, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 5400, warning_level: 'none', limited_by_window: false },
+          access: { allowed: true, active_secs_today: 5400, daily_limit_secs: null, bonus_secs_today: 0, remaining_secs: 18000, warning_level: 'none', limited_by_window: true, window_ends_at: '20:30' },
           app_usage_today: [],
+          active_app_limits: [
+            { label: 'All Games', match_type: 'category', match_value: 'games', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
+            { label: 'Chat & Social Apps', match_type: 'category', match_value: 'chat', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
+          ],
+          active_web_rules_count: 4,
+          requestable_games: [
+            { app_key: 'steam:413150', label: 'Stardew Valley', source: 'steam', allowed_now: false, remaining_secs: 0 },
+            { app_key: 'flatpak:org.vinegarhq.Sober', label: 'Sober', source: 'flatpak', allowed_now: false, remaining_secs: 0 },
+          ],
         },
-        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [] }],
-        focus_windows: [], app_rules: [],
-        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
-        web_rules: [],
+        schedules: [
+          { day_mask: 0b0011111, daily_limit_mins: null, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
+          { day_mask: 0b1100000, daily_limit_mins: null, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+        ],
+        focus_windows: [],
+        app_rules: [
+          { id: 'ar-sam-1', label: 'All Games', match_type: 'category', match_value: 'games', action: 'block' },
+          { id: 'ar-sam-2', label: 'Chat & Social Apps', match_type: 'category', match_value: 'chat', action: 'block' },
+        ],
+        web_policy: { enabled: true, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
+        web_rules: [
+          { id: 'wr-sam-1', domain: 'instagram.com', action: 'block' },
+          { id: 'wr-sam-2', domain: 'tiktok.com', action: 'block' },
+          { id: 'wr-sam-3', domain: 'snapchat.com', action: 'block' },
+          { id: 'wr-sam-4', domain: 'reddit.com', action: 'block' },
+        ],
       },
       {
         status: {
@@ -212,6 +234,7 @@ async function startMockServer() {
   const { DARK_THEME, LIGHT_THEME, overview, report } = buildFixture();
   let activeTheme = DARK_THEME;
   let nextId = 50;
+  const recordedGrants = [];
   const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 
   const readBody = (req) => new Promise((resolve) => {
@@ -256,6 +279,26 @@ async function startMockServer() {
       if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'apps' && req.method === 'POST') {
+        const kid = overview.children.find((k) => k.status.child.username === segs[2]);
+        if (kid) {
+          kid.app_rules.push({
+            id: `ar${++nextId}`,
+            label: body.label,
+            match_type: body.match_type,
+            match_value: body.match_value,
+            action: body.action,
+            daily_limit_mins: body.daily_limit_mins ?? null,
+            allowed_day_mask: body.allowed_day_mask ?? null,
+            allowed_window: body.allowed_window ?? null,
+          });
+        }
+      } else if (segs[0] === 'api' && segs[1] === 'apps' && segs[2] && req.method === 'DELETE') {
+        for (const kid of overview.children) {
+          kid.app_rules = kid.app_rules.filter((r) => r.id !== segs[2]);
+        }
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'grant' && req.method === 'POST') {
+        recordedGrants.push({ username: segs[2], ...body });
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'web-rules' && req.method === 'POST') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid) {
@@ -280,7 +323,7 @@ async function startMockServer() {
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, port: server.address().port };
+  return { server, port: server.address().port, recordedGrants, overview };
 }
 
 class CdpClient {
@@ -374,7 +417,7 @@ async function launchChrome(chromeBin) {
 
 async function main() {
   const chromeBin = findChrome();
-  const { server, port } = await startMockServer();
+  const { server, port, recordedGrants, overview } = await startMockServer();
   const { cdp, cleanup } = await launchChrome(chromeBin);
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -383,7 +426,7 @@ async function main() {
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
 
-    // 1. Overview 1280px dark mode checks
+    // 1. Overview 1280px dark mode checks (including Open Daytime kid card)
     const ov = await cdp.eval(`(() => {
       const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
       const wrappedRows = Array.from(document.querySelectorAll('#tab-overview .kid-actions')).filter((row) =>
@@ -393,18 +436,55 @@ async function main() {
         new Set(Array.from(sr.querySelectorAll('.stat-value')).map((v) => Math.round(v.getBoundingClientRect().top))).size > 1
       ).length;
       const kidOrder = Array.from(document.querySelectorAll('#tab-overview .grid .card .kid-name')).map((n) => n.textContent);
-      const reqTitle = document.querySelector('#tab-overview .card.hotp .kid-name')?.textContent || '';
+      const samCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Sam');
+      const samUnlimitedStrip = samCard?.querySelector('.unlimited-strip')?.textContent || '';
+      const samHasProgress = Boolean(samCard?.querySelector('.progress-track'));
+      const reqTitles = Array.from(document.querySelectorAll('#tab-overview .card.hotp .kid-name')).map((n) => n.textContent);
       const subTitle = document.getElementById('topSub')?.textContent || '';
-      return { overflow, wrappedRows, misalignedStats, kidOrder, reqTitle, subTitle };
+      return { overflow, wrappedRows, misalignedStats, kidOrder, samUnlimitedStrip, samHasProgress, reqTitles, subTitle };
     })()`);
     assert.equal(ov.overflow, 0, 'Desktop Overview must have zero horizontal overflow');
     assert.equal(ov.wrappedRows, 0, 'All 5 child card action rows must stay on one line at 1280px');
     assert.equal(ov.misalignedStats, 0, 'All 3 stat values per child card must share one baseline');
     assert.deepEqual(ov.kidOrder, ['Leo', 'Alex', 'Maya', 'Sam', 'Zoe'], '5-kid Overview must sort locked -> active -> offline');
-    assert.equal(ov.reqTitle, 'Maya asked for +20m', 'Request card must display child display name');
+    assert.equal(ov.samHasProgress, false, 'Open Daytime child card must show unlimited strip instead of empty 0% progress bar');
+    assert.equal(ov.samUnlimitedStrip.includes('Open Daytime') && ov.samUnlimitedStrip.includes('Games & Chat blocked') && ov.samUnlimitedStrip.includes('4 sites'), true, 'Open Daytime strip must concisely summarize blocked rules and site count');
+    assert.equal(ov.reqTitles[0], 'Maya asked for +20m', 'Request card must display child display name');
+    assert.equal(ov.reqTitles[1], 'Sam asked to unlock Stardew Valley (+30m)', 'App unlock request card must resolve steam:413150 to Stardew Valley');
     assert.equal(ov.subTitle, 'Guardian Console', 'Overview subheader must read Guardian Console');
 
-    // 2. Rules tab: Copy Rules, Per-Day Override, and + Video & Streams bundle
+    // Clicking +30m on an Open Daytime child with bedtime must send downtime_bypass grant
+    await cdp.eval(`(() => {
+      const samCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Sam');
+      Array.from(samCard.querySelectorAll('.kid-actions button')).find((b) => b.textContent === '+30m')?.click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Extended bedtime +30m for Sam'));
+    assert.equal(recordedGrants.at(-1)?.kind, 'downtime_bypass', '+30m on Open Daytime kid with bedtime must send downtime_bypass');
+
+    // Clicking the Open Daytime strip expands inline Temporary Game & App Time drawer and grants app_unlock
+    await cdp.eval(`(() => {
+      const samCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Sam');
+      samCard.querySelector('.unlimited-strip')?.click();
+    })()`);
+    await cdp.waitFor(() => document.querySelector('#tab-overview .app-grant-box') !== null);
+    await cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#tab-overview .app-grant-row')).find((r) => r.textContent.includes('All Games'));
+      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === '+30m')?.click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Unlocked All Games (+30m) for Sam'));
+    assert.equal(recordedGrants.at(-1)?.kind, 'app_unlock', 'Inline App Time +30m must send app_unlock grant');
+    assert.equal(recordedGrants.at(-1)?.target, 'category:games', 'Inline All Games grant must target category:games');
+    assert.equal(recordedGrants.at(-1)?.minutes, 30, 'Inline All Games grant must pass 30 minutes');
+
+    // Clicking a specific installed game chip inside the drawer grants app_unlock for that one game
+    await cdp.eval(`(() => {
+      Array.from(document.querySelectorAll('#tab-overview .app-grant-box button')).find((b) => b.textContent === 'Stardew Valley +30m')?.click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Unlocked Stardew Valley (+30m) for Sam'));
+    assert.equal(recordedGrants.at(-1)?.kind, 'app_unlock', 'Specific game chip must send app_unlock grant');
+    assert.equal(recordedGrants.at(-1)?.target, 'steam:413150', 'Stardew Valley chip must target steam:413150');
+
+    // 2. Rules tab: Open Daytime preset, + Block Games & Social Media, Per-Day Override, and + Video & Streams bundle
     await cdp.eval(`document.querySelector('[data-tab="rules"]').click()`);
     await cdp.waitFor(() => document.getElementById('sec-rules-web') !== null);
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules button')).find((b) => b.textContent.includes('Add Day Override'))?.click()`);
@@ -415,6 +495,30 @@ async function main() {
     await cdp.waitFor(() => document.getElementById('sec-rules-web').textContent.includes('twitch.tv'));
     const hasDupBox = await cdp.eval(`document.getElementById('sec-rules-web').textContent.includes('Additional blocked domains')`);
     assert.equal(hasDupBox, false, 'Duplicate Additional blocked domains input must be removed');
+
+    // Switch to Maya and apply Open Daytime (Bedtime Only) + 1-click Block Games & Social Media
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya'))?.click()`);
+    await cdp.waitFor(() => document.querySelector('#tab-rules .kid-tabs button.selected')?.textContent.includes('Maya'));
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent.includes('Open Daytime'))?.click()`);
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Schedule')?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Open daytime active'));
+    const mayaSaved = overview.children.find((k) => k.status.child.username === 'maya');
+    assert.equal(mayaSaved.schedules[0].daily_limit_mins, null, 'Open Daytime preset must save null weekday daily_limit_mins');
+    assert.equal(mayaSaved.schedules[0].allowed_windows.length, 1, 'Open Daytime preset must keep bedtime allowed_windows enforced');
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent.includes('Block Games & Social Media'))?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Games & Social Guarded'));
+    assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'games' && r.action === 'block'), true, '1-click helper must block All Games');
+    assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'chat' && r.action === 'block'), true, '1-click helper must block Chat & Social Apps');
+    assert.equal(mayaSaved.web_rules.some((r) => r.domain === 'instagram.com' && r.action === 'block'), true, '1-click helper must ban social media domains');
+    // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules
+    const hasQuickAppUnlock = await cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#sec-rules-apps .list-row')).find((r) => r.textContent.includes('All Games'));
+      return Boolean(row && Array.from(row.querySelectorAll('button')).some((b) => b.textContent === '+30m'));
+    })()`);
+    assert.equal(hasQuickAppUnlock, true, 'Rules -> 03 Apps must include a quick +30m unlock button on blocked/limited rules');
+    // Select Alex back before Activity tab checks
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Alex'))?.click()`);
+    await cdp.waitFor(() => document.querySelector('#tab-rules .kid-tabs button.selected')?.textContent.includes('Alex'));
 
     // 3. Activity tab: 7-day chart budget line geometry & Apps & Games pills
     await cdp.eval(`document.querySelector('[data-tab="activity"]').click()`);

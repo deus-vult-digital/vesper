@@ -465,4 +465,152 @@ TestCase {
     compare(Model.pluginUpdateState("0.11.1", "", "0.12.0"), "reload_shell")
     compare(Model.pluginUpdateState("0.12.0", "", "0.12.0"), "none")
   }
+
+  function test_unlimited_daytime_and_app_limits_parsing() {
+    var payload = JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: true,
+          is_admin: false,
+          caller_is_child: true,
+          children: [
+            {
+              child: { username: "sam", display_name: "Sam", uid: 1004, enabled: true },
+              online: true,
+              session_locked: false,
+              idle: false,
+              pending_requests: 0,
+              access: {
+                allowed: true,
+                active_secs_today: 7200,
+                daily_limit_secs: null,
+                bonus_secs_today: 0,
+                remaining_secs: 28800,
+                warning_level: "none",
+                lock_reason: null,
+                next_allowed: null,
+                limited_by_window: true,
+                window_ends_at: "20:30"
+              },
+              active_app_limits: [
+                {
+                  label: "All Games",
+                  match_type: "category",
+                  match_value: "games",
+                  action: "block",
+                  used_secs_today: 0,
+                  daily_limit_secs: null,
+                  remaining_secs: 0,
+                  allowed_now: false,
+                  reason: "All Games is blocked by parent policy."
+                },
+                {
+                  label: "Web Browsers",
+                  match_type: "category",
+                  match_value: "browsers",
+                  action: "limit",
+                  used_secs_today: 1200,
+                  daily_limit_secs: 3600,
+                  remaining_secs: 2400,
+                  allowed_now: true
+                }
+              ],
+              active_web_rules_count: 7
+            }
+          ]
+        }
+      }
+    })
+    var st = Model.parseStatusResponse(payload)
+    verify(Model.isUnlimitedDaytime(st))
+    compare(st.dailyLimitSecs, -1)
+    compare(st.remainingSecs, 28800)
+    verify(st.limitedByWindow)
+    compare(st.windowEndsAt, "20:30")
+    // More than 2 hours before bedtime -> calm shield without noisy multi-hour bar countdown
+    compare(Model.kidBarRemainingLabel(st), "")
+    verify(Model.canRequestGeneralTime(st))
+    compare(Model.generalRequestKind(st), "downtime-bypass")
+    compare(st.activeAppLimits.length, 2)
+    compare(st.activeAppLimits[0].label, "All Games")
+    compare(st.activeAppLimits[0].allowedNow, false)
+    compare(st.activeAppLimits[1].remainingSecs, 2400)
+    compare(st.activeWebRulesCount, 7)
+    compare(st.children[0].dailyLimitSecs, -1)
+    compare(st.children[0].activeAppLimitsCount, 2)
+    compare(st.children[0].activeWebRulesCount, 7)
+
+    // Within 2 hours of bedtime -> bar shows countdown
+    var nearBed = Object.assign({}, st, { remainingSecs: 5400 })
+    compare(Model.kidBarRemainingLabel(nearBed), "1h 30m")
+
+    // Truly 24/7 unlimited (no cap, no bedtime window) -> hides general time request buttons
+    var noCapNoBed = Object.assign({}, st, { limitedByWindow: false, remainingSecs: -1, windowEndsAt: "" })
+    verify(!Model.canRequestGeneralTime(noCapNoBed))
+    compare(Model.kidBarRemainingLabel(noCapNoBed), "")
+
+    // Standard capped child -> bar shows remaining and request kind is more-time
+    var capped = Object.assign({}, st, { dailyLimitSecs: 7200, remainingSecs: 5400, limitedByWindow: false })
+    verify(!Model.isUnlimitedDaytime(capped))
+    compare(Model.kidBarRemainingLabel(capped), "1h 30m")
+    compare(Model.generalRequestKind(capped), "more-time")
+  }
+
+  function test_app_target_keys_labels_and_proactive_request_payload() {
+    compare(Model.appLimitTargetKey({ matchType: "category", matchValue: "games" }), "category:games")
+    compare(Model.appLimitTargetKey({ matchType: "steam_app_id", matchValue: "413150" }), "steam:413150")
+    compare(Model.appLimitTargetKey({ matchType: "flatpak", matchValue: "org.vinegarhq.Sober" }), "flatpak:org.vinegarhq.Sober")
+    compare(Model.appLimitTargetKey({ matchType: "desktop_id", matchValue: "com.discordapp.Discord.desktop" }), "desktop:com.discordapp.Discord")
+    compare(Model.appLimitTargetKey({ matchType: "binary", matchValue: "Steam" }), "bin:steam")
+
+    compare(Model.formatAppTarget("category:games"), "All Games")
+    compare(Model.formatAppTarget("category:chat"), "Chat & Social Apps")
+    compare(Model.formatAppTarget("flatpak:org.vinegarhq.Sober"), "Sober")
+    compare(Model.formatAppTarget("bin:steam"), "Steam")
+    compare(Model.formatAppTarget("steam:413150"), "Steam Game #413150")
+
+    var gameStatus = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          is_admin: false,
+          caller_is_child: true,
+          children: [{
+            child: { uid: 1001, username: "sam", display_name: "Sam", enabled: true },
+            online: true,
+            access: { allowed: true, active_secs_today: 1800, daily_limit_secs: null, remaining_secs: 14400, limited_by_window: true, window_ends_at: "20:30" },
+            requestable_games: [
+              { app_key: "steam:413150", label: "Stardew Valley", source: "steam", allowed_now: true, remaining_secs: 1500 },
+              { app_key: "flatpak:org.vinegarhq.Sober", label: "Sober", source: "flatpak", allowed_now: false, remaining_secs: 0 }
+            ]
+          }]
+        }
+      }
+    }))
+    compare(gameStatus.requestableGames.length, 2)
+    compare(gameStatus.requestableGames[0].label, "Stardew Valley")
+    verify(gameStatus.requestableGames[0].allowedNow)
+    compare(gameStatus.requestableGames[0].remainingSecs, 1500)
+    compare(gameStatus.requestableGames[1].appKey, "flatpak:org.vinegarhq.Sober")
+    verify(!gameStatus.requestableGames[1].allowedNow)
+    // State-aware label lookup resolves steam:413150 to "Stardew Valley" for parent bar popout & notifications
+    compare(Model.formatAppTarget("steam:413150", gameStatus), "Stardew Valley")
+
+    var payload = Model.parseOverlayPayload(JSON.stringify({
+      mode: "request",
+      appKey: "category:games",
+      appLabel: "All Games",
+      targetUser: "sam",
+      message: "All Games is blocked by parent policy.",
+      enforced: false
+    }))
+    compare(payload.mode, "request")
+    compare(payload.appKey, "category:games")
+    compare(payload.appLabel, "All Games")
+    compare(payload.targetUser, "sam")
+    verify(!payload.enforced)
+  }
 }

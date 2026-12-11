@@ -239,6 +239,21 @@ button, input, select { font: inherit; color: inherit; }
 .progress-fill.ok { background: linear-gradient(90deg, var(--ok), var(--o1)); }
 .progress-fill.warn { background: linear-gradient(90deg, var(--warn), var(--o2)); }
 .progress-fill.danger { background: linear-gradient(90deg, var(--o2), var(--danger)); }
+.unlimited-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 11px; margin: 10px 0 14px; border-radius: 9px;
+  background: rgba(var(--ok-rgb), 0.06); border: 1px solid rgba(var(--ok-rgb), 0.24);
+  font-size: 12px; color: var(--mute); cursor: pointer; min-width: 0;
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
+}
+.unlimited-strip:hover { border-color: rgba(var(--ok-rgb), 0.55); background: rgba(var(--ok-rgb), 0.11); }
+.unlimited-strip.paused { background: rgba(var(--danger-rgb), 0.06); border-color: rgba(var(--danger-rgb), 0.28); }
+.unlimited-strip.paused:hover { border-color: rgba(var(--danger-rgb), 0.55); background: rgba(var(--danger-rgb), 0.11); }
+.unlimited-tag { color: var(--ok); font: 600 10px/1 var(--mono); letter-spacing: 0.1em; text-transform: uppercase; white-space: nowrap; flex-shrink: 0; }
+.unlimited-strip.paused .unlimited-tag { color: var(--danger); }
+.unlimited-rules { font: 400 11.5px/1.2 var(--mono); color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: right; }
+.app-grant-box .app-grant-row { padding: 8px 0; }
+.app-grant-box .app-grant-row:last-child { padding-bottom: 2px; }
 
 /* Buttons */
 .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

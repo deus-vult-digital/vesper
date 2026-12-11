@@ -598,6 +598,29 @@ pub struct AppDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestableGame {
+    pub app_key: String,
+    pub label: String,
+    pub source: String,
+    pub allowed_now: bool,
+    pub remaining_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLimitStatus {
+    pub label: String,
+    pub match_type: AppMatchType,
+    pub match_value: String,
+    pub action: AppAction,
+    pub used_secs_today: u64,
+    pub daily_limit_secs: Option<u64>,
+    pub remaining_secs: Option<u64>,
+    pub allowed_now: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteKey {
     pub id: String,
     pub label: String,
@@ -774,6 +797,12 @@ pub struct ChildStatus {
     pub holiday_today: bool,
     #[serde(default)]
     pub time_bank_mins: u32,
+    #[serde(default)]
+    pub active_app_limits: Vec<AppLimitStatus>,
+    #[serde(default)]
+    pub active_web_rules_count: usize,
+    #[serde(default)]
+    pub requestable_games: Vec<RequestableGame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1592,5 +1621,13 @@ mod tests {
         )
         .expect("legacy heartbeat response");
         assert!(legacy_resp.acked_pin_unlock_ids.is_empty());
+
+        let legacy_child_status: ChildStatus = serde_json::from_str(
+            r#"{"child":{"uid":1001,"username":"alex","display_name":"Alex","enabled":true,"manual_lock_until":null,"created_at":"2026-12-11T12:00:00Z"},"online":true,"session_locked":false,"idle":false,"access":{"allowed":true,"active_secs_today":600,"daily_limit_secs":null,"bonus_secs_today":0,"remaining_secs":3600,"lock_reason":null,"next_allowed":null,"warning_level":"none","limited_by_window":true,"window_ends_at":"20:30"},"active_grants":[],"pending_requests":0}"#,
+        )
+        .expect("legacy child status without active_app_limits");
+        assert!(legacy_child_status.active_app_limits.is_empty());
+        assert_eq!(legacy_child_status.active_web_rules_count, 0);
+        assert_eq!(legacy_child_status.access.daily_limit_secs, None);
     }
 }

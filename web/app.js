@@ -2,10 +2,11 @@
   "use strict";
 
   const SCHEDULE_PRESETS = [
-    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", dns: null },
-    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", dns: null },
-    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", dns: null },
-    { id: "unlimited", label: "Unlimited", wd: null, we: null, wdStart: "00:00", wdEnd: "23:59", weStart: "00:00", weEnd: "23:59", dns: null },
+    { id: "open_daytime", label: "Open Daytime (Bedtime Only)", wd: null, we: null, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true, dns: null },
+    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", enforceHours: true, dns: null },
+    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true, dns: null },
+    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", enforceHours: true, dns: null },
+    { id: "unlimited", label: "No Limits (24/7)", wd: null, we: null, wdStart: "00:00", wdEnd: "23:59", weStart: "00:00", weEnd: "23:59", enforceHours: false, dns: null },
   ];
 
   const DNS_PROVIDERS = [
@@ -17,15 +18,17 @@
   ];
 
   const QUICK_APP_RULES = [
+    { label: "Block All Games", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null },
     { label: "Limit All Games (1h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 60 },
-    { label: "Block Discord", ruleLabel: "Discord", match_type: "flatpak", match_value: "com.discordapp.Discord", action: "block", daily_limit_mins: null },
+    { label: "Games: Weekends Only (2h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 120, allowed_day_mask: 0b1100000 },
+    { label: "Block Chat & Social Apps", ruleLabel: "Chat & Social Apps", match_type: "category", match_value: "chat", action: "block", daily_limit_mins: null },
     { label: "Limit Browsers (1h/d)", ruleLabel: "Web Browsers", match_type: "category", match_value: "browsers", action: "limit", daily_limit_mins: 60 },
     { label: "Block Terminals", ruleLabel: "Terminals", match_type: "category", match_value: "terminals", action: "block", daily_limit_mins: null },
   ];
 
   const DOMAIN_BUNDLES = [
-    { label: "+ Video & Streams", domains: ["tiktok.com", "youtube.com", "twitch.tv"] },
-    { label: "+ Social Media", domains: ["instagram.com", "snapchat.com", "x.com", "reddit.com"] },
+    { label: "+ Social Media", domains: ["instagram.com", "tiktok.com", "snapchat.com", "x.com", "reddit.com", "facebook.com", "threads.net"] },
+    { label: "+ Video & Streams", domains: ["youtube.com", "twitch.tv", "tiktok.com"] },
     { label: "+ Gaming Portals", domains: ["roblox.com", "poki.com", "crazygames.com"] },
   ];
 
@@ -189,6 +192,7 @@
     expandedMaintJob: "",
     focusPickerKid: "",
     focusPauseBudget: true,
+    appGrantPickerKid: "",
     bankPickerKid: "",
     connectingDeviceId: "",
     openSections: {},
@@ -361,7 +365,7 @@
       await api("POST", "/api/kids", { username: cleanUser, display_name: (displayName || "").trim() || null });
       const preset = SCHEDULE_PRESETS.find((p) => p.id === presetId);
       if (preset) {
-        const toWin = (s, e) => (s === "00:00" && e === "23:59") ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
+        const toWin = (s, e) => (preset.enforceHours === false || (s === "00:00" && e === "23:59")) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
         await api("PUT", `/api/kids/${enc(cleanUser)}/schedule`, {
           schedules: [
             { day_mask: 0b0011111, daily_limit_mins: preset.wd, allowed_windows: toWin(preset.wdStart, preset.wdEnd) },
@@ -448,6 +452,9 @@
       const count = (data.pending_requests || []).length;
       badge.textContent = String(count);
       badge.classList.toggle("hidden", count === 0);
+      if ((data.pending_requests || []).some((r) => r.kind === "unlock_app") && state.installedApps === null) {
+        loadInstalledApps(false);
+      }
       document.getElementById("setupDot").classList.toggle("hidden", setupProgress(data.setup).allDone);
       if (!fromBackground || !isEditingForm()) renderCurrentTab();
       if (state.tab === "activity" && state.selectedKid && !fromBackground) loadReport(state.selectedKid);
@@ -681,6 +688,68 @@
     return found?.status?.child?.display_name || username;
   }
 
+  function appRuleTargetKey(rule) {
+    if (!rule || typeof rule !== "object") return "";
+    const mt = String(rule.match_type || "").toLowerCase();
+    const mv = String(rule.match_value || "").trim();
+    if (!mv) return "";
+    if (mt === "category") return mv.toLowerCase().startsWith("category:") ? mv.toLowerCase() : `category:${mv.toLowerCase()}`;
+    if (mt === "steam_app_id") return mv.startsWith("steam:") ? mv : `steam:${mv}`;
+    if (mt === "flatpak") return mv.startsWith("flatpak:") ? mv : `flatpak:${mv}`;
+    if (mt === "desktop_id") return mv.startsWith("desktop:") ? mv : `desktop:${mv.replace(/\.desktop$/i, "")}`;
+    if (mt === "binary") return mv.startsWith("bin:") ? mv.toLowerCase() : `bin:${mv.toLowerCase()}`;
+    return mv;
+  }
+
+  function titleCaseToken(str) {
+    return String(str || "")
+      .split(/[-_\s]+/)
+      .filter(Boolean)
+      .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+      .join(" ");
+  }
+
+  function formatTargetLabel(username, target) {
+    const raw = String(target || "").trim();
+    if (!raw) return "";
+    const low = raw.toLowerCase();
+    const kidItem = (state.overview?.children || []).find((c) => c.status?.child?.username === username);
+    if (kidItem) {
+      const matchedRule = (kidItem.app_rules || []).find((r) => {
+        const key = appRuleTargetKey(r).toLowerCase();
+        return key === low || String(r.id || "").toLowerCase() === low || String(r.match_value || "").toLowerCase() === low;
+      });
+      if (matchedRule && matchedRule.label) return matchedRule.label;
+      const matchedGame = (kidItem.status?.requestable_games || []).find((g) => String(g.app_key || "").toLowerCase() === low);
+      if (matchedGame && matchedGame.label) return matchedGame.label;
+      const matchedUsage = (kidItem.status?.app_usage_today || []).find((u) => String(u.app_key || "").toLowerCase() === low);
+      if (matchedUsage && matchedUsage.app_label) return matchedUsage.app_label;
+    }
+    const matchedInstalled = (state.installedApps || []).find((a) => appRuleTargetKey(a).toLowerCase() === low);
+    if (matchedInstalled && matchedInstalled.label) return matchedInstalled.label;
+    if (low.startsWith("category:")) {
+      const cat = low.slice(9).trim();
+      if (cat === "games") return "All Games";
+      if (cat === "chat") return "Chat & Social Apps";
+      if (cat === "browsers") return "Web Browsers";
+      if (cat === "terminals") return "Terminals";
+      return cat ? titleCaseToken(cat) : "Apps";
+    }
+    if (low.startsWith("flatpak:")) {
+      const fp = raw.slice(8).trim();
+      const parts = fp.split(".");
+      return titleCaseToken(parts[parts.length - 1] || fp);
+    }
+    if (low.startsWith("bin:")) return titleCaseToken(raw.slice(4).trim());
+    if (low.startsWith("desktop:")) {
+      const dt = raw.slice(8).trim().replace(/\.desktop$/i, "");
+      const parts = dt.split(".");
+      return titleCaseToken(parts[parts.length - 1] || dt);
+    }
+    if (low.startsWith("steam:")) return `Steam Game #${raw.slice(6).trim()}`;
+    return raw;
+  }
+
   function formatRequestKind(kind) {
     return ({ more_time: "Extra screen time", downtime_bypass: "Bedtime / downtime bypass", unlock_app: "App unlock" })[kind]
       || String(kind || "request").replace(/_/g, " ");
@@ -688,13 +757,27 @@
 
   function renderRequestCard(r, featured) {
     const kidName = childDisplayName(r.username);
-    const resolve = (approve, mins) => act("POST", `/api/requests/${enc(r.id)}/resolve`, { approve, override_mins: mins || null },
-      approve ? `Approved +${mins || r.requested_mins}m for ${kidName}` : `Denied request for ${kidName}`);
+    const targetLabel = r.target ? formatTargetLabel(r.username, r.target) : "";
+    const resolve = (approve, mins) => {
+      const granted = mins || r.requested_mins;
+      const okMsg = r.kind === "unlock_app" && targetLabel
+        ? `Unlocked ${targetLabel} (+${granted}m) for ${kidName}`
+        : `Approved +${granted}m for ${kidName}`;
+      return act("POST", `/api/requests/${enc(r.id)}/resolve`, { approve, override_mins: mins || null },
+        approve ? okMsg : `Denied request for ${kidName}`);
+    };
     const kindLabel = formatRequestKind(r.kind);
-    const subtitle = r.target ? `@${r.username} · ${kindLabel} · ${r.target}` : `@${r.username} · ${kindLabel}`;
+    const headline = r.kind === "unlock_app"
+      ? (targetLabel ? `${kidName} asked to unlock ${targetLabel} (+${r.requested_mins}m)` : `${kidName} asked to unlock an app (+${r.requested_mins}m)`)
+      : (r.kind === "downtime_bypass"
+        ? `${kidName} asked for +${r.requested_mins}m past bedtime`
+        : `${kidName} asked for +${r.requested_mins}m`);
+    const subtitle = r.target
+      ? `@${r.username} · ${kindLabel}${targetLabel && targetLabel !== r.target ? ` · ${r.target}` : ""}`
+      : `@${r.username} · ${kindLabel}`;
     return el("div", { class: featured ? "card hotp" : "card" },
       el("div", { class: "card-head" },
-        el("div", null, el("div", { class: "kid-name" }, `${kidName} asked for +${r.requested_mins}m`), el("div", { class: "kid-sub mono" }, subtitle)),
+        el("div", null, el("div", { class: "kid-name" }, headline), el("div", { class: "kid-sub mono" }, subtitle)),
         makePill("warn", "Pending")
       ),
       r.note ? el("p", { style: "margin:0 0 14px;color:var(--fg);font-size:14px;" }, `“${r.note}”`) : null,
@@ -702,6 +785,7 @@
         btn(`Approve +${r.requested_mins}m`, "hot", () => resolve(true, r.requested_mins)),
         r.requested_mins !== 15 ? btn("+15m", "ok", () => resolve(true, 15)) : null,
         r.requested_mins !== 30 ? btn("+30m", "ok", () => resolve(true, 30)) : null,
+        r.kind === "unlock_app" && r.requested_mins !== 60 ? btn("+1h", "ok", () => resolve(true, 60)) : null,
         btn("Deny", "danger", () => resolve(false))
       )
     );
@@ -978,6 +1062,9 @@
         pillText = st.session_locked ? "Screen Locked" : st.idle ? "Idle" : "Active";
       }
 
+      const isUnlimitedDaytime = access.daily_limit_secs === null || access.daily_limit_secs === undefined;
+      const isBedtimeGrant = (!access.allowed && access.lock_reason === "outside_allowed_hours") || (isUnlimitedDaytime && access.limited_by_window);
+      const isNoTimeCapAtAll = isUnlimitedDaytime && !access.limited_by_window && access.allowed;
       const totalBudget = (access.daily_limit_secs || 0) + (access.bonus_secs_today || 0);
       const pct = totalBudget > 0 ? Math.min(100, Math.round((access.active_secs_today / totalBudget) * 100)) : 0;
       const fillClass = !access.allowed ? "progress-fill danger" : access.warning_level !== "none" ? "progress-fill warn" : "progress-fill";
@@ -985,17 +1072,71 @@
       const focusMode = st.focus_mode?.active ? st.focus_mode : null;
       const uEnc = enc(child.username);
 
+      const shortRuleName = (al) => {
+        if (al.match_type === "category") {
+          const mv = String(al.match_value || "").toLowerCase();
+          if (mv === "games") return "Games";
+          if (mv === "chat") return "Chat";
+          if (mv === "browsers") return "Browsers";
+          if (mv === "terminals") return "Terminals";
+        }
+        return al.label;
+      };
+      const unlimitedRuleParts = [];
+      const appLimits = Array.isArray(st.active_app_limits) && st.active_app_limits.length > 0
+        ? st.active_app_limits
+        : (item.app_rules || []).filter((r) => r.action !== "allow" || r.allowed_day_mask || r.allowed_window).map((r) => ({
+            label: r.label,
+            match_type: r.match_type,
+            match_value: r.match_value,
+            action: r.action,
+            allowed_now: r.action !== "block",
+            remaining_secs: r.daily_limit_mins ? r.daily_limit_mins * 60 : null,
+          }));
+      const blockedNames = [];
+      for (const al of appLimits) {
+        if (!al.allowed_now) blockedNames.push(shortRuleName(al));
+        else if (al.remaining_secs !== null && al.remaining_secs !== undefined && unlimitedRuleParts.length < 2) {
+          unlimitedRuleParts.push(`${shortRuleName(al)} ${fmtSecs(al.remaining_secs)} left`);
+        }
+      }
+      if (blockedNames.length === 1) unlimitedRuleParts.unshift(`${blockedNames[0]} blocked`);
+      else if (blockedNames.length === 2) unlimitedRuleParts.unshift(`${blockedNames[0]} & ${blockedNames[1]} blocked`);
+      else if (blockedNames.length > 2) unlimitedRuleParts.unshift(`${blockedNames[0]}, ${blockedNames[1]} +${blockedNames.length - 2} blocked`);
+      const webRuleCount = st.active_web_rules_count || (item.web_rules || []).length;
+      if (webRuleCount > 0) unlimitedRuleParts.push(`${webRuleCount} site${webRuleCount === 1 ? "" : "s"}`);
+      const unlimitedSummaryText = unlimitedRuleParts.length > 0
+        ? unlimitedRuleParts.join(" · ")
+        : "No app/site blocks yet →";
+      const unlimitedTagText = access.allowed
+        ? "Open Daytime"
+        : (access.lock_reason === "outside_allowed_hours" ? "Downtime" : "Paused");
+
       const doGrant = (minutes, reasonText) => act("POST", `/api/kids/${uEnc}/grant`, {
         minutes,
-        kind: !access.allowed && access.lock_reason === "outside_allowed_hours" ? "downtime_bypass" : "screen_time",
+        kind: isBedtimeGrant ? "downtime_bypass" : "screen_time",
         reason: reasonText || "Granted from Parent PWA",
-      }, `Granted +${minutes}m to ${child.display_name}${reasonText ? ` (${reasonText})` : ""}`);
+      }, isBedtimeGrant
+        ? `Extended bedtime +${minutes}m for ${child.display_name}${reasonText ? ` (${reasonText})` : ""}`
+        : `Granted +${minutes}m to ${child.display_name}${reasonText ? ` (${reasonText})` : ""}`);
 
       const focusPauseBox = makeCheckbox(state.focusPauseBudget !== false, "Pause daily play-budget burn during Focus");
       focusPauseBox.input.addEventListener("change", () => { state.focusPauseBudget = focusPauseBox.input.checked; });
 
       const remoteHost = st.active_ssh_host || state.overview.remote?.tailscale_host || window.location.hostname || "localhost";
       const activeRemote = st.active_remote_session || null;
+
+      const schedStatLabel = access.allowed && access.limited_by_window && access.window_ends_at
+        ? `Bedtime ${access.window_ends_at}`
+        : (access.allowed && isUnlimitedDaytime ? "Daily Limit" : "Remaining");
+      const schedStatColor = !access.allowed
+        ? "color:var(--danger);"
+        : (access.warning_level !== "none" ? "color:var(--warn);" : (isUnlimitedDaytime ? "color:var(--ok);" : "color:var(--o1);"));
+      const schedStatTitle = access.allowed && isUnlimitedDaytime && access.window_ends_at
+        ? `Unlimited general daytime until bedtime (${access.window_ends_at}) — click to edit schedule`
+        : (access.allowed && access.limited_by_window && access.window_ends_at
+          ? `Remaining until bedtime (${access.window_ends_at}) — click to edit schedule`
+          : `Edit ${child.display_name}'s daily schedule & bedtime`);
 
       grid.appendChild(el("div", { class: !access.allowed ? "card hotp" : "card" },
         el("div", { class: "card-head" },
@@ -1016,7 +1157,7 @@
         ),
         el("div", { class: "stats-row" },
           el("div", { class: "stat clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day screen time` }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
-          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: access.allowed && access.limited_by_window && access.window_ends_at ? `Remaining until bedtime (${access.window_ends_at}) — click to edit schedule` : `Edit ${child.display_name}'s daily schedule & bedtime` }, el("div", { class: "stat-label" }, access.allowed && access.limited_by_window && access.window_ends_at ? `Bedtime ${access.window_ends_at}` : "Remaining"), el("div", { class: "stat-value", style: access.allowed ? "color:var(--o1);" : "color:var(--danger);" }, fmtSecs(access.remaining_secs))),
+          el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: schedStatTitle }, el("div", { class: "stat-label" }, schedStatLabel), el("div", { class: "stat-value", style: schedStatColor }, fmtSecs(access.remaining_secs))),
           el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/web`), title: (() => {
             const rc = (item.web_rules || []).length;
             return wp.enabled && wp.dns_server
@@ -1031,16 +1172,42 @@
             return el("div", { class: "stat-value mono", style: `font-size:13.5px;color:${active ? "var(--ok)" : "var(--mute)"};` }, label);
           })())
         ),
-        el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
+        isUnlimitedDaytime
+          ? el("div", {
+              class: access.allowed ? "unlimited-strip" : "unlimited-strip paused",
+              onClick: () => {
+                if (appLimits.length > 0) {
+                  state.appGrantPickerKid = state.appGrantPickerKid === child.username ? "" : child.username;
+                  state.focusPickerKid = "";
+                  state.bankPickerKid = "";
+                  state.kidMoreMenu = "";
+                  renderOverview();
+                } else {
+                  navigate(`rules/${uEnc}/apps`);
+                }
+              },
+              title: appLimits.length > 0
+                ? `Click to grant temporary game/app time or manage rules for ${child.display_name}`
+                : (access.allowed
+                  ? `Open daytime (no daily cap) — click to add app, game & website rules for ${child.display_name}`
+                  : `${pillText} (unlimited daytime when open) — click to manage rules for ${child.display_name}`),
+            },
+              el("span", { class: "unlimited-tag" }, unlimitedTagText),
+              el("span", { class: "unlimited-rules" }, appLimits.length > 0
+                ? `${unlimitedSummaryText} ${state.appGrantPickerKid === child.username ? "▴" : "▾"}`
+                : unlimitedSummaryText)
+            )
+          : el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
         topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row clickable", onClick: () => navigate(`rules/${uEnc}/apps`), title: `Manage app rules for ${child.display_name}` }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
         el("div", { class: "btn-row kid-actions" },
-          btn("+15m", "ok sm", () => doGrant(15)),
-          btn("+30m", "ok sm", () => doGrant(30)),
-          btn("+1h", "sm", () => doGrant(60)),
+          btn("+15m", "ok sm", () => doGrant(15), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +15m" : "Grant +15m screen time") }),
+          btn("+30m", "ok sm", () => doGrant(30), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +30m" : "Grant +30m screen time") }),
+          btn("+1h", "sm", () => doGrant(60), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +1h" : "Grant +1h screen time") }),
           btn(focusMode ? "End Focus" : "Focus", focusMode ? "hot sm" : "sm", () => {
             if (focusMode) act("POST", `/api/kids/${uEnc}/focus`, { minutes: null, pause_budget: false }, `Ended Focus Mode for ${child.display_name}`);
             else {
               state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username;
+              state.appGrantPickerKid = "";
               state.bankPickerKid = "";
               state.kidMoreMenu = "";
               renderOverview();
@@ -1053,17 +1220,24 @@
           btn(state.kidMoreMenu === child.username ? "Less ▴" : "More ▾", state.kidMoreMenu === child.username ? "chip selected sm" : "sm", () => {
             state.kidMoreMenu = state.kidMoreMenu === child.username ? "" : child.username;
             state.focusPickerKid = "";
+            state.appGrantPickerKid = "";
             if (state.kidMoreMenu !== child.username) state.bankPickerKid = "";
             renderOverview();
-          }, { title: "Rewards, Time Bank, No School & Remote Assist" }),
+          }, { title: "App Time, Rewards, Time Bank, No School & Remote Assist" }),
           btn("Rules →", "sm ml-auto", () => navigate(`rules/${uEnc}`))
         ),
         state.kidMoreMenu === child.username
           ? el("div", { class: "sub-box" },
               el("div", { class: "btn-row gap-6" },
+                appLimits.length > 0 ? btn("App Time…", state.appGrantPickerKid === child.username ? "hot sm" : "ok sm", () => {
+                  state.appGrantPickerKid = state.appGrantPickerKid === child.username ? "" : child.username;
+                  state.bankPickerKid = "";
+                  renderOverview();
+                }, { title: `Grant temporary access to blocked or limited games & apps for ${child.display_name}` }) : null,
                 ...rewardPresets.slice(0, 3).map((rp) => btn(`${rp.label} +${rp.minutes}m`, "chip sm", () => doGrant(rp.minutes, rp.label), { title: `Grant +${rp.minutes}m (${rp.label})` })),
                 btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Time Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => {
                   state.bankPickerKid = state.bankPickerKid === child.username ? "" : child.username;
+                  state.appGrantPickerKid = "";
                   renderOverview();
                 }, { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
                 btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
@@ -1073,6 +1247,59 @@
                   () => copyText(`gliff ${child.username}@${remoteHost}`, `Copied: gliff ${child.username}@${remoteHost}`),
                   { title: `Copy gliff ${child.username}@${remoteHost}` }) : null
               )
+            )
+          : null,
+        state.appGrantPickerKid === child.username && appLimits.length > 0
+          ? el("div", { class: "sub-box app-grant-box" },
+              el("div", { class: "btn-row mb-8", style: "align-items:center;" },
+                el("div", { class: "kid-sub", style: "font-weight:500;" }, `Temporary Game & App Time for ${child.display_name}:`),
+                btn("Manage Rules →", "sm ml-auto", () => navigate(`rules/${uEnc}/apps`)),
+                btn("Close", "sm", () => { state.appGrantPickerKid = ""; renderOverview(); })
+              ),
+              ...appLimits.map((al) => {
+                const targetKey = appRuleTargetKey(al);
+                const statusText = !al.allowed_now
+                  ? (al.action === "block" ? "Blocked" : (al.daily_limit_secs > 0 && al.used_secs_today >= al.daily_limit_secs ? "Limit reached" : "Paused today"))
+                  : (al.remaining_secs !== null && al.remaining_secs !== undefined ? `${fmtSecs(al.remaining_secs)} left` : "Allowed");
+                const statusColor = !al.allowed_now ? "var(--warn)" : "var(--ok)";
+                const grantApp = (mins) => act("POST", `/api/kids/${uEnc}/grant`, {
+                  kind: "app_unlock",
+                  target: targetKey,
+                  minutes: mins,
+                  reason: `Unlocked ${al.label}`,
+                }, `Unlocked ${al.label} (+${mins}m) for ${child.display_name}`);
+                return el("div", { class: "list-row app-grant-row" },
+                  el("div", { style: "min-width:0;" },
+                    el("div", { style: "font-size:13px;font-weight:500;" }, al.label),
+                    el("div", { class: "kid-sub mono", style: `color:${statusColor};` }, statusText)
+                  ),
+                  el("div", { class: "btn-row gap-6" },
+                    btn("+15m", "ok sm", () => grantApp(15), { title: `Unlock ${al.label} for 15 minutes` }),
+                    btn("+30m", "ok sm", () => grantApp(30), { title: `Unlock ${al.label} for 30 minutes` }),
+                    btn("+1h", "sm", () => grantApp(60), { title: `Unlock ${al.label} for 1 hour` })
+                  )
+                );
+              }),
+              Array.isArray(st.requestable_games) && st.requestable_games.length > 0
+                ? el("div", { style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--line);" },
+                    el("div", { class: "kid-sub mb-8" }, "Or unlock one installed game (+30m):"),
+                    el("div", { class: "btn-row gap-6" },
+                      ...st.requestable_games.slice(0, 8).map((g) =>
+                        btn(
+                          g.allowed_now && g.remaining_secs > 0 ? `${g.label} (${fmtSecs(g.remaining_secs)})` : `${g.label} +30m`,
+                          g.allowed_now ? "ok sm" : "chip sm",
+                          () => act("POST", `/api/kids/${uEnc}/grant`, {
+                            kind: "app_unlock",
+                            target: g.app_key,
+                            minutes: 30,
+                            reason: `Unlocked ${g.label}`,
+                          }, `Unlocked ${g.label} (+30m) for ${child.display_name}`),
+                          { title: `Grant +30m temporary access to ${g.label} only` }
+                        )
+                      )
+                    )
+                  )
+                : null
             )
           : null,
         !focusMode && state.focusPickerKid === child.username
@@ -1197,16 +1424,31 @@
                 }
               }
               if (cpApps.input.checked) {
-                const existingApp = new Set((t.app_rules || []).map((r) => `${r.match_type}|${r.match_value}|${r.action}|${r.daily_limit_mins || ""}`));
+                const appSig = (r) => {
+                  const win = r.allowed_window ? `${String(r.allowed_window.start).slice(0, 5)}-${String(r.allowed_window.end).slice(0, 5)}` : "";
+                  return `${r.match_type}|${String(r.match_value || "").toLowerCase()}|${r.action}|${r.daily_limit_mins || ""}|${r.allowed_day_mask || ""}|${win}`;
+                };
+                const existingAppSigs = new Set((t.app_rules || []).map(appSig));
+                const existingByTarget = new Map();
+                for (const er of (t.app_rules || [])) {
+                  const k = `${er.match_type}|${String(er.match_value || "").toLowerCase()}`;
+                  if (!existingByTarget.has(k)) existingByTarget.set(k, []);
+                  existingByTarget.get(k).push(er);
+                }
                 for (const r of (current.app_rules || [])) {
-                  const sig = `${r.match_type}|${r.match_value}|${r.action}|${r.daily_limit_mins || ""}`;
-                  if (existingApp.has(sig)) continue;
+                  if (existingAppSigs.has(appSig(r))) continue;
+                  const targetKey = `${r.match_type}|${String(r.match_value || "").toLowerCase()}`;
+                  const stale = existingByTarget.get(targetKey) || [];
                   const win = r.allowed_window ? `${String(r.allowed_window.start).slice(0, 5)}-${String(r.allowed_window.end).slice(0, 5)}` : null;
                   await api("POST", `/api/kids/${tEnc}/apps`, {
                     label: r.label, match_type: r.match_type, match_value: r.match_value,
                     action: r.action, daily_limit_mins: r.daily_limit_mins ?? null,
                     allowed_day_mask: r.allowed_day_mask ?? null, allowed_window: win,
                   });
+                  for (const oldRule of stale) {
+                    await api("DELETE", `/api/apps/${enc(oldRule.id)}`);
+                  }
+                  existingByTarget.delete(targetKey);
                 }
               }
               if (cpWeb.input.checked) {
@@ -1275,16 +1517,73 @@
     const wdEnd = el("input", { type: "time", value: wd.allowed_windows?.[0]?.end.slice(0, 5) || "20:30" });
     const weStart = el("input", { type: "time", value: we.allowed_windows?.[0]?.start.slice(0, 5) || "07:30" });
     const weEnd = el("input", { type: "time", value: we.allowed_windows?.[0]?.end.slice(0, 5) || "21:30" });
+    const isSavedUnlimited = (wd.daily_limit_mins === null || wd.daily_limit_mins === undefined)
+      && (we.daily_limit_mins === null || we.daily_limit_mins === undefined);
+    const unlimitedDaytime = makeCheckbox(isSavedUnlimited, "Unlimited general daytime (no overall daily cap — bedtime, Focus, app & website rules still apply)");
     const limitHours = makeCheckbox(Boolean(wd.allowed_windows?.length || we.allowed_windows?.length), "Enforce allowed hours / bedtime window");
+    const wdBudgetWrap = field("Weekday daily budget (minutes, blank = unlimited)", wdMins);
+    const weBudgetWrap = field("Weekend daily budget (minutes, blank = unlimited)", weMins);
+    const wdHoursWrap = el("div", { class: "field" }, el("span", null, "Weekday allowed hours"), el("div", { class: "time-range" }, wdStart, el("span", { class: "time-sep" }, "to"), wdEnd));
+    const weHoursWrap = el("div", { class: "field" }, el("span", null, "Weekend allowed hours"), el("div", { class: "time-range" }, weStart, el("span", { class: "time-sep" }, "to"), weEnd));
+    const syncScheduleUi = () => {
+      const noCap = unlimitedDaytime.input.checked;
+      wdBudgetWrap.classList.toggle("hidden", noCap);
+      weBudgetWrap.classList.toggle("hidden", noCap);
+      const enforce = limitHours.input.checked;
+      wdHoursWrap.style.opacity = enforce ? "1" : "0.48";
+      weHoursWrap.style.opacity = enforce ? "1" : "0.48";
+    };
+    unlimitedDaytime.input.addEventListener("change", () => {
+      if (unlimitedDaytime.input.checked) {
+        wdMins.value = "";
+        weMins.value = "";
+      } else if (wdMins.value.trim() === "" && weMins.value.trim() === "") {
+        wdMins.value = "120";
+        weMins.value = "180";
+      }
+      syncScheduleUi();
+    });
+    limitHours.input.addEventListener("change", syncScheduleUi);
+    syncScheduleUi();
+
     const buildWin = (s, e) => (!limitHours.input.checked || !s || !e || s === e) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
     const baseSchedules = () => [
-      { day_mask: 0b0011111, daily_limit_mins: wdMins.value.trim() === "" ? null : Number(wdMins.value), allowed_windows: buildWin(wdStart.value, wdEnd.value) },
-      { day_mask: 0b1100000, daily_limit_mins: weMins.value.trim() === "" ? null : Number(weMins.value), allowed_windows: buildWin(weStart.value, weEnd.value) },
+      { day_mask: 0b0011111, daily_limit_mins: unlimitedDaytime.input.checked || wdMins.value.trim() === "" ? null : Number(wdMins.value), allowed_windows: buildWin(wdStart.value, wdEnd.value) },
+      { day_mask: 0b1100000, daily_limit_mins: unlimitedDaytime.input.checked || weMins.value.trim() === "" ? null : Number(weMins.value), allowed_windows: buildWin(weStart.value, weEnd.value) },
     ];
+
+    const hasGamesRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "games");
+    const hasChatRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "chat");
+    const socialDomains = (DOMAIN_BUNDLES.find((b) => b.label.includes("Social"))?.domains) || ["instagram.com", "tiktok.com", "snapchat.com", "x.com", "reddit.com"];
+    const existingWebSet = new Set((current.web_rules || []).map((r) => String(r.domain || "").toLowerCase()));
+    const missingSocialDomains = socialDomains.filter((d) => !existingWebSet.has(d));
+    const applyNoGamesOrSocial = async () => {
+      try {
+        let added = 0;
+        if (!hasGamesRule) {
+          await api("POST", `/api/kids/${kidEnc}/apps`, { label: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null });
+          added += 1;
+        }
+        if (!hasChatRule) {
+          await api("POST", `/api/kids/${kidEnc}/apps`, { label: "Chat & Social Apps", match_type: "category", match_value: "chat", action: "block", daily_limit_mins: null });
+          added += 1;
+        }
+        for (const domain of missingSocialDomains) {
+          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
+          added += 1;
+        }
+        showToast(added > 0
+          ? `Blocked games & social media for ${current.status.child.display_name}`
+          : `Games & social media are already covered for ${current.status.child.display_name}`);
+        refreshOverview();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
 
     const ovDaySel = el("select", null, ...DAY_BITS.map(([b, lbl]) => el("option", { value: String(b) }, lbl)));
     ovDaySel.value = String(1 << 4); // Default Friday (most common late-bedtime override)
-    const ovMins = el("input", { type: "number", min: "0", max: "1440", value: "180", placeholder: "Unlimited" });
+    const ovMins = el("input", { type: "number", min: "0", max: "1440", value: isSavedUnlimited ? "" : "180", placeholder: "Unlimited" });
     const ovStart = el("input", { type: "time", value: "07:00" });
     const ovEnd = el("input", { type: "time", value: "22:30" });
     const saveDayOverride = () => {
@@ -1316,16 +1615,32 @@
       el("div", { class: "btn-row mb-12" }, ...SCHEDULE_PRESETS.map((p) => btn(p.label, "chip", () => {
         wdMins.value = p.wd === null ? "" : String(p.wd); weMins.value = p.we === null ? "" : String(p.we);
         wdStart.value = p.wdStart; wdEnd.value = p.wdEnd; weStart.value = p.weStart; weEnd.value = p.weEnd;
-        limitHours.input.checked = p.id !== "unlimited";
+        unlimitedDaytime.input.checked = p.wd === null && p.we === null;
+        limitHours.input.checked = p.enforceHours !== false;
+        syncScheduleUi();
         showToast(`Preset "${p.label}" loaded — click Save Schedule`);
       }))),
+      el("div", { class: "mb-8" }, unlimitedDaytime.row),
       el("div", { class: "form-grid two" },
-        field("Weekday daily budget (minutes, blank = unlimited)", wdMins),
-        field("Weekend daily budget (minutes, blank = unlimited)", weMins),
-        el("div", { class: "field" }, el("span", null, "Weekday allowed hours"), el("div", { class: "time-range" }, wdStart, el("span", { class: "time-sep" }, "to"), wdEnd)),
-        el("div", { class: "field" }, el("span", null, "Weekend allowed hours"), el("div", { class: "time-range" }, weStart, el("span", { class: "time-sep" }, "to"), weEnd))
+        wdBudgetWrap,
+        weBudgetWrap,
+        wdHoursWrap,
+        weHoursWrap
       ),
       el("div", { class: "mt-12" }, limitHours.row),
+      (wd.daily_limit_mins === null || wd.daily_limit_mins === undefined || we.daily_limit_mins === null || we.daily_limit_mins === undefined)
+        ? el("div", { class: "sub-box" },
+            el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
+              el("div", { style: "min-width:0;flex:1;" },
+                el("div", { class: "row-title" }, "Open daytime active — specific rules still apply"),
+                el("div", { class: "kid-sub" }, `${wd.allowed_windows?.[0] ? `Bedtime ${String(wd.allowed_windows[0].end).slice(0, 5)} weekdays` : "No bedtime window"} · ${(current.focus_windows || []).length} Focus window${(current.focus_windows || []).length === 1 ? "" : "s"} · ${(current.app_rules || []).length} app rule${(current.app_rules || []).length === 1 ? "" : "s"} · ${(current.web_rules || []).length} website rule${(current.web_rules || []).length === 1 ? "" : "s"}`)
+              ),
+              (!hasGamesRule || !hasChatRule || missingSocialDomains.length > 0)
+                ? btn("+ Block Games & Social Media", "hot sm", applyNoGamesOrSocial, { title: "Block All Games, Chat & Social Apps, and major social media websites without removing existing rules" })
+                : makePill("ok", "Games & Social Guarded")
+            )
+          )
+        : null,
       dayOverrides.length > 0 ? el("div", { class: "divider" },
         el("div", { class: "caps mb-8", style: "color:var(--dim);" }, `Per-Day Overrides (${dayOverrides.length})`),
         ...dayOverrides.map((ov) => el("div", { class: "list-row" },
@@ -1520,10 +1835,44 @@
     pickerSearch.addEventListener("input", () => { state.appSearch = pickerSearch.value; renderPickerRows(); });
     if (state.showAppPicker) renderPickerRows();
 
+    const applyQuickAppRule = async (qr) => {
+      const sameTarget = (current.app_rules || []).filter((r) =>
+        r.match_type === qr.match_type && String(r.match_value || "").toLowerCase() === String(qr.match_value || "").toLowerCase()
+      );
+      const exactMatch = sameTarget.find((r) =>
+        r.action === qr.action
+        && (r.daily_limit_mins ?? null) === (qr.daily_limit_mins ?? null)
+        && (r.allowed_day_mask ?? null) === (qr.allowed_day_mask ?? null)
+        && !r.allowed_window
+      );
+      if (exactMatch) {
+        showToast(`"${qr.label}" is already active`);
+        return;
+      }
+      try {
+        await api("POST", `/api/kids/${kidEnc}/apps`, {
+          label: qr.ruleLabel,
+          match_type: qr.match_type,
+          match_value: qr.match_value,
+          action: qr.action,
+          daily_limit_mins: qr.daily_limit_mins ?? null,
+          allowed_day_mask: qr.allowed_day_mask ?? null,
+          allowed_window: null,
+        });
+        for (const stale of sameTarget) {
+          await api("DELETE", `/api/apps/${enc(stale.id)}`);
+        }
+        showToast(sameTarget.length > 0 ? `Updated "${qr.ruleLabel}" (${qr.label})` : `Added "${qr.label}"`);
+        refreshOverview();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
     const appsCard = el("div", { id: "sec-rules-apps", class: "card" },
       makeEyebrow("03", "Apps, Steam & Flatpak Rules"),
       el("div", { class: "btn-row mb-12" },
-        ...QUICK_APP_RULES.map((qr) => btn(`+ ${qr.label}`, "chip", () => addRule(qr.ruleLabel, qr.match_type, qr.match_value, qr.action, qr.daily_limit_mins, `Added "${qr.ruleLabel}"`))),
+        ...QUICK_APP_RULES.map((qr) => btn(`+ ${qr.label}`, "chip", () => applyQuickAppRule(qr))),
         btn(state.showAppPicker ? "Hide Installed Apps" : `Browse Installed Apps (${counts.all})`, `chip${state.showAppPicker ? " selected" : ""}`, () => {
           state.showAppPicker = !state.showAppPicker;
           if (state.showAppPicker && state.installedApps === null) loadInstalledApps(false); else renderRules();
@@ -1553,6 +1902,15 @@
                   el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}${r.allowed_day_mask ? ` · ${fmtDayMask(r.allowed_day_mask)}` : ""}${r.allowed_window ? ` · ${fmtWin(r.allowed_window)}` : ""}`)
                 ),
                 el("div", { class: "btn-row gap-6" },
+                  (r.action !== "allow" || r.allowed_day_mask || r.allowed_window)
+                    ? btn("+30m", "ok sm", () => act("POST", `/api/kids/${kidEnc}/grant`, {
+                        kind: "app_unlock",
+                        target: appRuleTargetKey(r),
+                        minutes: 30,
+                        reason: `Unlocked ${r.label}`,
+                      }, `Unlocked ${r.label} (+30m) for ${current.status.child.display_name}`),
+                      { title: `Grant +30m temporary access to ${r.label}` })
+                    : null,
                   btn("Edit", "sm", () => { state.editingAppRuleId = r.id; renderRules(); }),
                   btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
                 )
@@ -1904,9 +2262,13 @@
       const days = repData.report.days || [];
       const totalSecs = repData.report.total_active_secs || 0;
       const avgSecs = days.length > 0 ? Math.round(totalSecs / days.length) : 0;
-      const wdSched = (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
+      const wdSched = (activeKidOverview?.schedules || []).find((s) => s.day_mask === 0b0011111)
+        || (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
       const budgetMins = wdSched?.daily_limit_mins ?? null;
       const budgetSecs = budgetMins && budgetMins > 0 ? budgetMins * 60 : 0;
+      if (wdSched && budgetSecs === 0) {
+        chartCard.appendChild(el("div", { class: "kid-sub mb-8" }, "Open daytime schedule — no overall daily cap (bedtime, Focus, app & website limits still apply)."));
+      }
       chartCard.appendChild(el("div", { class: "stats-row two" },
         el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
         el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Average"), el("div", { class: "stat-value" }, fmtSecs(avgSecs)))

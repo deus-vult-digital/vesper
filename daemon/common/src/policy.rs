@@ -378,6 +378,47 @@ pub fn evaluate_app_rule(
     evaluate_app_rule_at(rule, app_key, used_secs_today, active_grants, now_utc.with_timezone(&Local), false)
 }
 
+/// Returns true if a grant target (e.g. `"category:games"`, `"games"`, `"steam:413150"`,
+/// or a rule ID) matches an app key or rule.
+pub fn grant_target_matches_app(target: &str, app_key: &str, rule: Option<&AppRule>, category: Option<&str>) -> bool {
+    let t = target.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.eq_ignore_ascii_case(app_key) {
+        return true;
+    }
+    // Allow a `desktop:org.example.App` unlock grant to also match a running `bin:app` process
+    // when launched without GIO_LAUNCHED_DESKTOP_FILE.
+    if let (Some(dt), Some(bin)) = (
+        t.strip_prefix("desktop:").or_else(|| t.strip_prefix("DESKTOP:")),
+        app_key.strip_prefix("bin:").or_else(|| app_key.strip_prefix("BIN:")),
+    ) {
+        let dt_clean = dt.trim().trim_end_matches(".desktop");
+        let dt_tail = dt_clean.rsplit('.').next().unwrap_or(dt_clean);
+        if dt_clean.eq_ignore_ascii_case(bin) || dt_tail.eq_ignore_ascii_case(bin) {
+            return true;
+        }
+    }
+    let t_cat = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:"));
+    if let Some(r) = rule {
+        if t == r.id || t.eq_ignore_ascii_case(&r.match_value) {
+            return true;
+        }
+        if r.match_type == crate::protocol::AppMatchType::Category
+            && t_cat.is_some_and(|c| c.eq_ignore_ascii_case(&r.match_value))
+        {
+            return true;
+        }
+    }
+    if let Some(cat) = category
+        && (t.eq_ignore_ascii_case(cat) || t_cat.is_some_and(|c| c.eq_ignore_ascii_case(cat)))
+    {
+        return true;
+    }
+    false
+}
+
 /// Evaluates a matched per-app rule including optional per-app allowed days/time window.
 pub fn evaluate_app_rule_at<Tz: TimeZone>(
     rule: &AppRule,
@@ -388,11 +429,12 @@ pub fn evaluate_app_rule_at<Tz: TimeZone>(
     holiday_today: bool,
 ) -> AppDecision {
     let now_utc = now_local.to_utc();
+    let rule_cat = (rule.match_type == crate::protocol::AppMatchType::Category)
+        .then_some(rule.match_value.as_str());
     let matches_target = |g: &Grant| -> bool {
-        match g.target.as_deref() {
-            Some(t) => t.eq_ignore_ascii_case(app_key) || t == rule.id || t.eq_ignore_ascii_case(&rule.match_value),
-            None => false,
-        }
+        g.target
+            .as_deref()
+            .is_some_and(|t| grant_target_matches_app(t, app_key, Some(rule), rule_cat))
     };
 
     let unlocked_until = active_grants
@@ -408,39 +450,53 @@ pub fn evaluate_app_rule_at<Tz: TimeZone>(
         .sum();
 
     let mut window_rem: Option<u64> = None;
-    if rule.action != AppAction::Block && unlocked_until.is_none() {
+    let mut outside_schedule_reason: Option<String> = None;
+    if rule.action != AppAction::Block {
         if let Some(mask) = rule.allowed_day_mask {
             let eff_day = if holiday_today { Weekday::Sat } else { now_local.weekday() };
             if (mask & weekday_bit(eff_day)) == 0 {
-                return AppDecision {
-                    allowed: false,
-                    remaining_secs: Some(0),
-                    warning_level: WarningLevel::None,
-                    reason: Some(format!("{} is not allowed on this day.", rule.label)),
-                };
+                outside_schedule_reason = Some(format!("{} is not allowed on this day.", rule.label));
             }
         }
-        if let Some(win) = &rule.allowed_window {
+        if outside_schedule_reason.is_none()
+            && let Some(win) = &rule.allowed_window
+        {
             if let Some(rem) = secs_until_window_end(now_local.time(), std::slice::from_ref(win)) {
                 window_rem = Some(rem);
             } else {
-                return AppDecision {
-                    allowed: false,
-                    remaining_secs: Some(0),
-                    warning_level: WarningLevel::None,
-                    reason: Some(format!("{} is only allowed during {}.", rule.label, win.format_range())),
-                };
+                outside_schedule_reason = Some(format!("{} is only allowed during {}.", rule.label, win.format_range()));
             }
+        }
+        if let Some(reason) = outside_schedule_reason.as_ref()
+            && unlocked_until.is_none()
+        {
+            return AppDecision {
+                allowed: false,
+                remaining_secs: Some(0),
+                warning_level: WarningLevel::None,
+                reason: Some(reason.clone()),
+            };
         }
     }
 
     match rule.action {
-        AppAction::Allow => AppDecision {
-            allowed: true,
-            remaining_secs: window_rem,
-            warning_level: warning_level_for(window_rem),
-            reason: None,
-        },
+        AppAction::Allow => {
+            let rem = if outside_schedule_reason.is_some() {
+                unlocked_until.map(|u| (u - now_utc).num_seconds().max(0) as u64)
+            } else {
+                match (window_rem, unlocked_until.map(|u| (u - now_utc).num_seconds().max(0) as u64)) {
+                    (Some(w), Some(u)) => Some(w.max(u)),
+                    (Some(w), None) => Some(w),
+                    (None, _) => None,
+                }
+            };
+            AppDecision {
+                allowed: true,
+                remaining_secs: rem,
+                warning_level: warning_level_for(rem),
+                reason: None,
+            }
+        }
         AppAction::Block => {
             if let Some(until) = unlocked_until {
                 let rem = (until - now_utc).num_seconds().max(0) as u64;
@@ -460,16 +516,22 @@ pub fn evaluate_app_rule_at<Tz: TimeZone>(
             }
         }
         AppAction::Limit => {
-            let base_secs = u64::from(rule.daily_limit_mins.unwrap_or(0)) * 60;
             let unlock_secs = unlocked_until
                 .map(|u| (u - now_utc).num_seconds().max(0) as u64)
                 .unwrap_or(0);
-            let total_budget = base_secs.saturating_add(bonus_app_secs);
-            let budget_rem = total_budget.saturating_sub(used_secs_today);
-            let mut effective_rem = budget_rem.max(unlock_secs);
-            if let Some(wr) = window_rem {
-                effective_rem = effective_rem.min(wr);
-            }
+            let effective_rem = if outside_schedule_reason.is_some() {
+                // Outside allowed days/hours: only the active AppUnlock grant time applies.
+                unlock_secs
+            } else {
+                let base_secs = u64::from(rule.daily_limit_mins.unwrap_or(0)) * 60;
+                let total_budget = base_secs.saturating_add(bonus_app_secs);
+                let budget_rem = total_budget.saturating_sub(used_secs_today);
+                let mut rem = budget_rem.max(unlock_secs);
+                if let Some(wr) = window_rem {
+                    rem = rem.min(wr.max(unlock_secs));
+                }
+                rem
+            };
             if effective_rem == 0 {
                 AppDecision {
                     allowed: false,
@@ -718,5 +780,163 @@ mod tests {
         assert_eq!(clamp_tick_delta(Duration::from_secs(30), 30), 30);
         // Suspended for 8 hours -> clamped to 0 so budget is not burned.
         assert_eq!(clamp_tick_delta(Duration::from_secs(8 * 3600), 30), 0);
+    }
+
+    #[test]
+    fn unlimited_daytime_enforces_bedtime_without_daily_cap() {
+        let child = sample_child();
+        let scheds = vec![
+            DaySchedule {
+                day_mask: WEEKDAY_MASK,
+                daily_limit_mins: None,
+                allowed_windows: vec![TimeWindow {
+                    start: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
+                    end: NaiveTime::from_hms_opt(20, 30, 0).unwrap(),
+                }],
+            },
+            DaySchedule {
+                day_mask: WEEKEND_MASK,
+                daily_limit_mins: None,
+                allowed_windows: vec![TimeWindow {
+                    start: NaiveTime::from_hms_opt(7, 30, 0).unwrap(),
+                    end: NaiveTime::from_hms_opt(21, 30, 0).unwrap(),
+                }],
+            },
+        ];
+
+        // Even after 8 hours of active usage on Thursday 15:00, general daytime stays open until 20:30.
+        let afternoon = dt(2026, 12, 3, 15, 0);
+        let d = evaluate_access(&child, &scheds, 8 * 3600, &[], afternoon);
+        assert!(d.allowed);
+        assert_eq!(d.daily_limit_secs, None);
+        assert_eq!(d.remaining_secs, Some(330 * 60));
+        assert!(d.limited_by_window);
+        assert_eq!(d.window_ends_at.as_deref(), Some("20:30"));
+        assert_eq!(d.warning_level, WarningLevel::None);
+
+        // 10 minutes before bedtime -> FifteenMin warning still fires.
+        let near_bedtime = dt(2026, 12, 3, 20, 20);
+        let d_warn = evaluate_access(&child, &scheds, 10 * 3600, &[], near_bedtime);
+        assert!(d_warn.allowed);
+        assert_eq!(d_warn.remaining_secs, Some(10 * 60));
+        assert_eq!(d_warn.warning_level, WarningLevel::FifteenMin);
+        assert!(d_warn.limited_by_window);
+
+        // Past 20:30 bedtime -> locked with OutsideAllowedHours.
+        let bedtime = dt(2026, 12, 3, 20, 35);
+        let d_bed = evaluate_access(&child, &scheds, 10 * 3600, &[], bedtime);
+        assert!(!d_bed.allowed);
+        assert_eq!(d_bed.lock_reason, Some(LockReason::OutsideAllowedHours));
+        assert_eq!(d_bed.next_allowed.as_deref(), Some("tomorrow 07:00"));
+
+        // DowntimeBypass extends past bedtime cleanly.
+        let now_utc: DateTime<Utc> = bedtime.into();
+        let bypass = Grant {
+            id: "g-bed".into(),
+            child_uid: 1001,
+            kind: GrantKind::DowntimeBypass,
+            target: None,
+            delta_mins: 30,
+            expires_at: now_utc + chrono::Duration::minutes(30),
+            granted_by: "parent".into(),
+            reason: Some("Finish essay".into()),
+            created_at: now_utc,
+        };
+        let d_ext = evaluate_access(&child, &scheds, 10 * 3600, &[bypass], bedtime);
+        assert!(d_ext.allowed);
+        assert_eq!(d_ext.remaining_secs, Some(30 * 60));
+        assert!(d_ext.limited_by_window);
+
+        // Truly 24/7 unlimited (no daily limit and no allowed windows) stays open with None remaining.
+        let open_all = vec![DaySchedule {
+            day_mask: ALL_DAYS_MASK,
+            daily_limit_mins: None,
+            allowed_windows: vec![],
+        }];
+        let d_open = evaluate_access(&child, &open_all, 14 * 3600, &[], bedtime);
+        assert!(d_open.allowed);
+        assert_eq!(d_open.daily_limit_secs, None);
+        assert_eq!(d_open.remaining_secs, None);
+        assert!(!d_open.limited_by_window);
+        assert_eq!(d_open.warning_level, WarningLevel::None);
+    }
+
+    #[test]
+    fn app_rules_enforce_block_and_weekend_limit_independently() {
+        let block_games = AppRule {
+            id: "r-games".into(),
+            child_uid: 1001,
+            label: "All Games".into(),
+            match_type: crate::protocol::AppMatchType::Category,
+            match_value: "games".into(),
+            action: AppAction::Block,
+            daily_limit_mins: None,
+            allowed_day_mask: None,
+            allowed_window: None,
+        };
+        let thu = dt(2026, 12, 3, 15, 0);
+        let d_blk = evaluate_app_rule_at(&block_games, "steam:413150", 0, &[], thu, false);
+        assert!(!d_blk.allowed);
+
+        // Weekend-only game limit (120m/d): blocked on Thursday, allowed on Saturday up to 120m.
+        let weekend_games = AppRule {
+            id: "r-wknd".into(),
+            child_uid: 1001,
+            label: "All Games".into(),
+            match_type: crate::protocol::AppMatchType::Category,
+            match_value: "games".into(),
+            action: AppAction::Limit,
+            daily_limit_mins: Some(120),
+            allowed_day_mask: Some(WEEKEND_MASK),
+            allowed_window: None,
+        };
+        let d_thu = evaluate_app_rule_at(&weekend_games, "steam:413150", 0, &[], thu, false);
+        assert!(!d_thu.allowed);
+        let sat = dt(2026, 12, 5, 14, 0);
+        let d_sat = evaluate_app_rule_at(&weekend_games, "steam:413150", 30 * 60, &[], sat, false);
+        assert!(d_sat.allowed);
+        assert_eq!(d_sat.remaining_secs, Some(90 * 60));
+        let d_sat_done = evaluate_app_rule_at(&weekend_games, "steam:413150", 120 * 60, &[], sat, false);
+        assert!(!d_sat_done.allowed);
+
+        // Category unlock grant ("category:games") unlocks All Games block rule AND matches weekend-only
+        // limit outside allowed days for ONLY the granted unlock duration (30m, not the 120m weekend cap).
+        let now_thu_utc = thu.to_utc();
+        let games_unlock = Grant {
+            id: "g-games".into(),
+            child_uid: 1001,
+            kind: GrantKind::AppUnlock,
+            target: Some("category:games".into()),
+            delta_mins: 30,
+            expires_at: now_thu_utc + chrono::Duration::minutes(30),
+            granted_by: "parent".into(),
+            reason: Some("Chores done".into()),
+            created_at: now_thu_utc,
+        };
+        let d_blk_unlocked = evaluate_app_rule_at(&block_games, "steam:413150", 0, std::slice::from_ref(&games_unlock), thu, false);
+        assert!(d_blk_unlocked.allowed);
+        assert_eq!(d_blk_unlocked.remaining_secs, Some(30 * 60));
+
+        let d_wknd_on_thu = evaluate_app_rule_at(&weekend_games, "steam:413150", 0, &[games_unlock], thu, false);
+        assert!(d_wknd_on_thu.allowed);
+        assert_eq!(d_wknd_on_thu.remaining_secs, Some(30 * 60));
+
+        // Per-app unlock grant ("flatpak:org.vinegarhq.Sober") unlocks ONLY Sober, leaving Steam games blocked.
+        let sober_unlock = Grant {
+            id: "g-sober".into(),
+            child_uid: 1001,
+            kind: GrantKind::AppUnlock,
+            target: Some("flatpak:org.vinegarhq.Sober".into()),
+            delta_mins: 20,
+            expires_at: now_thu_utc + chrono::Duration::minutes(20),
+            granted_by: "parent".into(),
+            reason: Some("Roblox with sibling".into()),
+            created_at: now_thu_utc,
+        };
+        let d_sober = evaluate_app_rule_at(&block_games, "flatpak:org.vinegarhq.Sober", 0, std::slice::from_ref(&sober_unlock), thu, false);
+        assert!(d_sober.allowed);
+        assert_eq!(d_sober.remaining_secs, Some(20 * 60));
+        let d_other = evaluate_app_rule_at(&block_games, "steam:413150", 0, &[sober_unlock], thu, false);
+        assert!(!d_other.allowed);
     }
 }

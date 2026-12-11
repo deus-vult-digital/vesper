@@ -1759,4 +1759,456 @@ mod tests {
             "PIN-unlocked steam:440 must stay running while other games stay blocked by Focus Mode"
         );
     }
+
+    #[test]
+    fn unlimited_daytime_enforces_bedtime_apps_web_timebank_and_sync() {
+        use chrono::Timelike;
+        let mut hub = make_state(0);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub-1".into();
+        let mut spoke = make_state(0);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "spoke-1".into();
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+
+        // Configure unlimited general daytime (no daily cap) with a bedtime window ending in ~10m,
+        // plus Block All Games, Block Chat Apps, Limit Browsers (30m/d), and Social Media website bans.
+        let now_local = Local::now();
+        let start_today = (now_local - chrono::Duration::hours(2)).time();
+        let end_soon = (now_local + chrono::Duration::minutes(10)).time();
+        let start_hm = chrono::NaiveTime::from_hms_opt(start_today.hour(), start_today.minute(), 0).unwrap();
+        let end_hm = chrono::NaiveTime::from_hms_opt(end_soon.hour(), end_soon.minute(), 0).unwrap();
+        assert!(matches!(
+            hub.handle_request(&admin, Request::SetSchedule {
+                username: "alex".into(),
+                schedules: vec![
+                    DaySchedule {
+                        day_mask: ALL_DAYS_MASK,
+                        daily_limit_mins: None,
+                        allowed_windows: vec![vesper_common::protocol::TimeWindow { start: start_hm, end: end_hm }],
+                    },
+                ],
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(), label: "All Games".into(),
+                match_type: AppMatchType::Category, match_value: "games".into(),
+                action: AppAction::Block, daily_limit_mins: None,
+                allowed_day_mask: None, allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(), label: "Chat & Social Apps".into(),
+                match_type: AppMatchType::Category, match_value: "chat".into(),
+                action: AppAction::Block, daily_limit_mins: None,
+                allowed_day_mask: None, allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(), label: "Web Browsers".into(),
+                match_type: AppMatchType::Category, match_value: "browsers".into(),
+                action: AppAction::Limit, daily_limit_mins: Some(30),
+                allowed_day_mask: None, allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+        for domain in ["instagram.com", "tiktok.com"] {
+            assert!(matches!(
+                hub.handle_request(&admin, Request::UpsertWebRule {
+                    username: "alex".into(), domain: domain.into(),
+                    action: vesper_common::protocol::WebRuleAction::Block, daily_limit_mins: None, pause_mins: None,
+                }),
+                Response::Ok { .. }
+            ));
+        }
+
+        // Sync Hub -> Spoke and verify unlimited daytime + bedtime + app & web rules survive sync.
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+
+        match spoke.handle_request(&kid, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let st = &children[0];
+                assert!(st.access.allowed);
+                assert_eq!(st.access.daily_limit_secs, None);
+                assert!(st.access.limited_by_window);
+                assert!(st.access.window_ends_at.is_some());
+                assert_eq!(st.active_web_rules_count, 2);
+                assert_eq!(st.active_app_limits.len(), 3);
+                assert!(st.active_app_limits.iter().any(|r| r.label == "All Games" && !r.allowed_now));
+                assert!(st.active_app_limits.iter().any(|r| r.label == "Chat & Social Apps" && !r.allowed_now));
+                assert!(st.active_app_limits.iter().any(|r| r.label == "Web Browsers" && r.allowed_now && r.remaining_secs == Some(1800)));
+            }
+            other => panic!("unexpected spoke status: {other:?}"),
+        }
+
+        // During unlimited daytime near bedtime (10m left):
+        // - Warning message must say "until bedtime" (not "of screen time remaining").
+        // - Blocked game (Sober/Roblox Flatpak) and chat app (Vesktop Flatpak) are terminated!
+        // - Browser (Brave) stays running and accrues against its 30m limit.
+        let mut rx = spoke.subscribe();
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9001, 1001, "sober".into(), "sober".into(), Some("org.vinegarhq.Sober".into()), None, None),
+            RunningApp::from_metadata(9002, 1001, "electron".into(), "electron".into(), Some("dev.vencord.Vesktop".into()), None, None),
+            RunningApp::from_metadata(9003, 1001, "brave".into(), "brave".into(), None, None, None),
+        ]);
+        spoke.tick(&sess, &procs, Duration::from_secs(30), now_local);
+        assert!(sess.locked_ids.lock().unwrap().is_empty(), "general daytime must not lock before bedtime");
+        let signaled: Vec<u32> = procs.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(signaled.contains(&9001) && signaled.contains(&9002), "game & chat apps must be terminated during unlimited daytime");
+        assert!(!signaled.contains(&9003), "browser under its 30m limit must remain allowed");
+
+        let mut saw_bedtime_warning = false;
+        let mut blocked_count = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                Event::Warning { message, .. } if message.contains("until bedtime") => saw_bedtime_warning = true,
+                Event::AppBlocked { .. } => blocked_count += 1,
+                _ => {}
+            }
+        }
+        assert!(saw_bedtime_warning, "warning during unlimited daytime must mention bedtime");
+        assert_eq!(blocked_count, 2, "must emit AppBlocked for both game and chat app");
+
+        // Time Bank redemption on an unlimited-daytime child extends bedtime via DowntimeBypass!
+        assert!(matches!(
+            hub.handle_request(&admin, Request::AdjustTimeBank { username: "alex".into(), delta_mins: 30, reason: Some("Chores".into()) }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&admin, Request::RedeemTimeBank { minutes: 30, username: Some("alex".into()) }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 0, .. } }
+        ));
+        match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(children[0].active_grants.iter().any(|g| g.kind == GrantKind::DowntimeBypass));
+                assert!(children[0].access.remaining_secs.unwrap() >= 38 * 60);
+            }
+            other => panic!("unexpected hub status after bank redeem: {other:?}"),
+        }
+
+        // ConfigBackup roundtrip preserves unlimited daytime (daily_limit_mins: None) + bedtime + rules.
+        let backup = match hub.handle_request(&admin, Request::ExportConfig) {
+            Response::Ok { data: ResponseData::ConfigExport(b) } => b,
+            other => panic!("unexpected export: {other:?}"),
+        };
+        assert_eq!(backup.children[0].schedules[0].daily_limit_mins, None);
+        assert_eq!(backup.children[0].schedules[0].allowed_windows.len(), 1);
+        let restored = make_state(0);
+        enroll(&restored, &admin, "alex", 1001, "Alex");
+        assert!(matches!(restored.handle_request(&admin, Request::ImportConfig { backup }), Response::Ok { .. }));
+        match restored.handle_request(&admin, Request::GetSchedule { username: "alex".into() }) {
+            Response::Ok { data: ResponseData::Schedules { schedules, .. } } => {
+                assert_eq!(schedules[0].daily_limit_mins, None);
+                assert_eq!(schedules[0].allowed_windows.len(), 1);
+            }
+            other => panic!("unexpected restored schedule: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn per_app_and_category_unlock_requests_work_during_unlimited_daytime() {
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let child = PeerIdentity::synthetic(1001, "alex", false);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+
+        // Open daytime (no daily limit) with All Games + Chat & Social Apps blocked.
+        let now_local = Local::now();
+        let start = (now_local - chrono::Duration::hours(2)).time();
+        let end = (now_local + chrono::Duration::hours(3)).time();
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetSchedule {
+                username: "alex".into(),
+                schedules: vec![DaySchedule {
+                    day_mask: ALL_DAYS_MASK,
+                    daily_limit_mins: None,
+                    allowed_windows: vec![vesper_common::protocol::TimeWindow { start, end }],
+                }],
+            }),
+            Response::Ok { .. }
+        ));
+        for (label, cat) in [("All Games", "games"), ("Chat & Social Apps", "chat")] {
+            assert!(matches!(
+                state.handle_request(&admin, Request::AddAppRule {
+                    username: "alex".into(),
+                    label: label.into(),
+                    match_type: AppMatchType::Category,
+                    match_value: cat.into(),
+                    action: AppAction::Block,
+                    daily_limit_mins: None,
+                    allowed_day_mask: None,
+                    allowed_window: None,
+                }),
+                Response::Ok { .. }
+            ));
+        }
+
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let mut rx = state.subscribe();
+
+        // 1. Launching Steam (a game launcher) and Sober (a specific game) under All Games block:
+        //    - Steam emits AppBlocked with target "category:games" / label "All Games"
+        //    - Sober emits AppBlocked with target "flatpak:org.vinegarhq.Sober" / label "Sober"
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9101, 1001, "steam".into(), "steam".into(), None, None, None),
+            RunningApp::from_metadata(9102, 1001, "sober".into(), "sober".into(), Some("org.vinegarhq.Sober".into()), None, None),
+        ]);
+        state.tick(&sess, &procs, Duration::from_secs(10), now_local);
+
+        let mut blocked_events: Vec<(String, String)> = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let Event::AppBlocked { app_key, app_label, .. } = evt {
+                blocked_events.push((app_key, app_label));
+            }
+        }
+        assert!(
+            blocked_events.iter().any(|(k, l)| k == "category:games" && l == "All Games"),
+            "blocking Steam launcher under category:games must emit category:games / All Games, got {blocked_events:?}"
+        );
+        assert!(
+            blocked_events.iter().any(|(k, l)| k == "flatpak:org.vinegarhq.Sober" && l == "Sober"),
+            "blocking Sober under category:games must keep specific app key + friendly label, got {blocked_events:?}"
+        );
+
+        // 2. Child requests per-app unlock for Sober (+20m) and parent approves.
+        let req_id = match state.handle_request(&child, Request::SubmitRequest {
+            kind: RequestKind::UnlockApp,
+            target: Some("flatpak:org.vinegarhq.Sober".into()),
+            requested_mins: 20,
+            note: Some("Playing with Maya".into()),
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("unexpected submit response: {other:?}"),
+        };
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest {
+                request_id: req_id,
+                approve: true,
+                override_mins: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Sober now runs freely, while Steam (other games) is STILL blocked!
+        let procs2 = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9201, 1001, "steam".into(), "steam".into(), None, None, None),
+            RunningApp::from_metadata(9202, 1001, "sober".into(), "sober".into(), Some("org.vinegarhq.Sober".into()), None, None),
+        ]);
+        state.tick(&sess, &procs2, Duration::from_secs(10), now_local);
+        let sig2: Vec<u32> = procs2.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(!sig2.contains(&9202), "approved per-app Sober unlock must allow Sober");
+        assert!(sig2.contains(&9201), "per-app Sober unlock must not unlock Steam/other games");
+
+        // 3. Child requests All Games ("category:games") for +30m, parent approves, then parent adds +15m (stacks to ~45m!).
+        let games_req_id = match state.handle_request(&child, Request::SubmitRequest {
+            kind: RequestKind::UnlockApp,
+            target: Some("category:games".into()),
+            requested_mins: 30,
+            note: Some("Chores finished".into()),
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("unexpected games submit response: {other:?}"),
+        };
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest {
+                request_id: games_req_id,
+                approve: true,
+                override_mins: None,
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            state.handle_request(&admin, Request::GrantTime {
+                username: "alex".into(),
+                kind: GrantKind::AppUnlock,
+                minutes: 15,
+                target: Some("category:games".into()),
+                reason: Some("Bonus game time".into()),
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Status reflects All Games unlocked with stacked ~45m remaining, while Chat stays blocked!
+        match state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let games_lim = children[0].active_app_limits.iter().find(|l| l.match_value == "games").expect("games limit");
+                assert!(games_lim.allowed_now, "All Games must be allowed after category:games unlock");
+                assert!(games_lim.remaining_secs.unwrap_or(0) >= 44 * 60, "stacked 30m+15m unlock should have >= 44m left, got {:?}", games_lim.remaining_secs);
+                let chat_lim = children[0].active_app_limits.iter().find(|l| l.match_value == "chat").expect("chat limit");
+                assert!(!chat_lim.allowed_now, "Chat & Social Apps must remain blocked");
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // Even during Focus Mode, an explicit category:games AppUnlock allows Steam + Steam game while chat stays blocked!
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetFocusMode {
+                username: "alex".into(),
+                minutes: Some(45),
+                pause_budget: false,
+                reason: Some("Study".into()),
+            }),
+            Response::Ok { .. }
+        ));
+        let procs3 = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9301, 1001, "steam".into(), "steam".into(), None, None, None),
+            RunningApp::from_metadata(9302, 1001, "StardewValley".into(), "StardewValley".into(), None, Some("413150".into()), None),
+            RunningApp::from_metadata(9303, 1001, "discord".into(), "discord".into(), Some("com.discordapp.Discord".into()), None, None),
+        ]);
+        state.tick(&sess, &procs3, Duration::from_secs(10), now_local);
+        let sig3: Vec<u32> = procs3.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(!sig3.contains(&9301) && !sig3.contains(&9302), "category:games unlock must allow both Steam and Steam games");
+        assert!(sig3.contains(&9303), "Discord must remain blocked");
+    }
+
+    #[test]
+    fn specific_installed_game_picker_and_steam_per_game_unlock_flow() {
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let child = PeerIdentity::synthetic(1001, "alex", false);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+
+        let now_local = Local::now();
+        let start = (now_local - chrono::Duration::hours(2)).time();
+        let end = (now_local + chrono::Duration::hours(3)).time();
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetSchedule {
+                username: "alex".into(),
+                schedules: vec![DaySchedule {
+                    day_mask: ALL_DAYS_MASK,
+                    daily_limit_mins: None,
+                    allowed_windows: vec![vesper_common::protocol::TimeWindow { start, end }],
+                }],
+            }),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "All Games".into(),
+                match_type: AppMatchType::Category,
+                match_value: "games".into(),
+                action: AppAction::Block,
+                daily_limit_mins: None,
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        state.set_installed_apps_cache_for_test(vec![
+            vesper_common::protocol::InstalledApp {
+                label: "Steam".into(),
+                match_type: AppMatchType::DesktopId,
+                match_value: "steam".into(),
+                source: "desktop".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            vesper_common::protocol::InstalledApp {
+                label: "Stardew Valley".into(),
+                match_type: AppMatchType::SteamAppId,
+                match_value: "413150".into(),
+                source: "steam".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            vesper_common::protocol::InstalledApp {
+                label: "Cyberpunk 2077".into(),
+                match_type: AppMatchType::SteamAppId,
+                match_value: "1091500".into(),
+                source: "steam".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            vesper_common::protocol::InstalledApp {
+                label: "Sober".into(),
+                match_type: AppMatchType::Flatpak,
+                match_value: "org.vinegarhq.Sober".into(),
+                source: "flatpak".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            vesper_common::protocol::InstalledApp {
+                label: "Firefox".into(),
+                match_type: AppMatchType::DesktopId,
+                match_value: "firefox".into(),
+                source: "desktop".into(),
+                category: Some("browsers".into()),
+                device_name: None,
+            },
+        ]);
+
+        // Status exposes installed games (excluding Steam store and non-game browsers) for bar popout picker.
+        match state.handle_request(&child, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let games = &children[0].requestable_games;
+                let keys: Vec<&str> = games.iter().map(|g| g.app_key.as_str()).collect();
+                assert_eq!(keys, vec!["steam:1091500", "flatpak:org.vinegarhq.Sober", "steam:413150"]);
+                assert!(games.iter().all(|g| !g.allowed_now));
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // Target label resolution maps steam:413150 to "Stardew Valley" for notifications.
+        assert_eq!(state.resolve_target_label(Some(1001), "steam:413150"), "Stardew Valley");
+
+        // Child picks Stardew Valley from bar popout and parent approves +30m.
+        let req_id = match state.handle_request(&child, Request::SubmitRequest {
+            kind: RequestKind::UnlockApp,
+            target: Some("steam:413150".into()),
+            requested_mins: 30,
+            note: Some("Co-op farm with Maya".into()),
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("unexpected submit: {other:?}"),
+        };
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest {
+                request_id: req_id,
+                approve: true,
+                override_mins: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        // Status immediately shows Stardew Valley allowed (~30m left) while Cyberpunk & Sober stay blocked.
+        match state.handle_request(&child, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let games = &children[0].requestable_games;
+                assert_eq!(games[0].app_key, "steam:413150");
+                assert!(games[0].allowed_now);
+                assert!(games[0].remaining_secs.unwrap_or(0) >= 29 * 60);
+                assert!(games.iter().filter(|g| g.app_key != "steam:413150").all(|g| !g.allowed_now));
+            }
+            other => panic!("unexpected status after approve: {other:?}"),
+        }
+
+        // Running tick: Steam client (required to host Stardew Valley) and Stardew Valley are ALLOWED,
+        // while launching another Steam game (Cyberpunk) or Sober is STILL BLOCKED!
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(9401, 1001, "steam".into(), "steam".into(), None, None, None),
+            RunningApp::from_metadata(9402, 1001, "StardewValley".into(), "StardewValley".into(), None, Some("413150".into()), None),
+            RunningApp::from_metadata(9403, 1001, "Cyberpunk".into(), "Cyberpunk".into(), None, Some("1091500".into()), None),
+            RunningApp::from_metadata(9404, 1001, "sober".into(), "sober".into(), Some("org.vinegarhq.Sober".into()), None, None),
+        ]);
+        state.tick(&sess, &procs, Duration::from_secs(10), now_local);
+        let sig: Vec<u32> = procs.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(!sig.contains(&9401), "Steam client must be allowed while a specific Steam game is unlocked");
+        assert!(!sig.contains(&9402), "Unlocked Stardew Valley must run");
+        assert!(sig.contains(&9403), "Non-unlocked Steam game must stay blocked");
+        assert!(sig.contains(&9404), "Non-unlocked Flatpak game must stay blocked");
+    }
 }

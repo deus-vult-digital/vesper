@@ -45,6 +45,10 @@ const GAME_BINARIES: &[&str] = &[
     "minecraft-launcher",
     "retroarch",
     "bottles",
+    "sober",
+    "vinegar",
+    "minetest",
+    "luanti",
     "wine64-preloader",
     "wine-preloader",
     "reaper",
@@ -80,10 +84,16 @@ const TERMINAL_BINARIES: &[&str] = &[
 const CHAT_BINARIES: &[&str] = &[
     "discord",
     "vesktop",
+    "armcord",
+    "legcord",
+    "webcord",
+    "equibop",
     "signal-desktop",
     "telegram-desktop",
     "element-desktop",
     "slack",
+    "ferdium",
+    "beeper",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,10 +463,35 @@ pub fn infer_category(
     }
     if let Some(fp) = flatpak_id {
         let fp_low = fp.to_ascii_lowercase();
-        if fp_low.contains("minecraft") || fp_low.contains("lutris") || fp_low.contains("heroic") {
+        if fp_low.contains("minecraft")
+            || fp_low.contains("lutris")
+            || fp_low.contains("heroic")
+            || fp_low.contains("steam")
+            || fp_low.contains("prismlauncher")
+            || fp_low.contains("retroarch")
+            || fp_low.contains("sober")
+            || fp_low.contains("vinegar")
+            || fp_low.contains("bottles")
+            || fp_low.contains("minetest")
+            || fp_low.contains("luanti")
+        {
             return Some("games".to_string());
         }
-        if fp_low.contains("discord") || fp_low.contains("signal") || fp_low.contains("telegram") {
+        if fp_low.contains("discord")
+            || fp_low.contains("vesktop")
+            || fp_low.contains("armcord")
+            || fp_low.contains("legcord")
+            || fp_low.contains("webcord")
+            || fp_low.contains("equibop")
+            || fp_low.contains("signal")
+            || fp_low.contains("telegram")
+            || fp_low.contains("im.riot.riot")
+            || fp_low.contains("element")
+            || fp_low.contains("slack")
+            || fp_low.contains("whatsapp")
+            || fp_low.contains("ferdium")
+            || fp_low.contains("beeper")
+        {
             return Some("chat".to_string());
         }
         if fp_low.contains("brave")
@@ -469,6 +504,83 @@ pub fn infer_category(
         }
     }
     None
+}
+
+/// Returns true if `app` is the Steam client process itself (not an individual Steam game).
+pub fn is_steam_client(app: &RunningApp) -> bool {
+    if app.steam_appid.is_some() {
+        return false;
+    }
+    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    if bin.eq_ignore_ascii_case("steam") {
+        return true;
+    }
+    app.flatpak_id
+        .as_deref()
+        .is_some_and(|fp| fp.eq_ignore_ascii_case("com.valvesoftware.Steam"))
+}
+
+/// Returns true if an `InstalledApp` entry is a generic game store/launcher rather than an
+/// individual game kids would pick by name (those are covered by the broad `All Games` rule).
+pub fn is_generic_game_store(app: &InstalledApp) -> bool {
+    if app.match_type == AppMatchType::SteamAppId {
+        return false;
+    }
+    let mv = app.match_value.trim().to_ascii_lowercase();
+    let mv_tail = mv.trim_end_matches(".desktop").rsplit('.').next().unwrap_or(&mv);
+    let lbl = app.label.trim().to_ascii_lowercase();
+    matches!(
+        mv_tail,
+        "steam" | "lutris" | "heroic" | "hgl" | "gamescope" | "bottles"
+    ) || matches!(
+        lbl.as_str(),
+        "steam" | "steam (runtime)" | "steam (native)" | "lutris" | "heroic games launcher" | "bottles"
+    )
+}
+
+/// Canonical `app_key` for an `InstalledApp` (`steam:<id>`, `flatpak:<id>`, `desktop:<id>`, `bin:<name>`).
+pub fn canonical_installed_app_key(app: &InstalledApp) -> String {
+    let val = app.match_value.trim();
+    match app.match_type {
+        AppMatchType::SteamAppId => format!("steam:{}", val.strip_prefix("steam:").unwrap_or(val)),
+        AppMatchType::Flatpak => format!("flatpak:{}", val.strip_prefix("flatpak:").unwrap_or(val)),
+        AppMatchType::DesktopId => format!(
+            "desktop:{}",
+            val.strip_prefix("desktop:").unwrap_or(val).trim_end_matches(".desktop")
+        ),
+        AppMatchType::Binary => format!("bin:{}", val.strip_prefix("bin:").unwrap_or(val).to_ascii_lowercase()),
+        AppMatchType::Category => format!("category:{}", val.strip_prefix("category:").unwrap_or(val).to_ascii_lowercase()),
+    }
+}
+
+/// Returns true if `app` is a game store / launcher process (e.g. Steam, Lutris, Heroic,
+/// PrismLauncher) rather than a specific individual game. Blocking a launcher under a broad
+/// `category:games` rule should target `category:games` for unlock requests so approving game
+/// time unlocks both the launcher and the games launched from it.
+pub fn is_game_launcher(app: &RunningApp) -> bool {
+    if app.steam_appid.is_some() {
+        return false;
+    }
+    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    if matches!(
+        bin.to_ascii_lowercase().as_str(),
+        "steam" | "lutris" | "heroic" | "prismlauncher" | "minecraft-launcher" | "retroarch" | "bottles" | "gamescope"
+    ) {
+        return true;
+    }
+    if let Some(ref fp) = app.flatpak_id {
+        let low = fp.to_ascii_lowercase();
+        if low == "com.valvesoftware.steam"
+            || low.contains("lutris")
+            || low.contains("heroic")
+            || low.contains("prismlauncher")
+            || low.contains("retroarch")
+            || low.contains("bottles")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true if `rule` matches `app`.
@@ -920,6 +1032,14 @@ mod tests {
         // Any explicitly rule-matched binary is still tracked
         let custom = RunningApp::from_metadata(203, 1001, "custom-tool".into(), "custom-tool".into(), None, None, None);
         assert!(is_trackable_user_app(&custom, true, &known));
+
+        // Additional Linux game & chat Flatpaks classify into games/chat categories
+        let sober = RunningApp::from_metadata(204, 1001, "sober".into(), "sober".into(), Some("org.vinegarhq.Sober".into()), None, None);
+        assert_eq!(sober.category.as_deref(), Some("games"));
+        let vesktop = RunningApp::from_metadata(205, 1001, "electron".into(), "electron".into(), Some("dev.vencord.Vesktop".into()), None, None);
+        assert_eq!(vesktop.category.as_deref(), Some("chat"));
+        let prism = RunningApp::from_metadata(206, 1001, "prismlauncher".into(), "prismlauncher".into(), Some("org.prismlauncher.PrismLauncher".into()), None, None);
+        assert_eq!(prism.category.as_deref(), Some("games"));
     }
 }
 

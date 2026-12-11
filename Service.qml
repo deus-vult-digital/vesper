@@ -314,7 +314,7 @@ Item {
           }
         }
         const ask = evt.requestKind === "unlock_app" && evt.requestTarget
-          ? ("to unlock " + evt.requestTarget + " (+" + evt.requestMins + "m)")
+          ? ("to unlock " + Model.formatAppTarget(evt.requestTarget, root.familyState) + " (+" + evt.requestMins + "m)")
           : (evt.requestKind === "downtime_bypass"
             ? ("for +" + evt.requestMins + "m during downtime")
             : ("for +" + evt.requestMins + "m"))

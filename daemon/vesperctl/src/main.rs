@@ -268,8 +268,12 @@ enum ScheduleAction {
     Show { username: String },
     Set {
         username: String,
-        #[arg(long)] weekday: Option<u32>,
-        #[arg(long)] weekend: Option<u32>,
+        /// Weekday daily limit in minutes, or "unlimited" / "none" for no daily cap.
+        #[arg(long, value_parser = parse_limit_mins)]
+        weekday: Option<Option<u32>>,
+        /// Weekend daily limit in minutes, or "unlimited" / "none" for no daily cap.
+        #[arg(long, value_parser = parse_limit_mins)]
+        weekend: Option<Option<u32>>,
         #[arg(long = "window")] weekday_windows: Vec<String>,
         #[arg(long = "weekend-window")] weekend_windows: Vec<String>,
     },
@@ -364,11 +368,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             ScheduleAction::Set { username, weekday, weekend, weekday_windows, weekend_windows } => {
                 let wd_wins = parse_windows(&weekday_windows)?;
                 let we_wins = if weekend_windows.is_empty() { wd_wins.clone() } else { parse_windows(&weekend_windows)? };
+                let wd_limit = weekday.flatten();
+                let we_limit = match weekend {
+                    Some(explicit) => explicit,
+                    None => wd_limit,
+                };
                 Request::SetSchedule {
                     username,
                     schedules: vec![
-                        DaySchedule { day_mask: WEEKDAY_MASK, daily_limit_mins: weekday, allowed_windows: wd_wins },
-                        DaySchedule { day_mask: WEEKEND_MASK, daily_limit_mins: weekend.or(weekday), allowed_windows: we_wins },
+                        DaySchedule { day_mask: WEEKDAY_MASK, daily_limit_mins: wd_limit, allowed_windows: wd_wins },
+                        DaySchedule { day_mask: WEEKEND_MASK, daily_limit_mins: we_limit, allowed_windows: we_wins },
                     ],
                 }
             }
@@ -597,6 +606,20 @@ fn parse_app_target(target: &str) -> (AppMatchType, String, String) {
     }
 }
 
+fn parse_limit_mins(spec: &str) -> Result<Option<u32>, String> {
+    let s = spec.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "unlimited" | "none" | "off") {
+        return Ok(None);
+    }
+    let mins: u32 = s
+        .parse()
+        .map_err(|_| format!("invalid limit '{spec}' (use minutes 0..=1440 or 'unlimited')"))?;
+    if mins > 24 * 60 {
+        return Err(format!("limit {mins} exceeds 1440 minutes"));
+    }
+    Ok(Some(mins))
+}
+
 fn parse_windows(specs: &[String]) -> Result<Vec<TimeWindow>, String> { specs.iter().map(|s| TimeWindow::parse(s)).collect() }
 
 fn parse_day_mask(spec: &str) -> Result<u8, String> {
@@ -740,8 +763,40 @@ fn print_human(data: &ResponseData) {
                 else if st.session_locked { "locked".into() }
                 else if st.idle { "idle".into() }
                 else { "active".into() };
-                let rem = st.access.remaining_secs.map_or_else(|| "unlimited".into(), fmt_secs);
-                println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests);
+                let rem = if !st.access.allowed {
+                    "0m".into()
+                } else if st.access.daily_limit_secs.is_none() {
+                    match (st.access.window_ends_at.as_deref(), st.access.remaining_secs) {
+                        (Some(end), Some(r)) => format!("open daytime (bedtime {end}, {} left)", fmt_secs(r)),
+                        _ => "unlimited".into(),
+                    }
+                } else {
+                    match (st.access.remaining_secs, st.access.limited_by_window, st.access.window_ends_at.as_deref()) {
+                        (Some(r), true, Some(end)) => format!("{} (bedtime {end})", fmt_secs(r)),
+                        (Some(r), _, _) => fmt_secs(r),
+                        (None, _, _) => "unlimited".into(),
+                    }
+                };
+                let app_note = if st.active_app_limits.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = st
+                        .active_app_limits
+                        .iter()
+                        .take(3)
+                        .map(|a| {
+                            if !a.allowed_now {
+                                format!("{}=blocked", a.label)
+                            } else if let Some(r) = a.remaining_secs {
+                                format!("{}={} left", a.label, fmt_secs(r))
+                            } else {
+                                format!("{}=allowed", a.label)
+                            }
+                        })
+                        .collect();
+                    format!(" | rules: {}", parts.join(", "))
+                };
+                println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, app_note);
             }
         }
         ResponseData::Child(c) => println!("{} (username={}, uid={})", c.display_name, c.username, c.uid),
@@ -1144,5 +1199,17 @@ mod tests {
         assert!(changed3 && bak3.expect("disable backup").is_file() && !probe_pam_file_in(&pam_dir).0);
         assert!(!std::fs::read_to_string(&target).unwrap().contains("vesper-pam-check"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_limit_mins_handles_unlimited_and_bounds() {
+        assert_eq!(parse_limit_mins("unlimited").unwrap(), None);
+        assert_eq!(parse_limit_mins("NONE").unwrap(), None);
+        assert_eq!(parse_limit_mins("off").unwrap(), None);
+        assert_eq!(parse_limit_mins("0").unwrap(), Some(0));
+        assert_eq!(parse_limit_mins("120").unwrap(), Some(120));
+        assert_eq!(parse_limit_mins("1440").unwrap(), Some(1440));
+        assert!(parse_limit_mins("1441").is_err());
+        assert!(parse_limit_mins("abc").is_err());
     }
 }

@@ -275,13 +275,15 @@ pub fn handle_hub_heartbeat(
                 && store.record_bank_redemption(red, true).unwrap_or(false)
             {
                 let _ = store.adjust_time_bank_mins(child.uid, -(red.minutes as i32));
+                let reason = format!("Redeemed {}m on {}", red.minutes, req.device_name);
+                state.maybe_extend_downtime_for_grant(&store, &child, red.minutes, Local::now(), "time_bank", Some(reason.clone()));
                 let _ = store.add_grant(NewGrant {
                     child_uid: child.uid,
                     kind: GrantKind::ScreenTime,
                     delta_mins: red.minutes,
                     target: None,
                     granted_by: "time_bank",
-                    reason: Some(format!("Redeemed {}m on {}", red.minutes, req.device_name)),
+                    reason: Some(reason),
                     expires_at: now + chrono::Duration::hours(12),
                 });
                 let _ = store.append_audit(
