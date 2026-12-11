@@ -44,58 +44,158 @@ impl PeerIdentity {
     }
 }
 
-/// Resolves a Linux username to its UID via `getpwnam`.
-pub fn uid_for_username(username: &str) -> Option<u32> {
-    let c_name = CString::new(username).ok()?;
-    // SAFETY: `getpwnam` returns a pointer to static storage; we copy the scalar uid immediately.
-    let pw = unsafe { libc::getpwnam(c_name.as_ptr()) };
-    if pw.is_null() {
-        None
+struct PasswdEntry {
+    uid: u32,
+    gid: u32,
+    name: String,
+    dir: String,
+}
+
+const NSS_MAX_BUF_BYTES: usize = 1024 * 1024;
+
+fn initial_nss_buf_len(sysconf_name: libc::c_int) -> usize {
+    // SAFETY: `sysconf` is thread-safe and returns -1 if indeterminate.
+    let suggested = unsafe { libc::sysconf(sysconf_name) };
+    if suggested > 0 {
+        (suggested as usize).clamp(1024, NSS_MAX_BUF_BYTES)
     } else {
-        Some(unsafe { (*pw).pw_uid })
+        4096
     }
 }
 
-/// Resolves a Linux UID to its username via `getpwuid`.
-pub fn username_for_uid(uid: u32) -> Option<String> {
-    // SAFETY: `getpwuid` returns static storage; we copy the string immediately.
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return None;
-    }
-    let name_ptr = unsafe { (*pw).pw_name };
-    if name_ptr.is_null() {
-        return None;
-    }
-    Some(
-        unsafe { CStr::from_ptr(name_ptr) }
+fn extract_passwd_entry(pwd: &libc::passwd) -> PasswdEntry {
+    let name = if pwd.pw_name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `pwd.pw_name` points into the live caller-owned buffer populated by `getpw*_r`.
+        unsafe { CStr::from_ptr(pwd.pw_name) }
             .to_string_lossy()
-            .into_owned(),
-    )
+            .into_owned()
+    };
+    let dir = if pwd.pw_dir.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `pwd.pw_dir` points into the live caller-owned buffer populated by `getpw*_r`.
+        unsafe { CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    PasswdEntry {
+        uid: pwd.pw_uid,
+        gid: pwd.pw_gid,
+        name,
+        dir,
+    }
 }
 
-/// Resolves a Linux UID to its home directory path via `getpwuid`.
+fn passwd_by_name(username: &str) -> Option<PasswdEntry> {
+    let c_name = CString::new(username).ok()?;
+    let mut buf_len = initial_nss_buf_len(libc::_SC_GETPW_R_SIZE_MAX);
+    loop {
+        // SAFETY: `libc::passwd` is a plain C struct safe to zero-initialize before `getpwnam_r`.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `getpwnam_r` writes into our stack `pwd` and heap `buf` with explicit length.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= NSS_MAX_BUF_BYTES {
+                return None;
+            }
+            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(extract_passwd_entry(&pwd));
+    }
+}
+
+fn passwd_by_uid(uid: u32) -> Option<PasswdEntry> {
+    let mut buf_len = initial_nss_buf_len(libc::_SC_GETPW_R_SIZE_MAX);
+    loop {
+        // SAFETY: `libc::passwd` is a plain C struct safe to zero-initialize before `getpwuid_r`.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `getpwuid_r` writes into our stack `pwd` and heap `buf` with explicit length.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= NSS_MAX_BUF_BYTES {
+                return None;
+            }
+            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(extract_passwd_entry(&pwd));
+    }
+}
+
+/// Resolves a Linux username to its UID via thread-safe `getpwnam_r`.
+pub fn uid_for_username(username: &str) -> Option<u32> {
+    passwd_by_name(username).map(|p| p.uid)
+}
+
+/// Resolves a Linux UID to its username via thread-safe `getpwuid_r`.
+pub fn username_for_uid(uid: u32) -> Option<String> {
+    passwd_by_uid(uid).and_then(|p| (!p.name.is_empty()).then_some(p.name))
+}
+
+/// Resolves a Linux UID to its home directory path via thread-safe `getpwuid_r`.
 pub fn home_dir_for_uid(uid: u32) -> Option<String> {
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
-        return None;
-    }
-    let dir_ptr = unsafe { (*pw).pw_dir };
-    if dir_ptr.is_null() {
-        return None;
-    }
-    let dir = unsafe { CStr::from_ptr(dir_ptr) }.to_string_lossy().into_owned();
-    (!dir.trim().is_empty()).then_some(dir)
+    passwd_by_uid(uid).and_then(|p| (!p.dir.trim().is_empty()).then_some(p.dir))
 }
 
-/// Resolves a Linux group name to its GID via `getgrnam`.
+/// Resolves a Linux group name to its GID via thread-safe `getgrnam_r`.
 pub fn gid_for_group(group: &str) -> Option<u32> {
     let c_name = CString::new(group).ok()?;
-    let gr = unsafe { libc::getgrnam(c_name.as_ptr()) };
-    if gr.is_null() {
-        None
-    } else {
-        Some(unsafe { (*gr).gr_gid })
+    let mut buf_len = initial_nss_buf_len(libc::_SC_GETGR_R_SIZE_MAX);
+    loop {
+        // SAFETY: `libc::group` is a plain C struct safe to zero-initialize before `getgrnam_r`.
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `getgrnam_r` writes into our stack `grp` and heap `buf` with explicit length.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf_len >= NSS_MAX_BUF_BYTES {
+                return None;
+            }
+            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(grp.gr_gid);
     }
 }
 
@@ -147,13 +247,8 @@ pub fn user_in_any_group(uid: u32, primary_gid: u32, groups: &[&str]) -> bool {
 
 /// Checks whether a given username is in any admin group (used by `vesperctl doctor`).
 pub fn username_is_admin(username: &str) -> Option<bool> {
-    let c_name = CString::new(username).ok()?;
-    let pw = unsafe { libc::getpwnam(c_name.as_ptr()) };
-    if pw.is_null() {
-        return None;
-    }
-    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
-    Some(uid == 0 || user_in_any_group(uid, gid, ADMIN_GROUPS))
+    let entry = passwd_by_name(username)?;
+    Some(entry.uid == 0 || user_in_any_group(entry.uid, entry.gid, ADMIN_GROUPS))
 }
 
 /// Operation-scoped authorization check.
@@ -429,5 +524,27 @@ mod tests {
         assert!(!verify_pin("000000", &hash));
         assert!(hash_pin("12").is_err());
         assert!(hash_pin("12 34").is_err());
+    }
+
+    #[test]
+    fn reentrant_nss_lookups_handle_concurrent_threads() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        assert_eq!(uid_for_username("root"), Some(0));
+                        assert_eq!(username_for_uid(0).as_deref(), Some("root"));
+                        assert!(home_dir_for_uid(0).is_some());
+                        assert_eq!(gid_for_group("root"), Some(0));
+                        assert_eq!(username_is_admin("root"), Some(true));
+                        assert_eq!(uid_for_username("vesper_nonexistent_user_xyz"), None);
+                        assert_eq!(gid_for_group("vesper_nonexistent_group_xyz"), None);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
     }
 }

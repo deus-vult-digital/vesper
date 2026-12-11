@@ -23,6 +23,7 @@ use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_SYNC_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SESSION_COOKIE_NAME: &str = "vesper_session";
 
 const ASSET_INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -1189,7 +1190,12 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 
     let content_len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    if content_len > MAX_HTTP_BODY_BYTES {
+    let max_body = if path == "/api/sync/heartbeat" {
+        MAX_SYNC_HTTP_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    if content_len > max_body {
         return Err((413, "request body exceeds limit".to_string()));
     }
     let mut body = vec![0u8; content_len];

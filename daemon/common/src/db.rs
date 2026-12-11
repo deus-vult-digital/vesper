@@ -289,6 +289,8 @@ impl Store {
             ("children", "time_bank_mins", "INTEGER NOT NULL DEFAULT 0"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
+            ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("maint_jobs", "hub_synced", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             self.ensure_column(tbl, col, def)?;
         }
@@ -513,6 +515,17 @@ impl Store {
         Ok(count.max(0) as usize)
     }
 
+    pub fn get_request(&self, request_id: &str) -> DbResult<Option<TimeRequest>> {
+        self.conn
+            .query_row(
+                &format!("{REQUEST_SELECT} WHERE r.id = ?1"),
+                params![request_id],
+                row_to_request,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn resolve_request(&self, request_id: &str, approve: bool, resolved_by: &str) -> DbResult<TimeRequest> {
         let new_status = if approve { RequestStatus::Approved } else { RequestStatus::Denied };
         let affected = self.conn.execute(
@@ -523,6 +536,31 @@ impl Store {
             return Err(DbError::NotFound(format!("pending request '{request_id}' not found")));
         }
         self.conn.query_row(&format!("{REQUEST_SELECT} WHERE r.id = ?1"), params![request_id], row_to_request).map_err(Into::into)
+    }
+
+    /// Transitions a locally `Pending` request on a Spoke to its Hub-resolved status
+    /// (`Approved` or `Denied`). Returns `Ok(Some(req))` only when a row actually transitioned.
+    pub fn apply_synced_request_resolution(
+        &self,
+        request_id: &str,
+        status: RequestStatus,
+        resolved_at: Option<DateTime<Utc>>,
+        resolved_by: Option<&str>,
+    ) -> DbResult<Option<TimeRequest>> {
+        if status == RequestStatus::Pending {
+            return Ok(None);
+        }
+        let status_s = serde_json::to_string(&status)?;
+        let pending_s = serde_json::to_string(&RequestStatus::Pending)?;
+        let ts = resolved_at.unwrap_or_else(Utc::now).to_rfc3339();
+        let affected = self.conn.execute(
+            "UPDATE requests SET status = ?1, resolved_at = ?2, resolved_by = ?3 WHERE id = ?4 AND status = ?5",
+            params![status_s, ts, resolved_by, request_id, pending_s],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        self.get_request(request_id)
     }
 
     // --- App Rules & Per-App Usage ---
@@ -673,10 +711,36 @@ impl Store {
         Ok(next)
     }
 
+    /// Atomically deducts up to `requested_mins` from the child's earned time bank.
+    /// Returns `(granted_mins, remaining_balance_mins)` so a Hub can never over-grant
+    /// when concurrent Spoke redemptions or parent adjustments exceed the available balance.
+    pub fn redeem_up_to_time_bank_mins(&self, child_uid: u32, requested_mins: u32) -> DbResult<(u32, u32)> {
+        if requested_mins == 0 || requested_mins > 240 {
+            return Err(DbError::Invalid("redeem minutes must be between 1 and 240".to_string()));
+        }
+        let cur = self.get_time_bank_mins(child_uid)?;
+        let granted = requested_mins.min(cur);
+        let next = cur.saturating_sub(granted);
+        if granted > 0 {
+            self.set_time_bank_mins(child_uid, next)?;
+        }
+        Ok((granted, next))
+    }
+
     pub fn record_bank_redemption(&self, r: &BankRedemption, synced: bool) -> DbResult<bool> {
+        self.record_bank_redemption_with_grants(r, &[], synced)
+    }
+
+    pub fn record_bank_redemption_with_grants(
+        &self,
+        r: &BankRedemption,
+        grants: &[Grant],
+        synced: bool,
+    ) -> DbResult<bool> {
+        let grants_json = serde_json::to_string(grants)?;
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO bank_redemptions (id, username, minutes, created_at, synced) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![r.id, r.username, i64::from(r.minutes), r.created_at.to_rfc3339(), i64::from(synced)],
+            "INSERT OR IGNORE INTO bank_redemptions (id, username, minutes, created_at, synced, grants_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![r.id, r.username, i64::from(r.minutes), r.created_at.to_rfc3339(), i64::from(synced), grants_json],
         )?;
         Ok(n > 0)
     }
@@ -691,6 +755,23 @@ impl Store {
                 minutes: r.get::<_, i64>(2)?.max(0) as u32,
                 created_at: parse_dt(&r.get::<_, String>(3)?),
             }),
+        )
+    }
+
+    pub fn list_unsynced_bank_redemptions_with_grants(&self) -> DbResult<Vec<(BankRedemption, Vec<Grant>)>> {
+        self.query_vec(
+            "SELECT id, username, minutes, created_at, grants_json FROM bank_redemptions WHERE synced = 0 ORDER BY created_at ASC LIMIT 50",
+            [],
+            |r| {
+                let red = BankRedemption {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    minutes: r.get::<_, i64>(2)?.max(0) as u32,
+                    created_at: parse_dt(&r.get::<_, String>(3)?),
+                };
+                let grants: Vec<Grant> = parse_json_col(r, 4).unwrap_or_default();
+                Ok((red, grants))
+            },
         )
     }
 
@@ -1525,7 +1606,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn update_maint_job(&self, job_id: &str, status: MaintJobStatus, exit_code: Option<i32>, summary: Option<&str>, log_tail: &str, started_at: Option<DateTime<Utc>>, finished_at: Option<DateTime<Utc>>) -> DbResult<MaintJob> {
         let changed = self.conn.execute(
-            "UPDATE maint_jobs SET status=?2, exit_code=COALESCE(?3, exit_code), summary=COALESCE(?4, summary), log_tail=?5, started_at=COALESCE(?6, started_at), finished_at=COALESCE(?7, finished_at) WHERE id=?1",
+            "UPDATE maint_jobs SET status=?2, exit_code=COALESCE(?3, exit_code), summary=COALESCE(?4, summary), log_tail=?5, started_at=COALESCE(?6, started_at), finished_at=COALESCE(?7, finished_at), hub_synced=0 WHERE id=?1",
             params![job_id, serde_json::to_string(&status)?, exit_code, summary, log_tail, started_at.map(|d| d.to_rfc3339()), finished_at.map(|d| d.to_rfc3339())],
         )?;
         if changed == 0 {
@@ -1544,6 +1625,24 @@ impl Store {
 
     pub fn list_maint_jobs_for_device(&self, device_id: &str, limit: u32) -> DbResult<Vec<MaintJob>> {
         self.query_vec(&format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs WHERE device_id = ?1 ORDER BY created_at DESC LIMIT ?2"), params![device_id, i64::from(limit.clamp(1, 100))], row_to_maint_job)
+    }
+
+    pub fn list_unsynced_maint_jobs_for_device(&self, device_id: &str, limit: u32) -> DbResult<Vec<MaintJob>> {
+        self.query_vec(
+            &format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs WHERE device_id = ?1 AND hub_synced = 0 ORDER BY created_at DESC LIMIT ?2"),
+            params![device_id, i64::from(limit.clamp(1, 100))],
+            row_to_maint_job,
+        )
+    }
+
+    pub fn mark_maint_jobs_hub_synced(&self, ids: &[String]) -> DbResult<()> {
+        for id in ids {
+            self.conn.execute(
+                "UPDATE maint_jobs SET hub_synced = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(())
     }
 
     fn list_maint_jobs_by_status(&self, device_id: &str, status: MaintJobStatus) -> DbResult<Vec<MaintJob>> {
