@@ -6,7 +6,7 @@ use vesper_common::protocol::{
     SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -225,14 +225,28 @@ pub fn handle_hub_heartbeat(
         }
 
         // Record remote device's per-domain web usage and recent visited URLs.
-        for wu in req.web_usage_today.iter().take(100) {
-            if wu.usage.date == today_s && !wu.username.trim().is_empty() && !wu.usage.domain.trim().is_empty() {
-                let _ = store.upsert_remote_web_usage(&wu.username, req.device_id.trim(), &wu.usage);
+        // Bound per child (rather than a small flat cap across the whole heartbeat) so
+        // multi-kid Spokes do not starve later children's browsing history on the Hub.
+        let mut usage_per_child: HashMap<&str, usize> = HashMap::new();
+        for wu in req.web_usage_today.iter().take(600) {
+            let uname = wu.username.trim();
+            if wu.usage.date == today_s && !uname.is_empty() && !wu.usage.domain.trim().is_empty() {
+                let count = usage_per_child.entry(uname).or_insert(0);
+                if *count < 40 {
+                    *count += 1;
+                    let _ = store.upsert_remote_web_usage(uname, req.device_id.trim(), &wu.usage);
+                }
             }
         }
-        for wv in req.recent_web_visits.iter().take(120) {
-            if !wv.username.trim().is_empty() && !wv.visit.url.trim().is_empty() {
-                let _ = store.upsert_remote_web_visit(&wv.username, req.device_id.trim(), &wv.visit);
+        let mut visits_per_child: HashMap<&str, usize> = HashMap::new();
+        for wv in req.recent_web_visits.iter().take(800) {
+            let uname = wv.username.trim();
+            if !uname.is_empty() && !wv.visit.url.trim().is_empty() {
+                let count = visits_per_child.entry(uname).or_insert(0);
+                if *count < 50 {
+                    *count += 1;
+                    let _ = store.upsert_remote_web_visit(uname, req.device_id.trim(), &wv.visit);
+                }
             }
         }
 
@@ -970,6 +984,92 @@ mod tests {
                 assert_eq!(visits[0].browser, "Brave");
             }
             other => panic!("unexpected hub web activity: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hub_imports_web_visits_and_domains_for_all_kids_on_multi_kid_spoke() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-multi".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok".into()),
+            interval_secs: 15,
+        };
+        let spoke_store = Store::open_in_memory().unwrap();
+        let mut spoke = DaemonState::new(spoke_store, 0, 60);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "spoke-multi".into(),
+            device_name: "Family PC".into(),
+            hub_url: Some("http://127.0.0.1:1".into()),
+            sync_token: Some("tok".into()),
+            interval_secs: 15,
+        };
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let now = Utc::now();
+
+        for i in 1..=5u32 {
+            let uname = format!("kid{i}");
+            hub.lock_store().add_child(2000 + i, &uname, &format!("Kid {i}")).unwrap();
+            spoke.lock_store().add_child(3000 + i, &uname, &format!("Kid {i}")).unwrap();
+            for d in 0..25u32 {
+                let dom = format!("site{d}-kid{i}.example.org");
+                spoke
+                    .lock_store()
+                    .upsert_web_domain_usage(
+                        3000 + i,
+                        &vesper_common::protocol::WebDomainUsageDay {
+                            date: today_str.clone(),
+                            domain: dom.clone(),
+                            visits: 1,
+                            active_secs: 60,
+                            last_url: format!("https://{dom}/page"),
+                            last_title: format!("Page {d}"),
+                            last_visited_at: Some(now),
+                        },
+                    )
+                    .unwrap();
+            }
+            for v in 0..40i64 {
+                let dom = format!("visit-kid{i}.example.org");
+                spoke
+                    .lock_store()
+                    .record_web_visit(
+                        3000 + i,
+                        &vesper_common::protocol::WebVisitRecord {
+                            date: today_str.clone(),
+                            domain: dom.clone(),
+                            url: format!("https://{dom}/item/{v}"),
+                            title: format!("Visit {v}"),
+                            browser: "Brave Origin".to_string(),
+                            visited_at: now - chrono::Duration::seconds(v),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 5 kids * 25 domains = 125 domains (> old 100 cap); 5 kids * 40 visits = 200 visits (> old 120 cap).
+        let hb = build_spoke_heartbeat(&spoke);
+        assert_eq!(hb.web_usage_today.len(), 125);
+        assert_eq!(hb.recent_web_visits.len(), 200);
+        let _ = handle_hub_heartbeat(&hub, hb).expect("hub multi-kid heartbeat");
+
+        for i in 1..=5u32 {
+            let uname = format!("kid{i}");
+            match hub.handle_request(&admin, Request::GetWebActivity { username: uname.clone(), days: 7 }) {
+                Response::Ok { data: ResponseData::WebActivity { domains, visits, .. } } => {
+                    assert_eq!(domains.len(), 25, "kid{i} lost domains on Hub sync");
+                    assert_eq!(visits.len(), 40, "kid{i} lost visits on Hub sync");
+                    assert_eq!(visits[0].browser, "Brave Origin");
+                }
+                other => panic!("unexpected web activity for {uname}: {other:?}"),
+            }
         }
     }
 }
