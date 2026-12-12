@@ -202,36 +202,98 @@ function buildFixture() {
     ],
     audit: [
       { timestamp: iso(4), severity: 'info', actor: 'maya', action: 'request_created', details: 'maya requested +20m' },
+      { timestamp: iso(12), severity: 'warn', actor: 'alex', action: 'app_blocked', details: 'blocked Discord for alex' },
+      { timestamp: iso(25), severity: 'warn', actor: 'sam', action: 'pin_unlock_failed', details: 'failed parent PIN attempt on sam-laptop' },
+      { timestamp: iso(40), severity: 'info', actor: 'jordan', action: 'family_resumed', details: 'resumed household devices' },
     ],
   };
 
-  const report = {
-    report: {
-      total_active_secs: 40500,
-      days: [6, 5, 4, 3, 2, 1, 0].map((d, i) => ({
-        date: dayStr(d),
-        active_secs: [4200, 5100, 3600, 8100, 5400, 9780, 4320][i],
-        idle_secs: 0,
-        bonus_mins: 0,
-      })),
+  const makeDays = (secsArr) => [6, 5, 4, 3, 2, 1, 0].map((d, i) => ({
+    date: dayStr(d),
+    active_secs: secsArr[i],
+    idle_secs: 0,
+    bonus_mins: 0,
+  }));
+  const sumSecs = (arr) => arr.reduce((a, b) => a + b, 0);
+
+  const alexDays = [4200, 5100, 3600, 8100, 5400, 9780, 4320];
+  const mayaDays = [3000, 3600, 2700, 4200, 4800, 6000, 3180];
+  const leoDays = [1800, 2400, 3600, 3000, 2100, 3600, 3600];
+  const samDays = [5400, 4800, 6300, 5100, 6600, 7200, 5400];
+  const zoeDays = [900, 1200, 600, 1500, 900, 1800, 900];
+
+  const reportsByKid = {
+    alex: {
+      report: { total_active_secs: sumSecs(alexDays), days: makeDays(alexDays) },
+      app_usage: [
+        { date: dayStr(0), app_key: 'steam:413150', app_label: 'Stardew Valley', category: 'games', active_secs: 2520, blocked_attempts: 0 },
+        { date: dayStr(0), app_key: 'flatpak:com.discordapp.Discord', app_label: 'Discord', category: 'chat', active_secs: 0, blocked_attempts: 2 },
+      ],
+      web_domains: [
+        { date: dayStr(0), domain: 'youtube.com', visits: 10, active_secs: 1440, last_url: 'https://www.youtube.com/watch?v=test', last_title: 'Redstone Guide', last_visited_at: iso(10) },
+      ],
+      web_visits: [
+        { date: dayStr(0), domain: 'youtube.com', url: 'https://www.youtube.com/watch?v=test', title: 'Redstone Guide', browser: 'Firefox', visited_at: iso(10) },
+      ],
     },
-    app_usage: [
-      { date: dayStr(0), app_key: 'steam:413150', app_label: 'Stardew Valley', category: 'games', active_secs: 2520, blocked_attempts: 0 },
-      { date: dayStr(0), app_key: 'flatpak:com.discordapp.Discord', app_label: 'Discord', category: 'chat', active_secs: 0, blocked_attempts: 2 },
-    ],
-    web_domains: [
-      { date: dayStr(0), domain: 'youtube.com', visits: 10, active_secs: 1440, last_url: 'https://www.youtube.com/watch?v=test', last_title: 'Test Video', last_visited_at: iso(10) },
-    ],
-    web_visits: [
-      { date: dayStr(0), domain: 'youtube.com', url: 'https://www.youtube.com/watch?v=test', title: 'Test Video', browser: 'Firefox', visited_at: iso(10) },
-    ],
+    maya: {
+      report: { total_active_secs: sumSecs(mayaDays), days: makeDays(mayaDays) },
+      app_usage: [
+        { date: dayStr(0), app_key: 'flatpak:org.kde.krita', app_label: 'Krita', category: 'creative', active_secs: 2400, blocked_attempts: 0 },
+      ],
+      web_domains: [
+        { date: dayStr(0), domain: 'youtube.com', visits: 6, active_secs: 960, last_url: 'https://www.youtube.com/watch?v=art101', last_title: 'Digital Painting Tips', last_visited_at: iso(6) },
+        { date: dayStr(0), domain: 'khanacademy.org', visits: 8, active_secs: 1800, last_url: 'https://www.khanacademy.org/math/geometry', last_title: 'Geometry Practice', last_visited_at: iso(18) },
+      ],
+      web_visits: [
+        { date: dayStr(0), domain: 'youtube.com', url: 'https://www.youtube.com/watch?v=art101', title: 'Digital Painting Tips', browser: 'Brave', visited_at: iso(6) },
+        { date: dayStr(0), domain: 'khanacademy.org', url: 'https://www.khanacademy.org/math/geometry', title: 'Geometry Practice', browser: 'Brave', visited_at: iso(18) },
+      ],
+    },
+    leo: {
+      report: { total_active_secs: sumSecs(leoDays), days: makeDays(leoDays) },
+      app_usage: [
+        { date: dayStr(0), app_key: 'flatpak:org.prismlauncher.PrismLauncher', app_label: 'Prism Launcher', category: 'games', active_secs: 1800, blocked_attempts: 0 },
+      ],
+      web_domains: [
+        { date: dayStr(0), domain: 'scratch.mit.edu', visits: 5, active_secs: 1200, last_url: 'https://scratch.mit.edu/projects/12345', last_title: 'Space Maze Project', last_visited_at: iso(22) },
+      ],
+      web_visits: [
+        { date: dayStr(0), domain: 'scratch.mit.edu', url: 'https://scratch.mit.edu/projects/12345', title: 'Space Maze Project', browser: 'Chromium', visited_at: iso(22) },
+      ],
+    },
+    sam: {
+      report: { total_active_secs: sumSecs(samDays), days: makeDays(samDays) },
+      app_usage: [
+        { date: dayStr(0), app_key: 'desktop:code.desktop', app_label: 'VS Code', category: 'dev', active_secs: 3600, blocked_attempts: 0 },
+        { date: dayStr(0), app_key: 'steam:413150', app_label: 'Stardew Valley', category: 'games', active_secs: 0, blocked_attempts: 1 },
+      ],
+      web_domains: [
+        { date: dayStr(0), domain: 'youtube.com', visits: 4, active_secs: 720, last_url: 'https://www.youtube.com/watch?v=rust01', last_title: 'Rust Async Explained', last_visited_at: iso(14) },
+        { date: dayStr(0), domain: 'wikipedia.org', visits: 9, active_secs: 1500, last_url: 'https://en.wikipedia.org/wiki/Solar_System', last_title: 'Solar System', last_visited_at: iso(30) },
+      ],
+      web_visits: [
+        { date: dayStr(0), domain: 'youtube.com', url: 'https://www.youtube.com/watch?v=rust01', title: 'Rust Async Explained', browser: 'Firefox', visited_at: iso(14) },
+        { date: dayStr(0), domain: 'wikipedia.org', url: 'https://en.wikipedia.org/wiki/Solar_System', title: 'Solar System', browser: 'Firefox', visited_at: iso(30) },
+      ],
+    },
+    zoe: {
+      report: { total_active_secs: sumSecs(zoeDays), days: makeDays(zoeDays) },
+      app_usage: [],
+      web_domains: [
+        { date: dayStr(0), domain: 'pbskids.org', visits: 4, active_secs: 600, last_url: 'https://pbskids.org/games', last_title: 'PBS Kids Games', last_visited_at: iso(45) },
+      ],
+      web_visits: [
+        { date: dayStr(0), domain: 'pbskids.org', url: 'https://pbskids.org/games', title: 'PBS Kids Games', browser: 'Chromium', visited_at: iso(45) },
+      ],
+    },
   };
 
-  return { DARK_THEME, LIGHT_THEME, overview, report };
+  return { DARK_THEME, LIGHT_THEME, overview, reportsByKid };
 }
 
 async function startMockServer() {
-  const { DARK_THEME, LIGHT_THEME, overview, report } = buildFixture();
+  const { DARK_THEME, LIGHT_THEME, overview, reportsByKid } = buildFixture();
   let activeTheme = DARK_THEME;
   let nextId = 50;
   const recordedGrants = [];
@@ -256,11 +318,23 @@ async function startMockServer() {
       res.end(JSON.stringify({ ...overview, theme: activeTheme }));
       return;
     }
+    if (url.pathname === '/api/activity/report') {
+      const children = {};
+      for (const kid of overview.children) {
+        const u = kid.status.child.username;
+        const base = reportsByKid[u] || reportsByKid.alex;
+        children[u] = { ...base, web_rules: kid.web_rules };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ days: 7, children }));
+      return;
+    }
     if (url.pathname.includes('/report')) {
       const u = url.pathname.split('/')[3];
       const kid = overview.children.find((k) => k.status.child.username === u) || overview.children[0];
+      const base = reportsByKid[kid.status.child.username] || reportsByKid.alex;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ...report, web_rules: kid.web_rules }));
+      res.end(JSON.stringify({ ...base, web_rules: kid.web_rules }));
       return;
     }
     if (url.pathname === '/api/apps/installed') {
@@ -304,6 +378,10 @@ async function startMockServer() {
         if (kid) {
           kid.web_rules = kid.web_rules.filter((r) => r.domain !== body.domain);
           kid.web_rules.push({ id: `wr${++nextId}`, domain: body.domain, action: body.action, daily_limit_mins: body.daily_limit_mins || null });
+        }
+      } else if (segs[0] === 'api' && segs[1] === 'web-rules' && segs[2] && req.method === 'DELETE') {
+        for (const kid of overview.children) {
+          kid.web_rules = kid.web_rules.filter((r) => r.id !== segs[2]);
         }
       } else if (segs[0] === 'api' && segs[1] === 'settings' && segs[2] === 'notifications' && req.method === 'PUT') {
         overview.notifications = { ...overview.notifications, ...body };
@@ -520,20 +598,116 @@ async function main() {
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Alex'))?.click()`);
     await cdp.waitFor(() => document.querySelector('#tab-rules .kid-tabs button.selected')?.textContent.includes('Alex'));
 
-    // 3. Activity tab: 7-day chart budget line geometry & Apps & Games pills
+    // 3. Activity tab: defaults to All (5) combined view, then filters to individual child & preserves hash deep links
     await cdp.eval(`document.querySelector('[data-tab="activity"]').click()`);
-    await cdp.waitFor(() => document.querySelector('.bar-budget-line') !== null);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .kid-breakdown') !== null);
+    const allActCheck = await cdp.eval(`(() => {
+      const root = document.getElementById('tab-activity');
+      const selectedChip = root.querySelector('.kid-tabs button.selected')?.getAttribute('data-kid');
+      const breakdownRows = Array.from(root.querySelectorAll('.kid-break-row .kid-break-name')).map((el) => el.textContent);
+      const hasBudgetLine = Boolean(root.querySelector('.bar-budget-line'));
+      const csvHref = root.querySelector('a[download]')?.getAttribute('href') || '';
+      const appsText = document.getElementById('sec-activity-apps')?.textContent || '';
+      const ytBlock = Array.from(document.querySelectorAll('#sec-activity-web .web-domain-block')).find((b) => b.textContent.includes('youtube.com'));
+      const ytHasPerChild = Boolean(ytBlock && ytBlock.textContent.includes('Per-child (3)'));
+      const khanBlock = Array.from(document.querySelectorAll('#sec-activity-web .web-domain-block')).find((b) => b.textContent.includes('khanacademy.org'));
+      const khanHasDirectBan = Boolean(khanBlock && Array.from(khanBlock.querySelectorAll('button')).some((b) => b.textContent === 'Ban'));
+      const auditText = document.getElementById('sec-activity-audit')?.textContent || '';
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      return {
+        selectedChip,
+        breakdownCount: breakdownRows.length,
+        hasBudgetLine,
+        csvHref,
+        appsHasMultiKids: appsText.includes('Stardew Valley') && appsText.includes('Krita') && appsText.includes('VS Code'),
+        ytHasPerChild,
+        khanHasDirectBan,
+        auditHasAllEvents: auditText.includes('Time Requested') && auditText.includes('App Blocked') && auditText.includes('Household Resumed'),
+        overflow,
+      };
+    })()`);
+    assert.equal(allActCheck.selectedChip, 'all', 'Activity tab must default to All kids selected');
+    assert.equal(allActCheck.breakdownCount, 5, 'All-kids Activity must show 7-day breakdown for all 5 children');
+    assert.equal(allActCheck.hasBudgetLine, false, 'All-kids combined chart must not display a single-kid budget line');
+    assert.equal(allActCheck.csvHref, '/api/activity/report.csv?days=7', 'All-kids Export CSV must point to combined CSV endpoint');
+    assert.equal(allActCheck.appsHasMultiKids, true, 'All-kids Apps & Games must combine app usage across children');
+    assert.equal(allActCheck.ytHasPerChild, true, 'Shared website visited by multiple kids must offer Per-child drawer');
+    assert.equal(allActCheck.khanHasDirectBan, true, 'Single-kid website in All view must offer direct 1-click controls');
+    assert.equal(allActCheck.auditHasAllEvents, true, 'All-kids Audit Trail must display all household and per-kid events');
+    assert.equal(allActCheck.overflow, 0, 'Desktop All-kids Activity must have zero horizontal overflow');
+
+    // Expand shared youtube.com drawer and ban youtube.com specifically for Maya (leaving Alex & Sam rules intact)
+    const alexYtBefore = overview.children.find((k) => k.status.child.username === 'alex').web_rules.find((r) => r.domain === 'youtube.com')?.action;
+    const samYtBefore = overview.children.find((k) => k.status.child.username === 'sam').web_rules.find((r) => r.domain === 'youtube.com')?.action;
+    await cdp.eval(`(() => {
+      const ytBlock = Array.from(document.querySelectorAll('#sec-activity-web .web-domain-block')).find((b) => b.textContent.includes('youtube.com'));
+      Array.from(ytBlock.querySelectorAll('button')).find((b) => b.textContent.includes('Per-child'))?.click();
+    })()`);
+    await cdp.waitFor(() => document.querySelector('#sec-activity-web .web-url-drawer')?.textContent.includes('Per-Child Rules'));
+    await cdp.eval(`(() => {
+      const rows = Array.from(document.querySelectorAll('#sec-activity-web .web-url-drawer .list-row'));
+      const mayaRow = rows.find((r) => r.querySelector('.kid-tag')?.textContent === 'Maya' && Array.from(r.querySelectorAll('button')).some((b) => b.textContent === 'Ban'));
+      Array.from(mayaRow.querySelectorAll('button')).find((b) => b.textContent === 'Ban')?.click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Banned youtube.com for Maya'));
+    assert.equal(overview.children.find((k) => k.status.child.username === 'maya').web_rules.some((r) => r.domain === 'youtube.com' && r.action === 'block'), true, 'Drawer Ban must update Maya web_rules');
+    assert.equal(overview.children.find((k) => k.status.child.username === 'alex').web_rules.find((r) => r.domain === 'youtube.com')?.action, alexYtBefore, 'Drawer Ban for Maya must leave Alex rule untouched');
+    assert.equal(overview.children.find((k) => k.status.child.username === 'sam').web_rules.find((r) => r.domain === 'youtube.com')?.action, samYtBefore, 'Drawer Ban for Maya must leave Sam rule untouched');
+
+    // Switch to Recent URLs in All view and verify child-labeled URLs
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-activity-web .audit-filters button')).find((b) => b.textContent.startsWith('Recent URLs'))?.click()`);
+    await cdp.waitFor(() => document.getElementById('sec-activity-web').textContent.includes('Digital Painting Tips'));
+    const urlsAllCheck = await cdp.eval(`(() => {
+      const tags = Array.from(document.querySelectorAll('#sec-activity-web .kid-tag')).map((el) => el.textContent);
+      return tags.includes('Alex') && tags.includes('Maya') && tags.includes('Sam');
+    })()`);
+    assert.equal(urlsAllCheck, true, 'All-kids Recent URLs must label visits with child tags');
+
+    // Filter down to Alex via the child selector pill and verify single-kid 7-day chart budget line geometry & Apps & Games pills
+    await cdp.eval(`document.querySelector('#tab-activity .kid-tabs button[data-kid="alex"]')?.click()`);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .bar-budget-line') !== null);
     const chartCheck = await cdp.eval(`(() => {
       const lineTop = document.querySelector('.bar-budget-line').getBoundingClientRect().top;
       const bars = Array.from(document.querySelectorAll('.bar-col .bar-fill')).map((el) => el.getBoundingClientRect().top);
       const hasBlocked = document.getElementById('tab-activity').textContent.includes('Unblock');
+      const selectedChip = document.querySelector('#tab-activity .kid-tabs button.selected')?.getAttribute('data-kid');
+      const auditText = document.getElementById('sec-activity-audit')?.textContent || '';
       // Index 3 is 2h 15m (8100s > 7200s budget), index 5 is 2h 43m (9780s > 7200s budget) -> smaller top Y than lineTop!
-      return { over3: bars[3] < lineTop, over5: bars[5] < lineTop, under0: bars[0] > lineTop, hasBlocked };
+      return {
+        over3: bars[3] < lineTop,
+        over5: bars[5] < lineTop,
+        under0: bars[0] > lineTop,
+        hasBlocked,
+        selectedChip,
+        hash: window.location.hash,
+        auditScopedToAlex: auditText.includes('App Blocked') && !auditText.includes('Household Resumed'),
+      };
     })()`);
+    assert.equal(chartCheck.selectedChip, 'alex', 'Selecting Alex pill must filter Activity to Alex');
+    assert.equal(chartCheck.hash, '#activity/alex', 'Selecting Alex pill must update hash to #activity/alex');
     assert.equal(chartCheck.over3, true, '2h 15m bar must rise above 2h 00m budget line');
     assert.equal(chartCheck.over5, true, '2h 43m bar must rise above 2h 00m budget line');
     assert.equal(chartCheck.under0, true, '1h 10m bar must stay below 2h 00m budget line');
     assert.equal(chartCheck.hasBlocked, true, 'Apps & Games must show Unblock control for blocked apps');
+    assert.equal(chartCheck.auditScopedToAlex, true, 'Single-kid Activity must scope Audit Trail to the selected child');
+
+    // Deep links: #activity/maya/websites and #activity/all/security
+    await cdp.eval(`window.location.hash = '#activity/maya/websites'`);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .kid-tabs button.selected')?.getAttribute('data-kid') === 'maya');
+    const mayaDeepCheck = await cdp.eval(`(() => {
+      const txt = document.getElementById('sec-activity-web')?.textContent || '';
+      return txt.includes('khanacademy.org') && !txt.includes('pbskids.org');
+    })()`);
+    assert.equal(mayaDeepCheck, true, 'Hash deep link #activity/maya/websites must filter directly to Maya websites');
+
+    await cdp.eval(`window.location.hash = '#activity/all/security'`);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .kid-tabs button.selected')?.getAttribute('data-kid') === 'all');
+    const secDeepCheck = await cdp.eval(`(() => {
+      const selCat = document.querySelector('#sec-activity-audit .audit-filters button.selected')?.textContent || '';
+      const txt = document.getElementById('sec-activity-audit')?.textContent || '';
+      return selCat.startsWith('Security') && txt.includes('Failed Parent PIN');
+    })()`);
+    assert.equal(secDeepCheck, true, 'Hash deep link #activity/all/security must show All kids security events');
 
     // 4. Setup tab: 01-07 numbering, OUTDATED Spoke accent button, Quiet Hours, inline Confirm
     await cdp.eval(`document.querySelector('[data-tab="settings"]').click()`);
@@ -550,7 +724,7 @@ async function main() {
     assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
 
-    // 5. Light mode & 390px narrow layout zero-overflow checks
+    // 5. Light mode & 390px narrow layout zero-overflow checks (Overview + Activity All & Single Kid)
     await fetch(`${baseUrl}/mock/theme?mode=light`);
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.documentElement.getAttribute('data-theme-mode') === 'light');
@@ -558,6 +732,14 @@ async function main() {
     await cdp.setViewport(390, 844);
     const mobileOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.equal(mobileOverflow, 0, '390px narrow Overview must have zero horizontal overflow');
+    await cdp.eval(`document.querySelector('[data-tab="activity"]').click()`);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .kid-breakdown') !== null);
+    const mobileActivityOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(mobileActivityOverflow, 0, '390px narrow All-kids Activity must have zero horizontal overflow');
+    await cdp.eval(`document.querySelector('#tab-activity .kid-tabs button[data-kid="alex"]')?.click()`);
+    await cdp.waitFor(() => document.querySelector('#tab-activity .bar-budget-line') !== null);
+    const mobileKidActivityOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(mobileKidActivityOverflow, 0, '390px narrow single-kid Activity must have zero horizontal overflow');
 
     assert.deepEqual(cdp.errors, [], `Expected zero browser errors, got: ${cdp.errors.join('; ')}`);
     console.log('UI_SMOKE_OK: all 5 tabs, dark+light themes, 1280px+390px viewports, and interactive flows passed.');

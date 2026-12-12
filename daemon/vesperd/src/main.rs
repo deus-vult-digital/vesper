@@ -653,6 +653,22 @@ mod tests {
         assert!(raw_unix_http(&web_sock, "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: stranger@example.com\r\n\r\n").await.starts_with("HTTP/1.1 403 Forbidden"));
         let r_csv = raw_unix_http(&web_sock, "GET /api/kids/alex/report.csv?days=7 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: mom@example.com\r\n\r\n").await;
         assert!(r_csv.starts_with("HTTP/1.1 200 OK") && r_csv.contains("Content-Type: text/csv") && r_csv.contains("date,active_minutes,idle_minutes,bonus_minutes"));
+        assert!(raw_unix_http(&web_sock, "GET /api/activity/report?days=7 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: stranger@example.com\r\n\r\n").await.starts_with("HTTP/1.1 403 Forbidden"));
+        let r_all_json = raw_unix_http(&web_sock, "GET /api/activity/report?days=7 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: mom@example.com\r\n\r\n").await;
+        assert!(r_all_json.starts_with("HTTP/1.1 200 OK"));
+        let body = r_all_json.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid all-kids activity report JSON");
+        assert_eq!(parsed["days"], 7);
+        assert!(parsed["children"]["alex"]["report"]["days"].as_array().is_some_and(|d| d.len() == 7));
+        assert!(parsed["children"]["sam"]["report"]["days"].as_array().is_some_and(|d| d.len() == 7));
+        let r_all_csv = raw_unix_http(&web_sock, "GET /api/activity/report.csv?days=7 HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: mom@example.com\r\n\r\n").await;
+        assert!(
+            r_all_csv.starts_with("HTTP/1.1 200 OK")
+                && r_all_csv.contains("Content-Type: text/csv")
+                && r_all_csv.contains("child,username,date,active_minutes,idle_minutes,bonus_minutes")
+                && r_all_csv.contains("alex,alex,")
+                && r_all_csv.contains("sam,sam,")
+        );
         srv.abort();
     }
 
