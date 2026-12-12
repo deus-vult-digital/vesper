@@ -280,6 +280,41 @@ fn authenticate_request(
     }
 }
 
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn build_kid_report_json(
+    state: &DaemonState,
+    admin: &PeerIdentity,
+    username: &str,
+    days: u32,
+) -> Result<Value, (u16, Value)> {
+    let screen = match state.handle_request(admin, Request::GetReport { username: username.to_string(), days }) {
+        Response::Ok { data: ResponseData::Report(r) } => r,
+        other => return Err(response_to_http(other)),
+    };
+    let apps = match state.handle_request(admin, Request::GetAppUsage { username: username.to_string(), days }) {
+        Response::Ok { data: ResponseData::AppUsage { days, .. } } => days,
+        _ => Vec::new(),
+    };
+    let (web_domains, web_visits, web_rules) = match state.handle_request(admin, Request::GetWebActivity { username: username.to_string(), days }) {
+        Response::Ok { data: ResponseData::WebActivity { domains, visits, rules, .. } } => (domains, visits, rules),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    Ok(json!({
+        "report": screen,
+        "app_usage": apps,
+        "web_domains": web_domains,
+        "web_visits": web_visits,
+        "web_rules": web_rules,
+    }))
+}
+
 async fn try_handle_download<W: AsyncWrite + Unpin>(
     w: &mut W,
     req: &HttpRequest,
@@ -309,6 +344,38 @@ async fn try_handle_download<W: AsyncWrite + Unpin>(
         .map(url_decode_segment)
         .collect();
     let segs: Vec<&str> = decoded_segs.iter().map(String::as_str).collect();
+    if let ["api", "activity", "report.csv"] = segs.as_slice() {
+        let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
+        match state.handle_request(admin, Request::ListChildren) {
+            Response::Ok { data: ResponseData::Children { children } } => {
+                let mut csv = String::from("child,username,date,active_minutes,idle_minutes,bonus_minutes\n");
+                for child in &children {
+                    if let Response::Ok { data: ResponseData::Report(report) } =
+                        state.handle_request(admin, Request::GetReport { username: child.username.clone(), days })
+                    {
+                        let name = csv_escape(&child.display_name);
+                        let user = csv_escape(&child.username);
+                        for d in &report.days {
+                            csv.push_str(&format!(
+                                "{name},{user},{},{},{},{}\n",
+                                d.date,
+                                d.active_secs / 60,
+                                d.idle_secs / 60,
+                                d.bonus_mins
+                            ));
+                        }
+                    }
+                }
+                let filename = format!("vesper-all-kids-{days}d.csv");
+                let _ = write_download(w, "text/csv; charset=utf-8", &filename, csv.as_bytes()).await;
+            }
+            other => {
+                let (st, payload) = response_to_http(other);
+                let _ = write_json(w, st, &payload, None).await;
+            }
+        }
+        return true;
+    }
     if let ["api", "kids", username, "report.csv"] = segs.as_slice() {
         let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
         match state.handle_request(admin, Request::GetReport { username: (*username).to_string(), days }) {
@@ -753,27 +820,26 @@ async fn route_api(
             let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
             run(Request::GetWebActivity { username: (*u).to_string(), days })
         }
-        ("GET", ["api", "kids", u, "report"]) => {
-            let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);
-            let screen = match state.handle_request(admin, Request::GetReport { username: (*u).to_string(), days }) {
-                Response::Ok { data: ResponseData::Report(r) } => r,
+        ("GET", ["api", "activity", "report"]) => {
+            let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
+            let children = match state.handle_request(admin, Request::ListChildren) {
+                Response::Ok { data: ResponseData::Children { children } } => children,
                 other => return response_to_http(other),
             };
-            let apps = match state.handle_request(admin, Request::GetAppUsage { username: (*u).to_string(), days }) {
-                Response::Ok { data: ResponseData::AppUsage { days, .. } } => days,
-                _ => Vec::new(),
-            };
-            let (web_domains, web_visits, web_rules) = match state.handle_request(admin, Request::GetWebActivity { username: (*u).to_string(), days }) {
-                Response::Ok { data: ResponseData::WebActivity { domains, visits, rules, .. } } => (domains, visits, rules),
-                _ => (Vec::new(), Vec::new(), Vec::new()),
-            };
-            (200, json!({
-                "report": screen,
-                "app_usage": apps,
-                "web_domains": web_domains,
-                "web_visits": web_visits,
-                "web_rules": web_rules,
-            }))
+            let mut by_kid = serde_json::Map::new();
+            for child in children {
+                if let Ok(payload) = build_kid_report_json(state, admin, &child.username, days) {
+                    by_kid.insert(child.username, payload);
+                }
+            }
+            (200, json!({ "days": days, "children": by_kid }))
+        }
+        ("GET", ["api", "kids", u, "report"]) => {
+            let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7).clamp(1, 90);
+            match build_kid_report_json(state, admin, u, days) {
+                Ok(payload) => (200, payload),
+                Err(err) => err,
+            }
         }
         ("POST", ["api", "requests", id, "resolve"]) => {
             let v = json_body!();

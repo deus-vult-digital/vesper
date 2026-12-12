@@ -160,6 +160,8 @@
     tab: "overview",
     overview: null,
     selectedKid: "",
+    activityKid: "",
+    activityAppsVisible: 15,
     enrollPreset: "balanced",
     reportCache: {},
     installedApps: null,
@@ -178,7 +180,6 @@
     appFilterSource: "all",
     appSearch: "",
     auditCategory: "all",
-    auditScopeKid: false,
     auditVisibleCount: 20,
     webActivityView: "domains",
     webActivitySearch: "",
@@ -456,6 +457,9 @@
       if (kids.length > 0 && !kids.some((k) => k.status.child.username === state.selectedKid)) {
         state.selectedKid = kids[0].status.child.username;
       }
+      if (state.activityKid && !kids.some((k) => k.status.child.username === state.activityKid)) {
+        state.activityKid = "";
+      }
       const badge = document.getElementById("reqBadge");
       const count = (data.pending_requests || []).length;
       badge.textContent = String(count);
@@ -465,7 +469,7 @@
       }
       document.getElementById("setupDot").classList.toggle("hidden", setupProgress(data.setup).allDone);
       if (!fromBackground || !isEditingForm()) renderCurrentTab();
-      if (state.tab === "activity" && state.selectedKid && !fromBackground) loadReport(state.selectedKid);
+      if (state.tab === "activity" && !fromBackground) loadActivityReports();
       if (!state.sseConnected) connectSse();
     } catch (err) {
       if (err && err.authRequired) { setAuthGate(true, ""); return; }
@@ -477,6 +481,37 @@
     if (!username) return;
     const data = await act("GET", `/api/kids/${enc(username)}/report?days=7`, undefined, null, { refresh: false });
     if (data) { state.reportCache[username] = data; if (state.tab === "activity") renderActivity(); }
+  }
+
+  async function loadAllReports() {
+    const kids = state.overview?.children || [];
+    if (kids.length === 0) return;
+    try {
+      const data = await api("GET", "/api/activity/report?days=7");
+      if (data && data.children && typeof data.children === "object") {
+        for (const [u, rep] of Object.entries(data.children)) {
+          state.reportCache[u] = rep;
+        }
+        if (state.tab === "activity") renderActivity();
+        return;
+      }
+    } catch (err) {
+      if (err && err.status !== 404) {
+        showToast(err.message);
+        return;
+      }
+    }
+    await Promise.all(kids.map((k) => loadReport(k.status.child.username)));
+  }
+
+  function loadActivityReports() {
+    const kids = state.overview?.children || [];
+    if (kids.length === 0) return;
+    if (kids.length > 1 && !state.activityKid) {
+      loadAllReports();
+    } else {
+      loadReport(state.activityKid || kids[0].status.child.username);
+    }
   }
 
   async function loadInstalledApps(force) {
@@ -532,14 +567,21 @@
       const sec = (parsed.seg2 || (!hasKid(parsed.seg1) ? parsed.seg1 : "")).toLowerCase();
       if (["schedule", "focus", "apps", "web"].includes(sec)) focusId = `sec-rules-${sec}`;
     } else if (parsed.tab === "activity") {
+      state.activityKid = "";
+      state.expandedWebDomain = "";
       if (parsed.seg1) {
-        if (parsed.seg1.toLowerCase() === "all") {
-          state.auditScopeKid = false;
+        const s1 = parsed.seg1.toLowerCase();
+        if (s1 === "all") {
+          state.activityKid = "";
         } else if (hasKid(parsed.seg1)) {
-          state.selectedKid = canonicalKid(parsed.seg1);
-          if (kids.length > 1) state.auditScopeKid = true;
-        } else if (AUDIT_CATEGORIES.some((c) => c.id === parsed.seg1.toLowerCase())) {
-          state.auditCategory = parsed.seg1.toLowerCase();
+          state.activityKid = canonicalKid(parsed.seg1);
+        } else if (s1 === "websites" || s1 === "urls") {
+          state.webActivityView = s1 === "urls" ? "urls" : "domains";
+          focusId = "sec-activity-web";
+        } else if (s1 === "apps") {
+          focusId = "sec-activity-apps";
+        } else if (AUDIT_CATEGORIES.some((c) => c.id === s1)) {
+          state.auditCategory = s1;
           state.auditVisibleCount = 20;
           focusId = "sec-activity-audit";
         }
@@ -549,6 +591,8 @@
         if (s2 === "websites" || s2 === "urls") {
           state.webActivityView = s2 === "urls" ? "urls" : "domains";
           focusId = "sec-activity-web";
+        } else if (s2 === "apps") {
+          focusId = "sec-activity-apps";
         } else if (AUDIT_CATEGORIES.some((c) => c.id === s2)) {
           state.auditCategory = s2;
           state.auditVisibleCount = 20;
@@ -598,7 +642,7 @@
         try { history.pushState(null, "", nextHash); } catch (_) { window.location.hash = nextHash; }
       }
     }
-    if (tab === "activity" && state.selectedKid) loadReport(state.selectedKid);
+    if (tab === "activity") loadActivityReports();
     if (tab === "rules" && state.installedApps === null) loadInstalledApps(false);
     renderCurrentTab();
   }
@@ -2249,59 +2293,174 @@
     mountKeepScroll(root, [toolbar, copyCard, schedForm, focusWinCard, appsCard, webCard].filter(Boolean));
   }
 
+  function selectActivityKid(username) {
+    const clean = username || "";
+    state.activityKid = clean;
+    state.expandedWebDomain = "";
+    state.activityAppsVisible = 15;
+    state.auditVisibleCount = 20;
+    const nextHash = clean ? `#activity/${enc(clean)}` : "#activity";
+    if (window.location.hash !== nextHash) {
+      try { history.pushState(null, "", nextHash); } catch (_) { window.location.hash = nextHash; }
+    }
+    loadActivityReports();
+    renderActivity();
+  }
+
   function renderActivity() {
     const root = document.getElementById("tab-activity");
     const kids = state.overview.children || [];
-    if (kids.length === 0) { mountKeepScroll(root, [el("div", { class: "card" }, el("div", { class: "empty" }, "Enroll a child in Setup to view 7-day activity reports."))]); return; }
+    if (kids.length === 0) {
+      mountKeepScroll(root, [el("div", { class: "card" }, el("div", { class: "empty" }, "Enroll a child in Setup to view 7-day activity reports."))]);
+      return;
+    }
 
-    const activeKidOverview = kids.find((k) => k.status.child.username === state.selectedKid);
-    const pillBar = renderKidPillBar((u) => { loadReport(u); renderActivity(); });
-    const repData = state.reportCache[state.selectedKid];
+    const isAllKids = kids.length > 1 && !state.activityKid;
+    const activeKidUsername = isAllKids ? "" : (state.activityKid || kids[0].status.child.username);
+    const activeKidOverview = activeKidUsername ? kids.find((k) => k.status.child.username === activeKidUsername) : null;
+    const activeKidName = activeKidOverview ? activeKidOverview.status.child.display_name : activeKidUsername;
+    const targetKids = isAllKids ? kids : (activeKidOverview ? [activeKidOverview] : []);
+
+    const pillBar = el("div", { class: "kid-tabs", role: "group", "aria-label": "Filter activity by child" },
+      kids.length > 1
+        ? btn(`All (${kids.length})`, `chip${isAllKids ? " selected" : ""}`, () => selectActivityKid(""), {
+            "data-kid": "all",
+            "aria-pressed": isAllKids ? "true" : "false",
+          })
+        : null,
+      ...kids.map((k) => {
+        const u = k.status.child.username;
+        const selected = !isAllKids && u === activeKidUsername;
+        return btn(`${k.status.child.display_name} (@${u})`, `chip${selected ? " selected" : ""}`, () => selectActivityKid(u), {
+          "data-kid": u,
+          "aria-pressed": selected ? "true" : "false",
+        });
+      })
+    );
+
+    const makeKidTag = (username, displayName) => el("button", {
+      type: "button",
+      class: "kid-tag clickable",
+      title: `Filter Activity to ${displayName}`,
+      onClick: (e) => {
+        e.stopPropagation();
+        selectActivityKid(username);
+      },
+    }, displayName);
+
+    const reportsLoaded = targetKids.length > 0 && targetKids.every((k) => Boolean(state.reportCache[k.status.child.username]));
+    const todayIso = new Date().toLocaleDateString("en-CA");
+    const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const formatDayCol = (iso) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+      if (!m) return { short: String(iso || "").slice(5), sub: "", full: String(iso || ""), isToday: false };
+      const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const isToday = iso === todayIso;
+      const wk = dayNames[dt.getDay()] || "";
+      return {
+        short: isToday ? "Today" : wk,
+        sub: `${m[2]}/${m[3]}`,
+        full: `${wk} ${m[2]}/${m[3]}`,
+        isToday,
+      };
+    };
+
+    const csvHref = isAllKids
+      ? "/api/activity/report.csv?days=7"
+      : `/api/kids/${enc(activeKidUsername)}/report.csv?days=7`;
+    const csvDownload = isAllKids
+      ? "vesper-all-kids-7d.csv"
+      : `vesper-${activeKidUsername}-7d.csv`;
+
     const chartCard = el("div", { class: "card" },
       el("div", { class: "card-head" },
-        makeEyebrow("Screen Time", "Last 7 Days"),
-        el("a", { class: "btn sm", href: `/api/kids/${enc(state.selectedKid)}/report.csv?days=7`, download: `vesper-${state.selectedKid}-7d.csv` }, "Export CSV")
+        makeEyebrow("Screen Time", isAllKids ? "All Kids · Last 7 Days" : `${activeKidName} · Last 7 Days`),
+        el("a", { class: "btn sm", href: csvHref, download: csvDownload }, "Export CSV")
       )
     );
 
-    if (!repData) {
+    let appsCard = null;
+
+    if (!reportsLoaded) {
       chartCard.appendChild(el("div", { class: "empty" }, "Loading activity report..."));
     } else {
-      const days = repData.report.days || [];
-      const totalSecs = repData.report.total_active_secs || 0;
-      const avgSecs = days.length > 0 ? Math.round(totalSecs / days.length) : 0;
-      const wdSched = (activeKidOverview?.schedules || []).find((s) => s.day_mask === 0b0011111)
-        || (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
-      const budgetMins = wdSched?.daily_limit_mins ?? null;
-      const budgetSecs = budgetMins && budgetMins > 0 ? budgetMins * 60 : 0;
-      if (wdSched && budgetSecs === 0) {
-        chartCard.appendChild(el("div", { class: "kid-sub mb-8" }, "Open daytime schedule — no overall daily cap (bedtime, Focus, app & website limits still apply)."));
+      let days = [];
+      let totalSecs = 0;
+      let budgetSecs = 0;
+      let kidTotals = [];
+
+      if (isAllKids) {
+        const dayMap = new Map();
+        for (const k of targetKids) {
+          const u = k.status.child.username;
+          const dn = k.status.child.display_name;
+          const rep = state.reportCache[u]?.report;
+          const kDays = rep?.days || [];
+          let kTotal = Number(rep?.total_active_secs || 0);
+          let kToday = Number(k.status.access?.active_secs_today || 0);
+          for (const d of kDays) {
+            const secs = Number(d.active_secs || 0);
+            let agg = dayMap.get(d.date);
+            if (!agg) {
+              agg = { date: d.date, active_secs: 0, byKid: [] };
+              dayMap.set(d.date, agg);
+            }
+            agg.active_secs += secs;
+            if (secs > 0) agg.byKid.push({ username: u, displayName: dn, active_secs: secs });
+            if (d.date === todayIso) kToday = secs;
+          }
+          if (!rep?.total_active_secs && kDays.length > 0) {
+            kTotal = kDays.reduce((acc, d) => acc + Number(d.active_secs || 0), 0);
+          }
+          totalSecs += kTotal;
+          kidTotals.push({ username: u, displayName: dn, totalSecs: kTotal, todaySecs: kToday });
+        }
+        days = Array.from(dayMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+        kidTotals.sort((a, b) => (b.totalSecs - a.totalSecs) || a.displayName.localeCompare(b.displayName));
+      } else {
+        const repData = state.reportCache[activeKidUsername];
+        days = (repData?.report?.days || []).map((d) => ({ ...d, byKid: null }));
+        totalSecs = Number(repData?.report?.total_active_secs || 0);
+        const wdSched = (activeKidOverview?.schedules || []).find((s) => s.day_mask === 0b0011111)
+          || (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
+        const budgetMins = wdSched?.daily_limit_mins ?? null;
+        budgetSecs = budgetMins && budgetMins > 0 ? budgetMins * 60 : 0;
+        if (wdSched && budgetSecs === 0) {
+          chartCard.appendChild(el("div", { class: "kid-sub mb-8" }, "Open daytime schedule — no overall daily cap (bedtime, Focus, app & website limits still apply)."));
+        }
       }
-      chartCard.appendChild(el("div", { class: "stats-row two" },
-        el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
-        el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Average"), el("div", { class: "stat-value" }, fmtSecs(avgSecs)))
-      ));
+
+      const avgSecs = days.length > 0 ? Math.round(totalSecs / days.length) : 0;
+      const todayEntry = days.find((d) => d.date === todayIso) || days.at(-1);
+      const todayTotalSecs = Number(todayEntry?.active_secs || 0);
+
+      if (isAllKids) {
+        chartCard.appendChild(el("div", { class: "stats-row" },
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Avg"), el("div", { class: "stat-value" }, fmtSecs(avgSecs))),
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Today"), el("div", { class: "stat-value" }, fmtSecs(todayTotalSecs)))
+        ));
+      } else {
+        chartCard.appendChild(el("div", { class: "stats-row two" },
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
+          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Avg"), el("div", { class: "stat-value" }, fmtSecs(avgSecs)))
+        ));
+      }
+
       const maxSecs = Math.max(60, budgetSecs, ...days.map((d) => d.active_secs));
-      const todayIso = new Date().toLocaleDateString("en-CA");
-      const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-      const formatDayCol = (iso) => {
-        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
-        if (!m) return { short: String(iso || "").slice(5), sub: "", full: String(iso || ""), isToday: false };
-        const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-        const isToday = iso === todayIso;
-        const wk = dayNames[dt.getDay()] || "";
-        return {
-          short: isToday ? "Today" : wk,
-          sub: `${m[2]}/${m[3]}`,
-          full: `${wk} ${m[2]}/${m[3]}`,
-          isToday,
-        };
-      };
       const dayMeta = days.map((d) => {
         const info = formatDayCol(d.date);
         const pct = Math.max(4, Math.round((d.active_secs / maxSecs) * 1000) / 10);
         const isOver = budgetSecs > 0 && d.active_secs > budgetSecs;
-        const tip = `${info.full}: ${fmtSecs(d.active_secs)}${budgetSecs > 0 ? ` (weekday budget ${fmtSecs(budgetSecs)})` : ""}`;
+        let tip = `${info.full}: ${fmtSecs(d.active_secs)}`;
+        if (budgetSecs > 0) {
+          tip += ` (weekday budget ${fmtSecs(budgetSecs)})`;
+        } else if (d.byKid && d.byKid.length > 0) {
+          const parts = [...d.byKid]
+            .sort((a, b) => b.active_secs - a.active_secs)
+            .map((bk) => `${bk.displayName} ${fmtSecs(bk.active_secs)}`);
+          tip += ` — ${parts.join(", ")}`;
+        }
         return { d, info, pct, isOver, tip };
       });
       const valsRow = el("div", { class: "bar-vals" }, ...dayMeta.map(({ d, tip }) =>
@@ -2326,133 +2485,293 @@
       ));
       chartCard.appendChild(el("div", { class: "bar-chart-wrap" }, valsRow, plotEl, labelsRow));
 
-      const appRows = repData.app_usage || [];
-      if (appRows.length > 0) {
-        chartCard.appendChild(el("div", { style: "margin-top:20px;" }, makeEyebrow("Apps & Games", "1-Click Rules")));
-        const prefixMap = [["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
-        const kidAppRules = activeKidOverview?.app_rules || [];
-        const matchAppRule = (a) => {
-          const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
-          const mType = hit ? hit[1] : "binary";
-          const mVal = hit ? a.app_key.slice(hit[0].length) : a.app_key;
-          const direct = kidAppRules.find((r) => r.match_type === mType && String(r.match_value || "").toLowerCase() === mVal.toLowerCase());
-          if (direct) return { rule: direct, inherited: false, mType, mVal };
-          const cat = a.category ? kidAppRules.find((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === String(a.category).toLowerCase()) : null;
-          return { rule: cat || null, inherited: Boolean(cat), mType, mVal };
-        };
-        const appRulePill = (match) => {
-          if (!match.rule) return null;
-          const r = match.rule;
-          const pref = match.inherited ? `${r.label} · ` : "";
-          if (r.action === "block") return makePill("danger", `${pref}Blocked`);
-          if (r.action === "allow") return makePill("ok", `${pref}Allowed`);
-          return makePill("ok", `${pref}${r.daily_limit_mins || 60}m/d`);
-        };
-        for (const a of appRows.slice(0, 12)) {
-          const match = matchAppRule(a);
-          const quickApp = (action, mins) => {
-            act("POST", `/api/kids/${enc(state.selectedKid)}/apps`, {
-              label: a.app_label, match_type: match.mType, match_value: match.mVal,
-              action, daily_limit_mins: mins || null,
-            }, `${action === "block" ? "Blocked" : `Limited ${mins}m/d:`} ${a.app_label}`, {
-              onSuccess: () => loadReport(state.selectedKid),
-            });
-          };
-          const removeDirectRule = (rule) =>
-            act("DELETE", `/api/apps/${enc(rule.id)}`, undefined, `Removed rule for ${rule.label}`, {
-              onSuccess: () => loadReport(state.selectedKid),
-            });
-          const controls = (match.rule && !match.inherited)
-            ? el("div", { class: "btn-row" },
-                btn(match.rule.action === "block" ? "Unblock" : match.rule.action === "limit" ? "Remove Limit" : "Remove Rule",
-                  match.rule.action === "block" ? "ok sm" : "sm", () => removeDirectRule(match.rule)),
-                match.rule.action !== "block" ? btn("Block", "danger sm", () => quickApp("block", null)) : null
-              )
-            : el("div", { class: "btn-row" },
-                btn("30m/d", "sm", () => quickApp("limit", 30)),
-                btn("1h/d", "sm", () => quickApp("limit", 60)),
-                btn("Block", "danger sm", () => quickApp("block", null))
-              );
-          chartCard.appendChild(el("div", { class: "list-row" },
-            el("div", { style: "min-width:0;flex:1;cursor:pointer;", onClick: () => navigate(`rules/${enc(state.selectedKid)}/apps`), title: "Open Apps & Games rules" },
-              el("div", { class: "audit-row-title" }, el("span", null, a.app_label), appRulePill(match)),
-              el("div", { class: "kid-sub mono" }, `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`)
-            ),
-            controls
-          ));
+      if (isAllKids && kidTotals.length > 0) {
+        const maxKidSecs = Math.max(60, ...kidTotals.map((kt) => kt.totalSecs));
+        chartCard.appendChild(el("div", { class: "kid-breakdown" },
+          makeEyebrow("By Child", "7-Day Breakdown"),
+          ...kidTotals.map((kt) => {
+            const pct = kt.totalSecs > 0 ? Math.max(3, Math.round((kt.totalSecs / maxKidSecs) * 1000) / 10) : 0;
+            return el("button", {
+              type: "button",
+              class: "kid-break-row",
+              title: `Filter Activity to ${kt.displayName}`,
+              onClick: () => selectActivityKid(kt.username),
+            },
+              el("div", { class: "kid-break-info" },
+                el("div", { class: "kid-break-name" }, kt.displayName),
+                el("div", { class: "kid-break-sub" }, `${fmtSecs(kt.todaySecs)} today`)
+              ),
+              el("div", { class: "kid-break-track" },
+                el("div", { class: "kid-break-fill", style: `width:${pct}%` })
+              ),
+              el("div", { class: "kid-break-val" }, fmtSecs(kt.totalSecs))
+            );
+          })
+        ));
+      }
+
+      // Build Apps & Games list
+      const prefixMap = [["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
+      const matchAppRule = (kidOv, a) => {
+        const kidAppRules = kidOv?.app_rules || [];
+        const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
+        const mType = hit ? hit[1] : "binary";
+        const mVal = hit ? a.app_key.slice(hit[0].length) : a.app_key;
+        const direct = kidAppRules.find((r) => r.match_type === mType && String(r.match_value || "").toLowerCase() === mVal.toLowerCase());
+        if (direct) return { rule: direct, inherited: false, mType, mVal };
+        const cat = a.category ? kidAppRules.find((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === String(a.category).toLowerCase()) : null;
+        return { rule: cat || null, inherited: Boolean(cat), mType, mVal };
+      };
+      const appRulePill = (match) => {
+        if (!match.rule) return null;
+        const r = match.rule;
+        const pref = match.inherited ? `${r.label} · ` : "";
+        if (r.action === "block") return makePill("danger", `${pref}Blocked`);
+        if (r.action === "allow") return makePill("ok", `${pref}Allowed`);
+        return makePill("ok", `${pref}${r.daily_limit_mins || 60}m/d`);
+      };
+
+      let appRows = [];
+      if (isAllKids) {
+        const appAgg = new Map();
+        for (const k of targetKids) {
+          const u = k.status.child.username;
+          const dn = k.status.child.display_name;
+          const rows = state.reportCache[u]?.app_usage || [];
+          for (const a of rows) {
+            const key = `${u}\0${a.app_key}`;
+            let agg = appAgg.get(key);
+            if (!agg) {
+              agg = {
+                username: u,
+                displayName: dn,
+                kidOverview: k,
+                app_key: a.app_key,
+                app_label: a.app_label,
+                category: a.category,
+                active_secs: 0,
+                today_secs: 0,
+                blocked_attempts: 0,
+                latest_date: a.date || "",
+              };
+              appAgg.set(key, agg);
+            }
+            const secs = Number(a.active_secs || 0);
+            agg.active_secs += secs;
+            if (a.date === todayIso) agg.today_secs += secs;
+            agg.blocked_attempts += Number(a.blocked_attempts || 0);
+            if (a.date && a.date > agg.latest_date) agg.latest_date = a.date;
+          }
         }
+        appRows = Array.from(appAgg.values()).sort((a, b) =>
+          (b.active_secs - a.active_secs) ||
+          (b.blocked_attempts - a.blocked_attempts) ||
+          String(b.latest_date).localeCompare(String(a.latest_date))
+        );
+      } else {
+        const rows = state.reportCache[activeKidUsername]?.app_usage || [];
+        appRows = rows.map((a) => ({
+          ...a,
+          username: activeKidUsername,
+          displayName: activeKidName,
+          kidOverview: activeKidOverview,
+          latest_date: a.date,
+        }));
+      }
+
+      if (appRows.length > 0) {
+        const visibleApps = appRows.slice(0, isAllKids ? state.activityAppsVisible : 12);
+        appsCard = el("div", { id: "sec-activity-apps", class: "card" },
+          makeEyebrow("Apps & Games", isAllKids ? "All Kids · 1-Click Rules" : `${activeKidName} · 1-Click Rules`),
+          ...visibleApps.map((a) => {
+            const match = matchAppRule(a.kidOverview, a);
+            const forSuffix = isAllKids ? ` for ${a.displayName}` : "";
+            const quickApp = (action, mins) => {
+              const verb = action === "block" ? "Blocked" : action === "allow" ? "Allowed" : `Limited ${mins}m/d:`;
+              act("POST", `/api/kids/${enc(a.username)}/apps`, {
+                label: a.app_label, match_type: match.mType, match_value: match.mVal,
+                action, daily_limit_mins: mins || null,
+              }, `${verb} ${a.app_label}${forSuffix}`, {
+                onSuccess: () => loadReport(a.username),
+              });
+            };
+            const removeDirectRule = (rule) =>
+              act("DELETE", `/api/apps/${enc(rule.id)}`, undefined, `Removed rule for ${rule.label}${isAllKids ? ` (${a.displayName})` : ""}`, {
+                onSuccess: () => loadReport(a.username),
+              });
+            const inheritedBlock = Boolean(match.rule && match.inherited && match.rule.action === "block");
+            const controls = (match.rule && !match.inherited)
+              ? el("div", { class: "btn-row" },
+                  btn(match.rule.action === "block" ? "Unblock" : match.rule.action === "limit" ? "Remove Limit" : "Remove Rule",
+                    match.rule.action === "block" ? "ok sm" : "sm", () => removeDirectRule(match.rule),
+                    { title: `${match.rule.action === "block" ? "Unblock" : "Remove rule for"} ${a.app_label}${forSuffix}` }),
+                  match.rule.action !== "block"
+                    ? btn("Block", "danger sm", () => quickApp("block", null), { title: `Block ${a.app_label}${forSuffix}` })
+                    : null
+                )
+              : el("div", { class: "btn-row" },
+                  btn("30m/d", "sm", () => quickApp("limit", 30), { title: `Limit ${a.app_label} to 30m/day${forSuffix}` }),
+                  btn("1h/d", "sm", () => quickApp("limit", 60), { title: `Limit ${a.app_label} to 1h/day${forSuffix}` }),
+                  inheritedBlock
+                    ? btn("Allow", "ok sm", () => quickApp("allow", null), { title: `Allow ${a.app_label} exception${forSuffix}` })
+                    : btn("Block", "danger sm", () => quickApp("block", null), { title: `Block ${a.app_label}${forSuffix}` })
+                );
+
+            let usageMeta;
+            if (isAllKids) {
+              const parts = [];
+              if (a.today_secs > 0) parts.push(`${fmtSecs(a.today_secs)} today`);
+              if (a.active_secs > a.today_secs) parts.push(`${fmtSecs(a.active_secs)} (7d)`);
+              else if (a.today_secs === 0 && a.active_secs > 0) parts.push(`${a.latest_date} · ${fmtSecs(a.active_secs)}`);
+              else if (a.active_secs === 0 && a.latest_date) parts.push(a.latest_date);
+              if (a.blocked_attempts > 0) parts.push(`${a.blocked_attempts} blocked`);
+              usageMeta = parts.join(" · ");
+            } else {
+              usageMeta = `${a.date} · ${fmtSecs(a.active_secs)}${a.blocked_attempts > 0 ? ` · ${a.blocked_attempts} blocked` : ""}`;
+            }
+
+            return el("div", { class: "list-row activity-row" },
+              el("div", {
+                class: "activity-row-main",
+                style: "cursor:pointer;",
+                onClick: () => navigate(`rules/${enc(a.username)}/apps`),
+                title: `Open ${a.displayName}'s Apps & Games rules`,
+              },
+                el("div", { class: "audit-row-title" },
+                  el("span", null, a.app_label),
+                  isAllKids ? makeKidTag(a.username, a.displayName) : null,
+                  appRulePill(match)
+                ),
+                el("div", { class: "kid-sub mono" }, usageMeta)
+              ),
+              controls
+            );
+          }),
+          isAllKids && appRows.length > visibleApps.length
+            ? el("div", { class: "audit-more" },
+                btn(`Show more (${appRows.length - visibleApps.length} remaining)`, "sm", () => {
+                  state.activityAppsVisible += 20;
+                  renderActivity();
+                })
+              )
+            : null
+        );
       }
     }
 
     // Websites & URLs Activity Card
-    const selectedEnc = enc(state.selectedKid);
-    const webDomainsRaw = repData?.web_domains || [];
-    const webVisits = repData?.web_visits || [];
-    const webRulesList = repData?.web_rules || activeKidOverview?.web_rules || [];
-    const ruleByDomain = new Map();
-    for (const r of webRulesList) {
-      if (r.action === "pause" && r.paused_until && new Date(r.paused_until).getTime() <= Date.now()) continue;
-      ruleByDomain.set(String(r.domain || "").toLowerCase(), r);
+    const rulesByKid = new Map();
+    for (const k of targetKids) {
+      const u = k.status.child.username;
+      const list = state.reportCache[u]?.web_rules || k.web_rules || [];
+      const map = new Map();
+      for (const r of list) {
+        if (r.action === "pause" && r.paused_until && new Date(r.paused_until).getTime() <= Date.now()) continue;
+        map.set(String(r.domain || "").toLowerCase(), r);
+      }
+      rulesByKid.set(u, map);
     }
+    const getKidWebRule = (username, domain) => rulesByKid.get(username)?.get(String(domain || "").toLowerCase()) || null;
 
-    const todayStr = new Date().toLocaleDateString("en-CA");
     const domainAgg = new Map();
-    for (const row of webDomainsRaw) {
-      const dom = String(row.domain || "").toLowerCase();
-      if (!dom) continue;
-      let agg = domainAgg.get(dom);
-      if (!agg) {
-        agg = { domain: dom, visits: 0, active_secs: 0, today_secs: 0, last_url: "", last_title: "", last_visited_at: null };
-        domainAgg.set(dom, agg);
+    const webVisits = [];
+    for (const k of targetKids) {
+      const u = k.status.child.username;
+      const dn = k.status.child.display_name;
+      const rep = state.reportCache[u];
+      if (!rep) continue;
+      for (const row of rep.web_domains || []) {
+        const dom = String(row.domain || "").toLowerCase();
+        if (!dom) continue;
+        let agg = domainAgg.get(dom);
+        if (!agg) {
+          agg = { domain: dom, visits: 0, active_secs: 0, today_secs: 0, last_url: "", last_title: "", last_visited_at: null, byKid: new Map() };
+          domainAgg.set(dom, agg);
+        }
+        const visits = Number(row.visits || 0);
+        const secs = Number(row.active_secs || 0);
+        agg.visits += visits;
+        agg.active_secs += secs;
+        if (row.date === todayIso) agg.today_secs += secs;
+        if (!agg.last_visited_at || (row.last_visited_at && row.last_visited_at > agg.last_visited_at)) {
+          agg.last_visited_at = row.last_visited_at || agg.last_visited_at;
+          if (row.last_url) agg.last_url = row.last_url;
+          if (row.last_title) agg.last_title = row.last_title;
+        }
+        let ke = agg.byKid.get(u);
+        if (!ke) {
+          ke = { username: u, displayName: dn, visits: 0, active_secs: 0, today_secs: 0, last_visited_at: null };
+          agg.byKid.set(u, ke);
+        }
+        ke.visits += visits;
+        ke.active_secs += secs;
+        if (row.date === todayIso) ke.today_secs += secs;
+        if (!ke.last_visited_at || (row.last_visited_at && row.last_visited_at > ke.last_visited_at)) {
+          ke.last_visited_at = row.last_visited_at || ke.last_visited_at;
+        }
       }
-      agg.visits += Number(row.visits || 0);
-      agg.active_secs += Number(row.active_secs || 0);
-      if (row.date === todayStr) agg.today_secs += Number(row.active_secs || 0);
-      if (!agg.last_visited_at || (row.last_visited_at && row.last_visited_at > agg.last_visited_at)) {
-        agg.last_visited_at = row.last_visited_at || agg.last_visited_at;
-        if (row.last_url) agg.last_url = row.last_url;
-        if (row.last_title) agg.last_title = row.last_title;
+      for (const v of rep.web_visits || []) {
+        webVisits.push({ ...v, username: u, displayName: dn });
       }
     }
+    webVisits.sort((a, b) => String(b.visited_at || "").localeCompare(String(a.visited_at || "")));
     const mergedDomains = Array.from(domainAgg.values()).sort((a, b) => (b.active_secs - a.active_secs) || (b.visits - a.visits));
 
-    const quickWebRule = (domain, action, extra, msg) =>
-      act("POST", `/api/kids/${selectedEnc}/web-rules`, { domain, action, ...extra }, msg, {
-        onSuccess: () => loadReport(state.selectedKid),
+    const quickWebRule = (username, displayName, domain, action, extra, msg) =>
+      act("POST", `/api/kids/${enc(username)}/web-rules`, { domain, action, ...extra }, `${msg}${isAllKids ? ` for ${displayName}` : ""}`, {
+        onSuccess: () => loadReport(username),
       });
-    const clearWebRule = (rule) =>
-      act("DELETE", `/api/web-rules/${enc(rule.id)}`, undefined, `Removed rule for ${rule.domain}`, {
-        onSuccess: () => loadReport(state.selectedKid),
+    const clearWebRule = (username, displayName, rule) =>
+      act("DELETE", `/api/web-rules/${enc(rule.id)}`, undefined, `Removed rule for ${rule.domain}${isAllKids ? ` (${displayName})` : ""}`, {
+        onSuccess: () => loadReport(username),
       });
 
-    const webRuleControls = (domain) => {
-      const existing = ruleByDomain.get(domain.toLowerCase());
+    const webRuleControls = (username, displayName, domain) => {
+      const existing = getKidWebRule(username, domain);
+      const forSuffix = isAllKids ? ` for ${displayName}` : "";
       if (existing) {
         const removeLbl = existing.action === "block" ? "Unblock" : existing.action === "pause" ? "Resume" : "Remove Limit";
         return el("div", { class: "btn-row" },
-          btn(removeLbl, existing.action === "block" ? "ok sm" : "sm", () => clearWebRule(existing)),
-          existing.action !== "block" ? btn("Ban", "danger sm", () => quickWebRule(domain, "block", {}, `Banned ${domain}`)) : null
+          btn(removeLbl, existing.action === "block" ? "ok sm" : "sm", () => clearWebRule(username, displayName, existing),
+            { title: `${removeLbl} ${domain}${forSuffix}` }),
+          existing.action !== "block"
+            ? btn("Ban", "danger sm", () => quickWebRule(username, displayName, domain, "block", {}, `Banned ${domain}`),
+                { title: `Ban ${domain}${forSuffix}` })
+            : null
         );
       }
       return el("div", { class: "btn-row" },
-        btn("30m/d", "sm", () => quickWebRule(domain, "limit", { daily_limit_mins: 30 }, `Limited ${domain} to 30m/day`)),
-        btn("Pause 1h", "sm", () => quickWebRule(domain, "pause", { pause_mins: 60 }, `Paused ${domain} for 1h`)),
-        btn("Ban", "danger sm", () => quickWebRule(domain, "block", {}, `Banned ${domain}`))
+        btn("30m/d", "sm", () => quickWebRule(username, displayName, domain, "limit", { daily_limit_mins: 30 }, `Limited ${domain} to 30m/day`),
+          { title: `Limit ${domain} to 30m/day${forSuffix}` }),
+        btn("Pause 1h", "sm", () => quickWebRule(username, displayName, domain, "pause", { pause_mins: 60 }, `Paused ${domain} for 1h`),
+          { title: `Pause ${domain} for 1h${forSuffix}` }),
+        btn("Ban", "danger sm", () => quickWebRule(username, displayName, domain, "block", {}, `Banned ${domain}`),
+          { title: `Ban ${domain}${forSuffix}` })
       );
     };
 
-    const webRulePill = (domain) => {
-      const r = ruleByDomain.get(domain.toLowerCase());
+    const webRulePill = (username, domain) => {
+      const r = getKidWebRule(username, domain);
       if (!r) return null;
       if (r.action === "block") return makePill("danger", "Banned");
       if (r.action === "pause") return makePill("warn", r.paused_until ? `Paused · ${fmtAuditTime(r.paused_until)}` : "Paused");
       return makePill("ok", `${r.daily_limit_mins || 30}m/d`);
     };
 
+    const formatWebTimeParts = (obj) => {
+      const parts = [];
+      if (obj.today_secs > 0) parts.push(`${fmtSecs(obj.today_secs)} today`);
+      if (obj.active_secs > obj.today_secs) parts.push(`${fmtSecs(obj.active_secs)} (7d)`);
+      else if (obj.today_secs === 0 && obj.active_secs > 0) parts.push(fmtSecs(obj.active_secs));
+      parts.push(`${obj.visits} ${obj.visits === 1 ? "visit" : "visits"}`);
+      if (obj.last_visited_at) parts.push(fmtAuditTime(obj.last_visited_at));
+      return parts.join(" · ");
+    };
+
     const webListEl = el("div", null);
     const renderWebList = () => {
       clear(webListEl);
-      if (!repData) {
+      if (!reportsLoaded) {
         webListEl.appendChild(el("div", { class: "empty" }, "Loading browsing activity..."));
         return;
       }
@@ -2463,7 +2782,8 @@
           String(v.domain || "").toLowerCase().includes(q) ||
           String(v.url || "").toLowerCase().includes(q) ||
           String(v.title || "").toLowerCase().includes(q) ||
-          String(v.browser || "").toLowerCase().includes(q)
+          String(v.browser || "").toLowerCase().includes(q) ||
+          (isAllKids && (String(v.displayName || "").toLowerCase().includes(q) || String(v.username || "").toLowerCase().includes(q)))
         );
         if (filtered.length === 0) {
           webListEl.appendChild(el("div", { class: "empty" }, q ? "No matching URLs found." : "No browser history captured yet. Vesper scans Brave, Chromium, Chrome & Firefox automatically every 30s."));
@@ -2472,13 +2792,17 @@
         for (const v of filtered.slice(0, 60)) {
           const title = (v.title || "").trim() || v.domain;
           const meta = [v.domain, v.browser, fmtAuditTime(v.visited_at)].filter(Boolean).join(" · ");
-          webListEl.appendChild(el("div", { class: "list-row", style: "align-items:flex-start;" },
-            el("div", { style: "min-width:0;flex:1;cursor:pointer;", onClick: () => copyText(v.url, "URL copied"), title: "Click to copy full URL" },
-              el("div", { class: "audit-row-title" }, el("span", null, title), webRulePill(v.domain)),
+          webListEl.appendChild(el("div", { class: "list-row activity-row" },
+            el("div", { class: "activity-row-main", style: "cursor:pointer;", onClick: () => copyText(v.url, "URL copied"), title: "Click to copy full URL" },
+              el("div", { class: "audit-row-title" },
+                el("span", null, title),
+                isAllKids ? makeKidTag(v.username, v.displayName) : null,
+                webRulePill(v.username, v.domain)
+              ),
               el("div", { class: "url-sub" }, v.url),
               el("div", { class: "kid-sub mono" }, meta)
             ),
-            webRuleControls(v.domain)
+            webRuleControls(v.username, v.displayName, v.domain)
           ));
         }
       } else {
@@ -2487,6 +2811,9 @@
           d.domain.includes(q) ||
           String(d.last_url || "").toLowerCase().includes(q) ||
           String(d.last_title || "").toLowerCase().includes(q) ||
+          (isAllKids && Array.from(d.byKid.values()).some((ke) =>
+            ke.displayName.toLowerCase().includes(q) || ke.username.toLowerCase().includes(q)
+          )) ||
           webVisits.some((v) => v.domain.toLowerCase() === d.domain && (v.url.toLowerCase().includes(q) || (v.title || "").toLowerCase().includes(q)))
         );
         if (filtered.length === 0) {
@@ -2496,40 +2823,70 @@
         for (const d of filtered.slice(0, 35)) {
           const isExp = state.expandedWebDomain === d.domain;
           const domVisits = webVisits.filter((v) => String(v.domain || "").toLowerCase() === d.domain);
-          const timeParts = [];
-          if (d.today_secs > 0) timeParts.push(`${fmtSecs(d.today_secs)} today`);
-          if (d.active_secs > d.today_secs) timeParts.push(`${fmtSecs(d.active_secs)} (7d)`);
-          else if (d.today_secs === 0 && d.active_secs > 0) timeParts.push(fmtSecs(d.active_secs));
-          timeParts.push(`${d.visits} ${d.visits === 1 ? "visit" : "visits"}`);
-          if (d.last_visited_at) timeParts.push(fmtAuditTime(d.last_visited_at));
+          const kidEntries = Array.from(d.byKid.values()).sort((a, b) => (b.active_secs - a.active_secs) || (b.visits - a.visits));
+          const isMultiKidDom = isAllKids && kidEntries.length > 1;
+          const singleKe = kidEntries[0];
+          const ruledCount = isMultiKidDom ? kidEntries.filter((ke) => Boolean(getKidWebRule(ke.username, d.domain))).length : 0;
+          const toggleExp = () => { state.expandedWebDomain = isExp ? "" : d.domain; renderWebList(); };
+
+          const rowControls = isMultiKidDom
+            ? el("div", { class: "btn-row" },
+                btn(isExp ? "Hide ▴" : `Per-child (${kidEntries.length}) ▾`, "sm", toggleExp, { title: `Manage ${d.domain} rules for each child` })
+              )
+            : webRuleControls(singleKe.username, singleKe.displayName, d.domain);
 
           const block = el("div", { class: "web-domain-block" },
-            el("div", { class: "list-row", style: "align-items:flex-start;" },
+            el("div", { class: "list-row activity-row" },
               el("div", {
-                style: "min-width:0;flex:1;cursor:pointer;",
-                onClick: () => { state.expandedWebDomain = isExp ? "" : d.domain; renderWebList(); },
-                title: domVisits.length > 0 ? "Click to show visited URLs on this site" : "",
+                class: "activity-row-main",
+                style: "cursor:pointer;",
+                onClick: toggleExp,
+                title: isMultiKidDom
+                  ? "Click to manage per-child rules and view visited URLs"
+                  : (domVisits.length > 0 ? "Click to show visited URLs on this site" : ""),
               },
                 el("div", { class: "audit-row-title" },
                   el("span", { style: "color:var(--dim);font-family:var(--mono);font-size:11px;" }, isExp ? "▾" : "▸"),
                   el("span", null, d.domain),
-                  webRulePill(d.domain)
+                  ...(isAllKids ? kidEntries.map((ke) => makeKidTag(ke.username, ke.displayName)) : []),
+                  !isMultiKidDom ? webRulePill(singleKe.username, d.domain) : null,
+                  isMultiKidDom && ruledCount > 0 ? makePill("", `${ruledCount} ${ruledCount === 1 ? "rule" : "rules"}`) : null
                 ),
-                el("div", { class: "kid-sub mono" }, timeParts.join(" · ")),
+                el("div", { class: "kid-sub mono" }, formatWebTimeParts(d)),
                 d.last_url ? el("div", { class: "url-sub" }, d.last_title ? `${d.last_title} — ${d.last_url}` : d.last_url) : null
               ),
-              webRuleControls(d.domain)
+              rowControls
             )
           );
           if (isExp) {
             const drawer = el("div", { class: "web-url-drawer" });
+            if (isMultiKidDom) {
+              drawer.appendChild(el("div", { class: "web-drawer-section" }, "Per-Child Rules"));
+              for (const ke of kidEntries) {
+                drawer.appendChild(el("div", { class: "list-row activity-row" },
+                  el("div", { class: "activity-row-main" },
+                    el("div", { class: "audit-row-title" },
+                      makeKidTag(ke.username, ke.displayName),
+                      webRulePill(ke.username, d.domain)
+                    ),
+                    el("div", { class: "kid-sub mono" }, formatWebTimeParts(ke))
+                  ),
+                  webRuleControls(ke.username, ke.displayName, d.domain)
+                ));
+              }
+              drawer.appendChild(el("div", { class: "web-drawer-divider" }));
+              drawer.appendChild(el("div", { class: "web-drawer-section" }, "Visited URLs"));
+            }
             if (domVisits.length === 0) {
               drawer.appendChild(el("div", { class: "kid-sub" }, d.last_url || "No individual URLs captured for this domain yet."));
             } else {
               for (const v of domVisits.slice(0, 15)) {
-                drawer.appendChild(el("div", { class: "list-row", style: "align-items:flex-start;" },
-                  el("div", { style: "min-width:0;flex:1;" },
-                    el("div", { class: "row-title", style: "font-size:12.5px;" }, (v.title || "").trim() || v.domain),
+                drawer.appendChild(el("div", { class: "list-row activity-row" },
+                  el("div", { class: "activity-row-main" },
+                    el("div", { class: "audit-row-title", style: "font-size:12.5px;" },
+                      el("span", null, (v.title || "").trim() || v.domain),
+                      isAllKids ? makeKidTag(v.username, v.displayName) : null
+                    ),
                     el("div", { class: "url-sub" }, v.url),
                     el("div", { class: "kid-sub mono" }, [v.browser, fmtAuditTime(v.visited_at)].filter(Boolean).join(" · "))
                   ),
@@ -2548,7 +2905,7 @@
     const webSearchInput = el("input", {
       type: "text",
       value: state.webActivitySearch,
-      placeholder: "Filter by domain, URL, or page title...",
+      placeholder: isAllKids ? "Filter by child, domain, URL, or page title..." : "Filter by domain, URL, or page title...",
       style: "margin-bottom:8px;",
     });
     webSearchInput.addEventListener("input", () => {
@@ -2556,9 +2913,10 @@
       renderWebList();
     });
 
+    const webRulesTarget = activeKidUsername || state.selectedKid || kids[0].status.child.username;
     const webActivityCard = el("div", { id: "sec-activity-web", class: "card" },
       el("div", { class: "audit-head" },
-        makeEyebrow("Websites & URLs", "Browsing Activity"),
+        makeEyebrow("Websites & URLs", isAllKids ? "All Kids · Browsing Activity" : `${activeKidName} · Browsing Activity`),
         el("div", { class: "audit-filters" },
           btn(`By Website (${mergedDomains.length})`, `chip${state.webActivityView === "domains" ? " selected" : ""}`, () => {
             state.webActivityView = "domains";
@@ -2568,7 +2926,7 @@
             state.webActivityView = "urls";
             renderActivity();
           }),
-          btn("Manage Rules →", "sm", () => navigate(`rules/${selectedEnc}/web`))
+          btn("Manage Rules →", "sm", () => navigate(`rules/${enc(webRulesTarget)}/web`))
         )
       ),
       (mergedDomains.length > 0 || webVisits.length > 0) ? webSearchInput : null,
@@ -2576,10 +2934,8 @@
     );
 
     const allAudit = state.overview.audit || [];
-    const activeKidObj = kids.find((k) => k.status.child.username === state.selectedKid);
-    const activeKidName = activeKidObj ? activeKidObj.status.child.display_name : state.selectedKid;
-    const scopedAudit = (kids.length > 1 && state.auditScopeKid && state.selectedKid)
-      ? allAudit.filter((e) => auditMatchesKid(e, state.selectedKid, activeKidName))
+    const scopedAudit = (!isAllKids && kids.length > 1 && activeKidUsername)
+      ? allAudit.filter((e) => auditMatchesKid(e, activeKidUsername, activeKidName))
       : allAudit;
 
     const catCounts = { all: scopedAudit.length, time: 0, apps: 0, web: 0, security: 0, system: 0 };
@@ -2603,19 +2959,14 @@
           state.auditVisibleCount = 20;
           renderActivity();
         });
-      }),
-      kids.length > 1
-        ? btn(state.auditScopeKid ? `Only ${activeKidName}` : `Filter: ${activeKidName}`, `chip${state.auditScopeKid ? " selected" : ""}`, () => {
-            state.auditScopeKid = !state.auditScopeKid;
-            state.auditVisibleCount = 20;
-            renderActivity();
-          }, { title: `Scope audit trail to ${activeKidName}` })
-        : null
+      })
     );
 
     const auditTargetRoute = (e) => {
       const a = String(e.action || "").toLowerCase();
-      const matchedKid = kids.find((k) => auditMatchesKid(e, k.status.child.username, k.status.child.display_name))?.status.child.username || state.selectedKid;
+      const matchedKid = kids.find((k) => auditMatchesKid(e, k.status.child.username, k.status.child.display_name))?.status.child.username
+        || activeKidUsername
+        || state.selectedKid;
       const kEnc = matchedKid ? enc(matchedKid) : "";
       if (a.startsWith("maint_job") || a.startsWith("auto_update")) return "settings/maint";
       if ((a.startsWith("web_policy") || a.startsWith("web_rule")) && kEnc) return `rules/${kEnc}/web`;
@@ -2631,13 +2982,25 @@
       return "";
     };
 
+    const auditEmptyNode = () => {
+      const msg = !isAllKids && kids.length > 1
+        ? (state.auditCategory === "all" ? `No activity events for ${activeKidName} yet.` : `No ${activeCatLabel.toLowerCase()} events for ${activeKidName} yet.`)
+        : (state.auditCategory === "all" ? "No activity events yet." : `No ${activeCatLabel.toLowerCase()} events yet.`);
+      return el("div", { class: "empty" },
+        msg,
+        !isAllKids && kids.length > 1 && allAudit.length > 0
+          ? el("span", null, " ", el("button", { type: "button", class: "inline-link", onClick: () => selectActivityKid("") }, "View all household events"))
+          : null
+      );
+    };
+
     const auditCard = el("div", { id: "sec-activity-audit", class: "card" },
       el("div", { class: "audit-head" },
-        makeEyebrow("Audit Trail", "Recent Activity"),
+        makeEyebrow("Audit Trail", isAllKids ? "All Household Events" : `${activeKidName} · Recent Activity`),
         filterChips
       ),
       ...(visibleAudit.length === 0
-        ? [el("div", { class: "empty" }, state.auditCategory === "all" ? "No activity events yet." : `No ${activeCatLabel.toLowerCase()} events yet.`)]
+        ? [auditEmptyNode()]
         : visibleAudit.map((e) => {
             const cat = classifyAuditAction(e.action);
             const actor = formatAuditActor(e.actor);
@@ -2646,14 +3009,18 @@
             const pillKind = e.severity === "severe" ? "danger" : e.severity === "warn" ? "warn" : "";
             const pillText = e.severity === "info" ? cat : e.severity;
             const targetRoute = auditTargetRoute(e);
+            const matchedKids = isAllKids
+              ? kids.filter((k) => auditMatchesKid(e, k.status.child.username, k.status.child.display_name))
+              : [];
             return el("div", {
               class: targetRoute ? "list-row clickable" : "list-row",
               onClick: targetRoute ? () => navigate(targetRoute) : null,
               title: targetRoute ? `Jump to #${targetRoute}` : "",
             },
-              el("div", { style: "min-width:0;" },
+              el("div", { style: "min-width:0;flex:1;" },
                 el("div", { class: "audit-row-title" },
                   el("span", null, formatAuditAction(e.action)),
+                  ...matchedKids.map((k) => makeKidTag(k.status.child.username, k.status.child.display_name)),
                   meta ? el("span", { class: "audit-meta" }, meta) : null
                 ),
                 el("div", { class: "kid-sub" }, e.details)
@@ -2671,7 +3038,7 @@
         : null
     );
 
-    mountKeepScroll(root, [pillBar, chartCard, webActivityCard, auditCard]);
+    mountKeepScroll(root, [pillBar, chartCard, appsCard, webActivityCard, auditCard]);
   }
 
   function renderSettings() {
