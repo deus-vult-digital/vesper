@@ -818,7 +818,7 @@ impl Store {
     pub fn record_app_blocked(&self, child_uid: u32, date: NaiveDate, app_key: &str, app_label: &str, category: Option<&str>) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO usage_app_daily (child_uid, date, app_key, app_label, category, active_secs, blocked_attempts) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)
-             ON CONFLICT(child_uid, date, app_key) DO UPDATE SET app_label = excluded.app_label, blocked_attempts = blocked_attempts + 1",
+             ON CONFLICT(child_uid, date, app_key) DO UPDATE SET app_label = excluded.app_label, category = COALESCE(excluded.category, usage_app_daily.category), blocked_attempts = blocked_attempts + 1",
             params![child_uid, date.format("%Y-%m-%d").to_string(), app_key, app_label, category],
         )?;
         Ok(())
@@ -1138,12 +1138,71 @@ impl Store {
 
     pub fn prune_infra_app_usage(&self, ignored_keys: &[&str]) -> DbResult<()> {
         for key in ignored_keys {
-            let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE app_key = ?1", params![key]);
-            let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE app_key = ?1", params![key]);
+            let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE LOWER(app_key) = LOWER(?1)", params![key]);
+            let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE LOWER(app_key) = LOWER(?1)", params![key]);
         }
-        let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE app_key LIKE 'bin:%crashpad%' OR app_key LIKE 'bin:gvfs%' OR app_key LIKE 'bin:dbus%' OR app_key LIKE 'bin:xdg-%' OR app_key LIKE 'bin:fcitx%' OR app_key LIKE 'bin:fusermount%' OR app_key LIKE 'bin:gnome-keyring%' OR app_key LIKE 'bin:at-spi%' OR app_key LIKE 'bin:hypr%' OR app_key LIKE 'bin:omarchy-%' OR app_key LIKE 'bin:wl-%'", []);
-        let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE app_key LIKE 'bin:%crashpad%' OR app_key LIKE 'bin:gvfs%' OR app_key LIKE 'bin:dbus%' OR app_key LIKE 'bin:xdg-%' OR app_key LIKE 'bin:fcitx%' OR app_key LIKE 'bin:fusermount%' OR app_key LIKE 'bin:gnome-keyring%' OR app_key LIKE 'bin:at-spi%' OR app_key LIKE 'bin:hypr%' OR app_key LIKE 'bin:omarchy-%' OR app_key LIKE 'bin:wl-%'", []);
+        const INFRA_PREDICATE: &str = "
+            LOWER(app_key) LIKE 'bin:%crashpad%'
+            OR LOWER(app_key) LIKE 'bin:gvfs%'
+            OR LOWER(app_key) LIKE 'bin:dbus%'
+            OR LOWER(app_key) LIKE 'bin:xdg-%'
+            OR LOWER(app_key) LIKE 'bin:fcitx%'
+            OR LOWER(app_key) LIKE 'bin:ibus-%'
+            OR LOWER(app_key) LIKE 'bin:fusermount%'
+            OR LOWER(app_key) LIKE 'bin:gnome-keyring%'
+            OR LOWER(app_key) LIKE 'bin:at-spi%'
+            OR LOWER(app_key) LIKE 'bin:hypr%'
+            OR LOWER(app_key) LIKE 'bin:omarchy-%'
+            OR LOWER(app_key) LIKE 'bin:wl-%'
+            OR LOWER(app_key) LIKE 'bin:systemd-%'
+            OR LOWER(app_key) LIKE 'bin:polkit%'
+            OR LOWER(app_key) LIKE 'bin:pipewire%'
+            OR LOWER(app_key) LIKE 'bin:pressure-vessel%'
+            OR LOWER(app_key) LIKE 'bin:steam-runtime%'
+            OR LOWER(app_key) LIKE 'bin:srt-%'
+            OR LOWER(app_key) LIKE 'bin:flatpak-%'
+            OR LOWER(app_key) LIKE 'bin:swayosd%'
+            OR LOWER(app_key) LIKE 'bin:swaync%'
+            OR LOWER(app_key) LIKE 'bin:kwallet%'
+            OR LOWER(app_key) LIKE 'bin:gsd-%'
+            OR LOWER(app_key) LIKE 'bin:goa-%'
+            OR LOWER(app_key) LIKE 'bin:evolution-%'
+            OR LOWER(app_key) LIKE 'bin:tracker-%'
+            OR LOWER(app_key) LIKE 'bin:localsearch%'
+            OR LOWER(app_key) LIKE 'bin:tinysparql%'
+            OR LOWER(app_key) LIKE 'bin:pinentry%'
+            OR LOWER(app_key) LIKE 'bin:uwsm%'
+            OR LOWER(app_key) LIKE 'bin:elephant%'
+            OR LOWER(app_key) LIKE 'bin:vesper%'
+            OR LOWER(app_key) LIKE 'desktop:org.omarchy.%'
+            OR LOWER(app_key) LIKE 'desktop:omarchy-%'
+            OR LOWER(app_key) = 'desktop:foot-server'
+            OR LOWER(app_key) LIKE 'desktop:vesper%'
+            OR LOWER(app_key) LIKE 'desktop:dev.deusvult.vesper%'
+            OR LOWER(app_key) LIKE 'desktop:xdg-%'
+            OR LOWER(app_key) LIKE 'desktop:polkit%'
+            OR LOWER(app_key) LIKE 'desktop:fcitx%'
+            OR LOWER(app_key) LIKE 'desktop:org.fcitx.%'
+            OR LOWER(app_key) LIKE 'desktop:blueman-%'
+        ";
+        let _ = self.conn.execute(&format!("DELETE FROM usage_app_daily WHERE {INFRA_PREDICATE}"), []);
+        let _ = self.conn.execute(&format!("DELETE FROM sync_remote_app_usage WHERE {INFRA_PREDICATE}"), []);
         Ok(())
+    }
+
+    /// One-time cleanup for keys that previously collected false positives (e.g. `bin:foot` from
+    /// Omarchy's screensaver / `foot --server` before cmdline filtering) without wiping future
+    /// legitimate sessions on subsequent restarts.
+    pub fn prune_app_usage_keys_once(&self, setting_key: &str, keys: &[&str]) -> DbResult<bool> {
+        if self.get_setting(setting_key)?.is_some() {
+            return Ok(false);
+        }
+        for key in keys {
+            let _ = self.conn.execute("DELETE FROM usage_app_daily WHERE LOWER(app_key) = LOWER(?1)", params![key]);
+            let _ = self.conn.execute("DELETE FROM sync_remote_app_usage WHERE LOWER(app_key) = LOWER(?1)", params![key]);
+        }
+        self.set_setting(setting_key, "1")?;
+        Ok(true)
     }
 
     // --- Multi-Machine Homelab Sync ---

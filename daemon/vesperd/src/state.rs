@@ -29,9 +29,10 @@ use vesper_common::protocol::{
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
 use crate::apps::{
-    LEGACY_INFRA_APP_KEYS, ProcessProvider, RunningApp, build_installed_app_maps,
-    canonical_installed_app_key, discover_installed_apps, find_matching_rule, friendly_app_label,
-    is_game_launcher, is_generic_game_store, is_steam_client, is_trackable_user_app,
+    InstalledCatalog, LEGACY_INFRA_APP_KEYS, ONE_TIME_STALE_APP_KEYS, ProcessProvider, RunningApp,
+    STALE_APP_PRUNE_SETTING_KEY, canonical_installed_app_key, discover_installed_catalog,
+    find_matching_rule, is_game_launcher, is_generic_game_store, is_steam_client,
+    is_trackable_user_app_with_index,
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release, is_newer_semver,
@@ -141,7 +142,7 @@ pub struct DaemonState {
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
-    installed_apps_cache: Mutex<Option<(Instant, Vec<InstalledApp>)>>,
+    installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
     hub_pairing: Mutex<HubPairingRegistry>,
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
@@ -156,6 +157,7 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(store: Store, grace_secs: u64, max_tick_secs: u64) -> Self {
         let _ = store.prune_infra_app_usage(LEGACY_INFRA_APP_KEYS);
+        let _ = store.prune_app_usage_keys_once(STALE_APP_PRUNE_SETTING_KEY, ONE_TIME_STALE_APP_KEYS);
         let (events, _) = broadcast::channel(256);
         let initial_theme = load_active_omarchy_theme(None);
         let initial_lan = store.get_setting(SETTING_WEB_LAN_ENABLED).ok().flatten().is_some_and(|v| v == "true");
@@ -701,24 +703,29 @@ impl DaemonState {
         env.gliff_server_installed && env.sshd_active && env.sshd_config_installed
     }
 
-    pub fn cached_local_installed_apps(&self) -> Vec<InstalledApp> {
+    pub fn cached_local_installed_catalog(&self) -> InstalledCatalog {
         let now = Instant::now();
         {
             let guard = self.installed_apps_cache.lock().expect("installed apps cache lock");
-            if let Some((at, ref apps)) = *guard
+            if let Some((at, ref catalog)) = *guard
                 && now.saturating_duration_since(at) < Duration::from_secs(300)
             {
-                return apps.clone();
+                return catalog.clone();
             }
         }
-        let fresh = discover_installed_apps();
+        let fresh = discover_installed_catalog();
         *self.installed_apps_cache.lock().expect("installed apps cache lock") = Some((now, fresh.clone()));
         fresh
     }
 
+    pub fn cached_local_installed_apps(&self) -> Vec<InstalledApp> {
+        self.cached_local_installed_catalog().apps
+    }
+
     #[cfg(test)]
     pub fn set_installed_apps_cache_for_test(&self, apps: Vec<InstalledApp>) {
-        *self.installed_apps_cache.lock().expect("installed apps cache lock") = Some((Instant::now(), apps));
+        *self.installed_apps_cache.lock().expect("installed apps cache lock") =
+            Some((Instant::now(), InstalledCatalog::from_apps(apps)));
     }
 
     /// Resolves a raw grant/request target (e.g. `steam:413150`, `category:games`,
@@ -1136,7 +1143,10 @@ impl DaemonState {
     }
 
     fn handle_discover_apps(&self) -> Response {
-        let mut apps = discover_installed_apps();
+        let fresh = discover_installed_catalog();
+        *self.installed_apps_cache.lock().expect("installed apps cache lock") =
+            Some((Instant::now(), fresh.clone()));
+        let mut apps = fresh.apps;
         let mut seen: HashSet<(AppMatchType, String, Option<String>)> = apps
             .iter()
             .map(|a| (a.match_type, a.match_value.clone(), a.device_name.clone()))
@@ -1429,9 +1439,23 @@ impl DaemonState {
                     .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
                     .unwrap_or(0)
             } else {
-                store
+                let direct = store
                     .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                if rule.match_type == AppMatchType::Binary
+                    && let Some(desk_key) = self
+                        .cached_local_installed_catalog()
+                        .index
+                        .desktop_key_for_binary(&rule.match_value)
+                    && !desk_key.eq_ignore_ascii_case(&app_key)
+                {
+                    let alt = store
+                        .pooled_app_active_secs_on_date(child, today, &desk_key, &self.sync.device_id)
+                        .unwrap_or(0);
+                    direct.saturating_add(alt)
+                } else {
+                    direct
+                }
             };
             let decision = evaluate_app_rule_at(rule, &app_key, used_secs_today, active_grants, now_local, holiday_today);
             out.push(AppLimitStatus {
@@ -3365,9 +3389,16 @@ impl DaemonState {
         let today_s = today.format("%Y-%m-%d").to_string();
         let child_by_uid: HashMap<u32, &ChildRecord> = children.iter().map(|c| (c.uid, c)).collect();
         let uids: Vec<u32> = children.iter().map(|c| c.uid).collect();
-        let running = proc_provider.list_user_apps(&uids);
-        let installed = self.cached_local_installed_apps();
-        let (known_desktop_bins, known_steam_names) = build_installed_app_maps(&installed);
+        let mut running = proc_provider.list_user_apps(&uids);
+        let mut catalog = self.cached_local_installed_catalog();
+        if let Ok(synced) = self.lock_store().list_synced_installed_apps()
+            && !synced.is_empty()
+        {
+            catalog.index.merge_installed(&synced);
+        }
+        for app in &mut running {
+            catalog.index.enrich_running_app(app);
+        }
 
         let live_pids: HashSet<u32> = running.iter().map(|a| a.pid).collect();
         self.term_sent_at.lock().expect("term lock").retain(|pid, _| live_pids.contains(pid));
@@ -3379,7 +3410,10 @@ impl DaemonState {
 
         for ((uid, app_key), instances) in grouped {
             let Some(child) = child_by_uid.get(&uid) else { continue };
-            let rep = &instances[0];
+            let rep = instances
+                .iter()
+                .find(|a| a.category.is_some())
+                .unwrap_or(&instances[0]);
             let session_active = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked && !s.idle);
             let can_accrue = session_active && allowed_active_uids.contains(&uid);
 
@@ -3395,7 +3429,7 @@ impl DaemonState {
             };
 
             let matched_rule = find_matching_rule(&rules, rep);
-            if !is_trackable_user_app(rep, matched_rule.is_some(), &known_desktop_bins) {
+            if !is_trackable_user_app_with_index(rep, matched_rule.is_some(), &catalog.index) {
                 continue;
             }
             let used_before = {
@@ -3412,8 +3446,13 @@ impl DaemonState {
                         .unwrap_or(0)
                 }
             };
-            let resolved_label = friendly_app_label(rep, &known_desktop_bins, &known_steam_names);
-            let display_label = matched_rule.map_or(resolved_label.as_str(), |r| r.label.as_str());
+            let resolved_label = catalog.index.friendly_label(rep);
+            // Category rules (e.g. "All Games", "Web Browsers") must still record and display each
+            // individual game/app's resolved name rather than collapsing every game into "All Games".
+            let display_label = match matched_rule {
+                Some(r) if r.match_type != AppMatchType::Category => r.label.as_str(),
+                _ => resolved_label.as_str(),
+            };
             let steam_game_unlock_until = if is_steam_client(rep)
                 && matched_rule.is_none_or(|r| r.match_type == AppMatchType::Category)
             {
