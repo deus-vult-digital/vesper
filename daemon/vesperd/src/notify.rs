@@ -310,20 +310,27 @@ pub fn format_request_target(raw: &str) -> String {
         };
     }
     if let Some(fp) = t.strip_prefix("flatpak:") {
-        let tail = fp.rsplit('.').next().unwrap_or(fp).trim();
-        if !tail.is_empty() {
-            return title_case_token(tail);
+        let clean = fp.trim();
+        if !clean.is_empty() {
+            return crate::apps::friendly_flatpak_fallback(clean);
         }
     }
     if let Some(bin) = t.strip_prefix("bin:") {
         let clean = bin.trim();
         if !clean.is_empty() {
-            return title_case_token(clean);
+            return crate::apps::friendly_binary_label(clean)
+                .unwrap_or_else(|| title_case_token(clean));
         }
     }
     if let Some(dt) = t.strip_prefix("desktop:") {
-        let tail = dt.trim().trim_end_matches(".desktop");
-        let tail = tail.rsplit('.').next().unwrap_or(tail);
+        let clean = dt.trim().trim_end_matches(".desktop");
+        if let Some(label) = crate::apps::friendly_binary_label(clean) {
+            return label;
+        }
+        let tail = clean.rsplit('.').next().unwrap_or(clean);
+        if let Some(label) = crate::apps::friendly_binary_label(tail) {
+            return label;
+        }
         if !tail.is_empty() {
             return title_case_token(tail);
         }

@@ -388,12 +388,18 @@ pub fn grant_target_matches_app(target: &str, app_key: &str, rule: Option<&AppRu
     if t.eq_ignore_ascii_case(app_key) {
         return true;
     }
-    // Allow a `desktop:org.example.App` unlock grant to also match a running `bin:app` process
-    // when launched without GIO_LAUNCHED_DESKTOP_FILE.
-    if let (Some(dt), Some(bin)) = (
-        t.strip_prefix("desktop:").or_else(|| t.strip_prefix("DESKTOP:")),
-        app_key.strip_prefix("bin:").or_else(|| app_key.strip_prefix("BIN:")),
-    ) {
+    // Allow a `desktop:org.example.App` unlock grant to match a running `bin:app` process
+    // (and vice versa) when launched with or without GIO_LAUNCHED_DESKTOP_FILE.
+    fn strip_desktop(s: &str) -> Option<&str> {
+        s.strip_prefix("desktop:").or_else(|| s.strip_prefix("DESKTOP:"))
+    }
+    fn strip_bin(s: &str) -> Option<&str> {
+        s.strip_prefix("bin:").or_else(|| s.strip_prefix("BIN:"))
+    }
+    if let Some((dt, bin)) = strip_desktop(t)
+        .zip(strip_bin(app_key))
+        .or_else(|| strip_desktop(app_key).zip(strip_bin(t)))
+    {
         let dt_clean = dt.trim().trim_end_matches(".desktop");
         let dt_tail = dt_clean.rsplit('.').next().unwrap_or(dt_clean);
         if dt_clean.eq_ignore_ascii_case(bin) || dt_tail.eq_ignore_ascii_case(bin) {

@@ -221,9 +221,14 @@ pub fn handle_hub_heartbeat(
             }
         }
 
-        // Record remote device's per-app usage for today.
+        // Record remote device's per-app usage for today (filtering out infra/plumbing keys
+        // in case a Spoke is still on an older release).
         for au in &req.app_usage_today {
-            if au.usage.date == today_s && !au.username.trim().is_empty() && !au.usage.app_key.trim().is_empty() {
+            if au.usage.date == today_s
+                && !au.username.trim().is_empty()
+                && !au.usage.app_key.trim().is_empty()
+                && !crate::apps::is_ignored_app_key(&au.usage.app_key)
+            {
                 let _ = store.upsert_remote_app_usage(
                     &au.username,
                     req.device_id.trim(),

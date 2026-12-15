@@ -2468,4 +2468,212 @@ mod tests {
         handle.abort();
         let _ = std::fs::remove_file(&sock);
     }
+
+    #[test]
+    fn tick_apps_preserves_individual_game_labels_enforces_desktop_games_and_prunes_stale_foot() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vesper.db");
+        let today = Local::now().date_naive();
+
+        // 1. Seed a pre-upgrade DB with historical false positives (`bin:foot`, `desktop:foot-server`,
+        //    `bin:walker`, `bin:reaper`, `bin:wine64-preloader`, `desktop:org.omarchy.screensaver`)
+        //    alongside a real game (`steam:413150`).
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.add_child(1001, "alex", "Alex").unwrap();
+            store.record_app_usage(1001, today, "bin:foot", "foot", Some("terminals"), 3600).unwrap();
+            store.record_app_usage(1001, today, "desktop:foot-server", "Foot Server", Some("terminals"), 1800).unwrap();
+            store.record_app_usage(1001, today, "desktop:org.omarchy.screensaver", "Screensaver", None, 900).unwrap();
+            store.record_app_usage(1001, today, "bin:walker", "walker", None, 600).unwrap();
+            store.record_app_usage(1001, today, "bin:reaper", "reaper", Some("games"), 300).unwrap();
+            store.record_app_usage(1001, today, "bin:wine64-preloader", "wine64-preloader", Some("games"), 300).unwrap();
+            store.record_app_usage(1001, today, "steam:413150", "Stardew Valley", Some("games"), 20).unwrap();
+        }
+
+        // 2. Starting DaemonState prunes all stale false-positive rows once while keeping Stardew Valley.
+        let state = DaemonState::new(Store::open(&db_path).unwrap(), 15, 60);
+        let after_prune = state.lock_store().app_usage_on_date(1001, today).unwrap();
+        let keys_after: Vec<&str> = after_prune.iter().map(|u| u.app_key.as_str()).collect();
+        assert_eq!(keys_after, vec!["steam:413150"], "stale false positives must be pruned on startup");
+
+        // 3. Configure an "All Games" category limit (1 min/day) and populate installed catalog
+        //    with a Steam game, Flatpak game, and a native `.desktop` game (`star-jumper`).
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        set_daily_limit(&state, &admin, "alex", 240);
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::AddAppRule {
+                    username: "alex".into(),
+                    label: "All Games".into(),
+                    match_type: AppMatchType::Category,
+                    match_value: "games".into(),
+                    action: AppAction::Limit,
+                    daily_limit_mins: Some(1),
+                    allowed_day_mask: None,
+                    allowed_window: None,
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        state.set_installed_apps_cache_for_test(vec![
+            InstalledApp {
+                label: "Stardew Valley".into(),
+                match_type: AppMatchType::SteamAppId,
+                match_value: "413150".into(),
+                source: "steam".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            InstalledApp {
+                label: "Sober".into(),
+                match_type: AppMatchType::Flatpak,
+                match_value: "org.vinegarhq.Sober".into(),
+                source: "flatpak".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            InstalledApp {
+                label: "Star Jumper".into(),
+                match_type: AppMatchType::DesktopId,
+                match_value: "star-jumper".into(),
+                source: "desktop".into(),
+                category: Some("games".into()),
+                device_name: None,
+            },
+            InstalledApp {
+                label: "Spotify".into(),
+                match_type: AppMatchType::Flatpak,
+                match_value: "com.spotify.Client".into(),
+                source: "flatpak".into(),
+                category: None,
+                device_name: None,
+            },
+        ]);
+
+        let now = Local::now();
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+
+        // Tick 1 (+10s): Stardew Valley (Steam), Star Jumper (native .desktop game launched WITHOUT
+        // GIO_LAUNCHED_DESKTOP_FILE), Spotify (Flatpak), and interactive Foot.
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(6001, 1001, "StardewValley".into(), "StardewValley".into(), None, Some("413150".into()), None),
+            RunningApp::from_metadata(6002, 1001, "star-jumper".into(), "star-jumper".into(), None, None, None),
+            RunningApp::from_metadata(6003, 1001, "spotify".into(), "spotify".into(), Some("com.spotify.Client".into()), None, None),
+            RunningApp::from_metadata(6004, 1001, "foot".into(), "foot".into(), None, None, None),
+        ]);
+        state.tick(&sess, &procs, Duration::from_secs(10), now);
+        assert!(procs.signals.lock().unwrap().is_empty(), "under 60s pooled games limit");
+
+        // Verify recorded usage has individual clean labels (NOT "All Games" or "Client" or lowercase "foot")
+        // and that Star Jumper inherited `category: "games"` from its installed `.desktop` entry!
+        let rows = state.lock_store().app_usage_on_date(1001, today).unwrap();
+        let find_row = |key: &str| rows.iter().find(|r| r.app_key == key).cloned();
+        let stardew = find_row("steam:413150").expect("Stardew Valley recorded");
+        assert_eq!(stardew.app_label, "Stardew Valley", "category rule must NOT overwrite game label with 'All Games'");
+        assert_eq!(stardew.category.as_deref(), Some("games"));
+
+        let jumper = find_row("desktop:star-jumper").expect("native .desktop game enriched to desktop:star-jumper");
+        assert_eq!(jumper.app_label, "Star Jumper");
+        assert_eq!(jumper.category.as_deref(), Some("games"));
+
+        let spotify = find_row("flatpak:com.spotify.Client").expect("Spotify Flatpak recorded");
+        assert_eq!(spotify.app_label, "Spotify", "Flatpak Spotify must not be labeled 'Client'");
+
+        let foot = find_row("bin:foot").expect("interactive Foot recorded");
+        assert_eq!(foot.app_label, "Foot");
+        assert_eq!(foot.category.as_deref(), Some("terminals"));
+
+        // Tick 2 (+30s): pooled games usage hits 60s (20s + 10s + 10s + 30s >= 60s) -> native `.desktop` game
+        // Star Jumper IS terminated under the broad `category:games` rule, while Spotify & Foot stay running!
+        let procs2 = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(6002, 1001, "star-jumper".into(), "star-jumper".into(), None, None, None),
+            RunningApp::from_metadata(6003, 1001, "spotify".into(), "spotify".into(), Some("com.spotify.Client".into()), None, None),
+            RunningApp::from_metadata(6004, 1001, "foot".into(), "foot".into(), None, None, None),
+        ]);
+        state.tick(&sess, &procs2, Duration::from_secs(30), now);
+        let sigs: Vec<u32> = procs2.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        assert!(sigs.contains(&6002), "native .desktop game must be enforced under category:games");
+        assert!(!sigs.contains(&6003) && !sigs.contains(&6004), "Spotify and Foot must not be killed by games rule");
+
+        // 4. Restarting DaemonState does NOT wipe legitimate interactive `Foot` usage recorded after
+        //    the one-time stale cleanup already ran.
+        drop(state);
+        let restarted = DaemonState::new(Store::open(&db_path).unwrap(), 15, 60);
+        let after_restart = restarted.lock_store().app_usage_on_date(1001, today).unwrap();
+        assert!(
+            after_restart.iter().any(|u| u.app_key == "bin:foot" && u.app_label == "Foot"),
+            "subsequent legitimate interactive Foot usage must persist across daemon restarts"
+        );
+    }
+
+    #[test]
+    fn hub_sync_rejects_infra_app_usage_from_older_spoke() {
+        let hub = make_state(0);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        let today_s = Local::now().date_naive().format("%Y-%m-%d").to_string();
+
+        let hb = vesper_common::protocol::SyncHeartbeatRequest {
+            device_id: "spoke-legacy".into(),
+            device_name: "Kid PC".into(),
+            version: "0.13.1".into(),
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: None,
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: None,
+            active_users: vec!["alex".into()],
+            local_users: vec![],
+            gliff_ready: false,
+            installed_apps: vec![],
+            bank_redemptions: vec![],
+            app_usage_today: vec![
+                vesper_common::protocol::ChildAppSyncUsage {
+                    username: "alex".into(),
+                    usage: vesper_common::protocol::AppUsageDay {
+                        date: today_s.clone(),
+                        app_key: "bin:walker".into(),
+                        app_label: "walker".into(),
+                        category: None,
+                        active_secs: 600,
+                        blocked_attempts: 0,
+                    },
+                },
+                vesper_common::protocol::ChildAppSyncUsage {
+                    username: "alex".into(),
+                    usage: vesper_common::protocol::AppUsageDay {
+                        date: today_s.clone(),
+                        app_key: "desktop:org.omarchy.screensaver".into(),
+                        app_label: "Screensaver".into(),
+                        category: None,
+                        active_secs: 900,
+                        blocked_attempts: 0,
+                    },
+                },
+                vesper_common::protocol::ChildAppSyncUsage {
+                    username: "alex".into(),
+                    usage: vesper_common::protocol::AppUsageDay {
+                        date: today_s,
+                        app_key: "steam:413150".into(),
+                        app_label: "Stardew Valley".into(),
+                        category: Some("games".into()),
+                        active_secs: 1200,
+                        blocked_attempts: 0,
+                    },
+                },
+            ],
+            recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
+            pin_unlocks: vec![],
+        };
+        let _ = crate::sync::handle_hub_heartbeat(&hub, hb).unwrap();
+        let store = hub.lock_store();
+        let child = store.get_child_by_username("alex").unwrap().unwrap();
+        let pooled = store.pooled_app_usage_on_date(&child, Local::now().date_naive(), &hub.sync.device_id).unwrap();
+        let keys: Vec<&str> = pooled.iter().map(|u| u.app_key.as_str()).collect();
+        assert_eq!(keys, vec!["steam:413150"], "Hub must reject infra app keys synced from older Spokes");
+    }
 }
