@@ -60,6 +60,13 @@ Ui.Panel {
   readonly property bool isUrgent: isParentView ? !famState.daemonReachable : Model.isUrgentState(famState)
   readonly property bool isWarning: isParentView ? false : Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
+  readonly property bool requestBlocked: isKidView && Model.isRequestBlocked(famState)
+  readonly property string requestBlockedHint: {
+    if (!requestBlocked) return ""
+    const spec = Model.requestBlockHintSpec(famState)
+    if (spec.key === "") return spec.fallback
+    return spec.arg !== "" ? strings.t(spec.key).arg(spec.arg) : strings.t(spec.key)
+  }
 
   function kidSummaryStatus(kid) {
     if (!kid) return ""
@@ -162,6 +169,10 @@ Ui.Panel {
     if (famState.isAdmin && !famState.callerIsChild && famState.username !== "") {
       famService.submitAdminGrant(famState.username, minutes, isDowntime ? "downtime-bypass" : "screen-time")
     } else {
+      if (root.requestBlocked) {
+        localFeedback = root.requestBlockedHint
+        return
+      }
       famService.submitTimeRequest(minutes, isDowntime ? "downtime-bypass" : "more-time", "")
     }
   }
@@ -180,7 +191,7 @@ Ui.Panel {
   }
 
   function openAppRequest(lim) {
-    if (!lim || !famService) return
+    if (!lim || !famService || root.requestBlocked) return
     var targetKey = Model.appLimitTargetKey(lim)
     if (!targetKey) return
     var label = lim.label || Model.formatAppTarget(targetKey, famState)
@@ -196,7 +207,7 @@ Ui.Panel {
   }
 
   function openSpecificGameRequest(game) {
-    if (!game || !famService || !game.appKey) return
+    if (!game || !famService || !game.appKey || root.requestBlocked) return
     var label = game.label || Model.formatAppTarget(game.appKey, famState)
     root.showGamePicker = false
     root.close()
@@ -684,7 +695,7 @@ Ui.Panel {
             delegate: Ui.CursorSurface {
               id: appLimitRow
               required property var modelData
-              readonly property bool canAsk: Model.appLimitTargetKey(modelData) !== ""
+              readonly property bool canAsk: !root.requestBlocked && Model.appLimitTargetKey(modelData) !== ""
               width: parent.width
               implicitHeight: appLimitContent.implicitHeight + Style.space(8)
               foreground: root.panelForeground
@@ -829,11 +840,12 @@ Ui.Panel {
                   delegate: Ui.CursorSurface {
                     id: gameRow
                     required property var modelData
+                    readonly property bool canAsk: !root.requestBlocked
                     width: parent.width
                     implicitHeight: gameRowInner.implicitHeight + Style.space(6)
                     foreground: root.panelForeground
                     accent: root.panelAccent
-                    hasCursor: gameRowMa.containsMouse
+                    hasCursor: gameRow.canAsk && gameRowMa.containsMouse
 
                     Item {
                       id: gameRowInner
@@ -850,7 +862,7 @@ Ui.Panel {
                         text: gameRow.modelData.label
                         elide: Text.ElideRight
                         color: root.panelForeground
-                        opacity: 0.88
+                        opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 0.88 : 0.58
                         font.family: root.uiFont
                         font.pixelSize: Style.font.bodySmall
                         anchors.left: parent.left
@@ -864,10 +876,11 @@ Ui.Panel {
                         textFormat: Text.PlainText
                         text: gameRow.modelData.allowedNow && gameRow.modelData.remainingSecs >= 0
                           ? strings.t("status.remaining").arg(Model.formatDurationCompact(gameRow.modelData.remainingSecs))
-                          : strings.t("rules.gameAsk")
+                          : (gameRow.canAsk ? strings.t("rules.gameAsk") : strings.t("rules.blocked"))
                         color: gameRow.modelData.allowedNow
                           ? (gameRow.modelData.remainingSecs >= 0 && gameRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
-                          : root.panelAccent
+                          : (gameRow.canAsk ? root.panelAccent : root.panelForeground)
+                        opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 1.0 : 0.6
                         font.family: root.uiFont
                         font.pixelSize: Style.font.bodySmall
                         font.bold: true
@@ -879,9 +892,12 @@ Ui.Panel {
                     MouseArea {
                       id: gameRowMa
                       anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.openSpecificGameRequest(gameRow.modelData)
+                      enabled: gameRow.canAsk
+                      hoverEnabled: gameRow.canAsk
+                      cursorShape: gameRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: {
+                        if (gameRow.canAsk) root.openSpecificGameRequest(gameRow.modelData)
+                      }
                     }
                   }
                 }
@@ -890,9 +906,15 @@ Ui.Panel {
           }
 
           BodyLabel {
-            visible: root.famState.activeAppLimits.length > 0 && root.famState.requestableGames.length === 0
+            visible: !root.requestBlocked && root.famState.activeAppLimits.length > 0 && root.famState.requestableGames.length === 0
             opacity: 0.52
             text: strings.t("rules.tapToAsk")
+          }
+
+          BodyLabel {
+            visible: root.requestBlocked && !Model.canRequestGeneralTime(root.famState) && root.requestBlockedHint !== ""
+            opacity: 0.78
+            text: root.requestBlockedHint
           }
 
           InfoRow {
@@ -961,13 +983,23 @@ Ui.Panel {
                 required property var modelData
                 width: (parent.width - Style.space(12)) / 3
                 text: modelData.label
-                enabled: !root.famService || !root.famService.actionBusy
+                enabled: (!root.isKidView || !root.requestBlocked) && (!root.famService || !root.famService.actionBusy)
                 onClicked: root.triggerRequest(modelData.mins)
               }
             }
           }
 
-          BodyLabel { visible: root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
+          BodyLabel {
+            visible: root.requestBlocked && root.requestBlockedHint !== ""
+            opacity: 0.78
+            text: root.requestBlockedHint
+          }
+
+          BodyLabel {
+            visible: root.localFeedback !== "" && (!root.requestBlocked || (root.famService && !root.famService.actionOk))
+            opacity: 0.78
+            text: root.localFeedback
+          }
         }
 
         Ui.PanelSeparator {

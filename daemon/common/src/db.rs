@@ -9,12 +9,12 @@ use uuid::Uuid;
 
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
-    ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, AuditEntry, AuditSeverity,
-    BankRedemption, CandidateAccount, ChildRecord, DaySchedule, DeviceMaintStatus, DeviceRecord, FocusModeState,
-    FocusWindow, Grant, GrantKind, InstalledApp, MaintAction, MaintJob, MaintJobStatus,
-    PackageSource, RemoteKey, RequestKind, RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent,
-    TimeRequest, TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule,
-    WebRuleAction, WebVisitRecord,
+    ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
+    AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildRecord, DaySchedule,
+    DeviceMaintStatus, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind, InstalledApp,
+    MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus,
+    SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay, UsageReport,
+    WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
 };
 
 #[derive(Debug, Error)]
@@ -287,6 +287,8 @@ impl Store {
             ("children", "focus_reason", "TEXT"),
             ("children", "holiday_date", "TEXT"),
             ("children", "time_bank_mins", "INTEGER NOT NULL DEFAULT 0"),
+            ("children", "synced_has_pending_request", "INTEGER NOT NULL DEFAULT 0"),
+            ("children", "request_cooldown_json", "TEXT"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -513,6 +515,70 @@ impl Store {
         let pending_s = serde_json::to_string(&RequestStatus::Pending)?;
         let count: i64 = self.conn.query_row("SELECT COUNT(*) FROM requests WHERE child_uid = ?1 AND status = ?2", params![child_uid, pending_s], |r| r.get(0))?;
         Ok(count.max(0) as usize)
+    }
+
+    pub fn first_pending_request_for_child(&self, child_uid: u32) -> DbResult<Option<TimeRequest>> {
+        let pending_s = serde_json::to_string(&RequestStatus::Pending)?;
+        self.conn
+            .query_row(
+                &format!("{REQUEST_SELECT} WHERE r.child_uid = ?1 AND r.status = ?2 ORDER BY r.created_at ASC LIMIT 1"),
+                params![child_uid, pending_s],
+                row_to_request,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_child_request_cooldown(&self, child_uid: u32) -> DbResult<Option<ApprovedRequestCooldown>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT request_cooldown_json FROM children WHERE uid = ?1",
+                params![child_uid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|s| serde_json::from_str::<ApprovedRequestCooldown>(&s).ok()))
+    }
+
+    pub fn set_child_request_cooldown(
+        &self,
+        child_uid: u32,
+        cooldown: Option<&ApprovedRequestCooldown>,
+    ) -> DbResult<()> {
+        let raw = cooldown.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE children SET request_cooldown_json = ?1 WHERE uid = ?2",
+            params![raw, child_uid],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_child_synced_has_pending_request(&self, child_uid: u32) -> DbResult<bool> {
+        let flag: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT synced_has_pending_request FROM children WHERE uid = ?1",
+                params![child_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(flag.unwrap_or(0) != 0)
+    }
+
+    pub fn set_child_request_sync_state(
+        &self,
+        child_uid: u32,
+        has_pending: bool,
+        cooldown: Option<&ApprovedRequestCooldown>,
+    ) -> DbResult<()> {
+        let raw = cooldown.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE children SET synced_has_pending_request = ?1, request_cooldown_json = ?2 WHERE uid = ?3",
+            params![i64::from(has_pending), raw, child_uid],
+        )?;
+        Ok(())
     }
 
     pub fn get_request(&self, request_id: &str) -> DbResult<Option<TimeRequest>> {
@@ -1926,5 +1992,41 @@ mod tests {
         assert!(o3.escalated_severe && o3.cooldown_secs == 30);
         assert_eq!(store.pin_cooldown_remaining_secs(1001, t0 + Duration::seconds(50)).unwrap(), 20);
         assert_eq!(store.pin_cooldown_remaining_secs(1001, t0 + Duration::seconds(75)).unwrap(), 0);
+    }
+
+    #[test]
+    fn request_cooldown_and_synced_pending_state_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_child(1001, "alex", "Alex").unwrap();
+
+        assert_eq!(store.first_pending_request_for_child(1001).unwrap(), None);
+        assert!(!store.get_child_synced_has_pending_request(1001).unwrap());
+        assert_eq!(store.get_child_request_cooldown(1001).unwrap(), None);
+
+        let req = store
+            .create_request(1001, RequestKind::UnlockApp, Some("steam:413150".into()), 30, None)
+            .unwrap();
+        assert_eq!(
+            store.first_pending_request_for_child(1001).unwrap().unwrap().id,
+            req.id
+        );
+
+        let now = Utc::now();
+        let cd = ApprovedRequestCooldown {
+            request_id: req.id.clone(),
+            kind: RequestKind::UnlockApp,
+            target: Some("steam:413150".into()),
+            approved_at: now,
+            expires_at: now + Duration::minutes(30),
+            budget_date: None,
+            budget_target_secs: None,
+        };
+        store.set_child_request_sync_state(1001, true, Some(&cd)).unwrap();
+        assert!(store.get_child_synced_has_pending_request(1001).unwrap());
+        assert_eq!(store.get_child_request_cooldown(1001).unwrap().as_ref(), Some(&cd));
+
+        store.set_child_request_sync_state(1001, false, None).unwrap();
+        assert!(!store.get_child_synced_has_pending_request(1001).unwrap());
+        assert_eq!(store.get_child_request_cooldown(1001).unwrap(), None);
     }
 }

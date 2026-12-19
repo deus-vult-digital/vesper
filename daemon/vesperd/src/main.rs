@@ -2035,6 +2035,25 @@ mod tests {
         assert!(!sig2.contains(&9202), "approved per-app Sober unlock must allow Sober");
         assert!(sig2.contains(&9201), "per-app Sober unlock must not unlock Steam/other games");
 
+        // Immediate follow-up request is rate-limited while the 20m Sober unlock has >10m remaining.
+        assert!(matches!(
+            state.handle_request(&child, Request::SubmitRequest {
+                kind: RequestKind::UnlockApp,
+                target: Some("category:games".into()),
+                requested_mins: 30,
+                note: Some("Too early".into()),
+            }),
+            Response::Error { code: ErrorCode::RateLimited, .. }
+        ));
+
+        // Advance the Sober cooldown so it is within the 10-minute re-request window (9m left).
+        {
+            let store = state.lock_store();
+            let mut cd = store.get_child_request_cooldown(1001).unwrap().expect("cooldown recorded");
+            cd.expires_at = chrono::Utc::now() + chrono::Duration::minutes(9);
+            store.set_child_request_cooldown(1001, Some(&cd)).unwrap();
+        }
+
         // 3. Child requests All Games ("category:games") for +30m, parent approves, then parent adds +15m (stacks to ~45m!).
         let games_req_id = match state.handle_request(&child, Request::SubmitRequest {
             kind: RequestKind::UnlockApp,
@@ -2675,5 +2694,166 @@ mod tests {
         let pooled = store.pooled_app_usage_on_date(&child, Local::now().date_naive(), &hub.sync.device_id).unwrap();
         let keys: Vec<&str> = pooled.iter().map(|u| u.app_key.as_str()).collect();
         assert_eq!(keys, vec!["steam:413150"], "Hub must reject infra app keys synced from older Spokes");
+    }
+
+    #[test]
+    fn request_rate_limits_enforce_single_pending_and_ten_min_reask_across_all_kinds() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let alex = PeerIdentity::synthetic(1001, "alex", false);
+        let maya = PeerIdentity::synthetic(1002, "maya", false);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        enroll(&state, &admin, "maya", 1002, "Maya");
+        // 60m daily limit, no bedtime window so tests are time-of-day independent.
+        set_daily_limit(&state, &admin, "alex", 60);
+        set_daily_limit(&state, &admin, "maya", 60);
+
+        let today = Local::now().date_naive();
+        state.lock_store().record_usage(1001, today, 60 * 60, 0).unwrap();
+
+        // 1. Alex submits one MoreTime request -> allowed; second concurrent request -> RateLimited.
+        let req1 = match state.handle_request(&alex, Request::SubmitRequest {
+            kind: RequestKind::MoreTime,
+            target: None,
+            requested_mins: 30,
+            note: Some("Finishing homework".into()),
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected first request ok, got {other:?}"),
+        };
+        assert!(matches!(
+            state.handle_request(&alex, Request::SubmitRequest {
+                kind: RequestKind::UnlockApp,
+                target: Some("category:games".into()),
+                requested_mins: 15,
+                note: None,
+            }),
+            Response::Error { code: ErrorCode::RateLimited, .. }
+        ));
+
+        // ChildStatus surfaces PendingRequest eligibility for Alex while Maya remains unaffected.
+        match state.handle_request(&alex, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert!(!children[0].request_eligibility.allowed);
+                assert_eq!(
+                    children[0].request_eligibility.reason,
+                    Some(vesper_common::protocol::RequestBlockReason::PendingRequest)
+                );
+            }
+            other => panic!("unexpected alex status: {other:?}"),
+        }
+        assert!(matches!(
+            state.handle_request(&maya, Request::SubmitRequest {
+                kind: RequestKind::MoreTime,
+                target: None,
+                requested_mins: 15,
+                note: None,
+            }),
+            Response::Ok { data: ResponseData::Request(_) }
+        ));
+
+        // 2. Denying Alex's pending request clears the block immediately.
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest { request_id: req1, approve: false, override_mins: None }),
+            Response::Ok { .. }
+        ));
+        let req2 = match state.handle_request(&alex, Request::SubmitRequest {
+            kind: RequestKind::MoreTime,
+            target: None,
+            requested_mins: 30,
+            note: None,
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected request after denial, got {other:?}"),
+        };
+
+        // 3. Approving +30m MoreTime blocks Alex until 10m before screen time expires (after 20m active use).
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest { request_id: req2, approve: true, override_mins: None }),
+            Response::Ok { .. }
+        ));
+        match state.handle_request(&alex, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let elig = &children[0].request_eligibility;
+                assert!(!elig.allowed);
+                assert_eq!(elig.reason, Some(vesper_common::protocol::RequestBlockReason::ApprovedCooldown));
+                assert_eq!(elig.wait_secs, 20 * 60);
+            }
+            other => panic!("unexpected status after approve: {other:?}"),
+        }
+        assert!(matches!(
+            state.handle_request(&alex, Request::SubmitRequest {
+                kind: RequestKind::MoreTime,
+                target: None,
+                requested_mins: 15,
+                note: None,
+            }),
+            Response::Error { code: ErrorCode::RateLimited, .. }
+        ));
+
+        // After 19m active use (11m left), still blocked.
+        state.lock_store().record_usage(1001, today, 19 * 60, 0).unwrap();
+        assert!(matches!(
+            state.handle_request(&alex, Request::SubmitRequest {
+                kind: RequestKind::MoreTime,
+                target: None,
+                requested_mins: 15,
+                note: None,
+            }),
+            Response::Error { code: ErrorCode::RateLimited, .. }
+        ));
+
+        // After 1 more minute (10m left), eligible again!
+        state.lock_store().record_usage(1001, today, 60, 0).unwrap();
+        let req3 = match state.handle_request(&alex, Request::SubmitRequest {
+            kind: RequestKind::DowntimeBypass,
+            target: None,
+            requested_mins: 30,
+            note: None,
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected request at 10m left, got {other:?}"),
+        };
+
+        // 4. Approving DowntimeBypass with override_mins=10 leaves <=10m -> immediately eligible again.
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest { request_id: req3, approve: true, override_mins: Some(10) }),
+            Response::Ok { .. }
+        ));
+        let req4 = match state.handle_request(&alex, Request::SubmitRequest {
+            kind: RequestKind::UnlockApp,
+            target: Some("steam:413150".into()),
+            requested_mins: 30,
+            note: None,
+        }) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected request after 10m override, got {other:?}"),
+        };
+
+        // 5. Approving +30m UnlockApp blocks until 10m before grant expiry.
+        assert!(matches!(
+            state.handle_request(&admin, Request::ResolveRequest { request_id: req4, approve: true, override_mins: None }),
+            Response::Ok { .. }
+        ));
+        match state.handle_request(&alex, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let elig = &children[0].request_eligibility;
+                assert!(!elig.allowed);
+                assert_eq!(elig.reason, Some(vesper_common::protocol::RequestBlockReason::ApprovedCooldown));
+                assert!(elig.wait_secs >= 19 * 60 && elig.wait_secs <= 20 * 60);
+                assert!(elig.retry_at.is_some());
+                assert!(elig.grant_expires_at.is_some());
+            }
+            other => panic!("unexpected status after app unlock approve: {other:?}"),
+        }
+        assert!(matches!(
+            state.handle_request(&alex, Request::SubmitRequest {
+                kind: RequestKind::MoreTime,
+                target: None,
+                requested_mins: 15,
+                note: None,
+            }),
+            Response::Error { code: ErrorCode::RateLimited, .. }
+        ));
     }
 }

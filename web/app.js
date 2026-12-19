@@ -49,6 +49,7 @@
     request_synced: "Time Requested",
     request_approved: "Request Approved",
     request_denied: "Request Denied",
+    request_rate_limited: "Request Rate-Limited",
     schedule_updated: "Schedule Updated",
     child_locked: "Account Locked",
     child_unlocked: "Account Unlocked",
@@ -807,6 +808,53 @@
       || String(kind || "request").replace(/_/g, " ");
   }
 
+  function requestCooldownInfo(username, elig) {
+    if (!elig || elig.allowed !== false) return null;
+    const reason = elig.reason || "";
+    const isCooldown = reason === "approved_cooldown";
+    const isPending = reason === "pending_request";
+    const waitSecs = Number(elig.wait_secs) || 0;
+    const waitText = waitSecs > 0 ? fmtSecs(waitSecs) : "";
+    const retryTime = elig.retry_at ? fmtAuditTime(elig.retry_at) : "";
+    const expiresTime = elig.grant_expires_at ? fmtAuditTime(elig.grant_expires_at) : "";
+    const targetLabel = elig.active_target ? formatTargetLabel(username, elig.active_target) : "";
+    const grantLabel = elig.active_kind === "unlock_app" && targetLabel
+      ? `App unlock · ${targetLabel}`
+      : (elig.active_kind ? formatRequestKind(elig.active_kind) : (isPending ? "Pending request" : "Approved request"));
+    const pillText = isCooldown
+      ? (waitText ? `Cooldown ${waitText}` : "Cooldown")
+      : (isPending ? "Req Pending" : "Requests Paused");
+    let detail = "";
+    if (isPending) {
+      detail = "Request already pending — new requests paused until resolved";
+    } else if (isCooldown) {
+      if (retryTime && expiresTime) {
+        detail = `Can request again at ${retryTime} (10m before ${expiresTime} expiry)`;
+      } else if (retryTime) {
+        detail = `Can request again at ${retryTime}`;
+      } else if (waitText) {
+        detail = `Can request again after ${waitText} of active use (10m before grant ends)`;
+      } else {
+        detail = elig.message || "Waiting until 10m before approved time expires";
+      }
+    } else {
+      detail = elig.message || "Requests temporarily paused";
+    }
+    return {
+      reason,
+      isCooldown,
+      isPending,
+      waitSecs,
+      waitText,
+      retryTime,
+      expiresTime,
+      grantLabel,
+      pillText,
+      detail,
+      summaryLine: `${grantLabel} · ${detail}`,
+    };
+  }
+
   function renderRequestCard(r, featured) {
     const kidName = childDisplayName(r.username);
     const targetLabel = r.target ? formatTargetLabel(r.username, r.target) : "";
@@ -1177,6 +1225,7 @@
 
       const remoteHost = st.active_ssh_host || state.overview.remote?.tailscale_host || window.location.hostname || "localhost";
       const activeRemote = st.active_remote_session || null;
+      const reqCooldown = requestCooldownInfo(child.username, st.request_eligibility);
 
       const schedStatLabel = access.allowed && access.limited_by_window && access.window_ends_at
         ? `Bedtime ${access.window_ends_at}`
@@ -1203,6 +1252,11 @@
             st.time_bank_mins > 0 ? makePill("ok", `Bank ${st.time_bank_mins}m`) : null,
             st.holiday_today ? makePill("ok", "No School") : null,
             focusMode ? el("span", { class: "pill plan clickable", onClick: () => navigate(`rules/${uEnc}/focus`), title: "Manage Focus Mode & schedules" }, el("i"), `${focusMode.reason ? `Focus: ${focusMode.reason}` : "Focus Mode"}${focusMode.scheduled ? " (Auto)" : ""}`) : null,
+            reqCooldown ? el("span", {
+              class: "pill warn clickable",
+              onClick: () => navigate("requests"),
+              title: reqCooldown.summaryLine,
+            }, el("i"), reqCooldown.pillText) : null,
             activeRemote ? makePill("warn", `${activeRemote.guardian_name} viewing`) : null,
             makePill(pillKind, pillText)
           )
@@ -1393,11 +1447,53 @@
   function renderRequests() {
     const root = document.getElementById("tab-requests");
     const reqs = state.overview.pending_requests || [];
+    const kids = state.overview.children || [];
+    const pendingUsernames = new Set(reqs.map((r) => r.username));
+    const cooldownEntries = kids
+      .map((item) => {
+        const st = item.status;
+        const info = requestCooldownInfo(st.child.username, st.request_eligibility);
+        return info ? { st, info } : null;
+      })
+      .filter((entry) => entry && (entry.info.isCooldown || !pendingUsernames.has(entry.st.child.username)))
+      .sort((a, b) => a.st.child.display_name.localeCompare(b.st.child.display_name));
+
+    const out = [];
     if (reqs.length === 0) {
-      mountKeepScroll(root, [el("div", { class: "card" }, makeEyebrow("Inbox", "All clear"), el("div", { class: "empty" }, "No pending screen-time or app unlock requests right now. New requests appear here instantly over SSE."))]);
-      return;
+      out.push(el("div", { class: "card" },
+        makeEyebrow("Inbox", "All clear"),
+        el("div", { class: "empty" }, "No pending screen-time or app unlock requests right now. New requests appear here instantly over SSE.")
+      ));
+    } else {
+      out.push(makeEyebrow("Pending Approvals", `${reqs.length} waiting`), ...reqs.map((r) => renderRequestCard(r, true)));
     }
-    mountKeepScroll(root, [makeEyebrow("Pending Approvals", `${reqs.length} waiting`), ...reqs.map((r) => renderRequestCard(r, true))]);
+
+    if (cooldownEntries.length > 0) {
+      out.push(el("div", { id: "sec-requests-cooldowns", class: "card" },
+        makeEyebrow("Request Cooldowns", `${cooldownEntries.length} active`),
+        el("div", { class: "kid-sub mb-8" }, "Approved requests pause new requests until 10 minutes before the granted time expires."),
+        ...cooldownEntries.map(({ st, info }) => {
+          const child = st.child;
+          const uEnc = enc(child.username);
+          return el("div", {
+            class: "list-row clickable",
+            onClick: () => navigate(`activity/${uEnc}`),
+            title: `View ${child.display_name}'s activity`,
+          },
+            el("div", { style: "min-width:0;flex:1;" },
+              el("div", { class: "audit-row-title" },
+                el("span", null, child.display_name),
+                el("span", { class: "audit-meta" }, `@${child.username} · ${info.grantLabel}`)
+              ),
+              el("div", { class: "kid-sub" }, info.detail)
+            ),
+            makePill("warn", info.pillText)
+          );
+        })
+      ));
+    }
+
+    mountKeepScroll(root, out);
   }
 
   function renderKidPillBar(onSelect) {

@@ -613,4 +613,122 @@ TestCase {
     compare(payload.targetUser, "sam")
     verify(!payload.enforced)
   }
+
+  function test_request_eligibility_parsing_and_block_helpers() {
+    var baseChild = {
+      child: { uid: 1001, username: "alex", display_name: "Alex", enabled: true },
+      online: true,
+      session_locked: false,
+      idle: false,
+      pending_requests: 0,
+      access: {
+        allowed: true,
+        active_secs_today: 1800,
+        daily_limit_secs: 3600,
+        bonus_secs_today: 0,
+        remaining_secs: 1800,
+        warning_level: "none",
+        lock_reason: null
+      }
+    }
+
+    function parseWith(childPatch, isAdmin, callerIsChild) {
+      return Model.parseStatusResponse(JSON.stringify({
+        type: "ok",
+        data: {
+          kind: "status",
+          payload: {
+            managed: true,
+            is_admin: isAdmin,
+            caller_is_child: callerIsChild,
+            children: [Object.assign({}, baseChild, childPatch)]
+          }
+        }
+      }))
+    }
+
+    // Eligible by default
+    var okSt = parseWith({ request_eligibility: { allowed: true, wait_secs: 0 } }, false, true)
+    verify(okSt.requestAllowed)
+    verify(!Model.isRequestBlocked(okSt))
+    compare(okSt.requestBlockReason, "")
+    compare(okSt.requestWaitSecs, 0)
+    compare(Model.requestBlockHintSpec(okSt).key, "")
+
+    // Pending request blocks kid
+    var pendSt = parseWith({
+      pending_requests: 1,
+      request_eligibility: {
+        allowed: false,
+        reason: "pending_request",
+        wait_secs: 0,
+        active_kind: "more_time",
+        message: "A time request is already pending parent approval."
+      }
+    }, false, true)
+    verify(!pendSt.requestAllowed)
+    verify(Model.isRequestBlocked(pendSt))
+    compare(pendSt.requestBlockReason, "pending_request")
+    compare(pendSt.requestActiveKind, "more_time")
+    compare(Model.requestBlockHintSpec(pendSt).key, "request.pendingNotice")
+
+    // Wall-clock approved cooldown (e.g. UnlockApp / DowntimeBypass)
+    var wallSt = parseWith({
+      pending_requests: 0,
+      request_eligibility: {
+        allowed: false,
+        reason: "approved_cooldown",
+        wait_secs: 1200,
+        retry_at: "2026-12-19T20:20:00Z",
+        grant_expires_at: "2026-12-19T20:30:00Z",
+        active_kind: "unlock_app",
+        active_target: "steam:413150",
+        message: "<b>You can request again in 20m</b>"
+      }
+    }, false, true)
+    verify(!wallSt.requestAllowed)
+    verify(Model.isRequestBlocked(wallSt))
+    compare(wallSt.requestBlockReason, "approved_cooldown")
+    compare(wallSt.requestWaitSecs, 1200)
+    compare(wallSt.requestRetryAt, "2026-12-19T20:20:00Z")
+    compare(wallSt.requestGrantExpiresAt, "2026-12-19T20:30:00Z")
+    compare(wallSt.requestActiveTarget, "steam:413150")
+    compare(wallSt.requestBlockMessage, "bYou can request again in 20m/b")
+    var wallSpec = Model.requestBlockHintSpec(wallSt)
+    compare(wallSpec.key, "request.cooldownWait")
+    compare(wallSpec.arg, "20m")
+
+    // Usage-based screen-time cooldown (retry_at null)
+    var usageSt = parseWith({
+      pending_requests: 0,
+      request_eligibility: {
+        allowed: false,
+        reason: "approved_cooldown",
+        wait_secs: 900,
+        retry_at: null,
+        grant_expires_at: null,
+        active_kind: "more_time"
+      }
+    }, false, true)
+    verify(Model.isRequestBlocked(usageSt))
+    compare(usageSt.requestWaitSecs, 900)
+    compare(usageSt.requestRetryAt, "")
+    var usageSpec = Model.requestBlockHintSpec(usageSt)
+    compare(usageSpec.key, "request.cooldownScreenTime")
+    compare(usageSpec.arg, "15m")
+
+    // Legacy daemon without request_eligibility falls back to pending_requests > 0
+    var legacyPend = parseWith({ pending_requests: 1 }, false, true)
+    verify(!legacyPend.requestAllowed)
+    verify(Model.isRequestBlocked(legacyPend))
+    compare(legacyPend.requestBlockReason, "pending_request")
+
+    // Parent view is never blocked by child request rate limits
+    var parentSt = parseWith({
+      pending_requests: 1,
+      request_eligibility: { allowed: false, reason: "approved_cooldown", wait_secs: 1200 }
+    }, true, false)
+    verify(Model.isParentView(parentSt))
+    verify(!Model.isRequestBlocked(parentSt))
+  }
 }

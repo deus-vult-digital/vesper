@@ -40,6 +40,7 @@ function findChrome() {
 function buildFixture() {
   const now = new Date();
   const iso = (minsAgo = 0) => new Date(now.getTime() - minsAgo * 60000).toISOString();
+  const isoAhead = (minsAhead = 0) => new Date(now.getTime() + minsAhead * 60000).toISOString();
   const dayStr = (daysAgo) => {
     const d = new Date(now.getTime() - daysAgo * 86400000);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -109,6 +110,16 @@ function buildFixture() {
           time_bank_mins: 45, holiday_today: false, remote_enabled: true,
           focus_mode: { active: true, reason: 'Homework', pause_budget: true, scheduled: false },
           access: { allowed: true, active_secs_today: 4320, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 2880, warning_level: 'none', limited_by_window: false },
+          request_eligibility: {
+            allowed: false,
+            reason: 'approved_cooldown',
+            wait_secs: 1200,
+            retry_at: isoAhead(20),
+            grant_expires_at: isoAhead(30),
+            active_kind: 'unlock_app',
+            active_target: 'steam:413150',
+            message: 'Approved app unlock active; can request again 10m before expiry',
+          },
           app_usage_today: [{ app_key: 'steam:413150', app_label: 'Stardew Valley', active_secs: 2520, blocked_attempts: 0 }],
         },
         schedules: [
@@ -129,6 +140,13 @@ function buildFixture() {
           online: true, session_locked: false, idle: false, active_device_name: 'maya-desktop',
           time_bank_mins: 30, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
           access: { allowed: true, active_secs_today: 3180, daily_limit_secs: 10800, bonus_secs_today: 0, remaining_secs: 4200, warning_level: 'none', limited_by_window: true, window_ends_at: '21:30' },
+          request_eligibility: {
+            allowed: false,
+            reason: 'pending_request',
+            wait_secs: 0,
+            active_kind: 'more_time',
+            message: 'A request is already pending for Maya',
+          },
           app_usage_today: [],
         },
         schedules: [
@@ -192,6 +210,13 @@ function buildFixture() {
           online: false, session_locked: false, idle: false, active_device_name: 'sam-laptop',
           time_bank_mins: 0, holiday_today: false, remote_enabled: false, focus_mode: { active: false },
           access: { allowed: true, active_secs_today: 900, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 2700, warning_level: 'none', limited_by_window: false },
+          request_eligibility: {
+            allowed: false,
+            reason: 'approved_cooldown',
+            wait_secs: 900,
+            active_kind: 'more_time',
+            message: 'Approved extra time active; can request again 10m before expiry',
+          },
           app_usage_today: [],
         },
         schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }],
@@ -202,6 +227,7 @@ function buildFixture() {
     ],
     audit: [
       { timestamp: iso(4), severity: 'info', actor: 'maya', action: 'request_created', details: 'maya requested +20m' },
+      { timestamp: iso(8), severity: 'info', actor: 'alex', action: 'request_rate_limited', details: 'rate-limited alex request during cooldown' },
       { timestamp: iso(12), severity: 'warn', actor: 'alex', action: 'app_blocked', details: 'blocked Discord for alex' },
       { timestamp: iso(25), severity: 'warn', actor: 'sam', action: 'pin_unlock_failed', details: 'failed parent PIN attempt on sam-laptop' },
       { timestamp: iso(40), severity: 'info', actor: 'jordan', action: 'family_resumed', details: 'resumed household devices' },
@@ -517,9 +543,17 @@ async function main() {
       const samCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Sam');
       const samUnlimitedStrip = samCard?.querySelector('.unlimited-strip')?.textContent || '';
       const samHasProgress = Boolean(samCard?.querySelector('.progress-track'));
+      const alexCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Alex');
+      const mayaCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Maya');
+      const zoeCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Zoe');
+      const alexPills = Array.from(alexCard?.querySelectorAll('.pill') || []).map((p) => p.textContent);
+      const alexCooldownWarn = Boolean(Array.from(alexCard?.querySelectorAll('.pill.warn') || []).some((p) => p.textContent === 'Cooldown 20m'));
+      const mayaPills = Array.from(mayaCard?.querySelectorAll('.pill') || []).map((p) => p.textContent);
+      const zoePills = Array.from(zoeCard?.querySelectorAll('.pill') || []).map((p) => p.textContent);
+      const zoeCooldownWarn = Boolean(Array.from(zoeCard?.querySelectorAll('.pill.warn') || []).some((p) => p.textContent === 'Cooldown 15m'));
       const reqTitles = Array.from(document.querySelectorAll('#tab-overview .card.hotp .kid-name')).map((n) => n.textContent);
       const subTitle = document.getElementById('topSub')?.textContent || '';
-      return { overflow, wrappedRows, misalignedStats, kidOrder, samUnlimitedStrip, samHasProgress, reqTitles, subTitle };
+      return { overflow, wrappedRows, misalignedStats, kidOrder, samUnlimitedStrip, samHasProgress, alexPills, alexCooldownWarn, mayaPills, zoePills, zoeCooldownWarn, reqTitles, subTitle };
     })()`);
     assert.equal(ov.overflow, 0, 'Desktop Overview must have zero horizontal overflow');
     assert.equal(ov.wrappedRows, 0, 'All 5 child card action rows must stay on one line at 1280px');
@@ -527,9 +561,44 @@ async function main() {
     assert.deepEqual(ov.kidOrder, ['Leo', 'Alex', 'Maya', 'Sam', 'Zoe'], '5-kid Overview must sort locked -> active -> offline');
     assert.equal(ov.samHasProgress, false, 'Open Daytime child card must show unlimited strip instead of empty 0% progress bar');
     assert.equal(ov.samUnlimitedStrip.includes('Open Daytime') && ov.samUnlimitedStrip.includes('Games & Chat blocked') && ov.samUnlimitedStrip.includes('4 sites'), true, 'Open Daytime strip must concisely summarize blocked rules and site count');
+    assert.equal(ov.alexPills.includes('Cooldown 20m'), true, 'Alex card must show approved request cooldown pill');
+    assert.equal(ov.alexCooldownWarn, true, 'Alex Overview cooldown pill must use warn styling');
+    assert.equal(ov.mayaPills.includes('Req Pending'), true, 'Maya card must show pending request pill');
+    assert.equal(ov.zoePills.includes('Cooldown 15m'), true, 'Zoe card must show active-use cooldown pill');
+    assert.equal(ov.zoeCooldownWarn, true, 'Zoe Overview cooldown pill must use warn styling');
     assert.equal(ov.reqTitles[0], 'Maya asked for +20m', 'Request card must display child display name');
     assert.equal(ov.reqTitles[1], 'Sam asked to unlock Stardew Valley (+30m)', 'App unlock request card must resolve steam:413150 to Stardew Valley');
     assert.equal(ov.subTitle, 'Guardian Console', 'Overview subheader must read Guardian Console');
+
+    // Clicking a child's Cooldown pill navigates to Requests tab with the Request Cooldowns card
+    await cdp.eval(`(() => {
+      const alexCard = Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === 'Alex');
+      Array.from(alexCard.querySelectorAll('.pill')).find((p) => p.textContent === 'Cooldown 20m')?.click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('sec-requests-cooldowns') !== null && document.querySelector('[data-tab="requests"].active') !== null);
+    const reqTabCheck = await cdp.eval(`(() => {
+      const cd = document.getElementById('sec-requests-cooldowns');
+      const rows = Array.from(cd?.querySelectorAll('.list-row') || []).map((r) => r.textContent);
+      const warnPillCount = cd?.querySelectorAll('.list-row .pill.warn').length || 0;
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      return {
+        text: cd?.textContent || '',
+        rowCount: rows.length,
+        warnPillCount,
+        hasAlex: rows.some((t) => t.includes('Alex') && t.includes('App unlock · Stardew Valley') && t.includes('10m before') && t.includes('Cooldown 20m')),
+        hasZoe: rows.some((t) => t.includes('Zoe') && t.includes('Extra screen time') && t.includes('15m of active use') && t.includes('Cooldown 15m')),
+        hasMaya: rows.some((t) => t.includes('Maya')),
+        overflow,
+      };
+    })()`);
+    assert.equal(reqTabCheck.rowCount, 2, 'Request Cooldowns must show the 2 children in approved cooldown without duplicating pending requests');
+    assert.equal(reqTabCheck.warnPillCount, 2, 'Request Cooldowns rows must use amber warn pill styling');
+    assert.equal(reqTabCheck.hasAlex, true, 'Request Cooldowns must display Alex app unlock cooldown with Stardew Valley label and retry window');
+    assert.equal(reqTabCheck.hasZoe, true, 'Request Cooldowns must display Zoe active-use screen-time cooldown');
+    assert.equal(reqTabCheck.hasMaya, false, 'Maya already appears under Pending Approvals and must not duplicate in Request Cooldowns');
+    assert.equal(reqTabCheck.overflow, 0, 'Desktop Requests tab with cooldowns must have zero horizontal overflow');
+    await cdp.eval(`document.querySelector('[data-tab="overview"]').click()`);
+    await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
 
     // Clicking +30m on an Open Daytime child with bedtime must send downtime_bypass grant
     await cdp.eval(`(() => {
@@ -622,7 +691,7 @@ async function main() {
         appsHasMultiKids: appsText.includes('Stardew Valley') && appsText.includes('Krita') && appsText.includes('VS Code'),
         ytHasPerChild,
         khanHasDirectBan,
-        auditHasAllEvents: auditText.includes('Time Requested') && auditText.includes('App Blocked') && auditText.includes('Household Resumed'),
+        auditHasAllEvents: auditText.includes('Time Requested') && auditText.includes('Request Rate-Limited') && auditText.includes('App Blocked') && auditText.includes('Household Resumed'),
         overflow,
       };
     })()`);
@@ -732,6 +801,10 @@ async function main() {
     await cdp.setViewport(390, 844);
     const mobileOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.equal(mobileOverflow, 0, '390px narrow Overview must have zero horizontal overflow');
+    await cdp.eval(`document.querySelector('[data-tab="requests"]').click()`);
+    await cdp.waitFor(() => document.getElementById('sec-requests-cooldowns') !== null);
+    const mobileRequestsOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(mobileRequestsOverflow, 0, '390px narrow Requests tab with cooldowns must have zero horizontal overflow');
     await cdp.eval(`document.querySelector('[data-tab="activity"]').click()`);
     await cdp.waitFor(() => document.querySelector('#tab-activity .kid-breakdown') !== null);
     const mobileActivityOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);

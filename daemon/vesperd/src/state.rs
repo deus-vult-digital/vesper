@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone, Utc};
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,17 +14,19 @@ use vesper_common::auth::{
 use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
 use vesper_common::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
-    evaluate_access_with_holiday, evaluate_app_rule_at, grant_target_matches_app, window_end_utc,
+    evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
+    grant_target_matches_app, schedule_for_weekday, window_end_utc,
 };
 use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
-    AuditSeverity, AutoUpdatePolicy,
+    ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy,
     BankRedemption, ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus,
     ErrorCode, Event, FocusModeState, Grant, GrantKind, InstalledApp, LockReason, LoginDecision,
     MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
-    RemoteChildAccess, RemoteStatus, Request, RequestKind, RequestableGame, Response, ResponseData,
-    RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole, TimeWindow,
-    UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus, WebRuleAction,
+    RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
+    Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
+    TimeRequest, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
+    WebRuleAction,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
@@ -1246,11 +1248,25 @@ impl DaemonState {
             .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
         let now_utc: DateTime<Utc> = now_local.into();
         let active_grants = store.active_grants(child.uid, now_utc)?;
-        let pending_requests = store.pending_request_count(child.uid)?;
+        let local_pending = store.pending_request_count(child.uid)?;
+        let pending_req = store.first_pending_request_for_child(child.uid).ok().flatten();
+        let synced_has_pending = store.get_child_synced_has_pending_request(child.uid).unwrap_or(false);
+        let pending_requests = local_pending.max(usize::from(synced_has_pending));
+        let cooldown = store.get_child_request_cooldown(child.uid).ok().flatten();
         let app_usage_today = store.pooled_app_usage_on_date(child, today, &self.sync.device_id)?;
         let today_s = today.format("%Y-%m-%d").to_string();
         let holiday_today = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
         let access = evaluate_access_with_holiday(child, &schedules, active_secs, &active_grants, now_local, holiday_today);
+        let request_eligibility = evaluate_request_eligibility(
+            pending_req.as_ref(),
+            synced_has_pending,
+            cooldown.as_ref(),
+            &schedules,
+            active_secs,
+            &active_grants,
+            now_local,
+            holiday_today,
+        );
 
         let snap = self.sessions.lock().expect("sessions lock").get(&child.uid).cloned().unwrap_or_default();
         let remote_enabled = store.is_child_remote_enabled(child.uid).unwrap_or(false);
@@ -1302,6 +1318,7 @@ impl DaemonState {
             active_app_limits,
             active_web_rules_count,
             requestable_games,
+            request_eligibility,
         })
     }
 
@@ -1548,6 +1565,78 @@ impl DaemonState {
         Response::ok(ResponseData::Login(LoginDecision { managed: true, allowed: status.access.allowed, message, reason: status.access.lock_reason }))
     }
 
+    pub(crate) fn evaluate_child_request_eligibility(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        now_local: DateTime<Local>,
+    ) -> RequestEligibility {
+        let today = now_local.date_naive();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let now_utc: DateTime<Utc> = now_local.into();
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let active_secs = store
+            .active_secs_on_date(child.uid, today)
+            .unwrap_or(0)
+            .saturating_add(
+                store
+                    .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                    .unwrap_or(0),
+            );
+        let active_grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+        let holiday_today = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let pending_req = store.first_pending_request_for_child(child.uid).ok().flatten();
+        let synced_has_pending = store.get_child_synced_has_pending_request(child.uid).unwrap_or(false);
+        let cooldown = store.get_child_request_cooldown(child.uid).ok().flatten();
+        evaluate_request_eligibility(
+            pending_req.as_ref(),
+            synced_has_pending,
+            cooldown.as_ref(),
+            &schedules,
+            active_secs,
+            &active_grants,
+            now_local,
+            holiday_today,
+        )
+    }
+
+    pub(crate) fn active_request_cooldown_for_sync(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        now_local: DateTime<Local>,
+    ) -> Option<ApprovedRequestCooldown> {
+        let cd = store.get_child_request_cooldown(child.uid).ok().flatten()?;
+        let now_utc: DateTime<Utc> = now_local.into();
+        if cd.expires_at <= now_utc {
+            return None;
+        }
+        if let Some(target_secs) = cd.budget_target_secs {
+            let today = now_local.date_naive();
+            let today_s = today.format("%Y-%m-%d").to_string();
+            if cd.budget_date.as_deref() != Some(today_s.as_str()) {
+                return None;
+            }
+            let active_secs = store
+                .active_secs_on_date(child.uid, today)
+                .unwrap_or(0)
+                .saturating_add(
+                    store
+                        .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                        .unwrap_or(0),
+                );
+            if active_secs >= target_secs {
+                return None;
+            }
+        }
+        Some(cd)
+    }
+
     fn handle_submit_request(
         &self,
         peer: &PeerIdentity,
@@ -1564,6 +1653,24 @@ impl DaemonState {
         }
         let req = {
             let store = self.lock_store();
+            let child = match store.get_child_by_uid(peer.uid) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Response::err(ErrorCode::NotFound, format!("child uid {} is not enrolled", peer.uid)),
+                Err(e) => return db_err(e),
+            };
+            let eligibility = self.evaluate_child_request_eligibility(&store, &child, Local::now());
+            if !eligibility.allowed {
+                let msg = eligibility.message.unwrap_or_else(|| {
+                    "You cannot submit another time request right now.".to_string()
+                });
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "request_rate_limited",
+                    &format!("{:?} +{}m blocked: {msg}", kind, requested_mins),
+                );
+                return Response::err(ErrorCode::RateLimited, msg);
+            }
             let req = match store.create_request(peer.uid, kind, target, requested_mins, note) {
                 Ok(r) => r,
                 Err(e) => return db_err(e),
@@ -2505,8 +2612,8 @@ impl DaemonState {
         let resolved = match store.resolve_request(request_id, approve, &peer.username) { Ok(r) => r, Err(e) => return db_err(e) };
         if approve {
             let mins = override_mins.unwrap_or(resolved.requested_mins).clamp(1, MAX_GRANT_MINUTES);
-            let now = Utc::now();
             let now_local = Local::now();
+            let now: DateTime<Utc> = now_local.into();
             let dur = ChronoDuration::minutes(i64::from(mins));
             let child_opt = store.get_child_by_uid(resolved.child_uid).ok().flatten();
             let (kind, expires_at) = match resolved.kind {
@@ -2527,10 +2634,13 @@ impl DaemonState {
                 }
             };
             let grant_reason = Some(format!("Approved request {}", resolved.id));
+            let mut companion_downtime_expires_at = None;
             let effective_mins = if kind == GrantKind::ScreenTime
                 && let Some(ref child) = child_opt
             {
-                self.maybe_extend_downtime_for_grant(&store, child, mins, now_local, &peer.username, grant_reason.clone());
+                companion_downtime_expires_at = self
+                    .maybe_extend_downtime_for_grant(&store, child, mins, now_local, &peer.username, grant_reason.clone())
+                    .map(|g| g.expires_at);
                 self.effective_screen_time_grant_mins(&store, child, mins, now_local)
             } else {
                 mins
@@ -2539,6 +2649,17 @@ impl DaemonState {
                 child_uid: resolved.child_uid, kind, delta_mins: effective_mins, target: resolved.target.clone(),
                 granted_by: &peer.username, reason: grant_reason, expires_at,
             });
+            if let Some(ref child) = child_opt {
+                self.record_approved_request_cooldown(
+                    &store,
+                    child,
+                    &resolved,
+                    mins,
+                    expires_at,
+                    companion_downtime_expires_at,
+                    now_local,
+                );
+            }
             self.grace_deadlines.lock().expect("grace lock").remove(&resolved.child_uid);
         }
         let _ = store.append_audit(
@@ -2552,6 +2673,118 @@ impl DaemonState {
             self.emit_child_status(&store, &child);
         }
         Response::ok(ResponseData::Request(resolved))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_approved_request_cooldown(
+        &self,
+        store: &Store,
+        child: &ChildRecord,
+        resolved: &TimeRequest,
+        approved_mins: u32,
+        grant_expires_at: DateTime<Utc>,
+        companion_downtime_expires_at: Option<DateTime<Utc>>,
+        now_local: DateTime<Local>,
+    ) {
+        let now_utc: DateTime<Utc> = now_local.into();
+        let today = now_local.date_naive();
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let holiday_today = store
+            .get_child_holiday_date(child.uid)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(today_s.as_str());
+        let active_grants = store.active_grants(child.uid, now_utc).unwrap_or_default();
+        let active_secs = store
+            .active_secs_on_date(child.uid, today)
+            .unwrap_or(0)
+            .saturating_add(
+                store
+                    .other_devices_active_secs(&child.username, &self.sync.device_id, today)
+                    .unwrap_or(0),
+            );
+
+        let new_cd = if resolved.kind == RequestKind::MoreTime {
+            let eff_day = if holiday_today {
+                chrono::Weekday::Sat
+            } else {
+                now_local.weekday()
+            };
+            let daily_limit_mins = schedule_for_weekday(&schedules, eff_day)
+                .and_then(|s| s.daily_limit_mins);
+            if let Some(base_mins) = daily_limit_mins {
+                let bonus_secs_today: u64 = active_grants
+                    .iter()
+                    .filter(|g| g.kind == GrantKind::ScreenTime && g.expires_at > now_utc)
+                    .map(|g| u64::from(g.delta_mins) * 60)
+                    .sum();
+                let budget_target_secs = (u64::from(base_mins) * 60).saturating_add(bonus_secs_today);
+                ApprovedRequestCooldown {
+                    request_id: resolved.id.clone(),
+                    kind: resolved.kind,
+                    target: resolved.target.clone(),
+                    approved_at: now_utc,
+                    expires_at: grant_expires_at,
+                    budget_date: Some(today_s),
+                    budget_target_secs: Some(budget_target_secs),
+                }
+            } else {
+                let wall_exp = companion_downtime_expires_at
+                    .unwrap_or_else(|| now_utc + ChronoDuration::minutes(i64::from(approved_mins)));
+                ApprovedRequestCooldown {
+                    request_id: resolved.id.clone(),
+                    kind: resolved.kind,
+                    target: resolved.target.clone(),
+                    approved_at: now_utc,
+                    expires_at: wall_exp,
+                    budget_date: None,
+                    budget_target_secs: None,
+                }
+            }
+        } else {
+            ApprovedRequestCooldown {
+                request_id: resolved.id.clone(),
+                kind: resolved.kind,
+                target: resolved.target.clone(),
+                approved_at: now_utc,
+                expires_at: grant_expires_at,
+                budget_date: None,
+                budget_target_secs: None,
+            }
+        };
+
+        // Keep whichever cooldown produces the longer remaining wait so approving a short
+        // request cannot shorten an already-longer active cooldown.
+        let existing_cd = store.get_child_request_cooldown(child.uid).ok().flatten();
+        let existing_wait = existing_cd.as_ref().map_or(0, |cd| {
+            evaluate_request_eligibility(
+                None,
+                false,
+                Some(cd),
+                &schedules,
+                active_secs,
+                &active_grants,
+                now_local,
+                holiday_today,
+            )
+            .wait_secs
+        });
+        let new_wait = evaluate_request_eligibility(
+            None,
+            false,
+            Some(&new_cd),
+            &schedules,
+            active_secs,
+            &active_grants,
+            now_local,
+            holiday_today,
+        )
+        .wait_secs;
+        if existing_wait == 0 || new_wait >= existing_wait {
+            let _ = store.set_child_request_cooldown(child.uid, Some(&new_cd));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -160,6 +160,71 @@ pub struct TimeRequest {
     pub resolved_by: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestBlockReason {
+    PendingRequest,
+    ApprovedCooldown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestEligibility {
+    pub allowed: bool,
+    #[serde(default)]
+    pub reason: Option<RequestBlockReason>,
+    /// Seconds until the child can submit another request (`0` when allowed or waiting on a pending request).
+    #[serde(default)]
+    pub wait_secs: u64,
+    /// Wall-clock timestamp when the child can request again (for wall-clock grants or bedtime cutoffs).
+    #[serde(default)]
+    pub retry_at: Option<DateTime<Utc>>,
+    /// Expiration timestamp of the active approved grant when wall-clock based.
+    #[serde(default)]
+    pub grant_expires_at: Option<DateTime<Utc>>,
+    /// Kind of the active pending request or approved grant causing the wait, if known.
+    #[serde(default)]
+    pub active_kind: Option<RequestKind>,
+    /// Target app/category of the active pending request or approved grant, if any.
+    #[serde(default)]
+    pub active_target: Option<String>,
+    /// Human-readable explanation for CLI errors and UI notices.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl Default for RequestEligibility {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            reason: None,
+            wait_secs: 0,
+            retry_at: None,
+            grant_expires_at: None,
+            active_kind: None,
+            active_target: None,
+            message: None,
+        }
+    }
+}
+
+/// Persisted and Hub->Spoke-synced expiry boundary of a child's approved request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedRequestCooldown {
+    pub request_id: String,
+    pub kind: RequestKind,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub approved_at: DateTime<Utc>,
+    /// Wall-clock expiration of the approved grant (or end-of-day ceiling for capped `MoreTime`).
+    pub expires_at: DateTime<Utc>,
+    /// Local YYYY-MM-DD date for capped `MoreTime` grants whose expiry tracks daily active usage.
+    #[serde(default)]
+    pub budget_date: Option<String>,
+    /// Total active-seconds ceiling today at which the approved `MoreTime` grant expires.
+    #[serde(default)]
+    pub budget_target_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     pub date: String,
@@ -461,6 +526,13 @@ pub struct ChildPolicyBundle {
     /// enabling household-wide enforcement of per-app and category daily limits.
     #[serde(default)]
     pub other_devices_app_usage: Vec<AppUsageDay>,
+    /// Whether this child currently has an unresolved pending request on the Hub.
+    #[serde(default)]
+    pub has_pending_request: bool,
+    /// Active approved-request cooldown state synced from Hub to Spokes so the
+    /// 10-minute-before-expiry re-request limit is enforced uniformly across devices.
+    #[serde(default)]
+    pub request_cooldown: Option<ApprovedRequestCooldown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -822,6 +894,8 @@ pub struct ChildStatus {
     pub active_web_rules_count: usize,
     #[serde(default)]
     pub requestable_games: Vec<RequestableGame>,
+    #[serde(default)]
+    pub request_eligibility: RequestEligibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,5 +1725,8 @@ mod tests {
         assert!(legacy_child_status.active_app_limits.is_empty());
         assert_eq!(legacy_child_status.active_web_rules_count, 0);
         assert_eq!(legacy_child_status.access.daily_limit_secs, None);
+        assert!(legacy_child_status.request_eligibility.allowed);
+        assert_eq!(legacy_child_status.request_eligibility.reason, None);
+        assert_eq!(legacy_child_status.request_eligibility.wait_secs, 0);
     }
 }
