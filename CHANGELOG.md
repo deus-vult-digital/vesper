@@ -2,6 +2,26 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.14.0] — 2026-12-19
+
+### Added
+- **Per-Child Time-Request Rate Limits & Cooldown UI (`vesper-common`, `vesperd`, `vesperctl`, `Panel.qml`, `Overlay.qml`, `web/app.js`)**:
+  - Enforced per-child request rate limits so each child can have at most one pending time request at a time and, after an approval, cannot submit another request until 10 minutes before the approved time expires.
+  - Persisted request cooldowns and Hub-synced pending state in SQLite, handled both wall-clock grants (downtime bypass, app/game unlocks, unlimited-daytime grants) and capped daily screen-time grants (including bedtime caps and day rollover), and kept direct parent grants, Parent PIN unlocks, and Time Bank redemptions exempt.
+  - Validated incoming Spoke requests on the Hub, rejected duplicate or rate-limited requests with an `Expired` resolution so Spokes clear them cleanly, and synced `has_pending_request` and `request_cooldown` to Spokes.
+  - Surfaced next-request wait hints in `vesperctl status`, disabled kid request controls with wait notes in `Panel.qml` and `Overlay.qml`, added `Cooldown` and `Req Pending` pills on Overview child cards, displayed active Request Cooldowns on the Requests tab, and formatted `request_rate_limited` events in the Activity audit trail.
+- **All-Kids Default Activity View (`vesperd`, `web/app.js`, `web/app.css`)**:
+  - Defaulted the Guardian Console Activity tab to a combined All-kids view with a top selector to filter down to an individual child, while keeping hash deep links (`#activity/<kid>/<tab>`) and Rules selection independent.
+  - Added `GET /api/activity/report` and `GET /api/activity/report.csv` endpoints returning combined 7-day screen-time reports, app usage, browsing activity, and CSV export in one request.
+  - Added a clickable `By Child` 7-day breakdown, per-child labels across Apps & Games, Websites (with expandable per-child drawers on shared domains), Recent URLs, and Audit Trail, with explicit per-child actions on desktop and 390px mobile in dark and light themes.
+
+### Fixed
+- **Game & App Detection, Labeling & False-Positive Filtering (`vesperd`, `vesper-common`)**:
+  - Filtered Omarchy terminal plumbing (`foot --server`, the foot screensaver, and `org.omarchy.*` system TUIs) out of tracked apps by reading `/proc/<pid>/cmdline` and validating inherited `GIO_LAUNCHED_DESKTOP_FILE` against its originating PID.
+  - Hardened detection for Steam games (`SteamAppId`, `SteamGameId`, `compatdata`, and `reaper` AppId), non-Steam Wine/Proton `.exe` games, Lutris, Heroic, Bottles, Java Minecraft, Roblox (`sober`), and system Electron apps.
+  - Expanded installed-app discovery across native, Flatpak, and Snap Steam libraries (multi-line and single-line `libraryfolders.vdf`), Heroic, Lutris, Flatpak, and user/system `.desktop` entries with `Exec`/`TryExec`/`StartupWMClass` aliases, enriched running apps before rule matching, preserved each game's own label under category rules, and resolved Flatpak IDs to friendly names.
+  - Replaced substring category matching with segment/token matching, pruned historical `foot` and Wine preloader rows once on upgrade, widened infrastructure process pruning, and dropped infrastructure app keys from older Spokes during Hub sync.
+
 ## [0.13.1] — 2026-12-11
 
 ### Fixed
