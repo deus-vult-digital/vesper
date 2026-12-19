@@ -268,27 +268,20 @@ pub fn handle_hub_heartbeat(
             }
         }
 
-        // Idempotently import pending requests created on the spoke and return any
-        // Hub-side resolutions so the Spoke clears them locally and emits RequestResolved.
+        // Idempotently import pending requests created on the spoke while enforcing the
+        // Hub's authoritative rate limits (at most one pending request per child, and no
+        // new requests until 10m before an approved grant expires). Return Hub-side
+        // resolutions (including rate-limit rejections) so the Spoke clears them locally.
+        let now_local = Local::now();
         let mut imported = Vec::new();
         let mut resolved_requests = Vec::new();
         let mut seen_resolved_ids: HashSet<String> = HashSet::new();
         for pending in req.pending_requests.iter().take(50) {
-            if let Ok(Some(child)) = store.get_child_by_username(&pending.username) {
-                if store.upsert_synced_request(child.uid, pending).unwrap_or(false) {
-                    let _ = store.append_audit(
-                        AuditSeverity::Info,
-                        &pending.username,
-                        "request_synced",
-                        &format!(
-                            "synced request {} (+{}m) from {}",
-                            pending.id, pending.requested_mins, req.device_name
-                        ),
-                    );
-                    imported.push(pending.clone());
-                }
-                if let Ok(Some(hub_req)) = store.get_request(&pending.id)
-                    && hub_req.status != RequestStatus::Pending
+            let Ok(Some(child)) = store.get_child_by_username(&pending.username) else {
+                continue;
+            };
+            if let Ok(Some(hub_req)) = store.get_request(&pending.id) {
+                if hub_req.status != RequestStatus::Pending
                     && seen_resolved_ids.insert(hub_req.id.clone())
                 {
                     resolved_requests.push(SyncedRequestResolution {
@@ -298,6 +291,44 @@ pub fn handle_hub_heartbeat(
                         resolved_by: hub_req.resolved_by,
                     });
                 }
+                continue;
+            }
+            let eligibility = state.evaluate_child_request_eligibility(&store, &child, now_local);
+            if !eligibility.allowed {
+                let reason = eligibility
+                    .message
+                    .as_deref()
+                    .unwrap_or("request rate limit active");
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &pending.username,
+                    "request_rate_limited",
+                    &format!(
+                        "rejected synced request {} (+{}m) from {}: {reason}",
+                        pending.id, pending.requested_mins, req.device_name
+                    ),
+                );
+                if seen_resolved_ids.insert(pending.id.clone()) {
+                    resolved_requests.push(SyncedRequestResolution {
+                        id: pending.id.clone(),
+                        status: RequestStatus::Expired,
+                        resolved_at: Some(now),
+                        resolved_by: Some("rate-limit".to_string()),
+                    });
+                }
+                continue;
+            }
+            if store.upsert_synced_request(child.uid, pending).unwrap_or(false) {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &pending.username,
+                    "request_synced",
+                    &format!(
+                        "synced request {} (+{}m) from {}",
+                        pending.id, pending.requested_mins, req.device_name
+                    ),
+                );
+                imported.push(pending.clone());
             }
         }
 
@@ -497,6 +528,8 @@ pub fn handle_hub_heartbeat(
             let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
             let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
             let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
+            let has_pending_request = store.pending_request_count(child.uid).unwrap_or(0) > 0;
+            let request_cooldown = state.active_request_cooldown_for_sync(&store, &child, now_local);
             bundles.push(ChildPolicyBundle {
                 username: child.username,
                 display_name: child.display_name,
@@ -516,6 +549,8 @@ pub fn handle_hub_heartbeat(
                 time_bank_mins,
                 web_rules,
                 other_devices_app_usage,
+                has_pending_request,
+                request_cooldown,
             });
         }
 
@@ -572,7 +607,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let newly_resolved_requests = {
+    let (newly_resolved_requests, status_events) = {
         let store = state.lock_store();
         if let Some(ref hash) = resp.parent_pin_hash {
             let _ = store.set_setting("parent_pin_hash", hash);
@@ -587,6 +622,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             let _ = store.mark_maint_jobs_hub_synced(&resp.acked_maint_job_ids);
         }
         let mut resolved_events = Vec::new();
+        let mut status_events = Vec::new();
         for res in &resp.resolved_requests {
             if let Ok(Some(updated)) = store.apply_synced_request_resolution(
                 &res.id,
@@ -701,6 +737,18 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             let _ = store.replace_focus_windows(local_child.uid, &bundle.focus_windows);
             let effective_time_bank_mins = bundle.time_bank_mins.saturating_sub(pending_bank_mins);
             let _ = store.set_time_bank_mins(local_child.uid, effective_time_bank_mins);
+            let prev_has_pending = store
+                .get_child_synced_has_pending_request(local_child.uid)
+                .unwrap_or(false);
+            let prev_cooldown = store
+                .get_child_request_cooldown(local_child.uid)
+                .ok()
+                .flatten();
+            let _ = store.set_child_request_sync_state(
+                local_child.uid,
+                bundle.has_pending_request,
+                bundle.request_cooldown.as_ref(),
+            );
             let _ = store.upsert_remote_usage(
                 &bundle.username,
                 "hub-pool",
@@ -714,6 +762,12 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 &today_s,
                 &bundle.other_devices_app_usage,
             );
+            if (prev_has_pending != bundle.has_pending_request
+                || prev_cooldown != bundle.request_cooldown)
+                && let Some(ev) = state.build_child_status_event(&store, &local_child)
+            {
+                status_events.push(ev);
+            }
         }
 
         // Remove local children that were deleted on the Hub so stale limits/policies do not linger.
@@ -748,11 +802,14 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 let _ = store.create_maint_job(&job);
             }
         }
-        resolved_events
+        (resolved_events, status_events)
     };
 
     for request in newly_resolved_requests {
         state.emit_event(Event::RequestResolved { request });
+    }
+    for ev in status_events {
+        state.emit_event(ev);
     }
     state.sync_web_policies();
     state.sync_remote_authorized_keys();
@@ -1259,12 +1316,15 @@ mod tests {
             interval_secs: 15,
         };
         let admin = PeerIdentity::synthetic(0, "parent", true);
-        let kid = PeerIdentity::synthetic(2001, "alex", false);
+        let kid1 = PeerIdentity::synthetic(2001, "alex", false);
+        let kid2 = PeerIdentity::synthetic(2002, "maya", false);
         hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().add_child(1002, "maya", "Maya").unwrap();
         spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
+        spoke.lock_store().add_child(2002, "maya", "Maya").unwrap();
 
         let req1_id = match spoke.handle_request(
-            &kid,
+            &kid1,
             Request::SubmitRequest {
                 kind: vesper_common::protocol::RequestKind::MoreTime,
                 target: None,
@@ -1276,7 +1336,7 @@ mod tests {
             other => panic!("expected Request, got {other:?}"),
         };
         let req2_id = match spoke.handle_request(
-            &kid,
+            &kid2,
             Request::SubmitRequest {
                 kind: vesper_common::protocol::RequestKind::MoreTime,
                 target: None,
@@ -1294,7 +1354,8 @@ mod tests {
         let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
         assert!(resp1.resolved_requests.is_empty());
         apply_spoke_bundle(&spoke, resp1).unwrap();
-        assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 2);
+        assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 1);
+        assert_eq!(spoke.lock_store().pending_request_count(2002).unwrap(), 1);
 
         // Parent approves req1 and denies req2 on the Hub.
         assert!(matches!(
@@ -1314,8 +1375,9 @@ mod tests {
         assert_eq!(resp2.resolved_requests.len(), 2);
         apply_spoke_bundle(&spoke, resp2).unwrap();
 
-        // Spoke clears pending count and stops resending resolved requests.
+        // Spoke clears pending counts and stops resending resolved requests.
         assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 0);
+        assert_eq!(spoke.lock_store().pending_request_count(2002).unwrap(), 0);
         assert!(build_spoke_heartbeat(&spoke).pending_requests.is_empty());
         assert_eq!(spoke.lock_store().get_request(&req1_id).unwrap().unwrap().status, RequestStatus::Approved);
         assert_eq!(spoke.lock_store().get_request(&req2_id).unwrap().unwrap().status, RequestStatus::Denied);
@@ -1502,5 +1564,301 @@ mod tests {
         assert_eq!(hub.lock_store().active_grants(1001, Utc::now()).unwrap().len(), 2);
         assert_eq!(spoke_c.lock_store().active_grants(2001, Utc::now()).unwrap().len(), 2);
         assert!(build_spoke_heartbeat(&spoke_c).bank_redemptions.is_empty());
+    }
+
+    #[test]
+    fn request_rate_limits_sync_across_hub_and_multiple_spokes_and_block_bypass() {
+        let hub_store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-rl".into(),
+            device_name: "Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-rl-1234567890".into()),
+            interval_secs: 15,
+        };
+        let make_spoke = |id: &str, name: &str| {
+            let store = Store::open_in_memory().unwrap();
+            let mut s = DaemonState::new(store, 0, 60);
+            s.sync = SyncConfig {
+                role: SyncRole::Spoke,
+                device_id: id.into(),
+                device_name: name.into(),
+                hub_url: Some("http://127.0.0.1:1".into()),
+                sync_token: Some("tok-rl-1234567890".into()),
+                interval_secs: 15,
+            };
+            s.lock_store().add_child(2001, "alex", "Alex").unwrap();
+            s
+        };
+        let spoke_a = make_spoke("spoke-a", "Laptop A");
+        let spoke_b = make_spoke("spoke-b", "Desktop B");
+
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let kid_spoke = PeerIdentity::synthetic(2001, "alex", false);
+        let kid_hub = PeerIdentity::synthetic(1001, "alex", false);
+        let sched = vec![DaySchedule {
+            day_mask: ALL_DAYS_MASK,
+            daily_limit_mins: Some(60),
+            allowed_windows: vec![],
+        }];
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().set_schedules(1001, &sched).unwrap();
+        let today = Local::now().date_naive();
+        hub.lock_store().record_usage(1001, today, 60 * 60, 0).unwrap();
+
+        // Initial sync so both Spokes have the 60m schedule and pooled 60m usage.
+        for s in [&spoke_a, &spoke_b] {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            apply_spoke_bundle(s, resp).unwrap();
+        }
+
+        // 1. Kid submits req1 (+30m) on Spoke A -> Spoke A immediately blocks a second local request.
+        let req1_id = match spoke_a.handle_request(
+            &kid_spoke,
+            Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::MoreTime,
+                target: None,
+                requested_mins: 30,
+                note: Some("Finishing quest".into()),
+            },
+        ) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected Spoke A request ok, got {other:?}"),
+        };
+        assert!(matches!(
+            spoke_a.handle_request(
+                &kid_spoke,
+                Request::SubmitRequest {
+                    kind: vesper_common::protocol::RequestKind::MoreTime,
+                    target: None,
+                    requested_mins: 15,
+                    note: None,
+                },
+            ),
+            Response::Error { code: vesper_common::protocol::ErrorCode::RateLimited, .. }
+        ));
+
+        // 2. While Spoke B is still offline (before syncing), kid also submits req2 on Spoke B.
+        let req2_id = match spoke_b.handle_request(
+            &kid_spoke,
+            Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::MoreTime,
+                target: None,
+                requested_mins: 30,
+                note: Some("Offline bypass attempt".into()),
+            },
+        ) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected offline Spoke B local request ok, got {other:?}"),
+        };
+
+        // 3. Spoke A syncs first -> Hub accepts req1.
+        let resp_a1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        assert!(resp_a1.children[0].has_pending_request);
+        apply_spoke_bundle(&spoke_a, resp_a1).unwrap();
+
+        // Hub itself now rejects a local request from the same kid.
+        assert!(matches!(
+            hub.handle_request(
+                &kid_hub,
+                Request::SubmitRequest {
+                    kind: vesper_common::protocol::RequestKind::MoreTime,
+                    target: None,
+                    requested_mins: 15,
+                    note: None,
+                },
+            ),
+            Response::Error { code: vesper_common::protocol::ErrorCode::RateLimited, .. }
+        ));
+
+        // 4. Spoke B syncs next -> Hub REJECTS duplicate req2, returns Expired resolution, and
+        //    sets has_pending_request=true on Spoke B so Spoke B also blocks further requests!
+        let resp_b1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
+        assert!(hub.lock_store().get_request(&req2_id).unwrap().is_none());
+        assert!(resp_b1.resolved_requests.iter().any(|r| {
+            r.id == req2_id
+                && r.status == RequestStatus::Expired
+                && r.resolved_by.as_deref() == Some("rate-limit")
+        }));
+        assert!(resp_b1.children[0].has_pending_request);
+        apply_spoke_bundle(&spoke_b, resp_b1).unwrap();
+        assert_eq!(spoke_b.lock_store().get_request(&req2_id).unwrap().unwrap().status, RequestStatus::Expired);
+        assert!(build_spoke_heartbeat(&spoke_b).pending_requests.is_empty());
+        assert!(matches!(
+            spoke_b.handle_request(
+                &kid_spoke,
+                Request::SubmitRequest {
+                    kind: vesper_common::protocol::RequestKind::MoreTime,
+                    target: None,
+                    requested_mins: 15,
+                    note: None,
+                },
+            ),
+            Response::Error { code: vesper_common::protocol::ErrorCode::RateLimited, .. }
+        ));
+
+        // 5. Parent approves req1 (+30m MoreTime) on Hub -> syncs cooldown to both Spoke A and Spoke B.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ResolveRequest {
+                    request_id: req1_id.clone(),
+                    approve: true,
+                    override_mins: None,
+                },
+            ),
+            Response::Ok { .. }
+        ));
+        for s in [&spoke_a, &spoke_b] {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            assert!(!resp.children[0].has_pending_request);
+            assert!(resp.children[0].request_cooldown.is_some());
+            apply_spoke_bundle(s, resp).unwrap();
+            // Both Spokes now block requests locally with ApprovedCooldown!
+            match s.handle_request(&kid_spoke, Request::GetStatus { username: None }) {
+                Response::Ok { data: ResponseData::Status { children, .. } } => {
+                    let elig = &children[0].request_eligibility;
+                    assert!(!elig.allowed);
+                    assert_eq!(
+                        elig.reason,
+                        Some(vesper_common::protocol::RequestBlockReason::ApprovedCooldown)
+                    );
+                    assert_eq!(elig.wait_secs, 20 * 60);
+                }
+                other => panic!("unexpected spoke status: {other:?}"),
+            }
+            assert!(matches!(
+                s.handle_request(
+                    &kid_spoke,
+                    Request::SubmitRequest {
+                        kind: vesper_common::protocol::RequestKind::UnlockApp,
+                        target: Some("steam:413150".into()),
+                        requested_mins: 30,
+                        note: None,
+                    },
+                ),
+                Response::Error { code: vesper_common::protocol::ErrorCode::RateLimited, .. }
+            ));
+        }
+
+        // 6. Forged/older-Spoke heartbeat trying to sneak a new pending request during cooldown is rejected on Hub.
+        let mut forged_hb = build_spoke_heartbeat(&spoke_a);
+        forged_hb.pending_requests.push(vesper_common::protocol::TimeRequest {
+            id: "forged-during-cooldown".into(),
+            child_uid: 2001,
+            username: "alex".into(),
+            kind: vesper_common::protocol::RequestKind::UnlockApp,
+            target: Some("category:games".into()),
+            requested_mins: 30,
+            note: None,
+            status: RequestStatus::Pending,
+            created_at: Utc::now(),
+            resolved_at: None,
+            resolved_by: None,
+        });
+        let forged_resp = handle_hub_heartbeat(&hub, forged_hb).unwrap();
+        assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 0);
+        assert!(forged_resp.resolved_requests.iter().any(|r| {
+            r.id == "forged-during-cooldown" && r.status == RequestStatus::Expired
+        }));
+
+        // 7. Kid uses 20m of active time on Spoke A (now 10m left of the +30m grant) -> eligible again on BOTH Spoke A and Hub!
+        spoke_a.lock_store().record_usage(2001, today, 20 * 60, 0).unwrap();
+        let req3_id = match spoke_a.handle_request(
+            &kid_spoke,
+            Request::SubmitRequest {
+                kind: vesper_common::protocol::RequestKind::UnlockApp,
+                target: Some("steam:413150".into()),
+                requested_mins: 30,
+                note: Some("10m left now".into()),
+            },
+        ) {
+            Response::Ok { data: ResponseData::Request(r) } => r.id,
+            other => panic!("expected request at 10m remaining on Spoke A, got {other:?}"),
+        };
+        let resp_a_after = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        assert!(resp_a_after.resolved_requests.is_empty());
+        assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
+        assert!(hub.lock_store().get_request(&req3_id).unwrap().is_some());
+
+        // 8. Parent approves the UnlockApp (+30m) on Hub -> wall-clock cooldown syncs to Spoke B too.
+        assert!(matches!(
+            hub.handle_request(
+                &admin,
+                Request::ResolveRequest {
+                    request_id: req3_id.clone(),
+                    approve: true,
+                    override_mins: None,
+                },
+            ),
+            Response::Ok { .. }
+        ));
+        let resp_b_unlock = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        let synced_cd = resp_b_unlock.children[0]
+            .request_cooldown
+            .as_ref()
+            .expect("wall-clock UnlockApp cooldown synced to Spoke B");
+        assert_eq!(synced_cd.kind, vesper_common::protocol::RequestKind::UnlockApp);
+        assert_eq!(synced_cd.target.as_deref(), Some("steam:413150"));
+        apply_spoke_bundle(&spoke_b, resp_b_unlock).unwrap();
+        match spoke_b.handle_request(&kid_spoke, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                let elig = &children[0].request_eligibility;
+                assert!(!elig.allowed);
+                assert_eq!(
+                    elig.reason,
+                    Some(vesper_common::protocol::RequestBlockReason::ApprovedCooldown)
+                );
+                assert!(elig.retry_at.is_some());
+                assert!(elig.wait_secs >= 19 * 60 && elig.wait_secs <= 20 * 60);
+            }
+            other => panic!("unexpected spoke_b status after unlock approval: {other:?}"),
+        }
+
+        // 9. Older/rogue Spoke sending two pending requests for one child in a SINGLE heartbeat:
+        //    Hub accepts at most one and rejects the second with Expired (rate-limit).
+        hub.lock_store().set_child_request_cooldown(1001, None).unwrap();
+        let mut multi_hb = build_spoke_heartbeat(&spoke_b);
+        let now_ts = Utc::now();
+        multi_hb.pending_requests = vec![
+            vesper_common::protocol::TimeRequest {
+                id: "burst-1".into(),
+                child_uid: 2001,
+                username: "alex".into(),
+                kind: vesper_common::protocol::RequestKind::DowntimeBypass,
+                target: None,
+                requested_mins: 15,
+                note: None,
+                status: RequestStatus::Pending,
+                created_at: now_ts,
+                resolved_at: None,
+                resolved_by: None,
+            },
+            vesper_common::protocol::TimeRequest {
+                id: "burst-2".into(),
+                child_uid: 2001,
+                username: "alex".into(),
+                kind: vesper_common::protocol::RequestKind::DowntimeBypass,
+                target: None,
+                requested_mins: 30,
+                note: None,
+                status: RequestStatus::Pending,
+                created_at: now_ts,
+                resolved_at: None,
+                resolved_by: None,
+            },
+        ];
+        let multi_resp = handle_hub_heartbeat(&hub, multi_hb).unwrap();
+        assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
+        assert!(hub.lock_store().get_request("burst-1").unwrap().is_some());
+        assert!(hub.lock_store().get_request("burst-2").unwrap().is_none());
+        assert!(multi_resp.resolved_requests.iter().any(|r| {
+            r.id == "burst-2"
+                && r.status == RequestStatus::Expired
+                && r.resolved_by.as_deref() == Some("rate-limit")
+        }));
     }
 }

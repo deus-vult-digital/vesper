@@ -6,10 +6,11 @@ use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use vesper_common::auth::username_is_admin;
+use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource,
-    Request, RequestKind, Response, ResponseData, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK,
-    WebFilterPolicy,
+    Request, RequestBlockReason, RequestEligibility, RequestKind, Response, ResponseData,
+    TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 
@@ -751,6 +752,28 @@ fn fmt_secs(secs: u64) -> String {
     if h > 0 { format!("{h}h {m:02}m") } else { format!("{m}m") }
 }
 
+fn format_request_eligibility_note(elig: &RequestEligibility) -> String {
+    if elig.allowed {
+        return String::new();
+    }
+    match elig.reason {
+        Some(RequestBlockReason::PendingRequest) => " | next request: pending approval".to_string(),
+        Some(RequestBlockReason::ApprovedCooldown) => {
+            if elig.wait_secs > 0 {
+                let wait = format_wait_duration_compact(elig.wait_secs);
+                if elig.retry_at.is_some() {
+                    format!(" | next request: in {wait} (10m before expiry)")
+                } else {
+                    format!(" | next request: after {wait} screen time (10m before expiry)")
+                }
+            } else {
+                " | next request: 10m before expiry".to_string()
+            }
+        }
+        None => String::new(),
+    }
+}
+
 fn print_human(data: &ResponseData) {
     match data {
         ResponseData::Pong { version, uptime_secs } => println!("vesperd {version} (uptime {uptime_secs}s)"),
@@ -796,7 +819,8 @@ fn print_human(data: &ResponseData) {
                         .collect();
                     format!(" | rules: {}", parts.join(", "))
                 };
-                println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, app_note);
+                let req_note = format_request_eligibility_note(&st.request_eligibility);
+                println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, req_note, app_note);
             }
         }
         ResponseData::Child(c) => println!("{} (username={}, uid={})", c.display_name, c.username, c.uid),
@@ -1211,5 +1235,44 @@ mod tests {
         assert_eq!(parse_limit_mins("1440").unwrap(), Some(1440));
         assert!(parse_limit_mins("1441").is_err());
         assert!(parse_limit_mins("abc").is_err());
+    }
+
+    #[test]
+    fn format_request_eligibility_note_describes_pending_and_cooldown() {
+        assert_eq!(format_request_eligibility_note(&RequestEligibility::default()), "");
+
+        let pending = RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::PendingRequest),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_request_eligibility_note(&pending),
+            " | next request: pending approval"
+        );
+
+        let wall_cd = RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::ApprovedCooldown),
+            wait_secs: 20 * 60,
+            retry_at: Some(chrono::Utc::now() + chrono::Duration::minutes(20)),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_request_eligibility_note(&wall_cd),
+            " | next request: in 20m (10m before expiry)"
+        );
+
+        let usage_cd = RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::ApprovedCooldown),
+            wait_secs: 15 * 60,
+            retry_at: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_request_eligibility_note(&usage_cd),
+            " | next request: after 15m screen time (10m before expiry)"
+        );
     }
 }

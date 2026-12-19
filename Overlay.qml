@@ -28,6 +28,13 @@ Item {
     return map ? (map[root.pluginId] || null) : null
   }
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
+  readonly property bool requestBlocked: Model.isRequestBlocked(famState)
+  readonly property string requestBlockedHint: {
+    if (!requestBlocked) return ""
+    const spec = Model.requestBlockHintSpec(famState)
+    if (spec.key === "") return spec.fallback
+    return spec.arg !== "" ? strings.t(spec.key).arg(spec.arg) : strings.t(spec.key)
+  }
 
   property string mode: "status"
   property string reason: ""
@@ -101,6 +108,11 @@ Item {
       feedbackText = strings.t("status.offline")
       return
     }
+    if (root.requestBlocked) {
+      feedbackOk = false
+      feedbackText = root.requestBlockedHint
+      return
+    }
     var isAppRequest = (mode === "app_blocked" || mode === "request") && appKey !== ""
     var kind = isAppRequest
       ? "unlock-app"
@@ -134,6 +146,11 @@ Item {
   Connections {
     target: root.famService
     ignoreUnknownSignals: true
+    function onStatusUpdated(nextState) {
+      if (nextState && !Model.isRequestBlocked(nextState)) {
+        root.waitingApproval = false
+      }
+    }
     function onRequestSent(ok, msg) {
       root.feedbackOk = ok
       root.feedbackText = ok ? strings.t("request.sent") : Model.sanitizePlainText(msg, 140)
@@ -414,6 +431,7 @@ Item {
                 width: (parent.width - Style.space(16)) / 3
                 text: modelData === 60 ? "+1h" : ("+" + modelData + "m")
                 selected: root.selectedMinutes === modelData
+                enabled: root.showPinForm || (!root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy))
                 onClicked: root.selectedMinutes = modelData
               }
             }
@@ -425,6 +443,31 @@ Item {
             width: parent.width
             spacing: Style.space(8)
 
+            Rectangle {
+              visible: root.requestBlocked && root.requestBlockedHint !== ""
+              width: parent.width
+              implicitHeight: blockHintText.implicitHeight + Style.space(14)
+              radius: Style.cornerRadius
+              color: Qt.alpha(root.surfaceAccent, 0.12)
+              border.width: Math.max(1, Style.normalBorderWidth)
+              border.color: Qt.alpha(root.surfaceAccent, 0.42)
+
+              Text {
+                id: blockHintText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(8)
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                text: root.requestBlockedHint
+                color: root.surfaceForeground
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+            }
+
             Ui.TextField {
               id: noteInput
               width: parent.width
@@ -433,6 +476,8 @@ Item {
               foreground: root.surfaceForeground
               accent: root.surfaceAccent
               font.family: Style.font.menuFamily
+              enabled: !root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy)
+              opacity: enabled ? 1.0 : 0.55
               onAccepted: root.submitRequest()
             }
 
@@ -440,7 +485,7 @@ Item {
               width: parent.width
               text: strings.t("request.send")
               active: true
-              enabled: !root.waitingApproval && (!root.famService || !root.famService.actionBusy)
+              enabled: !root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy)
               onClicked: root.submitRequest()
             }
           }
@@ -474,7 +519,7 @@ Item {
 
           // Feedback line
           Text {
-            visible: root.feedbackText !== ""
+            visible: root.feedbackText !== "" && !(root.requestBlocked && !root.showPinForm && root.feedbackOk)
             width: parent.width
             textFormat: Text.PlainText
             text: root.feedbackText

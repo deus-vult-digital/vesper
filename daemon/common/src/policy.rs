@@ -2,8 +2,10 @@ use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc, Weekday};
 use std::time::Duration;
 
 use crate::protocol::{
-    AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppRule, ChildRecord, DaySchedule,
-    FocusWindow, Grant, GrantKind, LockReason, TimeWindow, WarningLevel, WEEKDAY_MASK, WEEKEND_MASK,
+    AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppRule, ApprovedRequestCooldown,
+    ChildRecord, DaySchedule, FocusWindow, Grant, GrantKind, LockReason, RequestBlockReason,
+    RequestEligibility, RequestKind, TimeRequest, TimeWindow, WarningLevel, WEEKDAY_MASK,
+    WEEKEND_MASK,
 };
 
 /// Default schedules assigned when a child is enrolled:
@@ -580,6 +582,162 @@ pub fn validate_schedules(schedules: &[DaySchedule]) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats a wait duration in seconds compactly (`"20m"`, `"1h 05m"`, `"1m"`).
+pub fn format_wait_duration_compact(secs: u64) -> String {
+    let total_mins = secs.div_ceil(60).max(1);
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Evaluates whether a child account is currently allowed to submit a new time or app-unlock request.
+///
+/// Enforces:
+/// 1. At most one pending request at a time (local or synced from Hub).
+/// 2. After a request is approved, no new requests until `REQUEST_REASK_WINDOW_SECS` (10 minutes)
+///    before the approved time/grant would expire.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_request_eligibility<Tz: TimeZone>(
+    pending_request: Option<&TimeRequest>,
+    synced_has_pending: bool,
+    cooldown: Option<&ApprovedRequestCooldown>,
+    schedules: &[DaySchedule],
+    active_secs_today: u64,
+    active_grants: &[Grant],
+    now_local: DateTime<Tz>,
+    holiday_today: bool,
+) -> RequestEligibility {
+    if pending_request.is_some() || synced_has_pending {
+        return RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::PendingRequest),
+            wait_secs: 0,
+            retry_at: None,
+            grant_expires_at: None,
+            active_kind: pending_request.map(|r| r.kind),
+            active_target: pending_request.and_then(|r| r.target.clone()),
+            message: Some("A time request is already pending parent approval.".to_string()),
+        };
+    }
+
+    let Some(cd) = cooldown else {
+        return RequestEligibility::default();
+    };
+
+    let now_utc: DateTime<Utc> = now_local.to_utc();
+    let reask_window = crate::REQUEST_REASK_WINDOW_SECS;
+
+    // Capped daily screen-time grants (`MoreTime` with a daily budget) tick down with active usage
+    // and are also bounded by any bedtime/downtime window or end-of-day expiry.
+    if cd.kind == RequestKind::MoreTime
+        && let Some(target_secs) = cd.budget_target_secs
+    {
+        let today_s = now_local.date_naive().format("%Y-%m-%d").to_string();
+        if cd.budget_date.as_deref() != Some(today_s.as_str()) || now_utc >= cd.expires_at {
+            return RequestEligibility::default();
+        }
+        let approved_budget_rem = target_secs.saturating_sub(active_secs_today);
+        if approved_budget_rem == 0 {
+            return RequestEligibility::default();
+        }
+
+        let effective_weekday = if holiday_today {
+            Weekday::Sat
+        } else {
+            now_local.weekday()
+        };
+        let today_sched = schedule_for_weekday(schedules, effective_weekday);
+        let bonus_secs_today: u64 = active_grants
+            .iter()
+            .filter(|g| g.kind == GrantKind::ScreenTime && g.expires_at > now_utc)
+            .map(|g| u64::from(g.delta_mins) * 60)
+            .sum();
+        let schedule_budget_rem = today_sched.and_then(|s| s.daily_limit_mins).map(|m| {
+            (u64::from(m) * 60)
+                .saturating_add(bonus_secs_today)
+                .saturating_sub(active_secs_today)
+        });
+        let budget_rem = match schedule_budget_rem {
+            Some(sr) => approved_budget_rem.min(sr),
+            None => approved_budget_rem,
+        };
+
+        let wall_rem_ms = (cd.expires_at - now_utc).num_milliseconds().max(0) as u64;
+        let wall_rem_secs = wall_rem_ms.div_ceil(1000);
+        let window_rem_secs =
+            effective_window_remaining_secs(schedules, active_grants, now_local, holiday_today);
+        let clock_cap_secs = match window_rem_secs {
+            Some(w) => w.min(wall_rem_secs),
+            None => wall_rem_secs,
+        };
+
+        let effective_rem_secs = budget_rem.min(clock_cap_secs);
+        if effective_rem_secs <= reask_window {
+            return RequestEligibility::default();
+        }
+
+        let wait_secs = effective_rem_secs - reask_window;
+        let wait_lbl = format_wait_duration_compact(wait_secs);
+        let limited_by_clock = clock_cap_secs < budget_rem;
+        let (retry_at, grant_expires_at, message) = if limited_by_clock {
+            let exp = now_utc + chrono::Duration::seconds(clock_cap_secs.min(i64::MAX as u64) as i64);
+            let retry = now_utc + chrono::Duration::seconds(wait_secs.min(i64::MAX as u64) as i64);
+            (
+                Some(retry),
+                Some(exp),
+                format!(
+                    "You can request again in {wait_lbl} (10m before your approved time expires)."
+                ),
+            )
+        } else {
+            (
+                None,
+                None,
+                format!(
+                    "You can request again after {wait_lbl} of screen time (10m before your approved time expires)."
+                ),
+            )
+        };
+
+        return RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::ApprovedCooldown),
+            wait_secs,
+            retry_at,
+            grant_expires_at,
+            active_kind: Some(cd.kind),
+            active_target: cd.target.clone(),
+            message: Some(message),
+        };
+    }
+
+    // Wall-clock grants (`DowntimeBypass`, `UnlockApp`, or unlimited-daytime `MoreTime`).
+    let reask_dur = chrono::Duration::seconds(reask_window as i64);
+    let retry_at = cd.expires_at - reask_dur;
+    let wait_ms = (retry_at - now_utc).num_milliseconds();
+    if wait_ms <= 0 {
+        return RequestEligibility::default();
+    }
+    let wait_secs = (wait_ms as u64).div_ceil(1000);
+    let wait_lbl = format_wait_duration_compact(wait_secs);
+    RequestEligibility {
+        allowed: false,
+        reason: Some(RequestBlockReason::ApprovedCooldown),
+        wait_secs,
+        retry_at: Some(retry_at),
+        grant_expires_at: Some(cd.expires_at),
+        active_kind: Some(cd.kind),
+        active_target: cd.target.clone(),
+        message: Some(format!(
+            "You can request again in {wait_lbl} (10m before your approved time expires)."
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,5 +1102,172 @@ mod tests {
         assert_eq!(d_sober.remaining_secs, Some(20 * 60));
         let d_other = evaluate_app_rule_at(&block_games, "steam:413150", 0, &[sober_unlock], thu, false);
         assert!(!d_other.allowed);
+    }
+
+    #[test]
+    fn request_eligibility_enforces_single_pending_and_ten_min_reask_window() {
+        let scheds = default_schedules();
+        // Thursday 2026-12-03 15:00 (weekday: 120m daily limit, 07:00-20:00)
+        let now = dt(2026, 12, 3, 15, 0);
+        let now_utc = now.to_utc();
+
+        // Eligible by default
+        let e0 = evaluate_request_eligibility(None, false, None, &scheds, 0, &[], now, false);
+        assert!(e0.allowed);
+        assert_eq!(e0.reason, None);
+        assert_eq!(e0.wait_secs, 0);
+
+        // Local pending request blocks
+        let pending = TimeRequest {
+            id: "req-1".into(),
+            child_uid: 1001,
+            username: "leo".into(),
+            kind: RequestKind::MoreTime,
+            target: None,
+            requested_mins: 30,
+            note: None,
+            status: crate::protocol::RequestStatus::Pending,
+            created_at: now_utc,
+            resolved_at: None,
+            resolved_by: None,
+        };
+        let ep = evaluate_request_eligibility(Some(&pending), false, None, &scheds, 0, &[], now, false);
+        assert!(!ep.allowed);
+        assert_eq!(ep.reason, Some(RequestBlockReason::PendingRequest));
+        assert_eq!(ep.active_kind, Some(RequestKind::MoreTime));
+
+        // Hub-synced pending request also blocks even without a local row
+        let esp = evaluate_request_eligibility(None, true, None, &scheds, 0, &[], now, false);
+        assert!(!esp.allowed);
+        assert_eq!(esp.reason, Some(RequestBlockReason::PendingRequest));
+
+        // Approved AppUnlock (+30m -> expires 15:30): blocked until 15:20 (exact 10m boundary)
+        let app_cd = ApprovedRequestCooldown {
+            request_id: "req-app".into(),
+            kind: RequestKind::UnlockApp,
+            target: Some("steam:413150".into()),
+            approved_at: now_utc,
+            expires_at: now_utc + chrono::Duration::minutes(30),
+            budget_date: None,
+            budget_target_secs: None,
+        };
+        let e_at_start = evaluate_request_eligibility(None, false, Some(&app_cd), &scheds, 0, &[], now, false);
+        assert!(!e_at_start.allowed);
+        assert_eq!(e_at_start.reason, Some(RequestBlockReason::ApprovedCooldown));
+        assert_eq!(e_at_start.wait_secs, 20 * 60);
+        assert_eq!(e_at_start.retry_at, Some(now_utc + chrono::Duration::minutes(20)));
+        assert_eq!(e_at_start.grant_expires_at, Some(now_utc + chrono::Duration::minutes(30)));
+
+        // 10m01s before expiry -> still blocked (1s wait)
+        let before_boundary = now + chrono::Duration::seconds(20 * 60 - 1);
+        let e_before = evaluate_request_eligibility(None, false, Some(&app_cd), &scheds, 0, &[], before_boundary, false);
+        assert!(!e_before.allowed);
+        assert_eq!(e_before.wait_secs, 1);
+
+        // Exactly 10m00s before expiry -> allowed!
+        let at_boundary = now + chrono::Duration::minutes(20);
+        let e_at = evaluate_request_eligibility(None, false, Some(&app_cd), &scheds, 0, &[], at_boundary, false);
+        assert!(e_at.allowed);
+
+        // Approved <=10m grant (e.g. +10m DowntimeBypass) is immediately eligible
+        let short_cd = ApprovedRequestCooldown {
+            request_id: "req-short".into(),
+            kind: RequestKind::DowntimeBypass,
+            target: None,
+            approved_at: now_utc,
+            expires_at: now_utc + chrono::Duration::minutes(10),
+            budget_date: None,
+            budget_target_secs: None,
+        };
+        assert!(evaluate_request_eligibility(None, false, Some(&short_cd), &scheds, 0, &[], now, false).allowed);
+    }
+
+    #[test]
+    fn request_eligibility_tracks_capped_screen_time_usage_bedtime_and_day_rollover() {
+        let scheds = default_schedules(); // 120m daily limit, 07:00-20:00
+        let now = dt(2026, 12, 3, 15, 0);
+        let now_utc = now.to_utc();
+        let eod = dt(2026, 12, 4, 0, 0).to_utc();
+
+        // Child used 120m (7200s) and received approved +30m MoreTime -> budget target 9000s (150m).
+        let bonus_grant = Grant {
+            id: "g-bonus".into(),
+            child_uid: 1001,
+            kind: GrantKind::ScreenTime,
+            target: None,
+            delta_mins: 30,
+            expires_at: eod,
+            granted_by: "parent".into(),
+            reason: Some("Approved request req-mt".into()),
+            created_at: now_utc,
+        };
+        let mt_cd = ApprovedRequestCooldown {
+            request_id: "req-mt".into(),
+            kind: RequestKind::MoreTime,
+            target: None,
+            approved_at: now_utc,
+            expires_at: eod,
+            budget_date: Some("2026-12-03".into()),
+            budget_target_secs: Some(150 * 60),
+        };
+
+        // Immediately after approval (7200s used -> 30m left): must wait 20m of screen time
+        let e1 = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 120 * 60, std::slice::from_ref(&bonus_grant), now, false,
+        );
+        assert!(!e1.allowed);
+        assert_eq!(e1.reason, Some(RequestBlockReason::ApprovedCooldown));
+        assert_eq!(e1.wait_secs, 20 * 60);
+        assert_eq!(e1.retry_at, None); // active-usage based
+
+        // After 19m59s of active usage (10m01s left): still blocked with 1s wait
+        let e2 = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 120 * 60 + 19 * 60 + 59, std::slice::from_ref(&bonus_grant), now, false,
+        );
+        assert!(!e2.allowed);
+        assert_eq!(e2.wait_secs, 1);
+
+        // After 20m of active usage (10m00s left): eligible!
+        let e3 = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 140 * 60, std::slice::from_ref(&bonus_grant), now, false,
+        );
+        assert!(e3.allowed);
+
+        // Once all 30m are consumed (150m used), a later direct parent grant (+60m) must NOT re-trigger old request cooldown
+        let extra_direct = Grant {
+            id: "g-direct".into(),
+            child_uid: 1001,
+            kind: GrantKind::ScreenTime,
+            target: None,
+            delta_mins: 60,
+            expires_at: eod,
+            granted_by: "parent".into(),
+            reason: Some("Chores".into()),
+            created_at: now_utc,
+        };
+        let e_consumed = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 150 * 60, &[bonus_grant.clone(), extra_direct], now, false,
+        );
+        assert!(e_consumed.allowed);
+
+        // Bedtime cutoff closer than remaining active budget: at 19:45 (15m before 20:00 bedtime),
+        // even with 30m of unused budget, wait is only 5m wall-clock (and at 19:50 it is allowed!).
+        let near_bed = dt(2026, 12, 3, 19, 45);
+        let e_bed = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 120 * 60, std::slice::from_ref(&bonus_grant), near_bed, false,
+        );
+        assert!(!e_bed.allowed);
+        assert_eq!(e_bed.wait_secs, 5 * 60);
+        assert!(e_bed.retry_at.is_some());
+
+        let ten_before_bed = dt(2026, 12, 3, 19, 50);
+        let e_bed_ok = evaluate_request_eligibility(
+            None, false, Some(&mt_cd), &scheds, 120 * 60, std::slice::from_ref(&bonus_grant), ten_before_bed, false,
+        );
+        assert!(e_bed_ok.allowed);
+
+        // Next day rollover clears the previous day's cooldown
+        let next_day = dt(2026, 12, 4, 9, 0);
+        assert!(evaluate_request_eligibility(None, false, Some(&mt_cd), &scheds, 0, &[], next_day, false).allowed);
     }
 }
