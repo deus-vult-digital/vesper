@@ -731,4 +731,91 @@ TestCase {
     verify(Model.isParentView(parentSt))
     verify(!Model.isRequestBlocked(parentSt))
   }
+
+  function test_upstream_release_parsing_and_parent_bar_indicator() {
+    // Admin receives upstream update -> hasUpstreamUpdate + parentBarActive true
+    var adminUpd = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.14.0",
+          children: [],
+          pending_requests: [],
+          release: {
+            current_version: "0.14.0",
+            latest_version: "0.15.0",
+            update_available: true,
+            source: "pkg.deusvult.dev",
+            release_url: "https://github.com/deus-vult-digital/vesper/releases/tag/v0.15.0"
+          }
+        }
+      }
+    }))
+    verify(Model.hasUpstreamUpdate(adminUpd))
+    verify(Model.parentBarActive(adminUpd))
+    compare(adminUpd.releaseLatestVersion, "0.15.0")
+    compare(adminUpd.releaseSource, "pkg.deusvult.dev")
+    compare(adminUpd.releaseUrl, "https://github.com/deus-vult-digital/vesper/releases/tag/v0.15.0")
+
+    // Same or older version is rejected even if update_available flag is erroneously true
+    var sameVer = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.14.0",
+          children: [],
+          release: {
+            current_version: "0.14.0",
+            latest_version: "0.14.0",
+            update_available: true,
+            source: "pkg.deusvult.dev"
+          }
+        }
+      }
+    }))
+    verify(!Model.hasUpstreamUpdate(sameVer))
+    verify(!Model.parentBarActive(sameVer))
+
+    // Child caller never surfaces upstream release updates even if payload includes one
+    var kidPayload = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: true,
+          is_admin: true,
+          caller_is_child: true,
+          daemon_version: "0.14.0",
+          children: [],
+          release: {
+            current_version: "0.14.0",
+            latest_version: "0.15.0",
+            update_available: true,
+            source: "pkg.deusvult.dev"
+          }
+        }
+      }
+    }))
+    verify(!Model.hasUpstreamUpdate(kidPayload))
+    compare(kidPayload.releaseLatestVersion, "")
+
+    // release_checked event parses cleanly
+    var relEvt = Model.parseEventLine(JSON.stringify({
+      event: "release_checked",
+      latest_version: "0.15.0",
+      update_available: true
+    }))
+    verify(relEvt !== null)
+    compare(relEvt.event, "release_checked")
+    compare(relEvt.latestVersion, "0.15.0")
+    compare(relEvt.updateAvailable, true)
+  }
 }

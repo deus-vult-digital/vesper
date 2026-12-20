@@ -777,50 +777,58 @@ fn format_request_eligibility_note(elig: &RequestEligibility) -> String {
 fn print_human(data: &ResponseData) {
     match data {
         ResponseData::Pong { version, uptime_secs } => println!("vesperd {version} (uptime {uptime_secs}s)"),
-        ResponseData::Status { managed, children, .. } => {
-            if !managed || children.is_empty() { println!("No managed child accounts."); return; }
-            for st in children {
-                let state = if !st.access.allowed {
-                    format!("BLOCKED ({:?})", st.access.lock_reason.as_ref().map(|r| format!("{r:?}")).unwrap_or_default())
-                } else if !st.online { "offline".into() }
-                else if st.session_locked { "locked".into() }
-                else if st.idle { "idle".into() }
-                else { "active".into() };
-                let rem = if !st.access.allowed {
-                    "0m".into()
-                } else if st.access.daily_limit_secs.is_none() {
-                    match (st.access.window_ends_at.as_deref(), st.access.remaining_secs) {
-                        (Some(end), Some(r)) => format!("open daytime (bedtime {end}, {} left)", fmt_secs(r)),
-                        _ => "unlimited".into(),
-                    }
-                } else {
-                    match (st.access.remaining_secs, st.access.limited_by_window, st.access.window_ends_at.as_deref()) {
-                        (Some(r), true, Some(end)) => format!("{} (bedtime {end})", fmt_secs(r)),
-                        (Some(r), _, _) => fmt_secs(r),
-                        (None, _, _) => "unlimited".into(),
-                    }
-                };
-                let app_note = if st.active_app_limits.is_empty() {
-                    String::new()
-                } else {
-                    let parts: Vec<String> = st
-                        .active_app_limits
-                        .iter()
-                        .take(3)
-                        .map(|a| {
-                            if !a.allowed_now {
-                                format!("{}=blocked", a.label)
-                            } else if let Some(r) = a.remaining_secs {
-                                format!("{}={} left", a.label, fmt_secs(r))
-                            } else {
-                                format!("{}=allowed", a.label)
-                            }
-                        })
-                        .collect();
-                    format!(" | rules: {}", parts.join(", "))
-                };
-                let req_note = format_request_eligibility_note(&st.request_eligibility);
-                println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, req_note, app_note);
+        ResponseData::Status { managed, children, release, .. } => {
+            if !managed || children.is_empty() {
+                println!("No managed child accounts.");
+            } else {
+                for st in children {
+                    let state = if !st.access.allowed {
+                        format!("BLOCKED ({:?})", st.access.lock_reason.as_ref().map(|r| format!("{r:?}")).unwrap_or_default())
+                    } else if !st.online { "offline".into() }
+                    else if st.session_locked { "locked".into() }
+                    else if st.idle { "idle".into() }
+                    else { "active".into() };
+                    let rem = if !st.access.allowed {
+                        "0m".into()
+                    } else if st.access.daily_limit_secs.is_none() {
+                        match (st.access.window_ends_at.as_deref(), st.access.remaining_secs) {
+                            (Some(end), Some(r)) => format!("open daytime (bedtime {end}, {} left)", fmt_secs(r)),
+                            _ => "unlimited".into(),
+                        }
+                    } else {
+                        match (st.access.remaining_secs, st.access.limited_by_window, st.access.window_ends_at.as_deref()) {
+                            (Some(r), true, Some(end)) => format!("{} (bedtime {end})", fmt_secs(r)),
+                            (Some(r), _, _) => fmt_secs(r),
+                            (None, _, _) => "unlimited".into(),
+                        }
+                    };
+                    let app_note = if st.active_app_limits.is_empty() {
+                        String::new()
+                    } else {
+                        let parts: Vec<String> = st
+                            .active_app_limits
+                            .iter()
+                            .take(3)
+                            .map(|a| {
+                                if !a.allowed_now {
+                                    format!("{}=blocked", a.label)
+                                } else if let Some(r) = a.remaining_secs {
+                                    format!("{}={} left", a.label, fmt_secs(r))
+                                } else {
+                                    format!("{}=allowed", a.label)
+                                }
+                            })
+                            .collect();
+                        format!(" | rules: {}", parts.join(", "))
+                    };
+                    let req_note = format_request_eligibility_note(&st.request_eligibility);
+                    println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, req_note, app_note);
+                }
+            }
+            if let Some(rel) = release.as_ref().filter(|r| r.update_available)
+                && let Some(latest) = rel.latest_version.as_deref()
+            {
+                println!("Vesper update available: v{latest} (running v{}) — run 'vesperctl maint update-all'", rel.current_version);
             }
         }
         ResponseData::Child(c) => println!("{} (username={}, uid={})", c.display_name, c.username, c.uid),

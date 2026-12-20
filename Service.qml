@@ -29,6 +29,11 @@ Item {
   readonly property string targetReloadVersion: (diskPluginVersion !== "" && Model.needsPluginReload(loadedPluginVersion, diskPluginVersion))
     ? diskPluginVersion
     : daemonVersion
+  readonly property string latestReleaseVersion: (familyState && familyState.releaseLatestVersion) ? String(familyState.releaseLatestVersion).trim() : ""
+  readonly property string latestReleaseSource: (familyState && familyState.releaseSource) ? String(familyState.releaseSource).trim() : ""
+  readonly property bool upstreamUpdateAvailable: Model.hasUpstreamUpdate(familyState)
+    && !shellReloadRecommended
+    && !pluginFilesOutdated
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
   readonly property string helperCommand: {
     let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
@@ -54,6 +59,7 @@ Item {
   property bool setupBusy: false
   property bool shellRestarting: false
   property string notifiedReloadVersion: ""
+  property string notifiedUpstreamVersion: ""
   property string actionStatus: ""
   property bool actionOk: false
   property int refreshGeneration: 0
@@ -251,6 +257,8 @@ Item {
 
   function resumeFamily() { return runAction("resume", ["resume"]) }
 
+  function updateVesperFleet() { return runAction("update_all", ["maint", "update-all"]) }
+
   function submitPinUnlock(pin, grantMins, targetUser, targetApp) {
     if (pinProc.running) return false
     if (!Model.validatePinInput(pin)) {
@@ -344,6 +352,8 @@ Item {
       }
       refresh()
       refreshSetup()
+    } else if (evt.event === "release_checked" || evt.event === "maint_job_updated") {
+      if (isParent) refresh()
     }
   }
 
@@ -379,6 +389,14 @@ Item {
           root.sendNotification(
             "Vesper updated to v" + root.targetReloadVersion,
             "Open Vesper in the bar and click Restart Omarchy Shell to load the new tray UI.",
+            "normal"
+          )
+        } else if (root.upstreamUpdateAvailable
+            && root.latestReleaseVersion !== "" && root.latestReleaseVersion !== root.notifiedUpstreamVersion) {
+          root.notifiedUpstreamVersion = root.latestReleaseVersion
+          root.sendNotification(
+            "Vesper v" + root.latestReleaseVersion + " available",
+            "Open Vesper in the bar to update or view details in Guardian Console.",
             "normal"
           )
         }
@@ -461,8 +479,15 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined" }
-            msg = okMsgs[actionProc.actionKind] || "Request sent"
+            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished" }
+            if (actionProc.actionKind === "update_all" && parsed.data && parsed.data.kind === "maint_batch" && parsed.data.payload && Array.isArray(parsed.data.payload.jobs)) {
+              const jobCount = parsed.data.payload.jobs.length
+              msg = jobCount === 0
+                ? "No online machines needed an update"
+                : (jobCount > 1 ? ("Update queued on " + jobCount + " machines") : okMsgs.update_all)
+            } else {
+              msg = okMsgs[actionProc.actionKind] || "Request sent"
+            }
             if (actionProc.actionKind === "pair_accept" || actionProc.actionKind === "pair_reject") {
               root.hideOverlay()
               root.refreshSetup()
@@ -628,7 +653,9 @@ Item {
         daemonVersion: root.daemonVersion,
         updateState: root.updateState,
         shellReloadRecommended: root.shellReloadRecommended,
-        pluginFilesOutdated: root.pluginFilesOutdated
+        pluginFilesOutdated: root.pluginFilesOutdated,
+        upstreamUpdateAvailable: root.upstreamUpdateAvailable,
+        latestReleaseVersion: root.latestReleaseVersion
       })
     }
     function openPanel(): void { root.panelCommand("open") }

@@ -185,5 +185,78 @@ Item {
       svc.destroy()
       fakeBar.shell = null
     }
+
+    function test_panel_surfaces_upstream_release_updates_for_parents_only() {
+      var svcComp = Qt.createComponent("../Service.qml")
+      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
+      var svc = svcComp.createObject(harness, {
+        manifest: { id: "dev.deusvult.vesper", version: "0.14.0" }
+      })
+      verify(svc !== null)
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+
+      var panelComp = Qt.createComponent("../Panel.qml")
+      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
+      var panel = panelComp.createObject(harness, { bar: fakeBar })
+      verify(panel !== null)
+
+      // 1. Parent with upstream update -> shows arrow badge & upstream banner
+      svc.familyState = Object.assign({}, svc.familyState, {
+        daemonReachable: true,
+        daemonVersion: "0.14.0",
+        isAdmin: true,
+        callerIsChild: false,
+        managed: false,
+        pendingRequests: 0,
+        releaseLatestVersion: "0.15.0",
+        releaseUpdateAvailable: true,
+        releaseSource: "pkg.deusvult.dev"
+      })
+      wait(10)
+      compare(svc.upstreamUpdateAvailable, true)
+      compare(panel.hasUpstreamUpdate, true)
+      compare(panel.barLabel, "\u2191")
+
+      // 2. Pending kid request count takes precedence in barLabel over update arrow
+      svc.familyState = Object.assign({}, svc.familyState, {
+        pendingRequests: 2
+      })
+      wait(10)
+      compare(panel.hasUpstreamUpdate, true)
+      compare(panel.barLabel, "2")
+
+      // 3. Once daemon is ahead of loaded plugin (reload needed), reload prompt supersedes upstream banner
+      svc.familyState = Object.assign({}, svc.familyState, {
+        pendingRequests: 0,
+        daemonVersion: "0.15.0",
+        releaseLatestVersion: "0.16.0",
+        releaseUpdateAvailable: true
+      })
+      wait(10)
+      compare(svc.shellReloadRecommended, true)
+      compare(svc.upstreamUpdateAvailable, false)
+      compare(panel.hasUpstreamUpdate, false)
+      compare(panel.barLabel, "\u2191")
+
+      // 4. Child view never surfaces upstream updates
+      svc.familyState = Object.assign({}, svc.familyState, {
+        daemonVersion: "0.14.0",
+        isAdmin: false,
+        callerIsChild: true,
+        managed: true,
+        allowed: true,
+        dailyLimitSecs: 3600,
+        remainingSecs: 1800,
+        releaseLatestVersion: "0.15.0",
+        releaseUpdateAvailable: true
+      })
+      wait(10)
+      compare(svc.upstreamUpdateAvailable, false)
+      compare(panel.hasUpstreamUpdate, false)
+
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
   }
 }

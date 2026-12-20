@@ -1401,6 +1401,8 @@ pub enum ResponseData {
         children: Vec<ChildStatus>,
         #[serde(default)]
         pending_requests: Vec<TimeRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<VesperReleaseInfo>,
     },
     Login(LoginDecision),
     Subscribed,

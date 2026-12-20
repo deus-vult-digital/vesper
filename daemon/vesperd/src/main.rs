@@ -1085,6 +1085,26 @@ mod tests {
         assert!(rel.update_available);
         assert_eq!(hub.build_maint_overview().release.unwrap().latest_version.as_deref(), Some("99.0.0"));
 
+        // Admin GetStatus surfaces upstream release info; child (even with wheel/admin) does not.
+        match hub.handle_request(&admin, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { release, .. } } => {
+                let r = release.expect("admin status must include release info");
+                assert!(r.update_available);
+                assert_eq!(r.latest_version.as_deref(), Some("99.0.0"));
+                assert_eq!(r.source.as_deref(), Some("pkg.deusvult.dev"));
+            }
+            other => panic!("unexpected admin status: {other:?}"),
+        }
+        let wheel_kid = PeerIdentity::synthetic(1001, "alex", true);
+        for peer in [&kid, &wheel_kid] {
+            match hub.handle_request(peer, Request::GetStatus { username: None }) {
+                Response::Ok { data: ResponseData::Status { release, .. } } => {
+                    assert!(release.is_none(), "child status must omit upstream release info");
+                }
+                other => panic!("unexpected child status: {other:?}"),
+            }
+        }
+
         // Enable idle-safe auto-update -> must defer while child is active on kid-pc!
         assert!(matches!(
             hub.handle_request(&admin, Request::SetAutoUpdate { enabled: true, only_when_idle: true, include_spokes: true }),
