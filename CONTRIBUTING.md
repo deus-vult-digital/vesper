@@ -56,7 +56,7 @@ omarchy restart shell
 3. **Add tests for behavior changes**: New daemon logic, IPC operations, authorization checks, and `lib/Model.js` helpers should include unit tests.
 4. **Preserve security boundaries**:
    - Never weaken `SO_PEERCRED` authorization, root-only permissions (`0600` / `0700`), Argon2id PIN rate-limiting, `vesper-pam-check` root/unmanaged safety, or `vesperd.service` systemd hardening.
-   - Never introduce TCP listeners on `vesperd`; the Guardian Console binds exclusively to `/run/vesper/web.sock` (`0600`).
+   - Keep local web access bound to `127.0.0.1:8480` by default (LAN `0.0.0.0:8480` strictly opt-in with Parent PIN authentication and CSRF protection) alongside the root-only `/run/vesper/web.sock` (`0600`) for Tailscale Serve.
    - Pass sensitive inputs (such as Parent PINs) over stdin/IPC only — never via CLI arguments or environment variables.
 5. **No symlinks in Git**: Omarchy plugin repositories forbid tracked symlinks (enforced by CI).
 6. **Privacy & fictional fixtures**: Never commit real credentials, personal identifiers, private hostnames, Tailnet domains, or real household data. Screenshots and test fixtures must use fictional data only.
