@@ -2876,4 +2876,172 @@ mod tests {
             Response::Error { code: ErrorCode::RateLimited, .. }
         ));
     }
+
+    #[test]
+    fn app_blocked_cooldown_and_locked_session_suppression() {
+        let mut state = make_state(15);
+        state.app_kill_grace_secs = 0;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 240);
+        assert!(matches!(
+            state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(),
+                label: "Discord".into(),
+                match_type: AppMatchType::Binary,
+                match_value: "discord".into(),
+                action: AppAction::Block,
+                daily_limit_mins: None,
+                allowed_day_mask: None,
+                allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+
+        let now = FixedOffset::west_opt(7 * 3600).unwrap().with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+        let mut rx = state.subscribe();
+
+        // 1. While session is locked, background blocked app is still killed silently with zero UI events.
+        let mut locked_sess = active_session("s1", 1001, "alex");
+        locked_sess.locked = true;
+        let sess = FakeProvider::new(vec![locked_sess]);
+        let procs = FakeProcessProvider::new(vec![
+            RunningApp::from_metadata(6001, 1001, "discord".into(), "discord".into(), None, None, None),
+        ]);
+        state.tick(&sess, &procs, Duration::from_secs(5), now);
+        assert_eq!(procs.signals.lock().unwrap().len(), 1, "blocked app must still be terminated while locked");
+        while let Ok(evt) = rx.try_recv() {
+            assert!(!matches!(evt, Event::AppBlocked { .. } | Event::Warning { .. }), "locked session must not emit UI alert: {evt:?}");
+        }
+
+        // 2. Unlocking the session and launching the blocked app emits AppBlocked once immediately.
+        sess.sessions.lock().unwrap()[0].locked = false;
+        procs.apps.lock().unwrap().push(
+            RunningApp::from_metadata(6002, 1001, "discord".into(), "discord".into(), None, None, None),
+        );
+        state.tick(&sess, &procs, Duration::from_secs(5), now);
+        let mut blocked_events = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, Event::AppBlocked { .. }) { blocked_events += 1; }
+        }
+        assert_eq!(blocked_events, 1, "first interactive block must emit AppBlocked once");
+
+        // 3. Surviving SIGKILL and spawning fresh helper PIDs within the 60s cooldown must still
+        //    terminate every PID without re-emitting AppBlocked.
+        procs.signals.lock().unwrap().clear();
+        procs.apps.lock().unwrap().push(
+            RunningApp::from_metadata(6003, 1001, "discord".into(), "discord".into(), None, None, None),
+        );
+        state.tick(&sess, &procs, Duration::from_secs(5), now);
+        state.tick(&sess, &procs, Duration::from_secs(5), now);
+        assert!(
+            procs.signals.lock().unwrap().iter().any(|(pid, force)| *pid == 6003 && !force),
+            "fresh helper PID must still receive SIGTERM"
+        );
+        while let Ok(evt) = rx.try_recv() {
+            assert!(!matches!(evt, Event::AppBlocked { .. }), "cooldown must suppress repeat AppBlocked: {evt:?}");
+        }
+    }
+
+    #[test]
+    fn lock_overlay_does_not_loop_when_session_remains_unlocked() {
+        struct NoopLockProvider {
+            sessions: Mutex<Vec<SessionInfo>>,
+            lock_calls: Mutex<usize>,
+        }
+        impl SessionProvider for NoopLockProvider {
+            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
+            fn lock_session(&self, _session_id: &str) -> Result<(), String> {
+                *self.lock_calls.lock().unwrap() += 1;
+                // Mimic Wayland/Hyprland where `loginctl lock-session` exits 0 without flipping LockedHint.
+                Ok(())
+            }
+        }
+
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 60);
+        let today = Local::now().date_naive();
+        state.lock_store().record_usage(1001, today, 60 * 60, 0).unwrap();
+
+        let sess = NoopLockProvider {
+            sessions: Mutex::new(vec![active_session("s1", 1001, "alex")]),
+            lock_calls: Mutex::new(0),
+        };
+        let procs = FakeProcessProvider::new(vec![]);
+        let now_local = Local::now();
+        let mut rx = state.subscribe();
+
+        for _ in 0..5 {
+            state.tick(&sess, &procs, Duration::from_secs(5), now_local);
+        }
+        let mut lock_overlays = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, Event::LockOverlay { .. }) { lock_overlays += 1; }
+        }
+        assert_eq!(lock_overlays, 1, "LockOverlay must not re-emit on every tick while session stays unlocked");
+        assert_eq!(*sess.lock_calls.lock().unwrap(), 1, "lock_session must not hammer loginctl every 5s tick");
+
+        // Once the session actually transitions locked -> unlocked while still blocked, emit one fresh LockOverlay.
+        sess.sessions.lock().unwrap()[0].locked = true;
+        state.tick(&sess, &procs, Duration::from_secs(5), now_local);
+        sess.sessions.lock().unwrap()[0].locked = false;
+        state.tick(&sess, &procs, Duration::from_secs(5), now_local);
+        let mut re_emitted = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, Event::LockOverlay { .. }) { re_emitted += 1; }
+        }
+        assert_eq!(re_emitted, 1, "unlocking while still blocked should emit one fresh LockOverlay");
+    }
+
+    #[test]
+    fn spoke_wheel_child_event_visibility_is_scoped_to_self() {
+        let mut spoke = make_state(15);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "kids-pc".into(),
+            device_name: "Kids PC".into(),
+            hub_url: Some("https://hub.example.ts.net:8443".into()),
+            sync_token: Some("spoke-test-token-123456".into()),
+            interval_secs: 30,
+        };
+        let root = PeerIdentity::synthetic(0, "root", true);
+        enroll(&spoke, &root, "alex", 1001, "Alex");
+        enroll(&spoke, &root, "maya", 1002, "Maya");
+
+        let alex_wheel = PeerIdentity::synthetic(1001, "alex", true);
+        let eff = spoke.effective_peer(&alex_wheel);
+        assert!(!eff.is_admin, "enrolled Spoke child in wheel must be demoted for event subscriptions");
+
+        let own_warn = Event::Warning {
+            child_uid: 1001,
+            username: "alex".into(),
+            level: vesper_common::protocol::WarningLevel::FiveMin,
+            remaining_secs: 300,
+            message: "5 minute(s) of screen time remaining.".into(),
+        };
+        let sibling_warn = Event::Warning {
+            child_uid: 1002,
+            username: "maya".into(),
+            level: vesper_common::protocol::WarningLevel::FiveMin,
+            remaining_secs: 300,
+            message: "5 minute(s) of screen time remaining.".into(),
+        };
+        let sec_alert = Event::SecurityAlert {
+            child_uid: Some(1001),
+            severity: vesper_common::protocol::AuditSeverity::Severe,
+            action: "pin_unlock_failed".into(),
+            message: "3 failed PIN attempts".into(),
+        };
+        let release_evt = Event::ReleaseChecked {
+            latest_version: Some("0.15.0".into()),
+            update_available: true,
+        };
+
+        assert!(crate::server::event_visible_to(&own_warn, &eff));
+        assert!(!crate::server::event_visible_to(&sibling_warn, &eff));
+        assert!(!crate::server::event_visible_to(&sec_alert, &eff));
+        assert!(!crate::server::event_visible_to(&release_evt, &eff));
+    }
 }

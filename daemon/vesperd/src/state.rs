@@ -70,6 +70,9 @@ const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
 const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
 const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
+const APP_BLOCKED_EVENT_COOLDOWN_SECS: u64 = 60;
+const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
+const SIGKILL_RETRY_INTERVAL_SECS: u64 = 30;
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
 const SETTING_LAST_AUTO_UPDATE_VER: &str = "auto_update_last_attempted_version";
@@ -122,17 +125,31 @@ struct CachedRelease {
     checked_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GraceState {
+    deadline: Instant,
+    lock_attempted_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TermStage {
+    TermSent(Instant),
+    KillSent(Instant),
+}
+
 pub struct DaemonState {
     store: Mutex<Store>,
     started_at: Instant,
     events: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<u32, SessionSnapshot>>,
-    grace_deadlines: Mutex<HashMap<u32, Instant>>,
+    grace_deadlines: Mutex<HashMap<u32, GraceState>>,
     last_warnings: Mutex<HashMap<u32, WarningLevel>>,
     last_app_warnings: Mutex<HashMap<(u32, String), WarningLevel>>,
-    term_sent_at: Mutex<HashMap<u32, Instant>>,
+    term_sent_at: Mutex<HashMap<u32, TermStage>>,
+    last_app_blocked_emit: Mutex<HashMap<(u32, String), Instant>>,
     pub grace_secs: u64,
     pub app_kill_grace_secs: u64,
+    pub app_blocked_cooldown_secs: u64,
     pub max_tick_secs: u64,
     pub dry_run: bool,
     pub sync: SyncConfig,
@@ -183,8 +200,10 @@ impl DaemonState {
             last_warnings: Mutex::new(HashMap::new()),
             last_app_warnings: Mutex::new(HashMap::new()),
             term_sent_at: Mutex::new(HashMap::new()),
+            last_app_blocked_emit: Mutex::new(HashMap::new()),
             grace_secs,
             app_kill_grace_secs: 5,
+            app_blocked_cooldown_secs: APP_BLOCKED_EVENT_COOLDOWN_SECS,
             max_tick_secs,
             dry_run: true,
             sync: SyncConfig::default(),
@@ -923,11 +942,11 @@ impl DaemonState {
         }
     }
 
-    pub fn handle_request(&self, peer: &PeerIdentity, req: Request) -> Response {
-        // On a paired Spoke, a non-root account enrolled as a managed child (e.g. a single-user
-        // Omarchy laptop where the initial user is in `wheel`) is scoped to child privileges so
-        // the kid sees a clean kid-only tray and cannot bypass controls without `sudo` or PIN.
-        let effective_peer = if peer.is_admin
+    /// On a paired Spoke, scopes a non-root enrolled child (such as a single-user Omarchy laptop
+    /// user in `wheel`) down to child privileges so both IPC requests and event subscriptions stay
+    /// isolated to that child's own account.
+    pub fn effective_peer(&self, peer: &PeerIdentity) -> PeerIdentity {
+        if peer.is_admin
             && peer.uid != 0
             && self.effective_sync_role() == SyncRole::Spoke
             && self.lock_store().get_child_by_uid(peer.uid).ok().flatten().is_some()
@@ -935,7 +954,11 @@ impl DaemonState {
             PeerIdentity { is_admin: false, ..peer.clone() }
         } else {
             peer.clone()
-        };
+        }
+    }
+
+    pub fn handle_request(&self, peer: &PeerIdentity, req: Request) -> Response {
+        let effective_peer = self.effective_peer(peer);
         let peer = &effective_peer;
         if let Err(msg) = authorize(peer, &req) {
             warn!(uid = peer.uid, user = %peer.username, "denied unauthorized IPC request: {msg}");
@@ -3481,11 +3504,12 @@ impl DaemonState {
             let decision = evaluate_access_with_holiday(child, &schedules, active_secs, &grants, now_local.clone(), holiday_today);
             if decision.allowed {
                 self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
+                let session_visible = maybe_session.is_some_and(|s| s.active && !s.locked);
                 let mut last_warn = self.last_warnings.lock().expect("warn lock");
                 let prev = last_warn.get(&child.uid).copied().unwrap_or(WarningLevel::None);
                 if decision.warning_level != prev {
                     last_warn.insert(child.uid, decision.warning_level);
-                    if decision.warning_level != WarningLevel::None {
+                    if session_visible && decision.warning_level != WarningLevel::None {
                         let rem = decision.remaining_secs.unwrap_or(0);
                         let mins = rem.div_ceil(60);
                         let message = if decision.limited_by_window {
@@ -3505,21 +3529,40 @@ impl DaemonState {
             } else if let Some(s) = maybe_session && s.active && !s.locked {
                 let reason = decision.lock_reason.clone().unwrap_or(LockReason::DailyLimitReached);
                 let mut deadlines = self.grace_deadlines.lock().expect("grace lock");
-                match deadlines.get(&child.uid).copied() {
+                match deadlines.get_mut(&child.uid) {
                     None => {
-                        deadlines.insert(child.uid, now_mono + Duration::from_secs(self.grace_secs));
                         let msg = reason.user_message(decision.next_allowed.as_deref());
                         self.emit(Event::LockOverlay { child_uid: child.uid, username: child.username.clone(), reason, grace_secs: self.grace_secs, message: msg });
-                        if self.grace_secs == 0 && let Err(e) = provider.lock_session(&s.id) {
-                            warn!("failed to lock session {}: {e}", s.id);
+                        let mut lock_attempted_at = None;
+                        if self.grace_secs == 0 {
+                            if let Err(e) = provider.lock_session(&s.id) {
+                                warn!("failed to lock session {}: {e}", s.id);
+                            }
+                            lock_attempted_at = Some(now_mono);
                         }
+                        deadlines.insert(child.uid, GraceState {
+                            deadline: now_mono + Duration::from_secs(self.grace_secs),
+                            lock_attempted_at,
+                        });
                     }
-                    Some(dl) if now_mono >= dl => {
-                        info!(user = %child.username, session = %s.id, "grace period elapsed; enforcing session lock");
-                        if let Err(e) = provider.lock_session(&s.id) { warn!("failed to lock session {}: {e}", s.id); } else { deadlines.remove(&child.uid); }
+                    Some(gs) if now_mono >= gs.deadline => {
+                        let should_retry = gs.lock_attempted_at.is_none_or(|t| {
+                            now_mono.saturating_duration_since(t) >= Duration::from_secs(LOCK_RETRY_INTERVAL_SECS)
+                        });
+                        if should_retry {
+                            info!(user = %child.username, session = %s.id, "grace period elapsed; enforcing session lock");
+                            if let Err(e) = provider.lock_session(&s.id) {
+                                warn!("failed to lock session {}: {e}", s.id);
+                            }
+                            gs.lock_attempted_at = Some(now_mono);
+                        }
                     }
                     Some(_) => {}
                 }
+            } else {
+                // Session is locked or absent; clear grace state so a later unlock while still
+                // blocked presents one fresh LockOverlay instead of looping while unlocked.
+                self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
             }
         }
 
@@ -3762,18 +3805,22 @@ impl DaemonState {
                 continue;
             };
 
+            let session_visible = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked);
             if decision.allowed {
                 if matches!(decision.warning_level, WarningLevel::FiveMin | WarningLevel::OneMin) {
-                    let key = (uid, app_key.clone());
+                    let warn_target = matched_rule.map(|r| r.id.clone()).unwrap_or_else(|| app_key.clone());
+                    let key = (uid, warn_target);
                     let mut warn_map = self.last_app_warnings.lock().expect("app warn lock");
                     if decision.warning_level != warn_map.get(&key).copied().unwrap_or(WarningLevel::None) {
                         warn_map.insert(key, decision.warning_level);
-                        let rem = decision.remaining_secs.unwrap_or(0);
-                        self.emit(Event::AppWarning {
-                            child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
-                            app_label: display_label.to_string(), level: decision.warning_level,
-                            remaining_secs: rem, message: format!("{} minute(s) left for {display_label}.", rem.div_ceil(60)),
-                        });
+                        if session_visible {
+                            let rem = decision.remaining_secs.unwrap_or(0);
+                            self.emit(Event::AppWarning {
+                                child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
+                                app_label: display_label.to_string(), level: decision.warning_level,
+                                remaining_secs: rem, message: format!("{} minute(s) left for {display_label}.", rem.div_ceil(60)),
+                            });
+                        }
                     }
                 }
                 continue;
@@ -3787,12 +3834,16 @@ impl DaemonState {
                         None => {
                             newly_signaled = true;
                             if let Err(e) = proc_provider.terminate_pid(inst.pid, false) { warn!("SIGTERM pid {} failed: {e}", inst.pid); }
-                            term_map.insert(inst.pid, now_mono);
+                            term_map.insert(inst.pid, TermStage::TermSent(now_mono));
                         }
-                        Some(sent_at) if now_mono.saturating_duration_since(sent_at) >= Duration::from_secs(self.app_kill_grace_secs) => {
+                        Some(TermStage::TermSent(sent_at)) if now_mono.saturating_duration_since(sent_at) >= Duration::from_secs(self.app_kill_grace_secs) => {
                             info!(pid = inst.pid, app = %app_key, "app survived SIGTERM grace; sending SIGKILL");
                             if let Err(e) = proc_provider.terminate_pid(inst.pid, true) { warn!("SIGKILL pid {} failed: {e}", inst.pid); }
-                            term_map.remove(&inst.pid);
+                            term_map.insert(inst.pid, TermStage::KillSent(now_mono));
+                        }
+                        Some(TermStage::KillSent(sent_at)) if now_mono.saturating_duration_since(sent_at) >= Duration::from_secs(SIGKILL_RETRY_INTERVAL_SECS) => {
+                            if let Err(e) = proc_provider.terminate_pid(inst.pid, true) { warn!("SIGKILL retry pid {} failed: {e}", inst.pid); }
+                            term_map.insert(inst.pid, TermStage::KillSent(now_mono));
                         }
                         Some(_) => {}
                     }
@@ -3819,16 +3870,32 @@ impl DaemonState {
                 } else {
                     (app_key.clone(), resolved_label.clone())
                 };
-                let reason = decision.reason.unwrap_or_else(|| format!("{blocked_app_label} is not allowed right now."));
-                {
-                    let store = self.lock_store();
-                    let _ = store.record_app_blocked(uid, today, &app_key, display_label, rep.category.as_deref());
-                    let _ = store.append_audit(AuditSeverity::Info, &child.username, "app_blocked", &format!("{app_key} ({blocked_app_label}): {reason}"));
+                if session_visible {
+                    let cooldown = Duration::from_secs(self.app_blocked_cooldown_secs);
+                    let cooldown_elapsed = {
+                        let mut recent = self.last_app_blocked_emit.lock().expect("app blocked cooldown lock");
+                        let ck = (uid, blocked_app_key.clone());
+                        let allow = recent
+                            .get(&ck)
+                            .is_none_or(|prev| cooldown.is_zero() || now_mono.saturating_duration_since(*prev) >= cooldown);
+                        if allow {
+                            recent.insert(ck, now_mono);
+                        }
+                        allow
+                    };
+                    if cooldown_elapsed {
+                        let reason = decision.reason.unwrap_or_else(|| format!("{blocked_app_label} is not allowed right now."));
+                        {
+                            let store = self.lock_store();
+                            let _ = store.record_app_blocked(uid, today, &app_key, display_label, rep.category.as_deref());
+                            let _ = store.append_audit(AuditSeverity::Info, &child.username, "app_blocked", &format!("{app_key} ({blocked_app_label}): {reason}"));
+                        }
+                        self.emit(Event::AppBlocked {
+                            child_uid: uid, username: child.username.clone(), app_key: blocked_app_key,
+                            app_label: blocked_app_label, reason: reason.clone(), message: reason,
+                        });
+                    }
                 }
-                self.emit(Event::AppBlocked {
-                    child_uid: uid, username: child.username.clone(), app_key: blocked_app_key,
-                    app_label: blocked_app_label, reason: reason.clone(), message: reason,
-                });
             }
         }
     }

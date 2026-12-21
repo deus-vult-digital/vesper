@@ -238,25 +238,134 @@ Item {
       compare(panel.hasUpstreamUpdate, false)
       compare(panel.barLabel, "\u2191")
 
-      // 4. Child view never surfaces upstream updates
+      // 4. Child view never surfaces upstream updates or shell reload prompts
       svc.familyState = Object.assign({}, svc.familyState, {
-        daemonVersion: "0.14.0",
+        daemonVersion: "0.15.0",
         isAdmin: false,
         callerIsChild: true,
         managed: true,
         allowed: true,
         dailyLimitSecs: 3600,
         remainingSecs: 1800,
-        releaseLatestVersion: "0.15.0",
+        releaseLatestVersion: "0.16.0",
         releaseUpdateAvailable: true
       })
       wait(10)
       compare(svc.upstreamUpdateAvailable, false)
       compare(panel.hasUpstreamUpdate, false)
+      compare(panel.needsShellReload, false)
 
       panel.destroy()
       svc.destroy()
       fakeBar.shell = null
+    }
+
+    function test_kid_toasts_are_quiet_and_deduplicated() {
+      var svcComp = Qt.createComponent("../Service.qml")
+      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
+
+      var summoned = []
+      var hiddenCount = 0
+      var fakeShell = ({
+        summon: function(pluginId, payloadJson) {
+          summoned.push({ pluginId: pluginId, payload: JSON.parse(payloadJson) })
+        },
+        hide: function(pluginId) {
+          hiddenCount += 1
+        }
+      })
+
+      var svc = svcComp.createObject(harness, {
+        shell: fakeShell,
+        manifest: ({ id: "dev.deusvult.vesper", version: "0.14.0" })
+      })
+      verify(svc !== null)
+
+      var notifyProc = findChild(svc, "notifyProc")
+      verify(notifyProc !== null, "notifyProc should be discoverable")
+
+      // Kid session state
+      svc.familyState = Object.assign({}, svc.familyState, {
+        daemonReachable: true,
+        daemonVersion: "0.15.0",
+        managed: true,
+        isAdmin: false,
+        callerIsChild: true,
+        username: "alex",
+        displayName: "Alex",
+        allowed: true
+      })
+      notifyProc.running = false
+      notifyProc.command = []
+
+      // Silent kid events: 15m/1m warnings, app warnings, app blocks, lock overlays,
+      // Gliff viewing start/stop, pairing events, and another child's 5m warning.
+      var silentEvents = [
+        JSON.stringify({ event: "warning", child_uid: 1001, username: "alex", level: "fifteen_min", remaining_secs: 900, message: "15 minute(s) of screen time remaining." }),
+        JSON.stringify({ event: "warning", child_uid: 1001, username: "alex", level: "one_min", remaining_secs: 60, message: "1 minute(s) of screen time remaining." }),
+        JSON.stringify({ event: "app_warning", child_uid: 1001, username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", level: "five_min", remaining_secs: 300, message: "5 minute(s) left for Stardew Valley." }),
+        JSON.stringify({ event: "app_blocked", child_uid: 1001, username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", reason: "All Games is blocked.", message: "All Games is blocked." }),
+        JSON.stringify({ event: "lock_overlay", child_uid: 1001, username: "alex", reason: "daily_limit_reached", grace_secs: 15, message: "Daily screen time limit reached." }),
+        JSON.stringify({ event: "remote_session_changed", child_uid: 1001, username: "alex", active: true, guardian_name: "Dad" }),
+        JSON.stringify({ event: "remote_session_changed", child_uid: 1001, username: "alex", active: false, guardian_name: "Dad" }),
+        JSON.stringify({ event: "pair_code_requested", code: "123 456", hub_name: "Parent Hub", expires_in_secs: 300 }),
+        JSON.stringify({ event: "warning", child_uid: 1002, username: "maya", level: "five_min", remaining_secs: 300, message: "5 minute(s) of screen time remaining." })
+      ]
+      for (var i = 0; i < silentEvents.length; i++) {
+        svc.handleWatchLine(silentEvents[i])
+        compare(notifyProc.running, false, "event should not trigger a desktop toast on kid session: " + silentEvents[i])
+      }
+
+      // Overlays still fire for blocking events without redundant toasts
+      compare(summoned.length, 3)
+      compare(summoned[0].payload.mode, "app_blocked")
+      compare(summoned[1].payload.mode, "lock")
+      compare(summoned[2].payload.mode, "pair_request")
+
+      // Single 5-minute pre-lock warning fires a normal, auto-expiring, replaceable toast
+      var fiveMinEvt = JSON.stringify({ event: "warning", child_uid: 1001, username: "alex", level: "five_min", remaining_secs: 300, message: "5 minute(s) of screen time remaining." })
+      svc.handleWatchLine(fiveMinEvt)
+      compare(notifyProc.running, true)
+      verify(notifyProc.command.indexOf("normal") !== -1)
+      verify(notifyProc.command.indexOf("-t") !== -1)
+      verify(notifyProc.command.indexOf("6000") !== -1)
+      verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-countdown") !== -1)
+
+      // Immediate duplicate within 30s is deduplicated
+      notifyProc.running = false
+      notifyProc.command = []
+      svc.handleWatchLine(fiveMinEvt)
+      compare(notifyProc.running, false)
+
+      // Parent session still gets request_created and security_alert toasts with replace hints
+      svc.familyState = Object.assign({}, svc.familyState, {
+        isAdmin: true,
+        callerIsChild: false,
+        managed: false,
+        children: [{ username: "alex", displayName: "Alex" }]
+      })
+      svc.handleWatchLine(JSON.stringify({
+        event: "request_created",
+        request: { id: "r1", child_uid: 1001, username: "alex", kind: "more_time", requested_mins: 30, note: "Homework" }
+      }))
+      compare(notifyProc.running, true)
+      verify(notifyProc.command.indexOf("normal") !== -1)
+      verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-request") !== -1)
+
+      notifyProc.running = false
+      notifyProc.command = []
+      svc.handleWatchLine(JSON.stringify({
+        event: "security_alert",
+        child_uid: 1001,
+        severity: "severe",
+        action: "pin_unlock_failed",
+        message: "3 failed PIN attempts"
+      }))
+      compare(notifyProc.running, true)
+      verify(notifyProc.command.indexOf("critical") !== -1)
+      verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-security") !== -1)
+
+      svc.destroy()
     }
   }
 }

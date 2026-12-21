@@ -44,7 +44,7 @@ Ui.Panel {
   readonly property bool isParentView: Model.isParentView(famState)
   readonly property bool isKidView: famState.managed && !isParentView
   readonly property bool hasUpstreamUpdate: isParentView && famService !== null && famService.upstreamUpdateAvailable === true
-  readonly property bool needsShellReload: famService !== null && famService.shellReloadRecommended === true
+  readonly property bool needsShellReload: isParentView && famService !== null && famService.shellReloadRecommended === true
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
   readonly property bool remoteViewing: famState.daemonReachable && famState.remoteViewing === true
@@ -423,9 +423,9 @@ Ui.Panel {
           }
         }
 
-        // Reload suggestion when newer plugin files are already on disk waiting for a shell restart
+        // Reload suggestion when newer plugin files are already on disk waiting for a shell restart (parent view only)
         Rectangle {
-          visible: root.famService && root.famService.shellReloadRecommended
+          visible: root.isParentView && root.famService && root.famService.shellReloadRecommended
           width: parent.width
           implicitHeight: reloadCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
@@ -463,9 +463,9 @@ Ui.Panel {
           }
         }
 
-        // Diagnostic notice when vesperd is ahead of the plugin files on disk (restarting shell alone won't update them)
+        // Diagnostic notice when vesperd is ahead of the plugin files on disk (parent view only)
         Rectangle {
-          visible: root.famService && root.famService.pluginFilesOutdated
+          visible: root.isParentView && root.famService && root.famService.pluginFilesOutdated
           width: parent.width
           implicitHeight: outdatedCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius

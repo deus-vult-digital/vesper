@@ -98,7 +98,8 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    if !event_visible_to(&event, &peer) {
+                    let eff_peer = state.effective_peer(&peer);
+                    if !event_visible_to(&event, &eff_peer) {
                         continue;
                     }
                     if write_json_line(&mut write_half, &event).await.is_err() {
@@ -114,7 +115,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     }
 }
 
-fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
+pub(crate) fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
     if peer.is_admin {
         return true;
     }

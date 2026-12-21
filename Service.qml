@@ -60,6 +60,7 @@ Item {
   property bool shellRestarting: false
   property string notifiedReloadVersion: ""
   property string notifiedUpstreamVersion: ""
+  property var lastToastAt: ({})
   property string actionStatus: ""
   property bool actionOk: false
   property int refreshGeneration: 0
@@ -178,12 +179,36 @@ Item {
     return true
   }
 
-  function sendNotification(summary, body, urgency) {
+  function isForCurrentChild(evt) {
+    if (!evt || !evt.username) return true
+    if (!root.familyState || !root.familyState.username) return true
+    return evt.username === root.familyState.username
+  }
+
+  function sendNotification(summary, body, urgency, replaceTag) {
     if (!root.notificationsEnabled || notifyProc.running) return
     var safeSummary = Model.sanitizePlainText(summary, 96)
     if (!safeSummary) return
+    var safeBody = Model.sanitizePlainText(body, 200)
     var safeUrgency = (urgency === "critical" || urgency === "low") ? urgency : "normal"
-    notifyProc.command = ["notify-send", "-a", "Vesper", "-u", safeUrgency, "--", safeSummary, Model.sanitizePlainText(body, 200)]
+    var rawTag = typeof replaceTag === "string" ? replaceTag.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") : ""
+    var dedupeKey = (rawTag || "default") + "|" + safeSummary + "|" + safeBody
+    var nowMs = Date.now()
+    if (root.lastToastAt && root.lastToastAt[dedupeKey] && (nowMs - root.lastToastAt[dedupeKey]) < 30000) {
+      return
+    }
+    var nextCache = Object.assign({}, root.lastToastAt || ({}))
+    nextCache[dedupeKey] = nowMs
+    root.lastToastAt = nextCache
+    var cmd = ["notify-send", "-a", "Vesper", "-u", safeUrgency]
+    if (safeUrgency !== "critical") {
+      cmd.push("-t", "6000")
+    }
+    if (rawTag !== "") {
+      cmd.push("-h", "string:x-canonical-private-synchronous:vesper-" + rawTag)
+    }
+    cmd.push("--", safeSummary, safeBody)
+    notifyProc.command = cmd
     notifyProc.running = true
   }
 
@@ -289,26 +314,28 @@ Item {
     var evt = Model.parseEventLine(line)
     if (!evt) return
     const isParent = Model.isParentView(root.familyState)
-    if (evt.event === "warning" || evt.event === "app_warning") {
-      if (!isParent) {
-        sendNotification("Vesper", evt.message, evt.level === "one_min" ? "critical" : "normal")
+    if (evt.event === "warning") {
+      // Keep kid toasts calm: only a single 5-minute pre-lock heads-up (normal, auto-expiring).
+      // 15m/1m and all app countdowns live silently in the bar and popout.
+      if (!isParent && isForCurrentChild(evt) && evt.level === "five_min") {
+        sendNotification("Vesper", evt.message, "normal", "countdown")
       }
       refresh()
+    } else if (evt.event === "app_warning") {
+      if (isParent || isForCurrentChild(evt)) refresh()
     } else if (evt.event === "app_blocked") {
-      if (!isParent) {
-        sendNotification("Vesper", evt.message, "critical")
+      if (!isParent && isForCurrentChild(evt)) {
         summonOverlay({ mode: "app_blocked", appKey: evt.appKey, appLabel: evt.appLabel, reason: evt.reason, message: evt.message, graceSecs: 0, enforced: false })
       }
       refresh()
     } else if (evt.event === "lock_overlay") {
-      if (!isParent) {
-        sendNotification("Vesper", evt.message, "critical")
+      if (!isParent && isForCurrentChild(evt)) {
         summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, enforced: true })
       }
       refresh()
     } else if (evt.event === "security_alert") {
       if (isParent && evt.message) {
-        sendNotification("Vesper Security Alert", evt.message, "critical")
+        sendNotification("Vesper Security Alert", evt.message, "critical", "security")
       }
       refresh()
     } else if (evt.event === "request_created") {
@@ -327,28 +354,20 @@ Item {
             ? ("for +" + evt.requestMins + "m during downtime")
             : ("for +" + evt.requestMins + "m"))
         const body = who + " asked " + ask + (evt.requestNote ? (" — \"" + evt.requestNote + "\"") : "")
-        sendNotification("Vesper Time Request", body, "normal")
+        sendNotification("Vesper Time Request", body, "normal", "request")
       }
       refresh()
-    } else if (evt.event === "status_changed" || evt.event === "request_resolved") {
-      refresh()
-    } else if (evt.event === "remote_session_changed") {
-      if (!isParent) {
-        const g = evt.guardianName || "Guardian"
-        sendNotification("Vesper", evt.active ? (g + " is viewing your screen") : (g + " stopped viewing your screen"), "normal")
-      }
+    } else if (evt.event === "status_changed" || evt.event === "request_resolved" || evt.event === "remote_session_changed") {
       refresh()
     } else if (evt.event === "pair_code_requested") {
       if (evt.pairCode) {
         let hub = evt.hubName || "Vesper Hub"
-        sendNotification("Vesper Pairing Request", hub + " wants to connect — Code: " + evt.pairCode + " (click Accept on screen or enter on " + hub + ")", "critical")
         summonOverlay({ mode: "pair_request", pairCode: evt.pairCode, hubName: hub, enforced: false })
       }
       refreshSetup()
     } else if (evt.event === "unclaimed_devices_changed") {
       if (root.setupState && root.setupState.pairEligible && !root.setupState.ownerClaimed) {
         hideOverlay()
-        sendNotification("Vesper", "Connected to parent Hub — policies syncing now", "normal")
       }
       refresh()
       refreshSetup()
@@ -379,40 +398,35 @@ Item {
         root.busy = false
         let next = Model.parseStatusResponse(this.text)
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
-        let hadFocus = root.familyState && root.familyState.managed && root.familyState.focusActive === true
         if (root.pluginSourceDir !== "") diskManifestFile.reread()
         root.familyState = next
         root.statusUpdated(next)
-        if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion)
-            && root.targetReloadVersion !== "" && root.targetReloadVersion !== root.notifiedReloadVersion) {
-          root.notifiedReloadVersion = root.targetReloadVersion
-          root.sendNotification(
-            "Vesper updated to v" + root.targetReloadVersion,
-            "Open Vesper in the bar and click Restart Omarchy Shell to load the new tray UI.",
-            "normal"
-          )
-        } else if (root.upstreamUpdateAvailable
-            && root.latestReleaseVersion !== "" && root.latestReleaseVersion !== root.notifiedUpstreamVersion) {
-          root.notifiedUpstreamVersion = root.latestReleaseVersion
-          root.sendNotification(
-            "Vesper v" + root.latestReleaseVersion + " available",
-            "Open Vesper in the bar to update or view details in Guardian Console.",
-            "normal"
-          )
-        }
-        if (Model.isParentView(next) && next.pendingRequests > 0 && next.pendingRequestItems.length === 0) {
-          root.refreshPendingRequestsFallback()
-        }
-        if (next.daemonReachable && next.isAdmin && !next.callerIsChild && !root.setupState.loaded) root.refreshSetup()
-        if (!Model.isParentView(next)) {
-          if (next.daemonReachable && next.managed && !hadFocus && next.focusActive) {
-            const label = next.focusReason ? (" (" + next.focusReason + ")") : ""
-            const suffix = next.focusPauseBudget ? " — daily play budget paused" : ""
-            root.sendNotification("Vesper", "Focus Mode started" + label + suffix, "normal")
-          } else if (next.daemonReachable && next.managed && hadFocus && !next.focusActive) {
-            root.sendNotification("Vesper", "Focus Mode ended", "normal")
+        if (Model.isParentView(next)) {
+          if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion)
+              && root.targetReloadVersion !== "" && root.targetReloadVersion !== root.notifiedReloadVersion) {
+            root.notifiedReloadVersion = root.targetReloadVersion
+            root.sendNotification(
+              "Vesper updated to v" + root.targetReloadVersion,
+              "Open Vesper in the bar and click Restart Omarchy Shell to load the new tray UI.",
+              "normal",
+              "update"
+            )
+          } else if (root.upstreamUpdateAvailable
+              && root.latestReleaseVersion !== "" && root.latestReleaseVersion !== root.notifiedUpstreamVersion) {
+            root.notifiedUpstreamVersion = root.latestReleaseVersion
+            root.sendNotification(
+              "Vesper v" + root.latestReleaseVersion + " available",
+              "Open Vesper in the bar to update or view details in Guardian Console.",
+              "normal",
+              "update"
+            )
           }
-          if (wasBlocked && next.managed && next.allowed) root.hideOverlay()
+          if (next.pendingRequests > 0 && next.pendingRequestItems.length === 0) {
+            root.refreshPendingRequestsFallback()
+          }
+          if (next.daemonReachable && !root.setupState.loaded) root.refreshSetup()
+        } else if (wasBlocked && next.managed && next.allowed) {
+          root.hideOverlay()
         }
       }
     }
@@ -620,7 +634,7 @@ Item {
     }
   }
 
-  Process { id: notifyProc }
+  Process { id: notifyProc; objectName: "notifyProc" }
 
   Timer {
     id: shellRestartTimeout
