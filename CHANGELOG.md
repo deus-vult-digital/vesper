@@ -2,6 +2,25 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.14.1] — 2026-12-21
+
+### Added
+- **Omarchy Bar Upstream Update Alerts (`vesper-common`, `vesperd`, `vesperctl`, `Service.qml`, `Panel.qml`, `lib/Model.js`, `i18n/en.json`)**:
+  - Exposed optional `VesperReleaseInfo` on `ResponseData::Status` for admin non-child callers only (never exposed to enrolled children) and printed an update notice in `vesperctl status` when a newer release is available.
+  - Added an accented up-arrow indicator on the parent bar button (yielding to pending kid request counts), updated hover tooltips, and rendered an `Update Now` / `Details` card above the household section that runs `vesperctl maint update-all` and yields to the shell-reload banner once installed.
+  - Notified parents once per upstream release version and refreshed release state on `release_checked` and `maint_job_updated` events.
+
+### Fixed
+- **Kid-Machine Quiet Toasts & Daemon Overlay/Event Loops (`vesperd`, `Service.qml`, `Panel.qml`)**:
+  - Added a 60s per-`(uid, app_key)` cooldown on `Event::AppBlocked`, kept `SIGKILL`ed PIDs tracked until process exit so multi-process or slow-exiting apps are killed quietly without re-firing overlays, gated `Warning`/`AppWarning`/`AppBlocked` emissions on active unlocked sessions, keyed `AppWarning` deduplication by rule ID, and stopped clearing `grace_deadlines` on successful `loginctl lock-session` so `LockOverlay` emits once per lockout instead of every 20s.
+  - Applied Spoke wheel-child privilege demotion (`effective_peer`) to `event_visible_to` so enrolled Spoke children receive only their own events and never sibling or admin events.
+  - Kept only the single 5-minute pre-lock heads-up toast on kid sessions (normal urgency, 6s expiry, synchronous replace hint, 30s client-side dedupe, and child username check), dropped redundant kid toasts for 15m/1m warnings, app warnings/blocks, lock overlays, Focus Mode, Gliff viewing, and pairing, and restricted shell-reload toasts and update cards to parent views only.
+
+### Changed
+- **Documentation & Preview Refresh (`README.md`, `docs/SETUP.md`, `SECURITY.md`, `CONTRIBUTING.md`, `preview.png`)**:
+  - Restructured `README.md` around a streamlined parent Quick Start from Hub install through Guardian Console launch, Parent PIN, child setup, PAM login gate, Spoke auto-discovery pairing, and phone access.
+  - Documented Open Daytime, per-game unlock requests, request rate limits and cooldowns, the All Children Activity view, multi-browser URL tracking, Website Rules, Router/Network DNS mode, Hub-Spoke Parent PIN sync, and native Omarchy theming, and refreshed `preview.png` with fictional household accounts.
+
 ## [0.14.0] — 2026-12-19
 
 ### Added
