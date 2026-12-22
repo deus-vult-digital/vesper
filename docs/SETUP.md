@@ -20,7 +20,14 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 vesperctl ping
 ```
 
-*(Supports `--version vX.Y.Z` as well as the same `--spoke --hub <url> --token <token> --name <machine> --kid <user>` flags as `vesper.sh` for manual Spoke setup.)*
+For a **dedicated headless server Hub** (no desktop files, PAM, browser policies, or Omarchy theme watcher):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
+  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
+```
+
+*(Also supports `--version vX.Y.Z`, `--headless`, and `--spoke --hub <url> --token <token> --name <machine> --kid <user>` for manual Spoke setup.)*
 
 ### Option C: Manual Pre-built Tarball or Build from Source
 
@@ -187,7 +194,92 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
 
 Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
-## 8. Remote Parent Screen View & Assist (Omarchy / Gliff)
+## 8. Dedicated Headless Server Hub, Parent Desktop Access & Hub Migration
+
+You can run Vesper's Hub on a dedicated headless Linux server (Debian, Ubuntu, Fedora, Arch, or a small home server VM) while keeping **parents on separate Omarchy/Linux desktops** and **kids on paired Spokes**.
+
+### Dedicated Headless Server Hub
+
+Install `vesperd` and `vesperctl` without desktop launchers, PAM hooks, or browser policies:
+
+```bash
+# On the headless server (Tailscale Serve HTTPS recommended)
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
+  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
+
+vesperctl pin set
+vesperctl doctor
+```
+
+From a source or release tarball, pass `--headless` to `sudo ./packaging/install.sh --headless`. When running with `--headless`, `vesperd` skips desktop theme watching and `vesperctl doctor` treats local PAM and local child accounts as unnecessary because kids are enforced on their Spokes.
+
+### Parent Access on a Separate Desktop (Omarchy Bar, `vesper-console`, `vesperctl`)
+
+Parent management is completely separate from machine-level Spoke sync. A kid's Spoke `sync_token` can **only** call `/api/sync/heartbeat` and is rejected (`401`) on all guardian endpoints, so a child on a Spoke can never gain parent access.
+
+1. On your **Hub** (or in the Guardian Console under **Setup → 03 · Access & Security → Parent Desktop Access**), create a revocable per-device Guardian API token (or rely on Tailscale Serve SSO if your parent desktop runs under your authorized Tailscale account):
+   ```bash
+   vesperctl token create "Parent Laptop"
+   ```
+2. On your **parent Omarchy desktop**, install Vesper in `--parent` mode (installs the Omarchy bar plugin, `vesperctl`, and `vesper-console`, and leaves local `vesperd.service` disabled so the parent PC does not announce itself as an unclaimed kid machine):
+   ```bash
+   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
+     --parent --hub https://vesper-hub.your-tailnet.ts.net:8443
+   ```
+3. Sign in from your parent user account (saves `~/.config/vesper/client.json` with mode `0600`):
+   ```bash
+   vesperctl login https://vesper-hub.your-tailnet.ts.net:8443
+   # Or with Tailscale Serve SSO (no token stored locally):
+   vesperctl login https://vesper-hub.your-tailnet.ts.net:8443 --tailscale
+   ```
+
+Once logged in, **everything on your parent desktop targets the remote Hub automatically**:
+- The **Omarchy bar widget and popout** stream live Hub updates over SSE (`GET /api/events`) and show all children, pending unlock requests, quick time grants, family pause, and Focus controls.
+- **`vesper-console`** and the desktop launcher open the remote Hub's Guardian Console (using Tailscale HTTPS or a single-use launch ticket over LAN).
+- **`vesperctl`** commands (`status`, `grant`, `pause`, `focus`, `sync`, `maint`, `remote`, etc.) run against the remote Hub over `POST /api/rpc`. Pass `--local` anytime to inspect the local daemon, or run `vesperctl logout` to disconnect.
+
+*(Shared parent+kid PC: install as a normal Spoke so the local daemon enforces child accounts, then run `vesperctl login <hub-url>` **only** from the parent's Linux account. Credentials stay in the parent's `0600` `~/.config/vesper/client.json`, inaccessible to child accounts.)*
+
+Manage parent tokens anytime:
+
+```bash
+vesperctl token list
+vesperctl token create "Workstation"
+vesperctl token revoke <token-id>
+```
+
+### Migrating an Existing Hub to a New Server (Zero Spoke Re-Pairing)
+
+`vesperctl hub export` creates an **online, passphrase-encrypted full Hub snapshot** (`.vesper`, Argon2id + Blake2b-256 Encrypt-then-MAC) containing your SQLite database, owner and co-guardians, Parent PIN hash, Spoke sync token, Guardian API tokens, Gliff SSH keys, policies, and full activity history, safe to run while `vesperd` is live:
+
+1. **Export from the old Hub** (from the old server or remotely via `vesperctl login`):
+   ```bash
+   vesperctl hub export vesper-hub.vesper
+   ```
+2. **Install Vesper as a headless Hub on the new server** and import the archive:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
+   vesperctl hub import vesper-hub.vesper
+   ```
+3. **Expose the new Hub** via Tailscale Serve (`vesperctl setup tailscale --https-port 8443`) or Home Wi-Fi LAN (`vesperctl setup lan --enable`), and verify with `vesperctl status`.
+4. **Cut over existing Spokes automatically** (no re-pairing required):
+   - If the new server reuses the old Hub's Tailscale hostname and port, Spokes reconnect automatically.
+   - If the new server has a **new URL**, advertise it from the **old Hub** (or in **Setup → 07 · Advanced → Hub Server Migration & Spoke Cutover**):
+     ```bash
+     # Run on the OLD Hub (or via vesperctl --hub <old-hub-url> ...)
+     vesperctl sync migrate-spokes https://new-hub.your-tailnet.ts.net:8443
+     ```
+     On their next heartbeat, each paired Spoke **verifies** that the new Hub accepts its existing `sync_token` before switching permanently to the new Hub URL, so a typo or offline new server never strands a Spoke. Watch `vesperctl sync status` on the new Hub until every Spoke checks in, then retire the old Hub.
+   - For a Spoke pinned manually via `/etc/vesper/vesperd.env` (or offline during cutover), update it directly on that Spoke with:
+     ```bash
+     vesperctl --local setup set-hub https://new-hub.your-tailnet.ts.net:8443
+     ```
+5. **Re-point any parent desktop clients** to the new URL (existing Guardian tokens were migrated inside the `.vesper` archive):
+   ```bash
+   vesperctl login https://new-hub.your-tailnet.ts.net:8443
+   ```
+
+## 9. Remote Parent Screen View & Assist (Omarchy / Gliff)
 
 Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or assist a child's desktop session over SSH (Tailscale or Home Wi-Fi) from **Setup → 05 · Remote Screen Assist** or the CLI:
 
@@ -202,7 +294,7 @@ vesperctl remote view alex          # auto-resolves the active Spoke or Hub host
 vesperctl remote disable alex
 ```
 
-## 9. Remote System Updates & App Installs (No Kid Sudo Required)
+## 10. Remote System Updates & App Installs (No Kid Sudo Required)
 
 Guardians can check for updates, run unattended Omarchy/system and Flatpak updates, enable idle-only Vesper auto-updates, install or remove approved packages (`pacman`, `apt`, `dnf`, or Flathub), and reboot either the local machine or any paired Spoke from **Setup → 04 · System Maintenance** or `vesperctl maint`:
 
