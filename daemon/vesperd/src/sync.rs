@@ -1011,7 +1011,7 @@ async fn post_heartbeat(
     payload: &SyncHeartbeatRequest,
 ) -> Result<SyncHeartbeatResponse, String> {
     let endpoint = format!("{}/api/sync/heartbeat", hub_url.trim_end_matches('/'));
-    crate::http_client::http_post_json(&endpoint, 10, token, payload).await
+    vesper_common::http_client::http_post_json(&endpoint, 10, token, payload).await
 }
 
 #[cfg(test)]

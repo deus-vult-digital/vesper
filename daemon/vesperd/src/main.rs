@@ -1,5 +1,4 @@
 mod apps;
-mod http_client;
 mod maint;
 mod notify;
 mod pair;

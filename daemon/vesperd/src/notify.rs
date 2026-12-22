@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
-use crate::http_client::http_post_text;
+use vesper_common::http_client::http_post_text;
 use crate::state::DaemonState;
 
 /// Optional outbound phone notification settings (ntfy or generic HTTPS webhook).

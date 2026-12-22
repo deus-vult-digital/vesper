@@ -833,7 +833,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                                 nonce: nonce.clone(),
                                 code: Some(code_digits.clone()),
                             };
-                            match crate::http_client::http_post_json::<_, PairPollResponse>(
+                            match vesper_common::http_client::http_post_json::<_, PairPollResponse>(
                                 &format!("{hub_url}/api/pair/local-accept"),
                                 5,
                                 None,
@@ -870,7 +870,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                             nonce,
                             code: None,
                         };
-                        let _ = crate::http_client::http_post_json_unit(
+                        let _ = vesper_common::http_client::http_post_json_unit(
                             &format!("{hub_url}/api/pair/local-reject"),
                             4,
                             &body,
@@ -974,7 +974,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                     };
 
                     if let Err(e) =
-                        crate::http_client::http_post_json_unit(&format!("{hub_url}/api/pair/announce"), 4, &body)
+                        vesper_common::http_client::http_post_json_unit(&format!("{hub_url}/api/pair/announce"), 4, &body)
                             .await
                     {
                         debug!(hub = %hub_url, "pair announce failed: {e}");
@@ -986,7 +986,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         state.sync.device_id
                     );
                     if let Ok(poll) =
-                        crate::http_client::http_get_json::<PairPollResponse>(&poll_url, 3).await
+                        vesper_common::http_client::http_get_json::<PairPollResponse>(&poll_url, 3).await
                     {
                         if poll.status == "challenge" {
                             let hub_name = poll.hub_name.unwrap_or_else(|| "Vesper Hub".to_string());
@@ -1000,7 +1000,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                             // Immediately announce the fresh on-demand commitment back to this Hub.
                             let mut commit_body = body.clone();
                             commit_body.commitment = fresh_commit;
-                            let _ = crate::http_client::http_post_json_unit(
+                            let _ = vesper_common::http_client::http_post_json_unit(
                                 &format!("{hub_url}/api/pair/announce"),
                                 4,
                                 &commit_body,
@@ -1240,7 +1240,7 @@ async fn probe_lan_tcp_candidates(ips: &[Ipv4Addr], port: u16) -> Vec<(String, S
                 .ok()?;
             drop(stream);
             let base = format!("http://{ip}:{port}");
-            let info = crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 2)
+            let info = vesper_common::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 2)
                 .await
                 .ok()?;
             if info.get("vesper_hub").and_then(Value::as_bool) == Some(true) {
@@ -1295,30 +1295,46 @@ async fn discover_tailscale_hubs() -> Vec<(String, String)> {
                 candidates.push(host.to_string());
             }
         }
-        if candidates.len() >= 16 {
+        if candidates.len() >= 64 {
             break;
         }
     }
 
-    let mut found = Vec::new();
+    let sem = Arc::new(Semaphore::new(8));
+    let mut tasks = Vec::with_capacity(candidates.len());
     for host in candidates {
-        let base = format!("https://{host}:8443");
-        if let Ok(info) =
-            crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 3).await
-            && info.get("vesper_hub").and_then(Value::as_bool) == Some(true)
-        {
-            let name = info
-                .get("device_name")
-                .and_then(Value::as_str)
-                .unwrap_or(&host)
-                .to_string();
-            let hub_url = info
-                .get("hub_url")
-                .and_then(Value::as_str)
-                .filter(|u| u.starts_with("https://"))
-                .unwrap_or(&base)
-                .to_string();
-            found.push((hub_url, name));
+        let sem = Arc::clone(&sem);
+        tasks.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            for base in [format!("https://{host}:8443"), format!("https://{host}")] {
+                if let Ok(info) =
+                    vesper_common::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 3).await
+                    && info.get("vesper_hub").and_then(Value::as_bool) == Some(true)
+                {
+                    let name = info
+                        .get("device_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&host)
+                        .to_string();
+                    let hub_url = info
+                        .get("hub_url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.starts_with("https://"))
+                        .unwrap_or(&base)
+                        .to_string();
+                    return Some((hub_url, name));
+                }
+            }
+            None
+        }));
+    }
+
+    let mut found = Vec::new();
+    for task in tasks {
+        if let Ok(Some(item)) = task.await {
+            found.push(item);
         }
     }
     found

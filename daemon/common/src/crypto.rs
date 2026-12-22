@@ -1,0 +1,218 @@
+use argon2::Argon2;
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest};
+use rand_core::{OsRng, RngCore};
+
+type Blake2b256 = Blake2b<U32>;
+
+const MIGRATION_MAGIC: &[u8; 8] = b"VSPM0001";
+const MIGRATION_SALT_LEN: usize = 16;
+const MIGRATION_NONCE_LEN: usize = 16;
+const MIGRATION_MAC_LEN: usize = 32;
+const MIGRATION_HEADER_LEN: usize =
+    MIGRATION_MAGIC.len() + MIGRATION_SALT_LEN + MIGRATION_NONCE_LEN + MIGRATION_MAC_LEN;
+pub const MIN_MIGRATION_PASSPHRASE_LEN: usize = 8;
+
+/// Constant-time string comparison for Bearer tokens and MACs.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+/// Constant-time byte-slice comparison.
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Generates `bytes_len` cryptographically secure random bytes as lowercase hex.
+pub fn generate_random_hex(bytes_len: usize) -> String {
+    let mut buf = vec![0u8; bytes_len];
+    OsRng.fill_bytes(&mut buf);
+    hex_encode(&buf)
+}
+
+/// Domain-separated Blake2b-256 hex digest (used for hashing Guardian API tokens at rest).
+pub fn blake2b_hex(domain: &[u8], data: &[u8]) -> String {
+    let mut h = Blake2b256::new();
+    h.update(domain);
+    h.update(b":");
+    h.update(data);
+    hex_encode(&h.finalize())
+}
+
+/// Hashes a raw Guardian API token before storing or looking it up in SQLite.
+pub fn hash_guardian_token(raw_token: &str) -> String {
+    blake2b_hex(b"vesper-guardian-token-v1", raw_token.trim().as_bytes())
+}
+
+/// Encrypts and authenticates a Hub migration snapshot using Argon2id + Blake2b-256
+/// (CTR keystream + Encrypt-then-MAC). Format:
+/// `VSPM0001` (8B) || salt (16B) || nonce (16B) || mac (32B) || ciphertext.
+pub fn seal_hub_migration(passphrase: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let pass = passphrase.trim();
+    if pass.len() < MIN_MIGRATION_PASSPHRASE_LEN {
+        return Err(format!(
+            "migration passphrase must be at least {MIN_MIGRATION_PASSPHRASE_LEN} characters"
+        ));
+    }
+    if plaintext.is_empty() {
+        return Err("cannot seal empty migration snapshot".to_string());
+    }
+
+    let mut salt = [0u8; MIGRATION_SALT_LEN];
+    let mut nonce = [0u8; MIGRATION_NONCE_LEN];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce);
+
+    let base_key = derive_passphrase_key(pass, &salt)?;
+    let enc_key = derive_subkey(b"vesper-hub-mig-enc-v1", &base_key, &nonce);
+    let mac_key = derive_subkey(b"vesper-hub-mig-mac-v1", &base_key, &nonce);
+
+    let ciphertext = xor_keystream(&enc_key, &nonce, plaintext);
+    let mac = compute_migration_mac(&mac_key, &salt, &nonce, &ciphertext);
+
+    let mut out = Vec::with_capacity(MIGRATION_HEADER_LEN + ciphertext.len());
+    out.extend_from_slice(MIGRATION_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Authenticates and decrypts a Hub migration snapshot sealed by `seal_hub_migration`.
+pub fn open_hub_migration(passphrase: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+    let pass = passphrase.trim();
+    if pass.is_empty() {
+        return Err("migration passphrase cannot be empty".to_string());
+    }
+    if sealed.len() <= MIGRATION_HEADER_LEN || &sealed[..8] != MIGRATION_MAGIC {
+        return Err("invalid Vesper Hub migration archive header".to_string());
+    }
+
+    let salt = &sealed[8..24];
+    let nonce = &sealed[24..40];
+    let stored_mac = &sealed[40..72];
+    let ciphertext = &sealed[72..];
+
+    let base_key = derive_passphrase_key(pass, salt)?;
+    let mac_key = derive_subkey(b"vesper-hub-mig-mac-v1", &base_key, nonce);
+    let expected_mac = compute_migration_mac(&mac_key, salt, nonce, ciphertext);
+    if !constant_time_eq_bytes(stored_mac, &expected_mac) {
+        return Err(
+            "migration archive authentication failed (wrong passphrase or corrupted file)"
+                .to_string(),
+        );
+    }
+
+    let enc_key = derive_subkey(b"vesper-hub-mig-enc-v1", &base_key, nonce);
+    Ok(xor_keystream(&enc_key, nonce, ciphertext))
+}
+
+fn derive_passphrase_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    let mut out = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .map_err(|e| format!("failed to derive migration key: {e}"))?;
+    Ok(out)
+}
+
+fn derive_subkey(domain: &[u8], base_key: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
+    let mut h = Blake2b256::new();
+    h.update(domain);
+    h.update(b":");
+    h.update(base_key);
+    h.update(b":");
+    h.update(nonce);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for (idx, chunk) in input.chunks(32).enumerate() {
+        let mut h = Blake2b256::new();
+        h.update(b"vesper-hub-mig-ks-v1:");
+        h.update(enc_key);
+        h.update(nonce);
+        h.update((idx as u64).to_le_bytes());
+        let block = h.finalize();
+        for (b, k) in chunk.iter().zip(block.iter()) {
+            out.push(b ^ k);
+        }
+    }
+    out
+}
+
+fn compute_migration_mac(
+    mac_key: &[u8; 32],
+    salt: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut h = Blake2b256::new();
+    h.update(b"vesper-hub-mig-tag-v1:");
+    h.update(mac_key);
+    h.update(MIGRATION_MAGIC);
+    h.update(salt);
+    h.update(nonce);
+    h.update((ciphertext.len() as u64).to_le_bytes());
+    h.update(ciphertext);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_migration_seal_open_roundtrip_and_tamper_detection() {
+        let payload = b"SQLite format 3\0test payload data across multiple 32-byte blocks 0123456789abcdef0123456789abcdef";
+        let sealed = seal_hub_migration("correct-horse-battery", payload).expect("seal");
+        assert_ne!(&sealed[72..], payload);
+
+        let opened = open_hub_migration("correct-horse-battery", &sealed).expect("open");
+        assert_eq!(opened.as_slice(), payload);
+
+        // Wrong passphrase must fail before decryption.
+        assert!(open_hub_migration("wrong-passphrase", &sealed).is_err());
+
+        // Single-bit ciphertext tamper must fail MAC check.
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(open_hub_migration("correct-horse-battery", &tampered).is_err());
+
+        // Short passphrase rejected.
+        assert!(seal_hub_migration("short", payload).is_err());
+    }
+
+    #[test]
+    fn guardian_token_hash_is_deterministic_and_distinct() {
+        let a = hash_guardian_token("vgt_abc123");
+        let b = hash_guardian_token("vgt_abc123 ");
+        let c = hash_guardian_token("vgt_xyz789");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+    }
+}

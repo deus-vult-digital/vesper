@@ -921,6 +921,7 @@ name = "vesper-common"
 version = "0.14.1"
 dependencies = [
  "argon2",
+ "blake2",
  "chrono",
  "libc",
  "rand_core",
@@ -929,6 +930,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 

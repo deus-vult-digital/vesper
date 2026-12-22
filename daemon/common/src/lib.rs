@@ -1,5 +1,7 @@
 pub mod auth;
+pub mod crypto;
 pub mod db;
+pub mod http_client;
 pub mod policy;
 pub mod protocol;
 
