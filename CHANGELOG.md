@@ -2,6 +2,23 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.15.0] — 2026-12-22
+
+### Added
+- **Dedicated Headless Server Hub (`vesperd`, `vesperctl`, `packaging/install.sh`, `packaging/install-linux.sh`)**:
+  - Added `vesperd --headless` to skip the desktop Omarchy theme watcher on dedicated servers, plus `packaging/install.sh --headless` and `packaging/install-linux.sh --hub [--owner <login>] [--tailscale] [--https-port 8443]` to install server-only binaries without desktop files, PAM hooks, Gliff SSH config, or browser policy directories.
+  - Updated `vesperctl doctor` to recognize headless Hubs with remote Spoke children, and expanded Tailscale Hub discovery to scan up to 64 online peers concurrently across both `:8443` and `:443`.
+- **Parent Desktop Remote Access (`vesper-common`, `vesperd`, `vesperctl`, `Service.qml`, `packaging/vesper-console`, `packaging/install-omarchy.sh`, `web/app.js`)**:
+  - Added revocable, Blake2b-256-hashed Guardian API tokens (`guardian_tokens` table, `vesperctl token create|list|revoke`, `GET`/`POST`/`DELETE /api/tokens`, and **Setup → 03 · Access & Security → Parent Desktop Access**), strictly isolated from kid Spoke `sync_token` credentials (which return `401` on all guardian endpoints).
+  - Added `POST /api/rpc`, remote HTTP RPC and SSE `watch` transport in `vesperctl` (`vesperctl login`/`logout`/`console-url` saved to `0600` `~/.config/vesper/client.json`), `packaging/install-omarchy.sh --parent --hub <url>` (with local `vesperd.service` disabled), and automatic remote Hub routing for the Omarchy bar (`Service.qml`) and `vesper-console`.
+- **Encrypted Hub Migration & Automatic Spoke Cutover (`vesper-common`, `vesperd`, `vesperctl`, `web/app.js`, `docs/SETUP.md`)**:
+  - Added online SQLite snapshot export/restore (`GET`/`POST /api/hub/snapshot`) and Argon2id + Blake2b-256 Encrypt-then-MAC `.vesper` migration archives via `vesperctl hub export` and `vesperctl hub import` (preserving owner, Parent PIN hash, Spoke sync token, Guardian tokens, Gliff keys, policies, and history).
+  - Added `vesperctl sync migrate-spokes <new-hub-url>` (and **Setup → 07 · Advanced → Hub Server Migration & Spoke Cutover**) to advertise `redirect_hub_url` in Hub heartbeats; dynamically paired Spokes verify that the new Hub accepts their existing `sync_token` before switching, plus `vesperctl --local setup set-hub <url>` for manual/offline updates.
+
+### Fixed
+- **Fresh-Hub JSON Backup Restore (`vesperd`)**:
+  - Updated `ImportConfig` on non-Spoke servers to create remote child accounts (`REMOTE_UID_BASE`) instead of skipping children absent from local `/etc/passwd`, and kept `.code-line` copy buttons visible inside narrow/mobile containers in `web/app.css`.
+
 ## [0.14.1] — 2026-12-21
 
 ### Added
