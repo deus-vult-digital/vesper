@@ -2,6 +2,12 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.15.2] — 2026-12-22
+
+### Fixed
+- **Declarative NixOS Maintenance UI (`web/app.js`)**:
+  - Hid the **Reboot** button on declarative NixOS hosts in **Setup → 04 · System Maintenance**, displaying only the `Declarative` pill while keeping `Check`, `Update Now`, and `Reboot` on non-declarative Spokes.
+
 ## [0.15.1] — 2026-12-22
 
 ### Fixed
