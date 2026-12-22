@@ -3,28 +3,51 @@ set -euo pipefail
 
 # Universal Linux single-command installer for Vesper (Deus Vult Digital).
 # Works on Fedora, Ubuntu, Debian, Bazzite, Arch, and any systemd Linux distro (x86_64 / aarch64).
-# Standard: curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
-# Spoke:    ... | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
+# Standard:     curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
+# Headless Hub: ... | bash -s -- --hub [--owner parent@example.com] [--tailscale] [--https-port 8443] [--name vesper-hub]
+# Spoke:        ... | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
 
 REPO="deus-vult-digital/vesper"
-VERSION=""; SPOKE_MODE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; KIDS=()
+VERSION=""; HUB_MODE=0; HEADLESS=0; SPOKE_MODE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; OWNER_LOGIN=""; ENABLE_TS=0; HTTPS_PORT=8443; KIDS=()
 log() { printf '==> %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="${2:-}"; shift 2 ;;
+    --headless) HEADLESS=1; shift ;;
     --spoke) SPOKE_MODE=1; shift ;;
-    --hub) HUB_URL="${2:-}"; shift 2 ;;
+    --hub)
+      if (( SPOKE_MODE == 1 )) || [[ "${2:-}" =~ ^https?:// ]]; then
+        HUB_URL="${2:-}"; shift 2
+      else
+        HUB_MODE=1; HEADLESS=1; shift
+      fi ;;
     --token) SYNC_TOKEN="${2:-}"; shift 2 ;;
     --name) DEVICE_NAME="${2:-}"; shift 2 ;;
+    --owner) OWNER_LOGIN="${2:-}"; shift 2 ;;
+    --tailscale) ENABLE_TS=1; shift ;;
+    --https-port) HTTPS_PORT="${2:-}"; shift 2 ;;
     --kid) KIDS+=("${2:-}"); shift 2 ;;
     -h|--help)
-      printf 'Usage: install-linux.sh [--version vX.Y.Z] [--spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...]\n'
+      printf 'Usage:\n  install-linux.sh [--version vX.Y.Z]\n  install-linux.sh --hub [--owner <tailscale-login>] [--tailscale] [--https-port 8443] [--name <hub-name>]\n  install-linux.sh --spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...\n'
       exit 0 ;;
     *) fail "Unknown option: $1" ;;
   esac
 done
+
+if (( HUB_MODE == 1 && SPOKE_MODE == 1 )); then
+  fail "Cannot combine --hub (server mode) and --spoke"
+fi
+
+if (( HUB_MODE == 1 )); then
+  DEVICE_NAME="${DEVICE_NAME:-$(hostname 2>/dev/null || echo vesper-hub)}"
+  [[ "$DEVICE_NAME" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "Invalid --name (use letters, digits, ., _, -)"
+  if [[ -n "$OWNER_LOGIN" ]]; then
+    [[ "$OWNER_LOGIN" =~ ^[^[:space:]\"\'\\\`\$]+@[^[:space:]\"\'\\\`\$]+$ ]] || fail "Invalid --owner Tailscale login: $OWNER_LOGIN"
+  fi
+  [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] && (( HTTPS_PORT == 443 || (HTTPS_PORT >= 1024 && HTTPS_PORT <= 65535) )) || fail "Invalid --https-port: $HTTPS_PORT"
+fi
 
 if (( SPOKE_MODE == 1 )); then
   [[ -n "$HUB_URL" && "$HUB_URL" =~ ^https?://[^[:space:]\"\'\`\\\$]+$ ]] || fail "Invalid --hub URL: $HUB_URL"
@@ -64,11 +87,30 @@ log "Extracting and installing Vesper ${VERSION}..."
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 EXTRACT_DIR="${TMP_DIR}/vesper-${VERSION}-${TARGET}"
 [[ -x "${EXTRACT_DIR}/packaging/install.sh" ]] || fail "Extracted archive is missing packaging/install.sh"
-$SUDO "${EXTRACT_DIR}/packaging/install.sh"
+INSTALL_ARGS=()
+(( HEADLESS == 1 )) && INSTALL_ARGS+=(--headless)
+$SUDO "${EXTRACT_DIR}/packaging/install.sh" "${INSTALL_ARGS[@]}"
 
 wait_daemon() { for _ in 1 2 3 4 5 6; do vesperctl ping >/dev/null 2>&1 && return 0; sleep 0.4; done; }
 
-if (( SPOKE_MODE == 1 )); then
+if (( HUB_MODE == 1 )); then
+  log "Configuring headless Vesper Hub ('${DEVICE_NAME}')..."
+  $SUDO install -d -m 755 /etc/vesper
+  EXTRA_ARGS="--sync-role hub --headless --device-name ${DEVICE_NAME}"
+  if [[ -n "$OWNER_LOGIN" ]]; then
+    EXTRA_ARGS="${EXTRA_ARGS} --allowed-parents ${OWNER_LOGIN}"
+  fi
+  printf 'VESPERD_EXTRA_ARGS="%s"\n' "$EXTRA_ARGS" | $SUDO tee /etc/vesper/vesperd.env >/dev/null
+  $SUDO chmod 600 /etc/vesper/vesperd.env
+  $SUDO systemctl restart vesperd.service
+  wait_daemon || true
+  if [[ -n "$OWNER_LOGIN" || "$ENABLE_TS" -eq 1 ]]; then
+    CLAIM_ARGS=(setup claim-owner --https-port "$HTTPS_PORT")
+    [[ -n "$OWNER_LOGIN" ]] && CLAIM_ARGS+=(--tailscale-login "$OWNER_LOGIN")
+    (( ENABLE_TS == 1 )) && CLAIM_ARGS+=(--enable-tailscale)
+    $SUDO vesperctl "${CLAIM_ARGS[@]}" || log "Note: claim-owner skipped (already claimed or tailscale not ready yet)."
+  fi
+elif (( SPOKE_MODE == 1 )); then
   log "Configuring Spoke sync to Hub (${HUB_URL}) as '${DEVICE_NAME}'..."
   $SUDO install -d -m 755 /etc/vesper
   printf '%s\n' "$SYNC_TOKEN" | $SUDO tee /etc/vesper/sync.token >/dev/null
@@ -90,7 +132,18 @@ if (( SPOKE_MODE == 1 )); then
 fi
 
 log "Vesper ${VERSION} installed and running!"
-if (( SPOKE_MODE == 1 )); then
+if (( HUB_MODE == 1 )); then
+  printf '\nHeadless Vesper Hub (%s) is ready!\n' "$DEVICE_NAME"
+  printf 'Next steps on this server:\n'
+  printf '  1. Set Parent PIN:               vesperctl pin set\n'
+  if (( ENABLE_TS == 0 )); then
+    printf '  2. Expose via Tailscale Serve:   vesperctl setup claim-owner --enable-tailscale\n'
+    printf '     (or Home Wi-Fi LAN):          vesperctl setup lan --enable\n'
+  fi
+  printf '  3. Connect a Parent Desktop:     vesperctl token create "Parent Desktop"\n'
+  printf '     Then on your parent PC:       vesperctl login <hub-url>\n'
+  printf '  4. Migrating an existing Hub?    vesperctl hub import <backup.vesper>\n'
+elif (( SPOKE_MODE == 1 )); then
   printf '\nThis kid machine (%s) is paired to %s.\nVerify sync with: vesperctl sync status\n' "$DEVICE_NAME" "$HUB_URL"
 else
   wait_daemon || true

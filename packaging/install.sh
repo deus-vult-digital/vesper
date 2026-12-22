@@ -22,13 +22,15 @@ BIN_DIR="$PREFIX/bin"
 SHARE_DIR="$PREFIX/share"
 SYSTEMD_DIR="/etc/systemd/system"
 ACTION="install"
+HEADLESS=0
 
 for arg in "$@"; do
   case "$arg" in
     --uninstall) ACTION="uninstall" ;;
+    --headless) HEADLESS=1 ;;
     --prefix=*) PREFIX="${arg#--prefix=}"; BIN_DIR="$PREFIX/bin"; SHARE_DIR="$PREFIX/share" ;;
     -h|--help)
-      echo "Usage: $0 [--prefix=/usr/local] [--uninstall]"
+      echo "Usage: $0 [--prefix=/usr/local] [--headless] [--uninstall]"
       exit 0
       ;;
     *)
@@ -73,7 +75,9 @@ else
   TARGET="$ROOT/daemon/target/release"
 fi
 
-for bin in vesperd vesperctl vesper-pam-check; do
+REQ_BINS=(vesperd vesperctl)
+(( HEADLESS == 0 )) && REQ_BINS+=(vesper-pam-check)
+for bin in "${REQ_BINS[@]}"; do
   if [[ ! -x "$TARGET/$bin" ]]; then
     echo "Missing release binary: $TARGET/$bin" >&2
     echo "Use a pre-built release tarball, or build first as a normal user:" >&2
@@ -84,14 +88,18 @@ done
 
 install -Dm755 "$TARGET/vesperd" "$BIN_DIR/vesperd"
 install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
-install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
-install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
-install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
 install -Dm755 "$ROOT/packaging/vesper-maint-runner" "$BIN_DIR/vesper-maint-runner"
-install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
-install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
-install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
-install -d -m755 /etc/vesper/authorized_keys /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies
+install -d -m755 /etc/vesper
+
+if (( HEADLESS == 0 )); then
+  install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
+  install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
+  install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
+  install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
+  install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
+  install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
+  install -d -m755 /etc/vesper/authorized_keys /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies
+fi
 
 sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
   "$ROOT/packaging/vesperd.service" > "$SYSTEMD_DIR/vesperd.service"
@@ -111,5 +119,10 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl restart vesperd.service
 fi
 
-echo "Vesper installed to $PREFIX and vesperd.service started."
-echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' from your guardian account."
+if (( HEADLESS == 1 )); then
+  echo "Vesper headless server installed to $PREFIX and vesperd.service started."
+  echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' or 'vesperctl hub import <archive.vesper>'."
+else
+  echo "Vesper installed to $PREFIX and vesperd.service started."
+  echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' from your guardian account."
+fi
