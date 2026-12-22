@@ -610,7 +610,7 @@
       }
     } else if (parsed.tab === "settings" && parsed.seg1) {
       const sec = parsed.seg1.toLowerCase();
-      if (["access", "maint", "gliff", "alerts", "advanced"].includes(sec)) {
+      if (["access", "maint", "gliff", "alerts", "advanced", "local_ai"].includes(sec)) {
         state.openSections[sec] = true;
         focusId = `sec-settings-${sec}`;
       } else if (["computers", "accounts"].includes(sec)) {
@@ -3109,6 +3109,7 @@
       if (a.startsWith("focus_") && kEnc) return `rules/${kEnc}/focus`;
       if ((a === "schedule_updated" || a.startsWith("holiday_")) && kEnc) return `rules/${kEnc}/schedule`;
       if (a.startsWith("remote_")) return "settings/gliff";
+      if (a.startsWith("local_ai_")) return "settings/local_ai";
       if (a.startsWith("notifications_")) return "settings/alerts";
       if (a.startsWith("spoke_") || a.startsWith("hub_pairing") || a.startsWith("sync_device")) return "settings/computers";
       if (a.startsWith("tailscale_") || a.startsWith("web_lan") || a.startsWith("owner_") || a === "parent_pin_updated") return "settings/access";
@@ -3791,6 +3792,129 @@
           )
         );
       })() : null
+    ));
+
+    // 8. Collapsible: Omarchy Local AI Sharing (zero-SSH Tailnet provisioning for pi & omp)
+    const localAi = state.overview.local_ai || {
+      omarchy_local_ai_installed: false,
+      tailscale_running: false,
+      tailscale_dns: null,
+      host: null,
+      children: [],
+    };
+    const aiHost = localAi.host || null;
+    const aiModels = aiHost && Array.isArray(aiHost.models) ? aiHost.models : [];
+    const aiEnabledKids = (localAi.children || []).filter((c) => c.policy && c.policy.enabled).length;
+    const aiStatusPill = aiHost
+      ? makePill("ok", aiEnabledKids > 0 ? `${aiEnabledKids} Enabled` : `${aiModels.length} Model${aiModels.length === 1 ? "" : "s"}`)
+      : makePill(localAi.tailscale_running ? "warn" : "mute", localAi.tailscale_running ? "Not Published" : "Tailscale Needed");
+
+    out.push(collapsibleCard(
+      "local_ai",
+      "08 · Local AI Sharing",
+      "Omarchy Tailnet · pi & omp",
+      "Zero-SSH Household Models",
+      aiStatusPill,
+      false,
+      el("div", { class: "btn-row mb-12 gap-6" },
+        makePill(localAi.tailscale_running ? "ok" : "warn", localAi.tailscale_running ? "Tailscale Ready" : "Tailscale Offline"),
+        makePill(
+          localAi.omarchy_local_ai_installed || aiHost ? "ok" : "mute",
+          localAi.omarchy_local_ai_installed ? "omarchy-local-ai" : (aiHost ? "Remote GPU Host" : "No local engine on Hub")
+        ),
+        aiHost ? makePill("ok", `${aiHost.host} (rev ${aiHost.revision})`) : null
+      ),
+      !localAi.tailscale_running && !aiHost
+        ? el("div", { class: "sub-box mb-12" },
+            el("div", { class: "kid-sub" }, "Omarchy local model sharing requires Tailscale HTTPS on both the parent GPU host and each child's Omarchy PC."),
+            el("div", { class: "btn-row mt-8" }, btn("Configure Tailscale in 03 · Access →", "sm", () => navigate("settings/access")))
+          )
+        : null,
+      aiHost
+        ? el("div", { class: "sub-box mb-12" },
+            el("div", { class: "row-title" }, `${aiHost.host} · ${aiHost.dns}`),
+            aiModels.length > 0
+              ? el("div", { class: "btn-row mt-8 gap-6" },
+                  ...aiModels.map((m) => makePill(m.unit === "active" ? "ok" : "mute", `${m.name} (${m.unit})`))
+                )
+              : el("div", { class: "kid-sub mt-6" }, "No text models are currently shared on this host. Toggle the Tailscale share mark in Omarchy's Agents panel or run omarchy models share <recipe>."),
+            el("div", { class: "btn-row mt-10 gap-6" },
+              btn("Copy Publish Command", "sm", () => copyText("vesperctl ai publish", "Copied: vesperctl ai publish")),
+              btn("Stop Sharing with Family", "danger sm", () =>
+                act("POST", "/api/local-ai/clear", {}, "Stopped household Local AI sharing"))
+            )
+          )
+        : el("div", { class: "sub-box mb-12" },
+            el("div", { class: "kid-sub" }, "On the parent Omarchy machine sharing models over Tailscale, run this once to publish its share key into Vesper (never exposed to kids' UI or SSH):"),
+            el("div", { class: "btn-row mt-8 gap-6" },
+              el("code", { class: "mono" }, "vesperctl ai publish"),
+              btn("Copy Command", "sm", () => copyText("vesperctl ai publish", "Copied: vesperctl ai publish"))
+            )
+          ),
+      el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Per-Child Access & Agent Harness"),
+      ...((localAi.children || []).length === 0
+        ? [el("div", { class: "empty" }, "Enroll a child account first to grant access to shared local AI models.")]
+        : localAi.children.map((entry) => {
+            const pol = entry.policy || { enabled: false, allowed_recipes: [], preferred_harness: "auto", omp_auto_approve: false };
+            const harnessSel = el("select", { style: "width:auto;" },
+              el("option", { value: "auto" }, "Harness: Auto (Pi → OMP)"),
+              el("option", { value: "pi" }, "Harness: Pi"),
+              el("option", { value: "omp" }, "Harness: OMP")
+            );
+            harnessSel.value = pol.preferred_harness || "auto";
+            const ompAutoBox = makeCheckbox(pol.omp_auto_approve === true, "Allow OMP --auto-approve");
+            const recipeBoxes = aiModels.map((m) => {
+              const allowed = pol.allowed_recipes.length === 0 || pol.allowed_recipes.includes(m.recipe);
+              const box = makeCheckbox(allowed, m.name);
+              return { recipe: m.recipe, box };
+            });
+            const saveChildPolicy = (nextEnabled) => {
+              let allowedRecipes = pol.allowed_recipes || [];
+              if (recipeBoxes.length > 0) {
+                const picked = recipeBoxes.filter((rb) => rb.box.input.checked).map((rb) => rb.recipe);
+                allowedRecipes = picked.length === recipeBoxes.length ? [] : picked;
+              }
+              act(
+                "POST",
+                `/api/kids/${enc(entry.username)}/local-ai`,
+                {
+                  enabled: nextEnabled,
+                  allowed_recipes: allowedRecipes,
+                  preferred_harness: harnessSel.value,
+                  omp_auto_approve: ompAutoBox.input.checked,
+                },
+                `${nextEnabled ? "Updated" : "Disabled"} Local AI access for ${entry.display_name}`
+              );
+            };
+            return el("div", { class: "list-row", style: "flex-direction:column;align-items:stretch;gap:8px;" },
+              el("div", { class: "btn-row", style: "justify-content:space-between;align-items:center;" },
+                el("div", null,
+                  el("div", { class: "row-title" }, entry.display_name),
+                  el("div", { class: "kid-sub mono" }, `@${entry.username} · ${pol.enabled ? (pol.allowed_recipes.length ? `${pol.allowed_recipes.length} model${pol.allowed_recipes.length === 1 ? "" : "s"}` : "all shared models") : "disabled"}`)
+                ),
+                btn(pol.enabled ? "Disable" : "Enable", pol.enabled ? "danger sm" : "ok sm", () => saveChildPolicy(!pol.enabled))
+              ),
+              pol.enabled
+                ? el("div", { class: "sub-box" },
+                    el("div", { class: "btn-row gap-6", style: "flex-wrap:wrap;align-items:center;" },
+                      harnessSel,
+                      ompAutoBox.row
+                    ),
+                    recipeBoxes.length > 0
+                      ? el("div", { class: "btn-row mt-8 gap-6", style: "flex-wrap:wrap;" },
+                          ...recipeBoxes.map((rb) => rb.box.row)
+                        )
+                      : null,
+                    el("div", { class: "btn-row mt-8" },
+                      btn("Save Model & Harness Settings", "hot sm", () => saveChildPolicy(true))
+                    )
+                  )
+                : null
+            );
+          })),
+      el("div", { class: "kid-sub mt-10", style: "opacity:0.8;" },
+        "Disabling a child runs omarchy models forget on their PC and removes Vesper's omp extension. For hard revocation against a child who copied the key file, rotate ~/.config/omarchy/agent-local/key on the parent host and restart the model."
+      )
     ));
 
     mountKeepScroll(root, out);

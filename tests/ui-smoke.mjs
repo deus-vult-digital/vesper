@@ -104,6 +104,25 @@ function buildFixture() {
       gliff_server_installed: true, sshd_active: true, sshd_config_installed: true, tailscale_host: 'hub.family.ts.net',
       keys: [], children: [],
     },
+    local_ai: {
+      omarchy_local_ai_installed: true,
+      tailscale_running: true,
+      tailscale_dns: 'hub.family.ts.net',
+      host: {
+        host: 'dad-spark',
+        dns: 'dad-spark.family.ts.net',
+        revision: 3,
+        updated_at: iso(15),
+        models: [
+          { recipe: 'qwen3.8-27b-gufo', name: 'Qwen3.8 27B', vendor: 'qwen', unit: 'active', ctx: 131072, max_tokens: 16384, input: ['text'] },
+          { recipe: 'inkling-2-mini', name: 'Inkling 2 Mini', vendor: 'thinking-machines', unit: 'inactive', ctx: 262144, max_tokens: 16384, input: ['text'] },
+        ],
+      },
+      children: [
+        { username: 'alex', display_name: 'Alex', policy: { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false } },
+        { username: 'maya', display_name: 'Maya', policy: { enabled: false, allowed_recipes: [], preferred_harness: 'auto', omp_auto_approve: false } },
+      ],
+    },
     notifications: { webhook_url: 'https://ntfy.family.ts.net/vesper', pwa_url: 'https://hub.family.ts.net:8443', on_requests: true, on_security_alerts: true, weekly_digest: true, quiet_start: '21:30', quiet_end: '07:00', min_request_interval_mins: 5 },
     pending_requests: [
       { id: 'req-1', username: 'maya', kind: 'more_time', requested_mins: 20, note: 'Finishing art project', status: 'pending', created_at: iso(4) },
@@ -349,6 +368,28 @@ async function startMockServer() {
     if (url.pathname === '/api/overview') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ...overview, theme: activeTheme }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/local-ai')) {
+      const u = url.pathname.split('/')[3];
+      const body = await readBody(req);
+      const entry = overview.local_ai.children.find((c) => c.username === u);
+      if (entry) {
+        entry.policy = {
+          enabled: Boolean(body.enabled),
+          allowed_recipes: Array.isArray(body.allowed_recipes) ? body.allowed_recipes : [],
+          preferred_harness: body.preferred_harness || 'auto',
+          omp_auto_approve: Boolean(body.omp_auto_approve),
+        };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/local-ai/clear') {
+      overview.local_ai.host = null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (url.pathname === '/api/activity/report') {
@@ -799,12 +840,14 @@ async function main() {
     })()`);
     assert.equal(secDeepCheck, true, 'Hash deep link #activity/all/security must show All kids security events');
 
-    // 4. Setup tab: 01-07 numbering, OUTDATED Spoke accent button, Quiet Hours, inline Confirm
+    // 4. Setup tab: 01-08 numbering, OUTDATED Spoke accent button, Quiet Hours, 08 Local AI Sharing
     await cdp.eval(`document.querySelector('[data-tab="settings"]').click()`);
-    await cdp.waitFor(() => document.getElementById('sec-settings-advanced') !== null);
+    await cdp.waitFor(() => document.getElementById('sec-settings-local_ai') !== null);
+    await cdp.eval(`document.querySelector('#sec-settings-local_ai .collapse-head')?.click()`);
+    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('dad-spark'));
     const setupCheck = await cdp.eval(`(() => {
       const txt = document.getElementById('tab-settings').textContent;
-      const sections = ['01', '02', '03', '04', '05', '06', '07'].every((n) => txt.includes(n));
+      const sections = ['01', '02', '03', '04', '05', '06', '07', '08'].every((n) => txt.includes(n));
       const mayaRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop'));
       const outdatedHot = Boolean(mayaRow && Array.from(mayaRow.querySelectorAll('button')).some((b) => b.textContent === 'Update Now' && b.classList.contains('hot')));
       const mayaHasReboot = Boolean(mayaRow && Array.from(mayaRow.querySelectorAll('button')).some((b) => b.textContent === 'Reboot'));
@@ -819,9 +862,11 @@ async function main() {
       const targetOpts = Array.from(document.querySelectorAll('#sec-settings-maint select')[0]?.options || []).map((o) => o.value);
       const nixExcludedFromPkgSelect = !targetOpts.includes('hub-server') && !targetOpts.includes('leo-tablet') && targetOpts.includes('maya-desktop');
       const hasQuietPill = txt.includes('Quiet 21:30–07:00');
-      return { sections, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill };
+      const localAiTxt = document.getElementById('sec-settings-local_ai')?.textContent || '';
+      const hasLocalAiHost = localAiTxt.includes('dad-spark') && localAiTxt.includes('Qwen3.8 27B') && localAiTxt.includes('Allow OMP --auto-approve');
+      return { sections, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill, hasLocalAiHost };
     })()`);
-    assert.equal(setupCheck.sections, true, 'Setup must show unified 01-07 section numbers');
+    assert.equal(setupCheck.sections, true, 'Setup must show unified 01-08 section numbers');
     assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
     assert.equal(setupCheck.mayaHasReboot, true, 'Non-declarative Spoke must still show Reboot button');
     assert.equal(setupCheck.nixDeclarative, true, 'NixOS host must display NixOS (declarative) with Declarative pill and no Check, Update Now, or Reboot buttons');
@@ -829,6 +874,13 @@ async function main() {
     assert.equal(setupCheck.showsOffline, true, 'Offline Spoke must display offline indicator in System Maintenance');
     assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS and Android devices must be excluded from imperative Linux package target dropdown');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
+    assert.equal(setupCheck.hasLocalAiHost, true, '08 Local AI Sharing must show published host, models, and omp auto-approve option');
+    await cdp.eval(`(() => {
+      const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
+      const enableBtn = mayaAiRow && Array.from(mayaAiRow.querySelectorAll('button')).find((b) => b.textContent === 'Enable');
+      enableBtn?.click();
+    })()`);
+    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('2 Enabled'));
 
     // Expand 03 Access & Security -> create & revoke Parent Desktop token
     await cdp.eval(`(() => {
