@@ -270,7 +270,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         }
         Request::SubmitRequest { .. }
         | Request::RemoteSessionStart { .. }
-        | Request::RemoteSessionEnd { .. } => Ok(()),
+        | Request::RemoteSessionEnd { .. }
+        | Request::GetMyLocalAiGrant => Ok(()),
         Request::VerifyPinUnlock { username: None, .. }
         | Request::RedeemTimeBank { username: None, .. } => Ok(()),
         Request::VerifyPinUnlock { username: Some(u), .. }
@@ -351,7 +352,11 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::ListGuardianTokens
         | Request::RevokeGuardianToken { .. }
         | Request::SetSpokeRedirect { .. }
-        | Request::SetSpokeHubUrl { .. } => {
+        | Request::SetSpokeHubUrl { .. }
+        | Request::PublishLocalAiHost { .. }
+        | Request::ClearLocalAiHost
+        | Request::SetChildLocalAi { .. }
+        | Request::GetLocalAiAdminStatus => {
             if peer.is_admin {
                 Ok(())
             } else {

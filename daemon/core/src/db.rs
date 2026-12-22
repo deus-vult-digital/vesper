@@ -11,12 +11,12 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
-    AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildRecord, DaySchedule,
-    DeviceMaintStatus, DevicePlatform, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind,
-    GuardianTokenRecord, InstalledApp, MaintAction, MaintJob, MaintJobStatus, PackageSource,
-    RemoteKey, RequestKind, RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest,
-    TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction,
-    WebVisitRecord,
+    AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildRecord,
+    DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FocusModeState, FocusWindow,
+    Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
+    LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
+    RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
+    UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
 };
 
 #[derive(Debug, Error)]
@@ -284,6 +284,23 @@ impl Store {
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 last_used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS local_ai_host (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                host TEXT NOT NULL,
+                dns TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                models_json TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS child_local_ai (
+                child_uid INTEGER PRIMARY KEY REFERENCES children(uid) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                allowed_recipes_json TEXT NOT NULL DEFAULT '[]',
+                preferred_harness TEXT NOT NULL DEFAULT 'auto',
+                omp_auto_approve INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
             );
             "#,
         )?;
@@ -1727,6 +1744,216 @@ impl Store {
 
     pub fn is_child_remote_enabled(&self, child_uid: u32) -> DbResult<bool> {
         Ok(self.conn.query_row("SELECT enabled FROM child_remote WHERE child_uid = ?1", params![child_uid], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) != 0)
+    }
+
+    // --- Omarchy Local AI Sharing ---
+
+    pub fn get_local_ai_host(&self) -> DbResult<Option<LocalAiHostBundle>> {
+        self.conn
+            .query_row(
+                "SELECT host, dns, api_key, models_json, revision, updated_at FROM local_ai_host WHERE id = 1",
+                [],
+                |r| {
+                    let models_raw: String = r.get(3)?;
+                    let models: Vec<LocalAiModelInfo> =
+                        serde_json::from_str(&models_raw).unwrap_or_default();
+                    Ok(LocalAiHostBundle {
+                        host: r.get(0)?,
+                        dns: r.get(1)?,
+                        key: r.get(2)?,
+                        models,
+                        revision: r.get::<_, i64>(4)?.max(0) as u64,
+                        updated_at: parse_dt(&r.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Upserts the Hub's published Local AI host bundle, bumping `revision` only when
+    /// host, dns, key, or models actually changed (so periodic refreshes stay idempotent).
+    pub fn upsert_local_ai_host(
+        &self,
+        host: &str,
+        dns: &str,
+        key: &str,
+        models: &[LocalAiModelInfo],
+    ) -> DbResult<(LocalAiHostBundle, bool)> {
+        let now = Utc::now();
+        let existing = self.get_local_ai_host()?;
+        let changed = match &existing {
+            Some(prev) => {
+                prev.host != host || prev.dns != dns || prev.key != key || prev.models != models
+            }
+            None => true,
+        };
+        let revision = match &existing {
+            Some(prev) if !changed => prev.revision,
+            Some(prev) => prev.revision.saturating_add(1).max(1),
+            None => 1,
+        };
+        let models_json = serde_json::to_string(models)?;
+        self.conn.execute(
+            "INSERT INTO local_ai_host (id, host, dns, api_key, models_json, revision, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               host = excluded.host,
+               dns = excluded.dns,
+               api_key = excluded.api_key,
+               models_json = excluded.models_json,
+               revision = excluded.revision,
+               updated_at = excluded.updated_at",
+            params![host, dns, key, models_json, revision as i64, now.to_rfc3339()],
+        )?;
+        Ok((
+            LocalAiHostBundle {
+                host: host.to_string(),
+                dns: dns.to_string(),
+                key: key.to_string(),
+                revision,
+                models: models.to_vec(),
+                updated_at: now,
+            },
+            changed,
+        ))
+    }
+
+    /// Replaces the cached Local AI host bundle on a Spoke from a Hub sync heartbeat.
+    /// Returns `true` if the stored state changed.
+    pub fn replace_synced_local_ai_host(
+        &self,
+        bundle: Option<&LocalAiHostBundle>,
+    ) -> DbResult<bool> {
+        let prev = self.get_local_ai_host()?;
+        match bundle {
+            None => {
+                if prev.is_none() {
+                    return Ok(false);
+                }
+                self.conn.execute("DELETE FROM local_ai_host WHERE id = 1", [])?;
+                Ok(true)
+            }
+            Some(b) => {
+                let changed = match &prev {
+                    Some(p) => {
+                        p.host != b.host
+                            || p.dns != b.dns
+                            || p.key != b.key
+                            || p.revision != b.revision
+                            || p.models != b.models
+                    }
+                    None => true,
+                };
+                if !changed {
+                    return Ok(false);
+                }
+                let models_json = serde_json::to_string(&b.models)?;
+                self.conn.execute(
+                    "INSERT INTO local_ai_host (id, host, dns, api_key, models_json, revision, updated_at)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                       host = excluded.host,
+                       dns = excluded.dns,
+                       api_key = excluded.api_key,
+                       models_json = excluded.models_json,
+                       revision = excluded.revision,
+                       updated_at = excluded.updated_at",
+                    params![
+                        b.host,
+                        b.dns,
+                        b.key,
+                        models_json,
+                        b.revision as i64,
+                        b.updated_at.to_rfc3339()
+                    ],
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn clear_local_ai_host(&self) -> DbResult<bool> {
+        let rows = self.conn.execute("DELETE FROM local_ai_host WHERE id = 1", [])?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_child_local_ai(&self, child_uid: u32) -> DbResult<ChildLocalAiPolicy> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT enabled, allowed_recipes_json, preferred_harness, omp_auto_approve
+                 FROM child_local_ai WHERE child_uid = ?1",
+                params![child_uid],
+                |r| {
+                    let enabled = r.get::<_, i64>(0)? != 0;
+                    let recipes_raw: String = r.get(1)?;
+                    let allowed_recipes: Vec<String> =
+                        serde_json::from_str(&recipes_raw).unwrap_or_default();
+                    let harness_raw: String = r.get(2)?;
+                    let preferred_harness = match harness_raw.as_str() {
+                        "pi" => LocalAiHarness::Pi,
+                        "omp" => LocalAiHarness::Omp,
+                        _ => LocalAiHarness::Auto,
+                    };
+                    let omp_auto_approve = r.get::<_, i64>(3)? != 0;
+                    Ok(ChildLocalAiPolicy {
+                        enabled,
+                        allowed_recipes,
+                        preferred_harness,
+                        omp_auto_approve,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// Saves a child's Local AI policy. Returns `true` if the policy changed.
+    pub fn set_child_local_ai(
+        &self,
+        child_uid: u32,
+        policy: &ChildLocalAiPolicy,
+    ) -> DbResult<bool> {
+        let prev = self.get_child_local_ai(child_uid)?;
+        if &prev == policy {
+            return Ok(false);
+        }
+        let recipes_json = serde_json::to_string(&policy.allowed_recipes)?;
+        let harness_str = match policy.preferred_harness {
+            LocalAiHarness::Auto => "auto",
+            LocalAiHarness::Pi => "pi",
+            LocalAiHarness::Omp => "omp",
+        };
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO child_local_ai (child_uid, enabled, allowed_recipes_json, preferred_harness, omp_auto_approve, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(child_uid) DO UPDATE SET
+               enabled = excluded.enabled,
+               allowed_recipes_json = excluded.allowed_recipes_json,
+               preferred_harness = excluded.preferred_harness,
+               omp_auto_approve = excluded.omp_auto_approve,
+               updated_at = excluded.updated_at",
+            params![
+                child_uid,
+                i64::from(policy.enabled),
+                recipes_json,
+                harness_str,
+                i64::from(policy.omp_auto_approve),
+                now
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn any_child_local_ai_enabled(&self) -> DbResult<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM child_local_ai WHERE enabled != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     // --- Remote System & App Maintenance ---

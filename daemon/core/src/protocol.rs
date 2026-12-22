@@ -649,6 +649,9 @@ pub struct ChildPolicyBundle {
     /// 10-minute-before-expiry re-request limit is enforced uniformly across devices.
     #[serde(default)]
     pub request_cooldown: Option<ApprovedRequestCooldown>,
+    /// Per-child Omarchy Local AI sharing access synced from Hub to Spokes.
+    #[serde(default)]
+    pub local_ai: ChildLocalAiPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,6 +740,10 @@ pub struct SyncHeartbeatResponse {
     /// connectivity to the new Hub with their existing sync token and switch over automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_hub_url: Option<String>,
+    /// Optional Omarchy Local AI host bundle synced to Linux Spokes when at least one child is enabled.
+    /// `None` clears any cached host key on Spokes.
+    #[serde(default)]
+    pub local_ai_host: Option<LocalAiHostBundle>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,6 +878,123 @@ pub struct RemoteStatus {
     pub tailscale_host: Option<String>,
     pub keys: Vec<RemoteKey>,
     pub children: Vec<RemoteChildAccess>,
+}
+
+// --- Omarchy Local AI tailnet sharing (Option A: zero-SSH Hub-Spoke provisioning) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAiHarness {
+    #[default]
+    Auto,
+    Pi,
+    Omp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiModelInfo {
+    pub recipe: String,
+    pub name: String,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub ctx: Option<u32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub input: Vec<String>,
+}
+
+/// Host sharing credentials & metadata stored in `vesperd`'s `0600` SQLite DB and synced
+/// to authorized Spokes. Never serialized into Status, Event, or HTTP overview responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiHostBundle {
+    pub host: String,
+    pub dns: String,
+    pub key: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub models: Vec<LocalAiModelInfo>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Secret-free host metadata shown in Guardian Console and admin CLI status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiHostPublic {
+    pub host: String,
+    pub dns: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub models: Vec<LocalAiModelInfo>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Per-child Local AI sharing policy synced from Hub to Spokes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildLocalAiPolicy {
+    pub enabled: bool,
+    /// Empty means all shared text models on the published host; non-empty restricts to listed recipes.
+    #[serde(default)]
+    pub allowed_recipes: Vec<String>,
+    #[serde(default)]
+    pub preferred_harness: LocalAiHarness,
+    /// Whether `omp` launches with `--auto-approve`. Defaults to `false`.
+    #[serde(default)]
+    pub omp_auto_approve: bool,
+}
+
+/// Secret-free summary exposed on `ChildStatus` for QML bar rendering and revision tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiSummary {
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dns: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub preferred_harness: LocalAiHarness,
+    #[serde(default)]
+    pub omp_auto_approve: bool,
+    #[serde(default)]
+    pub models: Vec<LocalAiModelInfo>,
+}
+
+/// Caller-scoped Local AI grant returned strictly by `Request::GetMyLocalAiGrant` over
+/// local `/run/vesper/ctl.sock` (`SO_PEERCRED`) for user-session `vesperctl ai apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiGrant {
+    pub host: String,
+    pub dns: String,
+    pub key: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub allowed_recipes: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<LocalAiModelInfo>,
+    #[serde(default)]
+    pub preferred_harness: LocalAiHarness,
+    #[serde(default)]
+    pub omp_auto_approve: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildLocalAiStatus {
+    pub username: String,
+    pub display_name: String,
+    pub policy: ChildLocalAiPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiAdminStatus {
+    pub omarchy_local_ai_installed: bool,
+    pub tailscale_running: bool,
+    pub tailscale_dns: Option<String>,
+    pub host: Option<LocalAiHostPublic>,
+    pub children: Vec<ChildLocalAiStatus>,
 }
 
 // --- Remote system & app maintenance ---
@@ -1024,6 +1148,8 @@ pub struct ChildStatus {
     pub requestable_games: Vec<RequestableGame>,
     #[serde(default)]
     pub request_eligibility: RequestEligibility,
+    #[serde(default)]
+    pub local_ai: LocalAiSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1530,6 +1656,25 @@ pub enum Request {
     SetSpokeHubUrl {
         hub_url: String,
     },
+    /// Admin publishes the parent host's Omarchy Local AI share bundle (from `vesperctl ai publish`).
+    PublishLocalAiHost {
+        host: String,
+        dns: String,
+        key: String,
+        #[serde(default)]
+        models: Vec<LocalAiModelInfo>,
+    },
+    /// Admin clears the published Omarchy Local AI host bundle (triggers Spoke key wipe).
+    ClearLocalAiHost,
+    /// Admin updates a child's Local AI sharing policy.
+    SetChildLocalAi {
+        username: String,
+        policy: ChildLocalAiPolicy,
+    },
+    /// Admin queries secret-free Local AI sharing status for Guardian Console and CLI.
+    GetLocalAiAdminStatus,
+    /// Local user-session query (SO_PEERCRED) returning the calling child's authorized Local AI grant.
+    GetMyLocalAiGrant,
 }
 
 /// Daemon -> Client response enum.
@@ -1560,6 +1705,8 @@ pub enum ResponseData {
         pending_requests: Vec<TimeRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<VesperReleaseInfo>,
+        #[serde(default)]
+        local_ai_published: bool,
     },
     Login(LoginDecision),
     Subscribed,
@@ -1731,6 +1878,12 @@ pub enum ResponseData {
     SpokeHubUrlUpdated {
         hub_url: String,
     },
+    LocalAiAdminStatus(Box<LocalAiAdminStatus>),
+    LocalAiChildUpdated {
+        username: String,
+        policy: ChildLocalAiPolicy,
+    },
+    LocalAiGrant(Box<Option<LocalAiGrant>>),
 }
 
 /// Daemon -> Subscribed clients real-time event frame.
@@ -1809,6 +1962,11 @@ pub enum Event {
     ReleaseChecked {
         latest_version: Option<String>,
         update_available: bool,
+    },
+    LocalAiChanged {
+        child_uid: Option<u32>,
+        username: Option<String>,
+        revision: u64,
     },
 }
 

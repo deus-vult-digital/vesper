@@ -99,6 +99,7 @@ pub fn handle_hub_heartbeat(
         updated_maint_jobs,
         pending_maint_jobs,
         remote_keys,
+        local_ai_host,
         acked_pin_unlock_ids,
         resolved_requests,
         acked_bank_redemption_ids,
@@ -554,6 +555,7 @@ pub fn handle_hub_heartbeat(
                 other_devices_app_usage,
                 has_pending_request,
                 request_cooldown,
+                local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
             });
         }
 
@@ -562,6 +564,13 @@ pub fn handle_hub_heartbeat(
             .list_queued_maint_jobs_for_device(req.device_id.trim())
             .unwrap_or_default();
         let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
+        let local_ai_host = if req.platform == DevicePlatform::Linux
+            && store.any_child_local_ai_enabled().unwrap_or(false)
+        {
+            store.get_local_ai_host().ok().flatten()
+        } else {
+            None
+        };
         (
             pin_hash,
             bundles,
@@ -569,6 +578,7 @@ pub fn handle_hub_heartbeat(
             updated_jobs,
             pending_maint,
             remote_keys,
+            local_ai_host,
             acked_pin_unlock_ids,
             resolved_requests,
             acked_bank_redemption_ids,
@@ -603,6 +613,7 @@ pub fn handle_hub_heartbeat(
         acked_bank_redemption_ids,
         acked_maint_job_ids,
         redirect_hub_url,
+        local_ai_host,
     })
 }
 
@@ -612,7 +623,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let (newly_resolved_requests, status_events) = {
+    let (newly_resolved_requests, status_events, local_ai_events) = {
         let store = state.lock_store();
         if let Some(ref hash) = resp.parent_pin_hash {
             let _ = store.set_setting("parent_pin_hash", hash);
@@ -628,6 +639,22 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
         }
         let mut resolved_events = Vec::new();
         let mut status_events = Vec::new();
+        let mut local_ai_events = Vec::new();
+        let host_changed = store
+            .replace_synced_local_ai_host(resp.local_ai_host.as_ref())
+            .unwrap_or(false);
+        let synced_ai_rev = resp
+            .local_ai_host
+            .as_ref()
+            .map(|h| h.revision)
+            .unwrap_or(0);
+        if host_changed {
+            local_ai_events.push(Event::LocalAiChanged {
+                child_uid: None,
+                username: None,
+                revision: synced_ai_rev,
+            });
+        }
         for res in &resp.resolved_requests {
             if let Ok(Some(updated)) = store.apply_synced_request_resolution(
                 &res.id,
@@ -732,6 +759,17 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
             let _ = store.replace_synced_web_rules(local_child.uid, &bundle.web_rules);
             let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
+            if store
+                .set_child_local_ai(local_child.uid, &bundle.local_ai)
+                .unwrap_or(false)
+                && !host_changed
+            {
+                local_ai_events.push(Event::LocalAiChanged {
+                    child_uid: Some(local_child.uid),
+                    username: Some(local_child.username.clone()),
+                    revision: synced_ai_rev,
+                });
+            }
             let _ = store.set_child_focus(
                 local_child.uid,
                 bundle.focus_until,
@@ -807,13 +845,16 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
                 let _ = store.create_maint_job(&job);
             }
         }
-        (resolved_events, status_events)
+        (resolved_events, status_events, local_ai_events)
     };
 
     for request in newly_resolved_requests {
         state.emit_event(Event::RequestResolved { request });
     }
     for ev in status_events {
+        state.emit_event(ev);
+    }
+    for ev in local_ai_events {
         state.emit_event(ev);
     }
     state.sync_web_policies();
@@ -1913,5 +1954,178 @@ mod tests {
                 && r.status == RequestStatus::Expired
                 && r.resolved_by.as_deref() == Some("rate-limit")
         }));
+    }
+
+    #[test]
+    fn local_ai_hub_spoke_sync_enforces_key_isolation_wheel_demotion_and_spoke_wipe() {
+        use vesper_common::auth::PeerIdentity;
+        use vesper_common::protocol::{
+            ChildLocalAiPolicy, ErrorCode, LocalAiHarness, LocalAiModelInfo, Request, Response,
+            ResponseData,
+        };
+
+        let hub_store = vesper_common::db::Store::open_in_memory().unwrap();
+        let spoke_store = vesper_common::db::Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(hub_store, 15, 30);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-1".into(),
+            device_name: "Parent Hub".into(),
+            hub_url: None,
+            sync_token: Some("0123456789abcdef0123456789abcdef".into()),
+            interval_secs: 30,
+        };
+        let mut spoke = DaemonState::new(spoke_store, 15, 30);
+        spoke.sync = SyncConfig {
+            role: SyncRole::Spoke,
+            device_id: "spoke-1".into(),
+            device_name: "Kid Laptop".into(),
+            hub_url: Some("https://hub.example.ts.net:8443".into()),
+            sync_token: Some("0123456789abcdef0123456789abcdef".into()),
+            interval_secs: 30,
+        };
+
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().add_child(1002, "maya", "Maya").unwrap();
+        spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
+        spoke.lock_store().add_child(2002, "maya", "Maya").unwrap();
+
+        let parent = PeerIdentity::synthetic(1000, "parent", true);
+        let alex_wheel_spoke = PeerIdentity::synthetic(2001, "alex", true);
+        let maya_spoke = PeerIdentity::synthetic(2002, "maya", false);
+
+        let secret_key = "top_secret_omarchy_key_9876543210";
+        let pub_resp = hub.handle_request(
+            &parent,
+            Request::PublishLocalAiHost {
+                host: "dad-spark".into(),
+                dns: "dad-spark.tail1234.ts.net".into(),
+                key: secret_key.into(),
+                models: vec![
+                    LocalAiModelInfo {
+                        recipe: "qwen3.8-27b-gufo".into(),
+                        name: "Qwen3.8 27B".into(),
+                        vendor: "qwen".into(),
+                        unit: "active".into(),
+                        ctx: Some(131072),
+                        max_tokens: Some(16384),
+                        input: vec!["text".into()],
+                    },
+                    LocalAiModelInfo {
+                        recipe: "inkling-2-mini".into(),
+                        name: "Inkling 2 Mini".into(),
+                        vendor: "thinking-machines".into(),
+                        unit: "active".into(),
+                        ctx: Some(262144),
+                        max_tokens: Some(16384),
+                        input: vec!["text".into()],
+                    },
+                ],
+            },
+        );
+        // Secret key must never appear in admin status JSON.
+        assert!(!serde_json::to_string(&pub_resp).unwrap().contains(secret_key));
+
+        // Before enabling any child, Hub heartbeat must NOT send the host key to Spokes.
+        let hb0 = build_spoke_heartbeat(&spoke);
+        let resp0 = handle_hub_heartbeat(&hub, hb0).unwrap();
+        assert!(resp0.local_ai_host.is_none());
+
+        // Enable only Alex (restricted to qwen3.8-27b-gufo); Maya stays disabled.
+        let en = hub.handle_request(
+            &parent,
+            Request::SetChildLocalAi {
+                username: "alex".into(),
+                policy: ChildLocalAiPolicy {
+                    enabled: true,
+                    allowed_recipes: vec!["qwen3.8-27b-gufo".into()],
+                    preferred_harness: LocalAiHarness::Omp,
+                    omp_auto_approve: false,
+                },
+            },
+        );
+        assert!(matches!(en, Response::Ok { .. }));
+
+        // Sync Hub -> Spoke: now Linux Spoke receives the host bundle + per-child policy.
+        let hb1 = build_spoke_heartbeat(&spoke);
+        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        assert!(resp1.local_ai_host.is_some());
+
+        // Non-Linux (Android) Spokes must NEVER receive the Omarchy host API key.
+        let mut hb_android = build_spoke_heartbeat(&spoke);
+        hb_android.device_id = "tablet-android-1".into();
+        hb_android.device_name = "Alex Tablet".into();
+        hb_android.platform = DevicePlatform::Android;
+        let resp_android = handle_hub_heartbeat(&hub, hb_android).unwrap();
+        assert!(resp_android.local_ai_host.is_none(), "Android Spokes must not receive Omarchy Local AI host key");
+
+        apply_spoke_bundle(&spoke, resp1).unwrap();
+
+        // Spoke wheel-child (alex) is demoted: cannot call PublishLocalAiHost or ClearLocalAiHost.
+        assert!(matches!(
+            spoke.handle_request(&alex_wheel_spoke, Request::ClearLocalAiHost),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        assert!(matches!(
+            spoke.handle_request(
+                &alex_wheel_spoke,
+                Request::PublishLocalAiHost {
+                    host: "evil".into(),
+                    dns: "evil.tail.ts.net".into(),
+                    key: "evil_key_1234567890".into(),
+                    models: vec![],
+                }
+            ),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+
+        // Status JSON for Alex never exposes the secret key, only filtered non-secret models.
+        let status_alex = spoke.handle_request(&alex_wheel_spoke, Request::GetStatus { username: None });
+        let status_json = serde_json::to_string(&status_alex).unwrap();
+        assert!(!status_json.contains(secret_key));
+        match status_alex {
+            Response::Ok { data: ResponseData::Status { children, local_ai_published, .. } } => {
+                assert!(!local_ai_published);
+                assert!(children[0].local_ai.enabled);
+                assert_eq!(children[0].local_ai.models.len(), 1);
+                assert_eq!(children[0].local_ai.models[0].recipe, "qwen3.8-27b-gufo");
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // GetMyLocalAiGrant returns the key strictly to Alex, and None to Maya.
+        match spoke.handle_request(&alex_wheel_spoke, Request::GetMyLocalAiGrant) {
+            Response::Ok { data: ResponseData::LocalAiGrant(grant) } => {
+                let g = grant.expect("alex grant");
+                assert_eq!(g.key, secret_key);
+                assert_eq!(g.models.len(), 1);
+                assert!(!g.omp_auto_approve);
+            }
+            other => panic!("unexpected alex grant: {other:?}"),
+        }
+        match spoke.handle_request(&maya_spoke, Request::GetMyLocalAiGrant) {
+            Response::Ok { data: ResponseData::LocalAiGrant(grant) } => {
+                assert!(grant.is_none());
+            }
+            other => panic!("unexpected maya grant: {other:?}"),
+        }
+
+        // Disabling Alex on Hub causes next heartbeat to send local_ai_host: None and wipe Spoke DB.
+        hub.handle_request(
+            &parent,
+            Request::SetChildLocalAi {
+                username: "alex".into(),
+                policy: ChildLocalAiPolicy::default(),
+            },
+        );
+        let hb2 = build_spoke_heartbeat(&spoke);
+        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        assert!(resp2.local_ai_host.is_none());
+        apply_spoke_bundle(&spoke, resp2).unwrap();
+        assert!(spoke.lock_store().get_local_ai_host().unwrap().is_none());
+        match spoke.handle_request(&alex_wheel_spoke, Request::GetMyLocalAiGrant) {
+            Response::Ok { data: ResponseData::LocalAiGrant(grant) } => assert!(grant.is_none()),
+            other => panic!("unexpected post-revoke grant: {other:?}"),
+        }
     }
 }

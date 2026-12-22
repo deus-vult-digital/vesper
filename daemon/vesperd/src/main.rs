@@ -1,4 +1,5 @@
 mod apps;
+mod local_ai;
 mod maint;
 mod notify;
 mod pair;
@@ -3138,6 +3139,52 @@ mod tests {
             }
             other => panic!("unexpected RPC status: {other:?}"),
         }
+
+        // Guardian Bearer token can publish a remote parent host's Local AI bundle over POST /api/rpc,
+        // without ever echoing the host key back, while GetMyLocalAiGrant stays strictly Unix-socket-only.
+        let ai_secret = "remote_parent_gpu_key_9876543210";
+        let pub_ai_body = serde_json::to_string(&Request::PublishLocalAiHost {
+            host: "athanasius".into(),
+            dns: "athanasius.tail1234.ts.net".into(),
+            key: ai_secret.into(),
+            models: vec![vesper_common::protocol::LocalAiModelInfo {
+                recipe: "qwen3.8-27b-gufo".into(),
+                name: "Qwen3.8 27B".into(),
+                vendor: "qwen".into(),
+                unit: "active".into(),
+                ctx: Some(131072),
+                max_tokens: Some(16384),
+                input: vec!["text".into()],
+            }],
+        })
+        .unwrap();
+        let pub_ai_resp = raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &pub_ai_body)).await;
+        assert!(pub_ai_resp.starts_with("HTTP/1.1 200 OK"), "remote publish failed: {pub_ai_resp}");
+        assert!(!pub_ai_resp.contains(ai_secret), "POST /api/rpc must never echo the Local AI host key");
+        let (_, pub_ai_bytes) = split_http_response(pub_ai_resp.as_bytes());
+        match serde_json::from_slice::<Response>(pub_ai_bytes).unwrap() {
+            Response::Ok { data: ResponseData::LocalAiAdminStatus(st) } => {
+                let h = st.host.expect("published host");
+                assert_eq!(h.host, "athanasius");
+                assert_eq!(h.models.len(), 1);
+            }
+            other => panic!("unexpected remote Local AI publish response: {other:?}"),
+        }
+        let status_after_pub = raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &rpc_status_body)).await;
+        let (_, status_after_bytes) = split_http_response(status_after_pub.as_bytes());
+        match serde_json::from_slice::<Response>(status_after_bytes).unwrap() {
+            Response::Ok { data: ResponseData::Status { local_ai_published, .. } } => {
+                assert!(local_ai_published, "remote admin status must report local_ai_published=true");
+            }
+            other => panic!("unexpected status after remote publish: {other:?}"),
+        }
+        let grant_body = serde_json::to_string(&Request::GetMyLocalAiGrant).unwrap();
+        let grant_resp = raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &grant_body)).await;
+        assert!(
+            grant_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "GetMyLocalAiGrant must be rejected over HTTP POST /api/rpc: {grant_resp}"
+        );
+        assert!(!grant_resp.contains(ai_secret));
 
         // last_used_at is recorded after successful Bearer auth.
         let tokens = match hub.handle_request(&admin, Request::ListGuardianTokens) {

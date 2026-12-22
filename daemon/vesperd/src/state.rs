@@ -19,12 +19,13 @@ use vesper_common::policy::{
 };
 use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
-    ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy,
-    BankRedemption, ChildBackupEntry, ChildRecord, ChildStatus, ConfigBackup, DeviceMaintStatus,
-    ErrorCode, Event, FocusModeState, Grant, GrantKind, InstalledApp, LockReason, LoginDecision,
-    MaintAction, MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
-    RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
-    Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
+    ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
+    ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
+    DeviceMaintStatus, ErrorCode, Event, FocusModeState, Grant, GrantKind, InstalledApp,
+    LocalAiAdminStatus, LocalAiModelInfo, LockReason, LoginDecision, MaintAction, MaintJob,
+    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
+    RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame, Response,
+    ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
     TimeRequest, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
     WebRuleAction,
 };
@@ -35,6 +36,10 @@ use crate::apps::{
     STALE_APP_PRUNE_SETTING_KEY, canonical_installed_app_key, discover_installed_catalog,
     find_matching_rule, is_game_launcher, is_generic_game_store, is_steam_client,
     is_trackable_user_app_with_index,
+};
+use crate::local_ai::{
+    build_child_grant, build_child_summary, omarchy_local_ai_installed, sanitize_models,
+    to_public_host, validate_child_policy, validate_dns, validate_host, validate_host_key,
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release,
@@ -1299,6 +1304,17 @@ impl DaemonState {
             Request::RevokeGuardianToken { token_id } => self.handle_revoke_guardian_token(peer, &token_id),
             Request::SetSpokeRedirect { new_hub_url } => self.handle_set_spoke_redirect(peer, new_hub_url.as_deref()),
             Request::SetSpokeHubUrl { hub_url } => self.handle_set_spoke_hub_url(peer, &hub_url),
+            Request::PublishLocalAiHost { host, dns, key, models } => {
+                self.handle_publish_local_ai_host(peer, &host, &dns, &key, &models)
+            }
+            Request::ClearLocalAiHost => self.handle_clear_local_ai_host(peer),
+            Request::SetChildLocalAi { username, policy } => {
+                self.handle_set_child_local_ai(peer, &username, &policy)
+            }
+            Request::GetLocalAiAdminStatus => {
+                Response::ok(ResponseData::LocalAiAdminStatus(Box::new(self.build_local_ai_admin_status())))
+            }
+            Request::GetMyLocalAiGrant => self.handle_get_my_local_ai_grant(peer),
         }
     }
 
@@ -1456,6 +1472,9 @@ impl DaemonState {
                 WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
             })
             .count();
+        let local_ai_host = store.get_local_ai_host().ok().flatten();
+        let local_ai_policy = store.get_child_local_ai(child.uid).unwrap_or_default();
+        let local_ai = build_child_summary(local_ai_host.as_ref(), &local_ai_policy);
 
         let (mut online, mut active_device_name, mut active_ssh_host) = (snap.online, None, None);
         if snap.online && !snap.locked {
@@ -1489,6 +1508,7 @@ impl DaemonState {
             active_web_rules_count,
             requestable_games,
             request_eligibility,
+            local_ai,
         })
     }
 
@@ -1681,9 +1701,9 @@ impl DaemonState {
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s], pending_requests: Vec::new(), release: None })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new(), pending_requests: Vec::new(), release: None }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false }),
                 Err(e) => db_err(e),
             };
         }
@@ -1715,7 +1735,8 @@ impl DaemonState {
         } else {
             Some(self.build_release_info(&store))
         };
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses, pending_requests, release })
+        let local_ai_published = !caller_is_child && store.get_local_ai_host().ok().flatten().is_some();
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses, pending_requests, release, local_ai_published })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {
@@ -2199,6 +2220,200 @@ impl DaemonState {
         Response::ok(ResponseData::RemoteChildUpdated { username: child.username, enabled })
     }
 
+    pub fn build_local_ai_admin_status(&self) -> LocalAiAdminStatus {
+        let ts = probe_tailscale(&self.web_socket_path);
+        let installed = omarchy_local_ai_installed();
+        let store = self.lock_store();
+        let host = store
+            .get_local_ai_host()
+            .ok()
+            .flatten()
+            .map(|b| to_public_host(&b));
+        let children = store
+            .list_children()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let policy = store.get_child_local_ai(c.uid).unwrap_or_default();
+                ChildLocalAiStatus {
+                    username: c.username,
+                    display_name: c.display_name,
+                    policy,
+                }
+            })
+            .collect();
+        LocalAiAdminStatus {
+            omarchy_local_ai_installed: installed,
+            tailscale_running: ts.running,
+            tailscale_dns: ts.dns_name,
+            host,
+            children,
+        }
+    }
+
+    fn handle_publish_local_ai_host(
+        &self,
+        peer: &PeerIdentity,
+        host: &str,
+        dns: &str,
+        key: &str,
+        models: &[LocalAiModelInfo],
+    ) -> Response {
+        let clean_host = match validate_host(host) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let clean_dns = match validate_dns(dns) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let clean_key = match validate_host_key(key) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let clean_models = match sanitize_models(models) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let (saved, changed) = {
+            let store = self.lock_store();
+            match store.upsert_local_ai_host(&clean_host, &clean_dns, &clean_key, &clean_models) {
+                Ok(res) => {
+                    if res.1 {
+                        let _ = store.append_audit(
+                            AuditSeverity::Info,
+                            &peer.username,
+                            "local_ai_host_published",
+                            &format!(
+                                "published Local AI host {} ({} shared model(s), rev {})",
+                                clean_host,
+                                clean_models.len(),
+                                res.0.revision
+                            ),
+                        );
+                    }
+                    res
+                }
+                Err(e) => return db_err(e),
+            }
+        };
+        if changed {
+            self.emit(Event::LocalAiChanged {
+                child_uid: None,
+                username: None,
+                revision: saved.revision,
+            });
+        }
+        Response::ok(ResponseData::LocalAiAdminStatus(Box::new(
+            self.build_local_ai_admin_status(),
+        )))
+    }
+
+    fn handle_clear_local_ai_host(&self, peer: &PeerIdentity) -> Response {
+        let cleared = {
+            let store = self.lock_store();
+            match store.clear_local_ai_host() {
+                Ok(was_present) => {
+                    if was_present {
+                        let _ = store.append_audit(
+                            AuditSeverity::Info,
+                            &peer.username,
+                            "local_ai_host_cleared",
+                            "stopped sharing Local AI host with household",
+                        );
+                    }
+                    was_present
+                }
+                Err(e) => return db_err(e),
+            }
+        };
+        if cleared {
+            self.emit(Event::LocalAiChanged {
+                child_uid: None,
+                username: None,
+                revision: 0,
+            });
+        }
+        Response::ok(ResponseData::LocalAiAdminStatus(Box::new(
+            self.build_local_ai_admin_status(),
+        )))
+    }
+
+    fn handle_set_child_local_ai(
+        &self,
+        peer: &PeerIdentity,
+        username: &str,
+        raw_policy: &ChildLocalAiPolicy,
+    ) -> Response {
+        let policy = match validate_child_policy(raw_policy) {
+            Ok(p) => p,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let (child, changed, rev) = {
+            let store = self.lock_store();
+            let child = match require_child(&store, username) {
+                Ok(c) => c,
+                Err(r) => return *r,
+            };
+            let changed = match store.set_child_local_ai(child.uid, &policy) {
+                Ok(c) => c,
+                Err(e) => return db_err(e),
+            };
+            let rev = store
+                .get_local_ai_host()
+                .ok()
+                .flatten()
+                .map(|h| h.revision)
+                .unwrap_or(0);
+            if changed {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    if policy.enabled {
+                        "local_ai_child_enabled"
+                    } else {
+                        "local_ai_child_disabled"
+                    },
+                    &format!(
+                        "{} Local AI for {} (recipes={}, harness={:?}, omp_auto_approve={})",
+                        if policy.enabled { "enabled" } else { "disabled" },
+                        child.username,
+                        if policy.allowed_recipes.is_empty() {
+                            "all".to_string()
+                        } else {
+                            policy.allowed_recipes.join(",")
+                        },
+                        policy.preferred_harness,
+                        policy.omp_auto_approve
+                    ),
+                );
+            }
+            (child, changed, rev)
+        };
+        if changed {
+            self.emit(Event::LocalAiChanged {
+                child_uid: Some(child.uid),
+                username: Some(child.username.clone()),
+                revision: rev,
+            });
+        }
+        Response::ok(ResponseData::LocalAiChildUpdated {
+            username: child.username,
+            policy,
+        })
+    }
+
+    fn handle_get_my_local_ai_grant(&self, peer: &PeerIdentity) -> Response {
+        let store = self.lock_store();
+        let Ok(Some(child)) = store.get_child_by_uid(peer.uid) else {
+            return Response::ok(ResponseData::LocalAiGrant(Box::new(None)));
+        };
+        let policy = store.get_child_local_ai(child.uid).unwrap_or_default();
+        let host = store.get_local_ai_host().ok().flatten();
+        let grant = build_child_grant(host.as_ref(), &policy);
+        Response::ok(ResponseData::LocalAiGrant(Box::new(grant)))
+    }
+
     fn handle_remote_session_start(&self, peer: &PeerIdentity, guardian_name: &str, remote_peer: Option<String>) -> Response {
         let clean_guardian = validate_guardian_label(guardian_name).unwrap_or_else(|_| "Guardian".to_string());
         let clean_peer = sanitize_remote_peer(remote_peer);
@@ -2498,6 +2713,7 @@ impl DaemonState {
                     }
                 }
             }
+            let _ = store.clear_local_ai_host();
             let _ = store.append_audit(
                 AuditSeverity::Warn,
                 &peer.username,

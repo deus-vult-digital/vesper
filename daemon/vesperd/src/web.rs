@@ -12,8 +12,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    ConfigBackup, DaySchedule, ErrorCode, FocusWindow, GrantKind, Request, Response, ResponseData,
-    SyncHeartbeatRequest, SyncRole, TimeWindow, WebFilterPolicy,
+    ChildLocalAiPolicy, ConfigBackup, DaySchedule, ErrorCode, FocusWindow, GrantKind,
+    LocalAiHarness, Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, TimeWindow,
+    WebFilterPolicy,
 };
 
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
@@ -252,6 +253,15 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     &mut write_half,
                     400,
                     &json!({ "error": "use GET /api/events for streaming events" }),
+                    None,
+                )
+                .await;
+            }
+            Ok(Request::GetMyLocalAiGrant) => {
+                let _ = write_json(
+                    &mut write_half,
+                    403,
+                    &json!({ "error": "GetMyLocalAiGrant is only available over the local Unix control socket" }),
                     None,
                 )
                 .await;
@@ -987,6 +997,18 @@ async fn route_api(
             let v = json_body!();
             run(Request::SetChildRemote { username: (*u).to_string(), enabled: field!(v, "enabled") })
         }
+        ("GET", ["api", "local-ai"]) => (200, json!(state.build_local_ai_admin_status())),
+        ("POST", ["api", "local-ai", "clear"]) => run(Request::ClearLocalAiHost),
+        ("POST", ["api", "kids", u, "local-ai"]) => {
+            let v = json_body!();
+            let policy = ChildLocalAiPolicy {
+                enabled: field!(v, "enabled"),
+                allowed_recipes: def!(v, "allowed_recipes", Vec::new()),
+                preferred_harness: def!(v, "preferred_harness", LocalAiHarness::Auto),
+                omp_auto_approve: def!(v, "omp_auto_approve", false),
+            };
+            run(Request::SetChildLocalAi { username: (*u).to_string(), policy })
+        }
         ("GET", ["api", "maint"]) => (200, json!(state.build_maint_overview())),
         ("POST", ["api", "maint", "jobs"]) => {
             let v = json_body!();
@@ -1190,6 +1212,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "sync": sync_info,
             "setup": state.build_setup_status(),
             "remote": state.build_remote_status(),
+            "local_ai": state.build_local_ai_admin_status(),
             "maint": state.build_maint_overview(),
             "guardian_tokens": state.list_guardian_tokens(),
             "theme": state.get_theme(),

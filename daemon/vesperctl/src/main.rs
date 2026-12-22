@@ -1,3 +1,5 @@
+mod local_ai;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -11,9 +13,10 @@ use vesper_common::crypto::{open_hub_migration, seal_hub_migration};
 use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
-    ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource,
-    Request, RequestBlockReason, RequestEligibility, RequestKind, Response, ResponseData, SyncRole,
-    TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
+    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, GrantKind,
+    LocalAiHarness, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
+    RequestKind, Response, ResponseData, SyncRole, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK,
+    WebFilterPolicy,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 
@@ -143,10 +146,68 @@ enum Commands {
     Setup { #[command(subcommand)] action: SetupCliAction },
     /// Configure or launch Omarchy Gliff parent screen assist.
     Remote { #[command(subcommand)] action: RemoteCliAction },
+    /// Share Omarchy local AI models with household accounts (zero-SSH Tailnet provisioning for pi & omp).
+    Ai { #[command(subcommand)] action: AiCliAction },
     /// Run system/Omarchy updates, install/remove apps, or reboot this or synced kids' machines.
     Maint { #[command(subcommand)] action: MaintCliAction },
     /// Run health, isolation, and Tailscale readiness checks.
     Doctor,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLocalAiHarness { Auto, Pi, Omp }
+impl From<CliLocalAiHarness> for LocalAiHarness {
+    fn from(v: CliLocalAiHarness) -> Self {
+        match v {
+            CliLocalAiHarness::Auto => Self::Auto,
+            CliLocalAiHarness::Pi => Self::Pi,
+            CliLocalAiHarness::Omp => Self::Omp,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum AiCliAction {
+    /// Show household Local AI sharing status and per-child access.
+    Status,
+    /// Export this parent machine's shared Omarchy local models to Vesper.
+    Publish {
+        #[arg(long)]
+        quiet: bool,
+        /// Only republish if this machine matches the Hub's currently published Local AI host.
+        #[arg(long)]
+        if_published_host: bool,
+    },
+    /// Stop sharing this host's local models with household accounts.
+    Clear,
+    /// Allow a child to use the household's shared local AI models.
+    Enable {
+        username: String,
+        /// Optional comma-separated recipe IDs (default: all shared text models).
+        #[arg(long, value_delimiter = ',')]
+        recipes: Vec<String>,
+        #[arg(long, value_enum, default_value_t = CliLocalAiHarness::Auto)]
+        harness: CliLocalAiHarness,
+        /// Allow `omp` to launch with `--auto-approve` (off by default).
+        #[arg(long)]
+        omp_auto_approve: bool,
+    },
+    /// Revoke a child's household Local AI sharing access.
+    Disable { username: String },
+    /// Sync this user's ~/.config/omarchy/agent-local/remotes and pi/omp configs from vesperd.
+    Apply {
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Open an authorized shared model in pi or omp.
+    Launch {
+        /// Target in '<host>/<recipe>' format.
+        target: String,
+        #[arg(long, value_enum, default_value_t = CliLocalAiHarness::Auto)]
+        harness: CliLocalAiHarness,
+    },
+    /// Detect which lightweight AI harnesses (pi, omp) are installed for the current user.
+    Harnesses,
 }
 
 #[derive(Debug, Subcommand)]
@@ -427,6 +488,8 @@ fn is_strictly_local_command(cmd: &Commands) -> bool {
                 | SetupCliAction::Unpair { .. }
         } | Commands::Remote {
             action: RemoteCliAction::SessionStart { .. } | RemoteCliAction::SessionEnd { .. }
+        } | Commands::Ai {
+            action: AiCliAction::Apply { .. } | AiCliAction::Launch { .. }
         }
     )
 }
@@ -597,6 +660,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
             return run_setup_pam(enable, cli.json);
         }
+        Commands::Ai { action: AiCliAction::Publish { quiet, if_published_host } } => {
+            return run_ai_publish(&transport, quiet, if_published_host, cli.json).await;
+        }
+        Commands::Ai { action: AiCliAction::Apply { quiet } } => {
+            return run_ai_apply(&transport, quiet, cli.json).await;
+        }
+        Commands::Ai { action: AiCliAction::Launch { target, harness } } => {
+            return run_ai_launch(&transport, &target, harness.into(), cli.json).await;
+        }
+        Commands::Ai { action: AiCliAction::Harnesses } => {
+            return run_ai_harnesses(cli.json);
+        }
         _ => {}
     }
 
@@ -761,6 +836,29 @@ async fn run(cli: Cli) -> Result<(), String> {
             RemoteCliAction::SessionStart { guardian, peer } => Request::RemoteSessionStart { guardian_name: guardian, peer },
             RemoteCliAction::SessionEnd { guardian, peer } => Request::RemoteSessionEnd { guardian_name: guardian, peer },
             RemoteCliAction::View { .. } => unreachable!(),
+        },
+        Commands::Ai { action } => match action {
+            AiCliAction::Status => Request::GetLocalAiAdminStatus,
+            AiCliAction::Clear => Request::ClearLocalAiHost,
+            AiCliAction::Enable { username, recipes, harness, omp_auto_approve } => {
+                Request::SetChildLocalAi {
+                    username,
+                    policy: ChildLocalAiPolicy {
+                        enabled: true,
+                        allowed_recipes: recipes.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                        preferred_harness: harness.into(),
+                        omp_auto_approve,
+                    },
+                }
+            }
+            AiCliAction::Disable { username } => Request::SetChildLocalAi {
+                username,
+                policy: ChildLocalAiPolicy::default(),
+            },
+            AiCliAction::Publish { .. }
+            | AiCliAction::Apply { .. }
+            | AiCliAction::Launch { .. }
+            | AiCliAction::Harnesses => unreachable!(),
         },
         Commands::Maint { action } => match action {
             MaintCliAction::Status => Request::GetMaintStatus,
@@ -1778,7 +1876,266 @@ fn print_human(data: &ResponseData) {
         ResponseData::SpokeHubUrlUpdated { hub_url } => {
             println!("Updated Spoke Hub URL to {hub_url} (sync triggered immediately).");
         }
+        ResponseData::LocalAiAdminStatus(st) => {
+            let engine_label = if st.omarchy_local_ai_installed {
+                "installed"
+            } else if st.host.is_some() {
+                "remote-host"
+            } else {
+                "not-on-hub"
+            };
+            println!(
+                "Omarchy Local AI: hub_engine={} | hub_tailscale={}{}",
+                engine_label,
+                if st.tailscale_running { "running" } else { "offline" },
+                st.tailscale_dns.as_deref().map(|d| format!(" ({d})")).unwrap_or_default(),
+            );
+            if let Some(ref host) = st.host {
+                println!(
+                    "Published host: {} ({}) [rev {}] | {} shared text model(s)",
+                    host.host,
+                    host.dns,
+                    host.revision,
+                    host.models.len()
+                );
+                for m in &host.models {
+                    println!("  - {} ({}) [{}]", m.name, m.recipe, m.unit);
+                }
+            } else {
+                println!("Published host: none (run `vesperctl ai publish` on a parent Omarchy machine sharing models)");
+            }
+            for c in &st.children {
+                let recipes = if c.policy.allowed_recipes.is_empty() {
+                    "all".to_string()
+                } else {
+                    c.policy.allowed_recipes.join(",")
+                };
+                println!(
+                    "  {} (@{}): {} | recipes={} | harness={:?}{}",
+                    c.display_name,
+                    c.username,
+                    if c.policy.enabled { "ENABLED" } else { "disabled" },
+                    recipes,
+                    c.policy.preferred_harness,
+                    if c.policy.omp_auto_approve { " | omp --auto-approve" } else { "" },
+                );
+            }
+        }
+        ResponseData::LocalAiChildUpdated { username, policy } => {
+            if policy.enabled {
+                let recipes = if policy.allowed_recipes.is_empty() {
+                    "all shared models".to_string()
+                } else {
+                    policy.allowed_recipes.join(", ")
+                };
+                println!(
+                    "Enabled Local AI sharing for {username} ({recipes}, harness={:?}).",
+                    policy.preferred_harness
+                );
+            } else {
+                println!("Disabled Local AI sharing for {username}.");
+            }
+        }
+        ResponseData::LocalAiGrant(grant) => {
+            if let Some(g) = grant.as_ref() {
+                println!(
+                    "Authorized Local AI host: {} ({}) [rev {}, {} model(s)]",
+                    g.host,
+                    g.dns,
+                    g.revision,
+                    g.models.len()
+                );
+            } else {
+                println!("No Local AI sharing grant for current user.");
+            }
+        }
     }
+}
+
+async fn run_ai_publish(
+    transport: &Transport,
+    quiet: bool,
+    if_published_host: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let published_host = if if_published_host {
+        match send_request(transport, &Request::GetLocalAiAdminStatus).await? {
+            Response::Ok { data: ResponseData::LocalAiAdminStatus(st) } => {
+                match st.host {
+                    Some(h) => Some(h.host),
+                    None => {
+                        if as_json {
+                            println!("{}", json!({ "type": "ok", "skipped": "no_published_host" }));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Response::Error { code, message } => return Err(format!("[{code:?}] {message}")),
+            _ => return Err("unexpected daemon response for GetLocalAiAdminStatus".to_string()),
+        }
+    } else {
+        None
+    };
+
+    let exported = local_ai::export_local_ai_host()?;
+    if let Some(expected_host) = published_host.as_deref()
+        && expected_host != exported.host
+    {
+        if as_json {
+            println!("{}", json!({ "type": "ok", "skipped": "different_host", "published_host": expected_host, "local_host": exported.host }));
+        }
+        return Ok(());
+    }
+
+    let resp = send_request(
+        transport,
+        &Request::PublishLocalAiHost {
+            host: exported.host,
+            dns: exported.dns,
+            key: exported.key,
+            models: exported.models,
+        },
+    )
+    .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+        return match resp {
+            Response::Ok { .. } => Ok(()),
+            Response::Error { message, .. } => Err(message),
+        };
+    }
+    match resp {
+        Response::Ok { data } => {
+            if !quiet {
+                print_human(&data);
+            }
+            Ok(())
+        }
+        Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
+    }
+}
+
+async fn run_ai_apply(transport: &Transport, quiet: bool, as_json: bool) -> Result<(), String> {
+    let socket = match transport {
+        Transport::Local(sock) => sock.as_path(),
+        Transport::Remote { .. } => {
+            return Err("`vesperctl ai apply` must talk to the local vesperd Unix socket (cannot fetch child grants over HTTP)".to_string());
+        }
+    };
+    let resp = send_request_local(socket, &Request::GetMyLocalAiGrant).await?;
+    let grant = match resp {
+        Response::Ok { data: ResponseData::LocalAiGrant(g) } => *g,
+        Response::Error { code, message } => return Err(format!("[{code:?}] {message}")),
+        _ => return Err("unexpected daemon response for GetMyLocalAiGrant".to_string()),
+    };
+    let home = local_ai::current_user_home()?;
+    let engine = local_ai::find_binary("omarchy-local-ai");
+    let harnesses = local_ai::detect_harnesses();
+    let outcome = local_ai::apply_local_ai_grant(
+        &home,
+        grant.as_ref(),
+        engine.as_deref(),
+        harnesses.pi,
+        harnesses.omp,
+    )?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "type": "ok", "outcome": outcome })).map_err(|e| e.to_string())?);
+    } else if !quiet {
+        match outcome.action.as_str() {
+            "applied" => println!(
+                "Applied Local AI sharing from {} ({} model(s), pi={}, omp={}).",
+                outcome.host.as_deref().unwrap_or("host"),
+                outcome.models,
+                outcome.pi_synced,
+                outcome.omp_synced,
+            ),
+            "revoked" => println!(
+                "Removed Vesper-managed Local AI pairing ({}).",
+                outcome.host.as_deref().unwrap_or("cleaned")
+            ),
+            _ => println!("Local AI sharing unchanged."),
+        }
+    }
+    Ok(())
+}
+
+async fn run_ai_launch(
+    transport: &Transport,
+    target: &str,
+    harness: LocalAiHarness,
+    as_json: bool,
+) -> Result<(), String> {
+    let socket = match transport {
+        Transport::Local(sock) => sock.as_path(),
+        Transport::Remote { .. } => {
+            return Err("`vesperctl ai launch` must talk to the local vesperd Unix socket (cannot fetch child grants over HTTP)".to_string());
+        }
+    };
+    if let Response::Ok { data: ResponseData::Status { managed: true, children, .. } } =
+        send_request_local(socket, &Request::GetStatus { username: None }).await?
+        && let Some(first) = children.first()
+        && !first.access.allowed
+    {
+        return Err("account is currently locked or outside allowed hours".to_string());
+    }
+
+    let grant = match send_request_local(socket, &Request::GetMyLocalAiGrant).await? {
+        Response::Ok { data: ResponseData::LocalAiGrant(g) } => {
+            g.ok_or_else(|| "Local AI sharing is not enabled for your account".to_string())?
+        }
+        Response::Error { code, message } => return Err(format!("[{code:?}] {message}")),
+        _ => return Err("unexpected daemon response for GetMyLocalAiGrant".to_string()),
+    };
+
+    let home = local_ai::current_user_home()?;
+    let engine = local_ai::find_binary("omarchy-local-ai");
+    let harnesses = local_ai::detect_harnesses();
+    let _ = local_ai::apply_local_ai_grant(
+        &home,
+        Some(&grant),
+        engine.as_deref(),
+        harnesses.pi,
+        harnesses.omp,
+    );
+
+    let (bin, args) = local_ai::build_launch_command(
+        &grant,
+        target,
+        harness,
+        harnesses.pi,
+        harnesses.omp,
+        local_ai::find_binary("omarchy-agent").is_some(),
+        local_ai::find_binary("omarchy-launch-tui").is_some(),
+    )?;
+
+    Command::new(&bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch {bin}: {e}"))?;
+
+    if as_json {
+        println!("{}", json!({ "type": "ok", "launched": bin, "args": args }));
+    } else {
+        println!("Launched {target} via {bin}.");
+    }
+    Ok(())
+}
+
+fn run_ai_harnesses(as_json: bool) -> Result<(), String> {
+    let h = local_ai::detect_harnesses();
+    let home = local_ai::current_user_home()
+        .ok()
+        .map(|p| p.display().to_string());
+    if as_json {
+        println!("{}", json!({ "pi": h.pi, "omp": h.omp, "home": home }));
+    } else {
+        println!("pi: {} | omp: {}", h.pi, h.omp);
+    }
+    Ok(())
 }
 
 fn has_pam_gate(raw: &str) -> bool {
@@ -2046,10 +2403,27 @@ mod tests {
             Transport::Local(p) if p.as_os_str() == "/tmp/custom.sock"
         ));
 
-        // Strictly local commands (e.g. setup set-hub, setup unpair) stay on local socket even when logged in.
+        // Remote parent desktop commands (`ai publish`, `ai status`) use the saved remote Hub.
+        let cli_ai_pub = Cli::try_parse_from(["vesperctl", "ai", "publish", "--quiet", "--if-published-host"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_ai_pub, Some(loaded.clone()), None, None),
+            Transport::Remote { ref hub_url, .. } if hub_url == "https://hub.example.ts.net:8443"
+        ));
+
+        // Strictly local commands (e.g. setup set-hub, setup unpair, ai apply, ai launch) stay on local socket even when logged in.
         let cli_set_hub = Cli::try_parse_from(["vesperctl", "setup", "set-hub", "https://new.ts.net:8443"]).unwrap();
         assert!(matches!(
             resolve_transport_with(&cli_set_hub, Some(loaded.clone()), None, None),
+            Transport::Local(_)
+        ));
+        let cli_ai_apply = Cli::try_parse_from(["vesperctl", "ai", "apply", "--quiet"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_ai_apply, Some(loaded.clone()), None, None),
+            Transport::Local(_)
+        ));
+        let cli_ai_launch = Cli::try_parse_from(["vesperctl", "ai", "launch", "athanasius/qwen3.8-27b-gufo"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_ai_launch, Some(loaded.clone()), None, None),
             Transport::Local(_)
         ));
 

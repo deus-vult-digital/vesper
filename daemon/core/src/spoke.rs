@@ -1932,6 +1932,7 @@ mod tests {
                 other_devices_app_usage: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
+                local_ai: Default::default(),
             }],
             pending_maint_jobs: vec![],
             remote_keys: None,
@@ -1940,6 +1941,7 @@ mod tests {
             acked_bank_redemption_ids: vec![],
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
+            local_ai_host: None,
         };
 
         let apps = sample_apps();
@@ -2103,6 +2105,7 @@ mod tests {
                 other_devices_app_usage: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
+                local_ai: Default::default(),
             }],
             pending_maint_jobs: vec![],
             remote_keys: None,
@@ -2111,6 +2114,7 @@ mod tests {
             acked_bank_redemption_ids: vec![],
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
+            local_ai_host: None,
         };
         let res = engine
             .apply_heartbeat_response_json(&serde_json::to_string(&hub_resp).unwrap(), &[])
