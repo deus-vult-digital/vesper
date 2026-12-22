@@ -18,8 +18,34 @@ jobs:
         run: rustc --version && cargo --version
       - name: Clippy
         run: cargo clippy --manifest-path daemon/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (vesper-core UniFFI feature)
+        run: cargo clippy --manifest-path daemon/Cargo.toml -p vesper-core --features uniffi --all-targets -- -D warnings
       - name: Test
         run: cargo test --manifest-path daemon/Cargo.toml
+
+  android:
+    name: Android DPC Spoke (Rust JNI + Gradle)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+          key: ci-android
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
+      - name: Build vesper-core JNI (arm64-v8a) & UniFFI bindings
+        run: |
+          ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}" ./android/build-rust.sh --arm64-only
+      - name: Run Android JVM + Rust JNI unit tests and assemble debug APK
+        run: ./android/gradlew -p android testDebugUnitTest assembleDebug --no-daemon
 
   plugin-and-web:
     name: Plugin manifest, scripts & PWA checks
@@ -50,7 +76,7 @@ jobs:
           fi
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
+          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner android/build-rust.sh
           node --check web/app.js
           node --check web/sw.js
           node --check tests/ui-smoke.mjs
