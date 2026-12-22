@@ -55,6 +55,7 @@ struct Args {
     #[arg(long, default_value_t = 5)] tick_secs: u64,
     #[arg(long, default_value_t = 15)] grace_secs: u64,
     #[arg(long)] dry_run: bool,
+    #[arg(long)] headless: bool,
     #[arg(long, value_enum, default_value_t = CliSyncRole::Standalone)] sync_role: CliSyncRole,
     #[arg(long)] device_name: Option<String>,
     #[arg(long)] sync_hub_url: Option<String>,
@@ -122,14 +123,16 @@ async fn main() {
         pair::spawn_unclaimed_pairing_loop(Arc::clone(&state));
     }
 
-    let theme_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            theme_state.refresh_theme_if_changed();
-        }
-    });
+    if !args.headless {
+        let theme_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                theme_state.refresh_theme_if_changed();
+            }
+        });
+    }
 
     let (web_handle, tcp_web_handle) = if !args.no_web {
         let web_listener = bind_web_socket(&args.web_socket).await.unwrap_or_else(|e| {
@@ -3042,5 +3045,310 @@ mod tests {
         assert!(!crate::server::event_visible_to(&sibling_warn, &eff));
         assert!(!crate::server::event_visible_to(&sec_alert, &eff));
         assert!(!crate::server::event_visible_to(&release_evt, &eff));
+    }
+
+    async fn raw_tcp_http_bytes(addr: SocketAddr, req: &[u8]) -> Vec<u8> {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        out
+    }
+
+    fn split_http_response(raw: &[u8]) -> (String, &[u8]) {
+        let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP header separator");
+        (String::from_utf8_lossy(&raw[..pos]).into_owned(), &raw[pos + 4..])
+    }
+
+    #[tokio::test]
+    async fn guardian_api_token_auth_rpc_events_and_sync_token_isolation() {
+        let hub = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+
+        // Kid cannot create, list, or revoke Guardian API tokens.
+        assert!(matches!(
+            hub.handle_request(&kid, Request::CreateGuardianToken { label: "Sneaky".into() }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&kid, Request::ListGuardianTokens),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+        assert!(matches!(
+            hub.handle_request(&kid, Request::RevokeGuardianToken { token_id: "tok1".into() }),
+            Response::Error { code: ErrorCode::Forbidden, .. }
+        ));
+
+        // Provision Hub sync token (as used by kid Spokes) and a separate Guardian API token.
+        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+            Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
+            other => panic!("expected HubPairing, got {other:?}"),
+        };
+        let (guardian_token, record) = match hub.handle_request(&admin, Request::CreateGuardianToken { label: "Parent Laptop".into() }) {
+            Response::Ok { data: ResponseData::GuardianTokenCreated { token, record } } => (token, record),
+            other => panic!("expected GuardianTokenCreated, got {other:?}"),
+        };
+        assert_ne!(guardian_token, sync_token);
+        assert!(record.last_used_at.is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        // Security invariant: a kid Spoke's sync_token MUST NEVER authenticate guardian endpoints.
+        let sync_hdr = format!("Authorization: Bearer {sync_token}\r\n");
+        let rpc_status_body = serde_json::to_string(&Request::GetStatus { username: None }).unwrap();
+        assert!(
+            raw_tcp_http(addr, &post_json_req("/api/rpc", &sync_hdr, &rpc_status_body)).await.starts_with("HTTP/1.1 401 Unauthorized"),
+            "Spoke sync_token must be rejected on POST /api/rpc"
+        );
+        assert!(
+            raw_tcp_http(addr, &format!("GET /api/overview HTTP/1.1\r\nHost: localhost\r\n{sync_hdr}\r\n")).await.starts_with("HTTP/1.1 401 Unauthorized"),
+            "Spoke sync_token must be rejected on GET /api/overview"
+        );
+        assert!(
+            raw_tcp_http(addr, &format!("GET /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\n{sync_hdr}\r\n")).await.starts_with("HTTP/1.1 401 Unauthorized"),
+            "Spoke sync_token must be rejected on GET /api/hub/snapshot"
+        );
+
+        // Guardian Bearer token authenticates POST /api/rpc and grants full admin privileges.
+        let guard_hdr = format!("Authorization: Bearer {guardian_token}\r\n");
+        let rpc_resp = raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &rpc_status_body)).await;
+        assert!(rpc_resp.starts_with("HTTP/1.1 200 OK"), "unexpected /api/rpc response: {rpc_resp}");
+        let (_, rpc_body) = split_http_response(rpc_resp.as_bytes());
+        let parsed: Response = serde_json::from_slice(rpc_body).unwrap();
+        match parsed {
+            Response::Ok { data: ResponseData::Status { is_admin, children, .. } } => {
+                assert!(is_admin, "Guardian token RPC must report is_admin=true");
+                assert_eq!(children.len(), 1);
+            }
+            other => panic!("unexpected RPC status: {other:?}"),
+        }
+
+        // last_used_at is recorded after successful Bearer auth.
+        let tokens = match hub.handle_request(&admin, Request::ListGuardianTokens) {
+            Response::Ok { data: ResponseData::GuardianTokens { tokens } } => tokens,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens[0].last_used_at.is_some(), "last_used_at should be updated on use");
+
+        // Guardian Bearer token can stream live SSE events over GET /api/events.
+        {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET /api/events HTTP/1.1\r\nHost: localhost\r\n{guard_hdr}\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut reader = BufReader::new(s);
+            let mut header_block = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                header_block.push_str(&line);
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            assert!(header_block.starts_with("HTTP/1.1 200 OK"), "SSE headers: {header_block}");
+            assert!(header_block.to_ascii_lowercase().contains("text/event-stream"));
+        }
+
+        // Revoking the token via DELETE /api/tokens/:id immediately invalidates further Bearer calls.
+        let del_req = format!("DELETE /api/tokens/{} HTTP/1.1\r\nHost: localhost\r\n{guard_hdr}\r\n", record.id);
+        let del_resp = raw_tcp_http(addr, &del_req).await;
+        assert!(del_resp.starts_with("HTTP/1.1 200 OK"), "revoke failed: {del_resp}");
+        assert!(
+            raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &rpc_status_body)).await.starts_with("HTTP/1.1 401 Unauthorized"),
+            "revoked Guardian token must be rejected immediately"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hub_migration_snapshot_preserves_secrets_and_redirects_spokes_safely() {
+        let old_hub = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let _ = old_hub.handle_request(&admin, Request::ClaimOwner {
+            display_name: Some("Guardian".into()),
+            tailscale_login: Some("parent@example.com".into()),
+            pin: Some("739201".into()),
+            enable_tailscale: false,
+            https_port: 8443,
+        });
+        enroll(&old_hub, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&old_hub, &admin, "alex", 90);
+        let sync_token = match old_hub.handle_request(&admin, Request::PrepareHubPairing) {
+            Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
+            other => panic!("expected HubPairing, got {other:?}"),
+        };
+        let (guardian_token, _) = match old_hub.handle_request(&admin, Request::CreateGuardianToken { label: "Parent PC".into() }) {
+            Response::Ok { data: ResponseData::GuardianTokenCreated { token, record } } => (token, record),
+            other => panic!("expected GuardianTokenCreated, got {other:?}"),
+        };
+
+        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let old_url = format!("http://{old_addr}");
+        let old_srv = tokio::spawn(serve_tcp_listener(
+            old_listener,
+            Arc::clone(&old_hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        // 1. Export live SQLite snapshot over HTTP using Guardian Bearer token & encrypt/decrypt archive.
+        let get_snap = format!("GET /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {guardian_token}\r\n\r\n");
+        let raw_snap_resp = raw_tcp_http_bytes(old_addr, get_snap.as_bytes()).await;
+        let (snap_hdr, snap_bytes) = split_http_response(&raw_snap_resp);
+        assert!(snap_hdr.starts_with("HTTP/1.1 200 OK"), "snapshot export failed: {snap_hdr}");
+        assert!(snap_bytes.starts_with(b"SQLite format 3\0"), "snapshot must be a valid SQLite database");
+
+        let sealed = vesper_common::crypto::seal_hub_migration("correct-horse-battery-staple", snap_bytes).unwrap();
+        assert!(vesper_common::crypto::open_hub_migration("wrong-passphrase", &sealed).is_err());
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(vesper_common::crypto::open_hub_migration("correct-horse-battery-staple", &tampered).is_err());
+        let opened = vesper_common::crypto::open_hub_migration("correct-horse-battery-staple", &sealed).unwrap();
+        assert_eq!(opened, snap_bytes);
+
+        // 2. Import snapshot into a brand-new fresh Hub via POST /api/hub/snapshot.
+        let new_hub = Arc::new(make_state(15));
+        let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let new_url = format!("http://{new_addr}");
+        let new_srv = tokio::spawn(serve_tcp_listener(
+            new_listener,
+            Arc::clone(&new_hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+        let new_ticket = match new_hub.handle_request(&admin, Request::IssueWebTicket) {
+            Response::Ok { data: ResponseData::WebTicket { ticket, .. } } => ticket,
+            other => panic!("expected WebTicket, got {other:?}"),
+        };
+        let ex_resp = raw_tcp_http(new_addr, &post_json_req("/api/auth/ticket", "", &format!("{{\"ticket\":\"{new_ticket}\"}}"))).await;
+        let new_cookie = ex_resp.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).and_then(|v| v.split(';').next()).unwrap().to_string();
+
+        // Corrupt payload is rejected without harming the target Hub.
+        let bad_post = format!(
+            "POST /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\nCookie: {new_cookie}\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\nnot-sqlite"
+        );
+        assert!(raw_tcp_http(new_addr, &bad_post).await.starts_with("HTTP/1.1 400 Bad Request"));
+
+        let mut post_snap = format!(
+            "POST /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\nCookie: {new_cookie}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            opened.len()
+        ).into_bytes();
+        post_snap.extend_from_slice(&opened);
+        let imp_resp = raw_tcp_http_bytes(new_addr, &post_snap).await;
+        let (imp_hdr, _) = split_http_response(&imp_resp);
+        assert!(imp_hdr.starts_with("HTTP/1.1 200 OK"), "snapshot import failed: {imp_hdr}");
+
+        // Migrated Hub immediately preserves Parent PIN, Spoke sync token, Guardian token, and children.
+        assert!(
+            raw_tcp_http(new_addr, &post_json_req("/api/auth/login", "", "{\"pin\":\"739201\"}")).await.starts_with("HTTP/1.1 200 OK"),
+            "migrated Hub must accept original Parent PIN"
+        );
+        let ping_body = serde_json::to_string(&Request::Ping).unwrap();
+        let guard_hdr = format!("Authorization: Bearer {guardian_token}\r\n");
+        assert!(
+            raw_tcp_http(new_addr, &post_json_req("/api/rpc", &guard_hdr, &ping_body)).await.starts_with("HTTP/1.1 200 OK"),
+            "migrated Hub must accept original Guardian API token"
+        );
+        assert_eq!(new_hub.effective_sync_token().as_deref(), Some(sync_token.as_str()));
+
+        // 3. Dynamically paired Spoke connected to Old Hub verifies redirect before switching.
+        let spoke = Arc::new(make_state(15));
+        {
+            let store = spoke.lock_store();
+            store.set_setting("sync_spoke_enabled", "true").unwrap();
+            store.set_setting("sync_spoke_hub_url", &old_url).unwrap();
+            store.set_setting("sync_spoke_token", &sync_token).unwrap();
+        }
+        assert_eq!(spoke.effective_sync_role(), SyncRole::Spoke);
+        assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(old_url.as_str()));
+
+        // Spawn the real spoke sync loop; first advertise a dead/wrong URL and confirm Spoke is NOT stranded.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        assert!(matches!(
+            old_hub.handle_request(&admin, Request::SetSpokeRedirect { new_hub_url: Some(dead_url.clone()) }),
+            Response::Ok { data: ResponseData::SpokeRedirectUpdated { redirect_hub_url: Some(ref u) } } if u == &dead_url
+        ));
+        crate::sync::spawn_spoke_sync_loop(Arc::clone(&spoke));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            spoke.effective_sync_hub_url().as_deref(),
+            Some(old_url.as_str()),
+            "unreachable redirect target must not strand Spoke"
+        );
+
+        // Now advertise the migrated New Hub URL; Spoke probes New Hub, verifies sync_token, and cuts over automatically.
+        assert!(matches!(
+            old_hub.handle_request(&admin, Request::SetSpokeRedirect { new_hub_url: Some(new_url.clone()) }),
+            Response::Ok { data: ResponseData::SpokeRedirectUpdated { redirect_hub_url: Some(ref u) } } if u == &new_url
+        ));
+        spoke.wake_spoke_sync();
+
+        let mut migrated = false;
+        for _ in 0..30 {
+            if spoke.effective_sync_hub_url().as_deref() == Some(new_url.as_str()) {
+                migrated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(migrated, "Spoke should automatically verify and cut over to new Hub URL");
+
+        // Confirm New Hub now sees the Spoke device with zero re-pairing.
+        match new_hub.handle_request(&admin, Request::SyncStatus) {
+            Response::Ok { data: ResponseData::SyncStatus { devices, .. } } => {
+                assert!(!devices.is_empty(), "New Hub should record heartbeat from migrated Spoke");
+            }
+            other => panic!("unexpected sync status on new Hub: {other:?}"),
+        }
+
+        // Manual SetSpokeHubUrl updates dynamically paired Spoke and rejects non-Spoke.
+        assert!(matches!(
+            spoke.handle_request(&admin, Request::SetSpokeHubUrl { hub_url: old_url.clone() }),
+            Response::Ok { data: ResponseData::SpokeHubUrlUpdated { hub_url } } if hub_url == old_url
+        ));
+        assert!(matches!(
+            new_hub.handle_request(&admin, Request::SetSpokeHubUrl { hub_url: old_url }),
+            Response::Error { code: ErrorCode::BadRequest, .. }
+        ));
+
+        old_srv.abort();
+        new_srv.abort();
+    }
+
+    #[test]
+    fn import_config_into_fresh_hub_creates_remote_children_instead_of_skipping() {
+        let src = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&src, &admin, "remote_kid_z", crate::state::REMOTE_UID_BASE + 7, "Remote Kid Z");
+        set_daily_limit(&src, &admin, "remote_kid_z", 75);
+
+        let backup = match src.handle_request(&admin, Request::ExportConfig) {
+            Response::Ok { data: ResponseData::ConfigExport(b) } => b,
+            other => panic!("expected ConfigExport, got {other:?}"),
+        };
+
+        let dst = make_state(15);
+        match dst.handle_request(&admin, Request::ImportConfig { backup }) {
+            Response::Ok { data: ResponseData::ConfigImported { children_updated, children_skipped } } => {
+                assert_eq!(children_updated, 1, "fresh Hub must import remote child instead of skipping");
+                assert_eq!(children_skipped, 0);
+            }
+            other => panic!("unexpected ImportConfig result: {other:?}"),
+        }
+        let child = dst.lock_store().get_child_by_username("remote_kid_z").unwrap().expect("remote child created");
+        assert!(child.uid >= crate::state::REMOTE_UID_BASE);
     }
 }

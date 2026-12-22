@@ -24,6 +24,7 @@ use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_SYNC_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SNAPSHOT_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const SESSION_COOKIE_NAME: &str = "vesper_session";
 
 const ASSET_INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -243,6 +244,60 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     let admin = PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
 
+    // Guardian RPC endpoint for remote `vesperctl` and parent Omarchy bar clients.
+    if req.method == "POST" && req.path == "/api/rpc" {
+        match parse_json::<Request>(&req.body) {
+            Ok(Request::SubscribeEvents) => {
+                let _ = write_json(
+                    &mut write_half,
+                    400,
+                    &json!({ "error": "use GET /api/events for streaming events" }),
+                    None,
+                )
+                .await;
+            }
+            Ok(rpc_req) => {
+                let resp = state.handle_request(&admin, rpc_req);
+                match serde_json::to_value(resp) {
+                    Ok(v) => {
+                        let _ = write_json(&mut write_half, 200, &v, None).await;
+                    }
+                    Err(e) => {
+                        let _ = write_json(&mut write_half, 500, &json!({ "error": e.to_string() }), None).await;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = write_json(&mut write_half, 400, &json!({ "error": e }), None).await;
+            }
+        }
+        return;
+    }
+
+    // Authenticated full Hub SQLite snapshot export / restore for Hub migration.
+    if req.method == "GET" && req.path == "/api/hub/snapshot" {
+        match state.export_hub_snapshot_bytes() {
+            Ok(bytes) => {
+                let _ = write_download(&mut write_half, "application/vnd.sqlite3", "vesper-hub.db", &bytes).await;
+            }
+            Err(e) => {
+                let _ = write_json(&mut write_half, 500, &json!({ "error": e }), None).await;
+            }
+        }
+        return;
+    }
+    if req.method == "POST" && req.path == "/api/hub/snapshot" {
+        match state.restore_hub_snapshot_bytes(&req.body, &admin.username) {
+            Ok(()) => {
+                let _ = write_json(&mut write_half, 200, &json!({ "ok": true }), None).await;
+            }
+            Err(e) => {
+                let _ = write_json(&mut write_half, 400, &json!({ "error": e }), None).await;
+            }
+        }
+        return;
+    }
+
     // Download endpoints (CSV report & JSON config backup).
     if req.method == "GET" && try_handle_download(&mut write_half, &req, &state, &admin).await {
         return;
@@ -258,6 +313,24 @@ fn authenticate_request(
     state: &DaemonState,
     config: &WebConfig,
 ) -> Result<(String, &'static str, &'static str), (u16, Value)> {
+    // Revocable per-device Guardian API token (valid on both Tailscale and LAN transports;
+    // completely separate from kid Spoke `sync_token`, which is never stored in `guardian_tokens`).
+    if let Some(bearer) = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match state.authenticate_guardian_token(bearer) {
+            Some(rec) => Ok((rec.label, "token", "token")),
+            None => Err((
+                401,
+                json!({ "error": "Invalid or revoked Guardian API token", "auth_required": true }),
+            )),
+        };
+    }
+
     match transport {
         WebTransport::UnixSocket => {
             let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
@@ -579,14 +652,25 @@ fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16,
     //    cannot issue CORS-safelisted `text/plain`, form-encoded, or headerless `POST` requests
     //    without triggering a blocked CORS preflight.
     if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
-        let is_json = req
+        let ct = req
             .headers
             .get("content-type")
             .and_then(|v| v.split(';').next())
             .map(str::trim)
-            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
-        if !is_json {
-            return Err((415, json!({ "error": "Content-Type must be application/json" })));
+            .unwrap_or("");
+        let allowed_ct = if req.path == "/api/hub/snapshot" {
+            ct.eq_ignore_ascii_case("application/octet-stream")
+                || ct.eq_ignore_ascii_case("application/vnd.sqlite3")
+        } else {
+            ct.eq_ignore_ascii_case("application/json")
+        };
+        if !allowed_ct {
+            let expected = if req.path == "/api/hub/snapshot" {
+                "application/octet-stream or application/vnd.sqlite3"
+            } else {
+                "application/json"
+            };
+            return Err((415, json!({ "error": format!("Content-Type must be {expected}") })));
         }
     }
 
@@ -920,7 +1004,17 @@ async fn route_api(
         ("GET", ["api", "maint", "jobs", id]) => run(Request::GetMaintJobLog { job_id: (*id).to_string() }),
         ("POST", ["api", "sync", "pairing"]) => run(Request::PrepareHubPairing),
         ("POST", ["api", "sync", "rotate-token"]) => run(Request::RotateSyncToken),
+        ("POST", ["api", "sync", "redirect"]) => {
+            let v = json_body!();
+            run(Request::SetSpokeRedirect { new_hub_url: opt!(v, "new_hub_url") })
+        }
         ("DELETE", ["api", "sync", "devices", id]) => run(Request::RemoveSyncDevice { device_id: (*id).to_string() }),
+        ("GET", ["api", "tokens"]) => run(Request::ListGuardianTokens),
+        ("POST", ["api", "tokens"]) => {
+            let v = json_body!();
+            run(Request::CreateGuardianToken { label: field!(v, "label") })
+        }
+        ("DELETE", ["api", "tokens", id]) => run(Request::RevokeGuardianToken { token_id: (*id).to_string() }),
         ("POST", ["api", "family", "pause"]) => {
             let v = json_body!();
             let minutes = if req.body.is_empty() { Some(60) } else { opt!(v, "minutes") };
@@ -1075,8 +1169,8 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
     };
     let mut sync_info = match state.handle_request(admin, Request::SyncStatus) {
         Response::Ok {
-            data: ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices },
-        } => json!({ "role": role, "device_id": device_id, "device_name": device_name, "hub_url": hub_url, "devices": devices }),
+            data: ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices, redirect_hub_url },
+        } => json!({ "role": role, "device_id": device_id, "device_name": device_name, "hub_url": hub_url, "devices": devices, "redirect_hub_url": redirect_hub_url }),
         _ => json!({ "role": "standalone", "devices": [] }),
     };
     if let Some(obj) = sync_info.as_object_mut() {
@@ -1097,6 +1191,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "setup": state.build_setup_status(),
             "remote": state.build_remote_status(),
             "maint": state.build_maint_overview(),
+            "guardian_tokens": state.list_guardian_tokens(),
             "theme": state.get_theme(),
         }),
     )
@@ -1256,7 +1351,9 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 
     let content_len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let max_body = if path == "/api/sync/heartbeat" {
+    let max_body = if path == "/api/hub/snapshot" {
+        MAX_SNAPSHOT_HTTP_BODY_BYTES
+    } else if path == "/api/sync/heartbeat" {
         MAX_SYNC_HTTP_BODY_BYTES
     } else {
         MAX_HTTP_BODY_BYTES

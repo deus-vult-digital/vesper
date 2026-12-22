@@ -350,7 +350,12 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::UpdateAllDevices { .. }
         | Request::SetAutoUpdate { .. }
         | Request::CheckVesperRelease
-        | Request::UnpairSpoke { .. } => {
+        | Request::UnpairSpoke { .. }
+        | Request::CreateGuardianToken { .. }
+        | Request::ListGuardianTokens
+        | Request::RevokeGuardianToken { .. }
+        | Request::SetSpokeRedirect { .. }
+        | Request::SetSpokeHubUrl { .. } => {
             if peer.is_admin {
                 Ok(())
             } else {

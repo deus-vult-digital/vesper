@@ -615,6 +615,10 @@ pub struct SyncHeartbeatResponse {
     /// IDs of terminal maintenance jobs (`succeeded`/`failed`) persisted by the Hub.
     #[serde(default)]
     pub acked_maint_job_ids: Vec<String>,
+    /// Optional Hub migration redirect URL. When set by the Hub admin, Spokes verify
+    /// connectivity to the new Hub with their existing sync token and switch over automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_hub_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1035,6 +1039,16 @@ pub struct SetupStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardianTokenRecord {
+    pub id: String,
+    pub label: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginDecision {
     pub managed: bool,
     pub allowed: bool,
@@ -1373,6 +1387,25 @@ pub enum Request {
         #[serde(default)]
         keep_children: bool,
     },
+    /// Admin mints a revocable per-device Guardian API token (used by remote parent desktops/CLIs).
+    CreateGuardianToken {
+        label: String,
+    },
+    /// Admin lists active revocable Guardian API tokens (metadata only; secrets are never returned).
+    ListGuardianTokens,
+    /// Admin revokes a Guardian API token by ID.
+    RevokeGuardianToken {
+        token_id: String,
+    },
+    /// Hub admin sets or clears a migration redirect URL sent to connected Spokes.
+    SetSpokeRedirect {
+        #[serde(default)]
+        new_hub_url: Option<String>,
+    },
+    /// Spoke admin updates the Hub URL without unpairing or clearing children/sync token.
+    SetSpokeHubUrl {
+        hub_url: String,
+    },
 }
 
 /// Daemon -> Client response enum.
@@ -1469,6 +1502,8 @@ pub enum ResponseData {
         device_name: String,
         hub_url: Option<String>,
         devices: Vec<DeviceRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_hub_url: Option<String>,
     },
     SetupStatus(Box<SetupStatus>),
     RemoteStatus(Box<RemoteStatus>),
@@ -1555,6 +1590,22 @@ pub enum ResponseData {
     ReleaseInfo(Box<VesperReleaseInfo>),
     SpokeUnpaired {
         children_cleared: usize,
+    },
+    GuardianTokenCreated {
+        token: String,
+        record: GuardianTokenRecord,
+    },
+    GuardianTokens {
+        tokens: Vec<GuardianTokenRecord>,
+    },
+    GuardianTokenRevoked {
+        token_id: String,
+    },
+    SpokeRedirectUpdated {
+        redirect_hub_url: Option<String>,
+    },
+    SpokeHubUrlUpdated {
+        hub_url: String,
     },
 }
 

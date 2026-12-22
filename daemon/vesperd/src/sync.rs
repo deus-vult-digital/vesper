@@ -588,6 +588,7 @@ pub fn handle_hub_heartbeat(
         state.emit_event(Event::MaintJobUpdated { job: Box::new(j) });
     }
 
+    let redirect_hub_url = state.effective_redirect_hub_url();
     Ok(SyncHeartbeatResponse {
         hub_time: now,
         parent_pin_hash,
@@ -598,6 +599,7 @@ pub fn handle_hub_heartbeat(
         resolved_requests,
         acked_bank_redemption_ids,
         acked_maint_job_ids,
+        redirect_hub_url,
     })
 }
 
@@ -983,10 +985,21 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                     if !sent_redemption_ids.is_empty() {
                         let _ = state.lock_store().mark_bank_redemptions_synced(&sent_redemption_ids);
                     }
+                    let redirect_target = resp
+                        .redirect_hub_url
+                        .as_deref()
+                        .map(|u| u.trim().trim_end_matches('/').to_string())
+                        .filter(|u| {
+                            (u.starts_with("https://") || u.starts_with("http://"))
+                                && u != hub_url.trim_end_matches('/')
+                        });
                     if let Err(e) = apply_spoke_bundle(&state, resp) {
                         warn!("failed to apply hub sync bundle: {e}");
                     } else {
                         debug!("applied hub sync bundle");
+                    }
+                    if let Some(new_hub_url) = redirect_target {
+                        try_cutover_spoke_hub(&state, &hub_url, &new_hub_url, token.as_deref()).await;
                     }
                 }
                 Err(e) => {
@@ -1003,6 +1016,42 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
         }
     });
+}
+
+/// Safely verifies that a Hub-advertised `redirect_hub_url` accepts our existing sync token
+/// before atomically updating this Spoke's persisted Hub URL. A bad or offline URL never strands the Spoke.
+async fn try_cutover_spoke_hub(
+    state: &DaemonState,
+    old_hub_url: &str,
+    new_hub_url: &str,
+    token: Option<&str>,
+) {
+    if state.sync.role == SyncRole::Spoke {
+        warn!(
+            new_hub = %new_hub_url,
+            "old Hub advertised migration redirect, but this Spoke is pinned via /etc/vesper/vesperd.env; update --sync-hub-url manually"
+        );
+        return;
+    }
+    let probe_payload = build_spoke_heartbeat(state);
+    match post_heartbeat(new_hub_url, token, &probe_payload).await {
+        Ok(new_resp) => {
+            if let Err(e) = state.persist_spoke_hub_url(new_hub_url, "sync-redirect", old_hub_url) {
+                warn!(new_hub = %new_hub_url, "verified new Hub but failed to persist URL: {e}");
+                return;
+            }
+            info!(old_hub = %old_hub_url, new_hub = %new_hub_url, "migrated Spoke automatically to new Hub");
+            if let Err(e) = apply_spoke_bundle(state, new_resp) {
+                warn!("failed to apply new Hub sync bundle after cutover: {e}");
+            }
+        }
+        Err(e) => {
+            warn!(
+                new_hub = %new_hub_url,
+                "Hub migration redirect probe failed (keeping current Hub {old_hub_url}): {e}"
+            );
+        }
+    }
 }
 
 async fn post_heartbeat(

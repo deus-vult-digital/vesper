@@ -11,10 +11,11 @@ use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildRecord, DaySchedule,
-    DeviceMaintStatus, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind, InstalledApp,
-    MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind, RequestStatus,
-    SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay, UsageReport,
-    WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
+    DeviceMaintStatus, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind,
+    GuardianTokenRecord, InstalledApp, MaintAction, MaintJob, MaintJobStatus, PackageSource,
+    RemoteKey, RequestKind, RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest,
+    TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction,
+    WebVisitRecord,
 };
 
 #[derive(Debug, Error)]
@@ -272,6 +273,14 @@ impl Store {
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 synced INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS guardian_tokens (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
             );
             "#,
         )?;
@@ -1956,6 +1965,164 @@ fn row_to_device_maint_status(row: &Row<'_>) -> rusqlite::Result<DeviceMaintStat
     })
 }
 
+impl Store {
+    // ── Guardian API tokens & online Hub snapshots ──────────────────────
+
+    pub fn create_guardian_token(
+        &self,
+        label: &str,
+        token_hash: &str,
+        created_by: &str,
+    ) -> DbResult<GuardianTokenRecord> {
+        let id = Uuid::new_v4().to_string();
+        let created_at = Utc::now();
+        self.conn.execute(
+            "INSERT INTO guardian_tokens (id, label, token_hash, created_by, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![id, label, token_hash, created_by, created_at.to_rfc3339()],
+        )?;
+        Ok(GuardianTokenRecord {
+            id,
+            label: label.to_string(),
+            created_by: created_by.to_string(),
+            created_at,
+            last_used_at: None,
+        })
+    }
+
+    pub fn list_guardian_tokens(&self) -> DbResult<Vec<GuardianTokenRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label, created_by, created_at, last_used_at
+             FROM guardian_tokens
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GuardianTokenRecord {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                created_by: r.get(2)?,
+                created_at: parse_dt(&r.get::<_, String>(3)?),
+                last_used_at: r.get::<_, Option<String>>(4)?.map(|s| parse_dt(&s)),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    pub fn revoke_guardian_token(&self, token_id: &str) -> DbResult<Option<String>> {
+        let label: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT label FROM guardian_tokens WHERE id = ?1",
+                params![token_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if label.is_none() {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "DELETE FROM guardian_tokens WHERE id = ?1",
+            params![token_id],
+        )?;
+        Ok(label)
+    }
+
+    pub fn authenticate_guardian_token_hash(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> DbResult<Option<GuardianTokenRecord>> {
+        let found: Option<GuardianTokenRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, label, created_by, created_at, last_used_at
+                 FROM guardian_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    Ok(GuardianTokenRecord {
+                        id: r.get(0)?,
+                        label: r.get(1)?,
+                        created_by: r.get(2)?,
+                        created_at: parse_dt(&r.get::<_, String>(3)?),
+                        last_used_at: r.get::<_, Option<String>>(4)?.map(|s| parse_dt(&s)),
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(mut rec) = found {
+            let _ = self.conn.execute(
+                "UPDATE guardian_tokens SET last_used_at = ?2 WHERE id = ?1",
+                params![rec.id, now.to_rfc3339()],
+            );
+            rec.last_used_at = Some(now);
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Writes a WAL-consistent, self-contained SQLite snapshot of the live store to `dest_path`.
+    pub fn export_sqlite_snapshot(&self, dest_path: &Path) -> DbResult<()> {
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dest_path)?;
+        }
+        let mut dest = Connection::open(dest_path)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut dest)?;
+            backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+        }
+        // Checkpoint and switch snapshot to DELETE journal mode so a single file is completely portable.
+        let _ = dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+        Ok(())
+    }
+
+    /// Validates a SQLite snapshot at `src_path` and atomically restores it into this live Store.
+    pub fn restore_sqlite_snapshot(&mut self, src_path: &Path) -> DbResult<()> {
+        let src = Connection::open_with_flags(
+            src_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let integrity: String = src
+            .query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(DbError::Invalid(format!(
+                "SQLite integrity check failed: {integrity}"
+            )));
+        }
+        for required_table in ["settings", "children", "schedules"] {
+            let exists: bool = src
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    params![required_table],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                return Err(DbError::Invalid(format!(
+                    "snapshot is not a valid Vesper database (missing table '{required_table}')"
+                )));
+            }
+        }
+        {
+            let backup = rusqlite::backup::Backup::new(&src, &mut self.conn)?;
+            backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+        }
+        // Run schema migrations/init so snapshots from older Vesper versions upgrade cleanly.
+        self.init()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2028,5 +2195,42 @@ mod tests {
         store.set_child_request_sync_state(1001, false, None).unwrap();
         assert!(!store.get_child_synced_has_pending_request(1001).unwrap());
         assert_eq!(store.get_child_request_cooldown(1001).unwrap(), None);
+    }
+
+    #[test]
+    fn guardian_tokens_and_online_sqlite_snapshot_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("hub-snapshot.db");
+
+        let src = Store::open_in_memory().unwrap();
+        src.add_child(1001, "alex", "Alex").unwrap();
+        src.set_setting("sync_hub_token", "hub-secret-token-123456").unwrap();
+        let tok_hash = crate::crypto::hash_guardian_token("vgt_test_secret_token");
+        let rec = src.create_guardian_token("Parent Laptop", &tok_hash, "parent").unwrap();
+        assert_eq!(src.list_guardian_tokens().unwrap().len(), 1);
+        let authed = src.authenticate_guardian_token_hash(&tok_hash, Utc::now()).unwrap().unwrap();
+        assert_eq!(authed.id, rec.id);
+        assert!(authed.last_used_at.is_some());
+
+        src.export_sqlite_snapshot(&snap_path).unwrap();
+        assert!(snap_path.is_file());
+
+        let mut dst = Store::open_in_memory().unwrap();
+        dst.restore_sqlite_snapshot(&snap_path).unwrap();
+        assert_eq!(dst.get_setting("sync_hub_token").unwrap().as_deref(), Some("hub-secret-token-123456"));
+        assert_eq!(dst.list_children().unwrap().len(), 1);
+        assert_eq!(dst.list_guardian_tokens().unwrap().len(), 1);
+
+        // Revoking removes the token immediately.
+        assert_eq!(dst.revoke_guardian_token(&rec.id).unwrap().as_deref(), Some("Parent Laptop"));
+        assert!(dst.authenticate_guardian_token_hash(&tok_hash, Utc::now()).unwrap().is_none());
+
+        // Non-Vesper SQLite file is rejected before overwriting dst.
+        let bad_path = dir.path().join("not-vesper.db");
+        let bad = Connection::open(&bad_path).unwrap();
+        bad.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", []).unwrap();
+        drop(bad);
+        assert!(dst.restore_sqlite_snapshot(&bad_path).is_err());
+        assert_eq!(dst.list_children().unwrap().len(), 1);
     }
 }

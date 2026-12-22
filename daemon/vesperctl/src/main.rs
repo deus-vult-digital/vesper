@@ -918,9 +918,10 @@ fn print_human(data: &ResponseData) {
                 println!("  {} | {}m | {} visits | {}", d.domain, d.active_secs / 60, d.visits, d.last_url);
             }
         }
-        ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices } => {
+        ResponseData::SyncStatus { role, device_id, device_name, hub_url, devices, redirect_hub_url } => {
             println!("Sync role:   {role:?}\nDevice:      {device_name} (id={device_id})");
             if let Some(hub) = hub_url { println!("Hub URL:     {hub}"); }
+            if let Some(redir) = redirect_hub_url { println!("Migrating:   redirecting Spokes -> {redir}"); }
             if devices.is_empty() { println!("Peers:       (none)"); } else {
                 println!("Peers:");
                 for d in devices {
@@ -1062,6 +1063,35 @@ fn print_human(data: &ResponseData) {
         }
         ResponseData::SpokeUnpaired { children_cleared } => {
             println!("Spoke unpaired from Hub (cleared {children_cleared} synced child account(s)). This machine is now discoverable for fresh pairing.");
+        }
+        ResponseData::GuardianTokenCreated { token, record } => {
+            println!(
+                "Created Guardian API token '{}' (id={}).\nSave this token now — it will not be shown again:\n\n  {token}\n\nConnect a parent desktop with:\n  printf '%s\\n' '{token}' | vesperctl login <hub-url>",
+                record.label, record.id
+            );
+        }
+        ResponseData::GuardianTokens { tokens } => {
+            if tokens.is_empty() {
+                println!("No Guardian API tokens created yet (run `vesperctl token create \"Parent Laptop\"`).");
+            } else {
+                println!("Guardian API tokens ({}):", tokens.len());
+                for t in tokens {
+                    let used = t.last_used_at.map_or_else(|| "never".to_string(), |d| d.to_rfc3339());
+                    println!("  {} | {} | by {} | created {} | last used {}", t.id, t.label, t.created_by, t.created_at.to_rfc3339(), used);
+                }
+            }
+        }
+        ResponseData::GuardianTokenRevoked { token_id } => {
+            println!("Revoked Guardian API token '{token_id}'.");
+        }
+        ResponseData::SpokeRedirectUpdated { redirect_hub_url } => {
+            match redirect_hub_url {
+                Some(url) => println!("Spoke migration redirect active -> {url}\nPaired Spokes will verify connectivity to the new Hub and switch over automatically on their next heartbeat."),
+                None => println!("Cleared Spoke migration redirect."),
+            }
+        }
+        ResponseData::SpokeHubUrlUpdated { hub_url } => {
+            println!("Updated Spoke Hub URL to {hub_url} (sync triggered immediately).");
         }
     }
 }

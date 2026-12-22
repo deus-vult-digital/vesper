@@ -65,6 +65,7 @@ const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
 const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
 const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
+const SETTING_HUB_REDIRECT_URL: &str = "sync_hub_redirect_url";
 const SETTING_SPOKE_ENABLED: &str = "sync_spoke_enabled";
 const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
 const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
@@ -238,7 +239,7 @@ impl DaemonState {
     pub fn subscribe_spoke_sync_wakeup(&self) -> watch::Receiver<u64> { self.spoke_sync_wakeup.subscribe() }
     pub fn subscribe_release_wakeup(&self) -> watch::Receiver<u64> { self.release_wakeup.subscribe() }
     fn wake_pair_loop(&self) { self.pair_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
-    fn wake_spoke_sync(&self) { self.spoke_sync_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
+    pub(crate) fn wake_spoke_sync(&self) { self.spoke_sync_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
     pub fn wake_release_check(&self) { self.release_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
 
     fn get_setting_str(&self, key: &str) -> Option<String> {
@@ -322,6 +323,134 @@ impl DaemonState {
         self.sync.hub_url.clone().or_else(|| {
             self.get_setting_str(SETTING_SPOKE_HUB_URL).filter(|s| !s.trim().is_empty())
         })
+    }
+
+    pub fn effective_redirect_hub_url(&self) -> Option<String> {
+        self.get_setting_str(SETTING_HUB_REDIRECT_URL)
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    }
+
+    pub fn persist_spoke_hub_url(
+        &self,
+        new_hub_url: &str,
+        actor: &str,
+        old_hub_url: &str,
+    ) -> Result<(), String> {
+        let clean = new_hub_url.trim().trim_end_matches('/');
+        if !(clean.starts_with("https://") || clean.starts_with("http://"))
+            || clean.len() > 256
+            || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("invalid Hub URL (expected http(s)://<host>[:port])".to_string());
+        }
+        let store = self.lock_store();
+        store
+            .set_setting(SETTING_SPOKE_HUB_URL, clean)
+            .map_err(|e| e.to_string())?;
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            actor,
+            "spoke_hub_migrated",
+            &format!("updated Spoke Hub URL from {old_hub_url} to {clean}"),
+        );
+        Ok(())
+    }
+
+    pub fn authenticate_guardian_token(
+        &self,
+        raw_token: &str,
+    ) -> Option<vesper_common::protocol::GuardianTokenRecord> {
+        let trimmed = raw_token.trim();
+        if trimmed.len() < 16 {
+            return None;
+        }
+        let hash = vesper_common::crypto::hash_guardian_token(trimmed);
+        self.lock_store()
+            .authenticate_guardian_token_hash(&hash, Utc::now())
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_guardian_tokens(&self) -> Vec<vesper_common::protocol::GuardianTokenRecord> {
+        self.lock_store().list_guardian_tokens().unwrap_or_default()
+    }
+
+    pub fn export_hub_snapshot_bytes(&self) -> Result<Vec<u8>, String> {
+        let tmp = std::env::temp_dir().join(format!(
+            "vesper-snap-export-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let store = self.lock_store();
+            store
+                .export_sqlite_snapshot(&tmp)
+                .map_err(|e| format!("failed to export SQLite snapshot: {e}"))?;
+        }
+        let bytes = std::fs::read(&tmp)
+            .map_err(|e| format!("failed to read exported snapshot: {e}"));
+        let _ = std::fs::remove_file(&tmp);
+        bytes
+    }
+
+    pub fn restore_hub_snapshot_bytes(&self, bytes: &[u8], actor: &str) -> Result<(), String> {
+        if self.sync.role == SyncRole::Spoke {
+            return Err("cannot restore a Hub snapshot onto a machine pinned to --sync-role spoke".to_string());
+        }
+        const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+        if bytes.len() < SQLITE_MAGIC.len() || &bytes[..16] != SQLITE_MAGIC {
+            return Err("uploaded file is not a valid SQLite database".to_string());
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "vesper-snap-import-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("failed to stage snapshot: {e}"))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("failed to write staged snapshot: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, bytes).map_err(|e| format!("failed to stage snapshot: {e}"))?;
+        }
+
+        let res = {
+            let mut store = self.lock_store();
+            let r = store
+                .restore_sqlite_snapshot(&tmp)
+                .map_err(|e| format!("failed to restore Hub snapshot: {e}"));
+            if r.is_ok() {
+                let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
+                let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
+                let _ = store.append_audit(
+                    AuditSeverity::Warn,
+                    actor,
+                    "hub_snapshot_restored",
+                    "restored full Hub database snapshot (migrated state, policies, and sync credentials)",
+                );
+            }
+            r
+        };
+        let _ = std::fs::remove_file(&tmp);
+        res?;
+
+        // Invalidate stale in-memory sessions/tickets and apply restored web/LAN/remote policies.
+        self.clear_all_web_sessions();
+        self.web_tickets.lock().expect("web tickets lock").clear();
+        let web = self.get_web_access_status();
+        self.tcp_web_reload.send_replace((web.lan_enabled, web.local_port));
+        self.sync_web_policies();
+        self.sync_remote_authorized_keys();
+        Ok(())
     }
 
     pub fn effective_device_name(&self) -> String {
@@ -633,7 +762,7 @@ impl DaemonState {
         };
 
         let Some(hash) = stored_hash else {
-            return Err((400, "Parent PIN is not configured yet. Open Vesper from the host desktop to set a Parent PIN first.".to_string()));
+            return Err((400, "Parent PIN is not configured yet. Set one with `vesperctl pin set` or from the Guardian Console.".to_string()));
         };
 
         if verify_pin(pin, &hash) {
@@ -1056,7 +1185,15 @@ impl DaemonState {
             Request::SyncStatus => {
                 let (role, hub_url, device_name) = (self.effective_sync_role(), self.effective_sync_hub_url(), self.effective_device_name());
                 let devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
-                Response::ok(ResponseData::SyncStatus { role, device_id: self.sync.device_id.clone(), device_name, hub_url, devices })
+                let redirect_hub_url = self.effective_redirect_hub_url();
+                Response::ok(ResponseData::SyncStatus {
+                    role,
+                    device_id: self.sync.device_id.clone(),
+                    device_name,
+                    hub_url,
+                    devices,
+                    redirect_hub_url,
+                })
             }
             Request::GetSetupStatus => Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username))))),
             Request::ConfigureTailscale { https_port, disable } => match configure_tailscale_serve(&self.web_socket_path, https_port, disable, self.dry_run) {
@@ -1152,6 +1289,14 @@ impl DaemonState {
             }
             Request::CheckVesperRelease => self.handle_check_vesper_release(),
             Request::UnpairSpoke { keep_children } => self.handle_unpair_spoke(peer, keep_children),
+            Request::CreateGuardianToken { label } => self.handle_create_guardian_token(peer, &label),
+            Request::ListGuardianTokens => self.lock_store().list_guardian_tokens().map_or_else(
+                db_err,
+                |tokens| Response::ok(ResponseData::GuardianTokens { tokens }),
+            ),
+            Request::RevokeGuardianToken { token_id } => self.handle_revoke_guardian_token(peer, &token_id),
+            Request::SetSpokeRedirect { new_hub_url } => self.handle_set_spoke_redirect(peer, new_hub_url.as_deref()),
+            Request::SetSpokeHubUrl { hub_url } => self.handle_set_spoke_hub_url(peer, &hub_url),
         }
     }
 
@@ -3286,20 +3431,32 @@ impl DaemonState {
         for cg in &backup.co_guardians {
             let _ = self.handle_add_co_guardian(peer, cg);
         }
-        let is_hub = self.effective_sync_role() == SyncRole::Hub;
-        let (mut children_updated, mut children_skipped) = (0usize, 0usize);
+        let allow_remote = self.effective_sync_role() != SyncRole::Spoke;
+        let (mut children_updated, mut children_skipped, mut imported_remote) = (0usize, 0usize, false);
         {
             let store = self.lock_store();
             for (entry, web_rules) in backup.children.iter().zip(normalized_web_rules.iter()) {
+                if entry.username.trim().is_empty() || entry.username.trim() == "root" {
+                    children_skipped += 1;
+                    continue;
+                }
                 let child = match store.get_child_by_username(&entry.username).ok().flatten() {
                     Some(c) => c,
-                    None => match uid_for_username(&entry.username)
-                        .or_else(|| is_hub.then(|| next_remote_uid(&store, &entry.username)))
-                        .and_then(|uid| store.add_child(uid, &entry.username, &entry.display_name).ok())
-                    {
-                        Some(added) => added,
-                        None => { children_skipped += 1; continue; }
-                    },
+                    None => {
+                        let local_uid = uid_for_username(&entry.username).filter(|&u| u > 0);
+                        let resolved_uid = match local_uid {
+                            Some(uid) => Some(uid),
+                            None if allow_remote => {
+                                imported_remote = true;
+                                Some(next_remote_uid(&store, &entry.username))
+                            }
+                            None => None,
+                        };
+                        match resolved_uid.and_then(|uid| store.add_child(uid, &entry.username, &entry.display_name).ok()) {
+                            Some(added) => added,
+                            None => { children_skipped += 1; continue; }
+                        }
+                    }
                 };
                 if !entry.schedules.is_empty() {
                     let _ = store.set_schedules(child.uid, &entry.schedules);
@@ -3315,11 +3472,143 @@ impl DaemonState {
                 let _ = store.set_time_bank_mins(child.uid, entry.time_bank_mins);
                 children_updated += 1;
             }
+            if imported_remote && self.sync.role == SyncRole::Standalone {
+                let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
+            }
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "config_imported", &format!("imported household config backup ({children_updated} updated, {children_skipped} skipped)"));
         }
         self.sync_web_policies();
         self.sync_remote_authorized_keys();
         Response::ok(ResponseData::ConfigImported { children_updated, children_skipped })
+    }
+
+    fn handle_create_guardian_token(&self, peer: &PeerIdentity, raw_label: &str) -> Response {
+        if self.effective_sync_role() == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Create Guardian API tokens on your Hub machine, not on a Spoke.",
+            );
+        }
+        let label = raw_label.trim();
+        if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "token label must be 1..=64 printable characters",
+            );
+        }
+        let raw_token = format!("vgt_{}", vesper_common::crypto::generate_random_hex(24));
+        let token_hash = vesper_common::crypto::hash_guardian_token(&raw_token);
+        let store = self.lock_store();
+        match store.create_guardian_token(label, &token_hash, &peer.username) {
+            Ok(record) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "guardian_token_created",
+                    &format!("created Guardian API token '{}' ({})", record.label, record.id),
+                );
+                Response::ok(ResponseData::GuardianTokenCreated {
+                    token: raw_token,
+                    record,
+                })
+            }
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_revoke_guardian_token(&self, peer: &PeerIdentity, token_id: &str) -> Response {
+        let clean = token_id.trim();
+        if clean.is_empty() {
+            return Response::err(ErrorCode::BadRequest, "token_id cannot be empty");
+        }
+        let store = self.lock_store();
+        match store.revoke_guardian_token(clean) {
+            Ok(Some(label)) => {
+                let _ = store.append_audit(
+                    AuditSeverity::Warn,
+                    &peer.username,
+                    "guardian_token_revoked",
+                    &format!("revoked Guardian API token '{label}' ({clean})"),
+                );
+                Response::ok(ResponseData::GuardianTokenRevoked {
+                    token_id: clean.to_string(),
+                })
+            }
+            Ok(None) => Response::err(ErrorCode::NotFound, format!("Guardian token '{clean}' not found")),
+            Err(e) => db_err(e),
+        }
+    }
+
+    fn handle_set_spoke_redirect(&self, peer: &PeerIdentity, raw_url: Option<&str>) -> Response {
+        if self.effective_sync_role() == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Set Spoke migration redirects on your old Hub, not on a Spoke.",
+            );
+        }
+        let clean = raw_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref url) = clean
+            && (!(url.starts_with("https://") || url.starts_with("http://"))
+                || url.len() > 256
+                || url.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "invalid Hub URL (expected http(s)://<new-hub-host>[:port])",
+            );
+        }
+        let store = self.lock_store();
+        match clean {
+            Some(ref url) => {
+                if let Err(e) = store.set_setting(SETTING_HUB_REDIRECT_URL, url) {
+                    return db_err(e);
+                }
+                let _ = store.append_audit(
+                    AuditSeverity::Warn,
+                    &peer.username,
+                    "spoke_redirect_set",
+                    &format!("advertising Hub migration redirect to {url} for paired Spokes"),
+                );
+            }
+            None => {
+                if let Err(e) = store.delete_setting(SETTING_HUB_REDIRECT_URL) {
+                    return db_err(e);
+                }
+                let _ = store.append_audit(
+                    AuditSeverity::Info,
+                    &peer.username,
+                    "spoke_redirect_cleared",
+                    "cleared Hub migration redirect for paired Spokes",
+                );
+            }
+        }
+        Response::ok(ResponseData::SpokeRedirectUpdated {
+            redirect_hub_url: clean,
+        })
+    }
+
+    fn handle_set_spoke_hub_url(&self, peer: &PeerIdentity, raw_url: &str) -> Response {
+        if self.sync.role == SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "Spoke Hub URL is pinned via CLI flags / /etc/vesper/vesperd.env — update --sync-hub-url in vesperd.env and restart vesperd.",
+            );
+        }
+        if self.effective_sync_role() != SyncRole::Spoke {
+            return Response::err(
+                ErrorCode::BadRequest,
+                "This machine is not currently paired as a Spoke.",
+            );
+        }
+        let old = self.effective_sync_hub_url().unwrap_or_else(|| "none".to_string());
+        let clean = raw_url.trim().trim_end_matches('/').to_string();
+        if let Err(msg) = self.persist_spoke_hub_url(&clean, &peer.username, &old) {
+            return Response::err(ErrorCode::BadRequest, msg);
+        }
+        self.wake_spoke_sync();
+        Response::ok(ResponseData::SpokeHubUrlUpdated { hub_url: clean })
     }
 
     fn handle_join_hub_manual(&self, raw_url: &str) -> Response {
