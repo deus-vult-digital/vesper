@@ -79,12 +79,16 @@ function buildFixture() {
     },
     sync: {
       role: 'hub', device_id: 'hub-desktop', device_name: 'Living Room Hub',
+      redirect_hub_url: null,
       devices: [
         { device_id: 'alex-laptop', device_name: 'alex-laptop', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }] },
         { device_id: 'maya-desktop', device_name: 'maya-desktop', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }] },
       ],
       unclaimed: [],
     },
+    guardian_tokens: [
+      { id: 'gtok-1', label: 'Living Room Workstation', created_by: 'jordan', created_at: iso(180), last_used_at: iso(5) },
+    ],
     maint: {
       devices: [
         { device_id: 'hub-desktop', device_name: 'Living Room Hub', is_local: true, online: true, is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
@@ -411,6 +415,16 @@ async function startMockServer() {
         }
       } else if (segs[0] === 'api' && segs[1] === 'settings' && segs[2] === 'notifications' && req.method === 'PUT') {
         overview.notifications = { ...overview.notifications, ...body };
+      } else if (segs[0] === 'api' && segs[1] === 'tokens' && req.method === 'POST') {
+        const rec = { id: `gtok-${++nextId}`, label: body.label || 'Parent Desktop', created_by: 'jordan', created_at: new Date().toISOString(), last_used_at: null };
+        overview.guardian_tokens.push(rec);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { payload: { token: `vsp_mock_guardian_token_${nextId}`, record: rec } } }));
+        return;
+      } else if (segs[0] === 'api' && segs[1] === 'tokens' && segs[2] && req.method === 'DELETE') {
+        overview.guardian_tokens = overview.guardian_tokens.filter((t) => t.id !== segs[2]);
+      } else if (segs[0] === 'api' && segs[1] === 'sync' && segs[2] === 'redirect' && req.method === 'POST') {
+        overview.sync.redirect_hub_url = body.new_hub_url || null;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, data: { payload: {} } }));
@@ -793,12 +807,55 @@ async function main() {
     assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
 
-    // 5. Light mode & 390px narrow layout zero-overflow checks (Overview + Activity All & Single Kid)
+    // Expand 03 Access & Security -> create & revoke Parent Desktop token
+    await cdp.eval(`(() => {
+      if (!document.getElementById('sec-parent-tokens')) {
+        document.querySelector('#sec-settings-access .collapse-head')?.click();
+      }
+    })()`);
+    await cdp.waitFor(() => document.getElementById('sec-parent-tokens') !== null);
+    await cdp.eval(`(() => {
+      const form = document.querySelector('#sec-parent-tokens form');
+      const input = form.querySelector('input[type="text"]');
+      input.value = 'Parent Laptop';
+      form.requestSubmit();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('sec-parent-tokens').textContent.includes('New Token: Parent Laptop'));
+    assert.equal(overview.guardian_tokens.some((t) => t.label === 'Parent Laptop'), true, 'Creating Parent Desktop token must add it to overview');
+    await cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#sec-parent-tokens .list-row')).find((r) => r.textContent.includes('Parent Laptop'));
+      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'Revoke')?.click();
+    })()`);
+    await cdp.waitFor(() => !Array.from(document.querySelectorAll('#sec-parent-tokens .list-row')).some((r) => r.textContent.includes('Parent Laptop')));
+    assert.equal(overview.guardian_tokens.some((t) => t.label === 'Parent Laptop'), false, 'Revoking Parent Desktop token must remove it');
+
+    // Expand 07 Advanced -> set and clear Spoke Hub migration redirect
+    await cdp.eval(`(() => {
+      if (!document.getElementById('sec-hub-migration')) {
+        document.querySelector('#sec-settings-advanced .collapse-head')?.click();
+      }
+    })()`);
+    await cdp.waitFor(() => document.getElementById('sec-hub-migration') !== null);
+    await cdp.eval(`(() => {
+      const form = document.querySelector('#sec-hub-migration form');
+      const input = form.querySelector('input[type="url"]');
+      input.value = 'https://new-hub.family.ts.net:8443';
+      form.requestSubmit();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('sec-hub-migration').textContent.includes('Redirect Active'));
+    assert.equal(overview.sync.redirect_hub_url, 'https://new-hub.family.ts.net:8443', 'Redirect Spokes form must set redirect_hub_url');
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-hub-migration button')).find((b) => b.textContent === 'Clear Redirect')?.click()`);
+    await cdp.waitFor(() => !document.getElementById('sec-hub-migration').textContent.includes('Redirect Active'));
+    assert.equal(overview.sync.redirect_hub_url, null, 'Clear Redirect must clear redirect_hub_url');
+
+    // 5. Light mode & 390px narrow layout zero-overflow checks (Overview + Activity All & Single Kid + Setup)
     await fetch(`${baseUrl}/mock/theme?mode=light`);
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.documentElement.getAttribute('data-theme-mode') === 'light');
-    await cdp.eval(`document.querySelector('[data-tab="overview"]').click()`);
     await cdp.setViewport(390, 844);
+    const mobileSetupOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(mobileSetupOverflow, 0, '390px narrow Setup tab with Parent Tokens & Hub Migration must have zero horizontal overflow');
+    await cdp.eval(`document.querySelector('[data-tab="overview"]').click()`);
     const mobileOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.equal(mobileOverflow, 0, '390px narrow Overview must have zero horizontal overflow');
     await cdp.eval(`document.querySelector('[data-tab="requests"]').click()`);

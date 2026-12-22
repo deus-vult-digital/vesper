@@ -97,6 +97,12 @@
     child_removed: "Child Removed",
     config_exported: "Backup Exported",
     config_imported: "Backup Restored",
+    guardian_token_created: "Parent Token Created",
+    guardian_token_revoked: "Parent Token Revoked",
+    hub_snapshot_restored: "Hub Restored / Migrated",
+    spoke_redirect_set: "Spoke Migration Started",
+    spoke_redirect_cleared: "Spoke Migration Cleared",
+    spoke_hub_migrated: "Spoke Moved to New Hub",
     notifications_updated: "Alerts Updated",
   };
 
@@ -107,7 +113,7 @@
     if (
       a.startsWith("pin_unlock") || a.startsWith("web_pin") || a === "parent_pin_updated" ||
       a.startsWith("remote_") || a.startsWith("owner_") || a.startsWith("co_guardian") ||
-      a === "hub_sync_token_rotated"
+      a === "hub_sync_token_rotated" || a.startsWith("guardian_token_") || a === "hub_snapshot_restored"
     ) return "security";
     if (
       a.startsWith("grant_") || a.startsWith("request_") || a === "schedule_updated" ||
@@ -200,6 +206,7 @@
     openSections: {},
     showManualPairing: false,
     hubPairing: null,
+    createdGuardianToken: null,
     pairingMachineName: "kids-pc",
     pairingKidName: "",
     sseConnected: false,
@@ -3302,8 +3309,11 @@
     const pinInput = pinInputEl("4–32 characters");
     const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
     const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
+    const guardianTokens = state.overview.guardian_tokens || [];
+    const tokenLabelInput = el("input", { type: "text", placeholder: "e.g. Parent Laptop", maxlength: "64" });
+    const hubConnectUrl = (ts.serve_active && pwaUrl) ? pwaUrl : (webAccess.lan_urls?.[0] || "https://<hub-host>.ts.net:8443");
     const accessNeedsAttention = !owner || !setup.pin_configured || (!ts.serve_active && !webAccess.lan_enabled);
-    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale",
+    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale · Parent Tokens",
       owner ? `${owner.display_name} (@${owner.username})` : "Unclaimed Household",
       el("div", { class: "btn-row gap-6" },
         makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),
@@ -3346,7 +3356,45 @@
             ts.serve_active ? btn("Disable", "danger sm", () => configureTailscale(ts.serve_port || 8443, true), { disabled: state.busyTailscale }) : null
           )
         )
-      )
+      ),
+      sync.role !== "spoke" ? el("div", { class: "divider", id: "sec-parent-tokens" },
+        el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Parent Desktop Access (Guardian API Tokens)"),
+        el("div", { class: "kid-sub mb-8" }, "Connect a parent Omarchy bar, vesper-console, or vesperctl on another computer to this Hub. Separate from kid Spoke sync tokens and revocable anytime."),
+        ...(state.createdGuardianToken ? [
+          el("div", { class: "card subtle-notice mb-10", style: "padding:12px 14px;" },
+            el("div", { class: "card-head", style: "margin-bottom:6px;" },
+              el("div", { class: "row-title" }, `New Token: ${state.createdGuardianToken.label}`),
+              makePill("warn", "Shown Once")
+            ),
+            codeLine(`printf '%s\\n' '${state.createdGuardianToken.token}' | vesperctl login '${hubConnectUrl}'`, "Parent login command copied", "Copy Command", "mb-8"),
+            btn("Dismiss Token", "sm", () => { state.createdGuardianToken = null; renderSettings(); })
+          )
+        ] : []),
+        ...(guardianTokens.length === 0
+          ? [el("div", { class: "kid-sub mb-8" }, "No parent desktop tokens created yet.")]
+          : guardianTokens.map((t) => el("div", { class: "list-row" },
+              el("div", null,
+                el("div", { class: "row-title" }, t.label),
+                el("div", { class: "kid-sub mono" }, `created ${fmtAuditTime(t.created_at)} · ${t.last_used_at ? `last used ${fmtAuditTime(t.last_used_at)}` : "never used"}`)
+              ),
+              btn("Revoke", "danger sm", () => act("DELETE", `/api/tokens/${enc(t.id)}`, undefined, `Revoked token '${t.label}'`))
+            ))),
+        el("form", {
+          class: "mt-8",
+          onSubmit: (e) => {
+            e.preventDefault();
+            const label = tokenLabelInput.value.trim();
+            if (!label) return;
+            act("POST", "/api/tokens", { label }, `Created Guardian token '${label}'`, {
+              onSuccess: (res) => {
+                tokenLabelInput.value = "";
+                const p = res.data?.payload;
+                if (p && p.token && p.record) state.createdGuardianToken = { token: p.token, label: p.record.label };
+              },
+            });
+          },
+        }, el("div", { class: "btn-row" }, el("div", { style: "flex:1;min-width:200px;" }, tokenLabelInput), submitBtn("+ Create Parent Token", "hot sm")))
+      ) : null
     ));
 
     // 4. Collapsible: System Updates & Remote App Installs
@@ -3589,7 +3637,7 @@
         refreshOverview();
       } catch (err) { showToast(`Import failed: ${err.message}`); } finally { importInput.value = ""; }
     });
-    out.push(collapsibleCard("advanced", "07 · Advanced", "Co-Guardians · Rewards · PAM · Backup", "Household & Security Options",
+    out.push(collapsibleCard("advanced", "07 · Advanced", "Co-Guardians · Rewards · PAM · Backup · Migration", "Household & Security Options",
       makePill(pamInfo.installed ? "ok" : "", pamInfo.installed ? "PAM Active" : "Optional"),
       false,
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Co-Guardians (Additional Tailscale Logins)"),
@@ -3632,7 +3680,40 @@
           btn("Import Backup (.json)", "sm", () => importInput.click()),
           importInput
         )
-      )
+      ),
+      sync.role !== "spoke" ? (() => {
+        const redirectInput = el("input", {
+          type: "url",
+          class: "mono",
+          value: sync.redirect_hub_url || "",
+          placeholder: "https://new-hub.your-tailnet.ts.net:8443",
+        });
+        return el("div", { class: "divider", id: "sec-hub-migration" },
+          el("div", { class: "card-head", style: "margin-bottom:6px;" },
+            el("div", null,
+              el("div", { class: "row-title" }, "Hub Server Migration & Spoke Cutover"),
+              el("div", { class: "kid-sub" }, "Export an encrypted full snapshot (DB, PIN, sync token, history) with CLI, import on the new server, then redirect paired Spokes automatically.")
+            ),
+            sync.redirect_hub_url ? makePill("warn", "Redirect Active") : null
+          ),
+          codeLine("vesperctl hub export vesper-hub.vesper", "Hub export command copied", "Copy Export", "mb-8"),
+          codeLine("vesperctl hub import vesper-hub.vesper", "Hub import command copied", "Copy Import", "mb-10"),
+          el("form", {
+            onSubmit: (e) => {
+              e.preventDefault();
+              const url = redirectInput.value.trim();
+              if (!url) return;
+              act("POST", "/api/sync/redirect", { new_hub_url: url }, `Spoke migration redirect set to ${url}`);
+            },
+          },
+            field("Redirect Paired Spokes to New Hub URL", redirectInput),
+            el("div", { class: "btn-row mt-8 gap-6" },
+              submitBtn(sync.redirect_hub_url ? "Update Redirect" : "Redirect Spokes", "hot sm"),
+              sync.redirect_hub_url ? btn("Clear Redirect", "danger sm", () => act("POST", "/api/sync/redirect", { new_hub_url: null }, "Spoke migration redirect cleared")) : null
+            )
+          )
+        );
+      })() : null
     ));
 
     mountKeepScroll(root, out);

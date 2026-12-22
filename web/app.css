@@ -359,9 +359,10 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
 .code-line {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   background: var(--code-bg); border: 1px solid var(--line); border-radius: 9px;
-  padding: 9px 12px; font: 400 12px/1.4 var(--mono); color: var(--fg); overflow-x: auto; margin-top: 8px;
+  padding: 9px 12px; font: 400 12px/1.4 var(--mono); color: var(--fg); margin-top: 8px; min-width: 0;
 }
-.code-line code { white-space: nowrap; }
+.code-line code { flex: 1 1 auto; min-width: 0; overflow-x: auto; white-space: nowrap; }
+.code-line .btn { flex-shrink: 0; }
 
 .url-box {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
