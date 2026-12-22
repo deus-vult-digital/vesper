@@ -2,6 +2,20 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.16.0] — 2026-12-22
+
+### Added
+- **Shared `vesper-core` Rust Engine & UniFFI Bindings (`daemon/core`)**:
+  - Extracted OS-agnostic protocol types, policy evaluation, SQLite persistence, Argon2id Parent PIN verification, and 6-digit pairing crypto into `vesper-core`, adding a shared `SpokeEngine` and optional UniFFI 0.33 bindings (`--features uniffi`) for Android and future iPadOS/Swift Spokes without adding FFI overhead to Linux daemon builds.
+- **Hardened Android Device Owner (DPC) Tablet Spoke (`android/`, `docs/ANDROID_SPOKE.md`)**:
+  - Added a direct-install Kotlin and Jetpack Compose Android tablet Spoke (`dev.deusvult.vesper`) embedding cross-compiled `libvesper_core.so` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) via UniFFI.
+  - Enforces hard OS-level app and browser suspension (`setPackagesSuspended`) with automatic discovery of newly installed browsers (`ACTION_VIEW` `http/https` + `PackageInstallReceiver`) while keeping approved internet apps such as Mattermost working, paired with `BrowserBlockedActivity` for tapped in-app links.
+  - Locks anti-tamper restrictions (uninstall protection, Safe Boot, secondary profiles, factory reset, unknown sources), Lock Task Mode screen-time/bedtime lock with offline Parent PIN override and Time Bank redemption, Tailscale-safe Private DNS (`setGlobalPrivateDnsModeSpecifiedHost`) + Managed Browser Policies (Chrome, Brave, Edge, Vivaldi, Firefox), LAN/QR/manual/factory-reset pairing, and SHA-256 verified silent `PackageInstaller` self-updates from GitHub Releases.
+- **Cross-Platform Hub, CLI, Guardian Console & Release Automation (`vesperd`, `vesperctl`, `web/app.js`, `.github/workflows/`)**:
+  - Added `DevicePlatform` (`linux`, `android`, `ipados`, `ios`, `macos`), `android:<package>` and `ios:<bundle_id>` app matchers, optional `WebFilterPolicy.dns_hostname` for tablet Private DNS, and excluded non-Linux Spokes from Linux system updates and package installs.
+  - Added a one-click **`+ Block All Browsers`** preset, Android/iPad app rule tabs, Private DNS hostname input, platform badges, Tablet Pairing JSON with ADB Device Owner command, and self-managed mobile badges in **Setup → 04 · System Maintenance**.
+  - Added Android Rust JNI + Gradle verification in CI and automatic `vesper-android-vX.Y.Z.apk` + `.sha256` packaging in GitHub Releases.
+
 ## [0.15.2] — 2026-12-22
 
 ### Fixed
