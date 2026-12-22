@@ -4,9 +4,9 @@ set -euo pipefail
 # Launches the Vesper Guardian Console as a native desktop web app window
 # (omarchy-launch-webapp on Omarchy, xdg-open on other Linux desktops).
 #
-# Prefers Tailscale Serve HTTPS when active; otherwise mints a single-use
-# SO_PEERCRED login ticket for the local Guardian Console (http://127.0.0.1:8480)
-# so Vesper works out of the box with zero Tailscale required.
+# Uses `vesperctl console-url`, which automatically honors remote parent Hub
+# login (`vesperctl login <hub-url>`) as well as local Tailscale Serve HTTPS
+# or single-use SO_PEERCRED / Guardian RPC launch tickets.
 
 notify_err() {
   local msg="$1"
@@ -16,52 +16,19 @@ notify_err() {
   fi
 }
 
-status_json="$(vesperctl --json setup status 2>/dev/null || true)"
-if [[ -z "$status_json" ]]; then
-  notify_err "vesperd is not reachable or requires a guardian (wheel/sudo/vesper-admin) account."
-  exit 1
-fi
-
-url="$(printf '%s' "$status_json" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-    ts = d.get("data", {}).get("payload", {}).get("tailscale", {})
-    u = str(ts.get("serve_url") or "").strip()
-    if ts.get("serve_active") and u.startswith("https://"):
-        print(u)
-except Exception:
-    pass
-')"
-
-if [[ -z "$url" ]]; then
-  ticket_json="$(vesperctl --json setup web-ticket 2>/dev/null || true)"
-  url="$(printf '%s' "$ticket_json" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-    u = str(d.get("data", {}).get("payload", {}).get("url") or "").strip()
-    if u.startswith("http://127.0.0.1:"):
-        print(u)
-except Exception:
-    pass
-')"
-fi
-
-if [[ -z "$url" ]]; then
-  notify_err "Could not obtain Guardian Console URL from vesperd."
-  exit 1
-fi
-
 route="${1:-}"
 route="${route#\#}"
 route="${route#/}"
+
+cmd=(vesperctl console-url)
 if [[ -n "$route" && "$route" =~ ^[A-Za-z0-9/_-]{1,96}$ ]]; then
-  if [[ "$url" == *"#ticket="* ]]; then
-    url="${url}&next=${route}"
-  else
-    url="${url%%#*}#${route}"
-  fi
+  cmd+=(--route "$route")
+fi
+
+url="$("${cmd[@]}" 2>/dev/null || true)"
+if [[ -z "$url" || ! "$url" =~ ^https?:// ]]; then
+  notify_err "Could not reach Vesper Hub or local vesperd (run 'vesperctl login <hub-url>' or check 'vesperctl ping')."
+  exit 1
 fi
 
 if command -v omarchy-launch-webapp >/dev/null 2>&1; then

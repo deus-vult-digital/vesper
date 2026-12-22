@@ -81,7 +81,10 @@ Item {
   onHelperCommandChanged: scheduleReconfigure()
 
   function ctlArgs(extra, jsonMode) {
-    var base = [root.helperCommand, "--socket", root.socketPath]
+    var base = [root.helperCommand]
+    if (root.socketPath !== "" && root.socketPath !== "/run/vesper/ctl.sock") {
+      base.push("--socket", root.socketPath)
+    }
     if (jsonMode !== false) base.push("--json")
     return base.concat(extra)
   }
@@ -144,16 +147,12 @@ Item {
     if (openProc.running) return false
     const cleanRoute = typeof route === "string" ? route.trim().replace(/^#?\/?/, "") : ""
     const safeRoute = /^[A-Za-z0-9\/_-]{1,96}$/.test(cleanRoute) ? cleanRoute : ""
-    if (setupState && Model.isSafeHttpsUrl(setupState.serveUrl)) {
-      const targetUrl = safeRoute ? (setupState.serveUrl.split("#")[0] + "#" + safeRoute) : setupState.serveUrl
-      openProc.fallbackUrl = targetUrl
-      openProc.usedFallback = false
-      openProc.command = ["omarchy-launch-webapp", targetUrl]
-    } else {
-      openProc.fallbackUrl = ""
-      openProc.usedFallback = true
-      openProc.command = safeRoute ? ["vesper-console", safeRoute] : ["vesper-console"]
-    }
+    const fallback = (setupState && Model.isSafeHttpsUrl(setupState.serveUrl))
+      ? (safeRoute ? (setupState.serveUrl.split("#")[0] + "#" + safeRoute) : setupState.serveUrl)
+      : ""
+    openProc.fallbackUrl = fallback
+    openProc.usedFallback = false
+    openProc.command = safeRoute ? ["vesper-console", safeRoute] : ["vesper-console"]
     openProc.running = true
     return true
   }
@@ -623,6 +622,7 @@ Item {
 
   Process {
     id: openProc
+    objectName: "openProc"
     property string fallbackUrl: ""
     property bool usedFallback: false
     onExited: function(exitCode) {

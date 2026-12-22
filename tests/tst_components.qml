@@ -367,5 +367,37 @@ Item {
 
       svc.destroy()
     }
+
+    function test_service_remote_hub_ctl_args_and_console_launch() {
+      var svcComp = Qt.createComponent("../Service.qml")
+      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
+
+      var svc = svcComp.createObject(harness, {
+        manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" })
+      })
+      verify(svc !== null)
+
+      // Default socketPath omits --socket so vesperctl honors remote parent client.json.
+      compare(svc.ctlArgs(["status"]), ["vesperctl", "--json", "status"])
+      compare(svc.ctlArgs(["watch"], false), ["vesperctl", "watch"])
+
+      // Custom socketPath explicitly passes --socket.
+      var customSvc = svcComp.createObject(harness, {
+        manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" }),
+        settings: ({ socketPath: "/tmp/custom-vesper.sock" })
+      })
+      verify(customSvc !== null)
+      compare(customSvc.ctlArgs(["status"]), ["vesperctl", "--socket", "/tmp/custom-vesper.sock", "--json", "status"])
+      customSvc.destroy()
+
+      // openDashboard delegates to vesper-console (which honors remote Hub login).
+      var openProc = findChild(svc, "openProc")
+      verify(openProc !== null, "openProc should be discoverable")
+      svc.setupState = ({ serveUrl: "https://hub.example.ts.net:8443" })
+      verify(svc.openDashboard("requests"))
+      compare(openProc.command, ["vesper-console", "requests"])
+
+      svc.destroy()
+    }
   }
 }
