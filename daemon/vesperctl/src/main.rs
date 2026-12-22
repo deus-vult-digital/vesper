@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -6,10 +7,12 @@ use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use vesper_common::auth::username_is_admin;
+use vesper_common::crypto::{open_hub_migration, seal_hub_migration};
+use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, GrantKind, MaintAction, PackageSource,
-    Request, RequestBlockReason, RequestEligibility, RequestKind, Response, ResponseData,
+    Request, RequestBlockReason, RequestEligibility, RequestKind, Response, ResponseData, SyncRole,
     TimeWindow, WEEKDAY_MASK, WEEKEND_MASK, WebFilterPolicy,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
@@ -17,11 +20,34 @@ use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 const PAM_MARKER: &str = "# vesper-pam-gate";
 const PAM_CANDIDATES: &[&str] = &["system-login", "system-auth", "password-auth", "common-account", "login"];
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientConfig {
+    hub_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Transport {
+    Local(PathBuf),
+    Remote { hub_url: String, token: Option<String> },
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "vesperctl", about = "Manage Vesper screen-time, app limits, DNS filtering, and household rules")]
 struct Cli {
-    #[arg(long, global = true, default_value = DEFAULT_CTL_SOCKET)]
-    socket: PathBuf,
+    /// Local vesperd Unix control socket path (forces local mode when explicitly passed).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Connect to a remote Vesper Hub URL (or set VESPER_HUB_URL / run `vesperctl login`).
+    #[arg(long, global = true)]
+    hub: Option<String>,
+    /// Guardian API token for remote Hub auth (prefer `vesperctl login` or VESPER_GUARDIAN_TOKEN).
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Force local daemon Unix socket even when logged into a remote Hub.
+    #[arg(long, global = true)]
+    local: bool,
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -75,6 +101,28 @@ enum Commands {
     Holiday { username: Option<String>, #[arg(long)] off: bool },
     /// Export or import a portable, secret-free JSON backup of household rules and settings.
     Backup { #[command(subcommand)] action: BackupCliAction },
+    /// Export or restore an encrypted full Hub migration archive (DB, secrets, sync token, history).
+    Hub { #[command(subcommand)] action: HubCliAction },
+    /// Manage revocable per-device Guardian API tokens for remote parent desktops and CLIs.
+    Token { #[command(subcommand)] action: TokenCliAction },
+    /// Connect this parent desktop/CLI to a remote Vesper Hub (used by vesperctl, vesper-console, and Omarchy bar).
+    Login {
+        /// Remote Hub URL (e.g. https://vesper.your-tailnet.ts.net:8443 or http://192.168.1.50:8480).
+        hub_url: String,
+        /// Use Tailscale Serve SSO without storing a Guardian API token.
+        #[arg(long)]
+        tailscale: bool,
+        /// Read Guardian API token from a file (mode 0600) instead of prompting stdin.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
+    /// Disconnect this parent desktop/CLI from a remote Hub and revert to local vesperd.
+    Logout,
+    /// Print the resolved Guardian Console URL (honors remote Hub login and mints LAN launch tickets).
+    ConsoleUrl {
+        #[arg(long)]
+        route: Option<String>,
+    },
     /// List, submit, approve, or deny "Ask for more time" requests.
     Requests { #[command(subcommand)] action: RequestAction },
     /// Manage or verify the Parent PIN (read from stdin, never argv).
@@ -189,6 +237,7 @@ enum SetupCliAction {
     PairAccept,
     PairReject,
     Join { hub_url: String },
+    SetHub { hub_url: String },
     Unpair { #[arg(long)] keep_children: bool },
 }
 
@@ -197,6 +246,32 @@ enum GuardianCliAction { Add { login: String }, Remove { login: String } }
 
 #[derive(Debug, Subcommand)]
 enum BackupCliAction { Export { #[arg(long)] output: Option<PathBuf> }, Import { file: PathBuf } }
+
+#[derive(Debug, Subcommand)]
+enum HubCliAction {
+    /// Export a passphrase-encrypted full Hub SQLite migration archive (safe while vesperd is live).
+    Export {
+        output: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Decrypt and restore a full Hub migration archive into this Hub (preserves PIN, sync token, kids, history).
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenCliAction {
+    /// Create a revocable Guardian API token for a parent desktop or CLI.
+    Create { label: String },
+    /// List active Guardian API tokens.
+    List,
+    /// Revoke a Guardian API token by ID.
+    Revoke { token_id: String },
+}
 
 #[derive(Debug, Subcommand)]
 enum WebCliAction {
@@ -228,6 +303,13 @@ enum SyncCliAction {
     },
     Remove { device_id: String },
     RotateToken,
+    /// Advertise a new Hub URL so paired Spokes verify connectivity and cut over automatically.
+    MigrateSpokes {
+        #[arg(required_unless_present = "clear")]
+        new_hub_url: Option<String>,
+        #[arg(long, conflicts_with = "new_hub_url")]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -331,13 +413,184 @@ async fn main() {
     }
 }
 
+fn is_strictly_local_command(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Setup {
+            action: SetupCliAction::Pam { .. }
+                | SetupCliAction::PairCode { .. }
+                | SetupCliAction::PairAccept
+                | SetupCliAction::PairReject
+                | SetupCliAction::Join { .. }
+                | SetupCliAction::SetHub { .. }
+                | SetupCliAction::Unpair { .. }
+        } | Commands::Remote {
+            action: RemoteCliAction::SessionStart { .. } | RemoteCliAction::SessionEnd { .. }
+        }
+    )
+}
+
+fn client_config_path() -> Result<PathBuf, String> {
+    if let Ok(explicit) = std::env::var("VESPER_CLIENT_CONFIG")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(PathBuf::from(explicit.trim()));
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Ok(PathBuf::from(xdg.trim()).join("vesper/client.json"));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| "cannot determine HOME directory for client config".to_string())?;
+    Ok(PathBuf::from(home).join(".config/vesper/client.json"))
+}
+
+fn load_client_config_from(path: &Path) -> Option<ClientConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cfg: ClientConfig = serde_json::from_str(&raw).ok()?;
+    let clean = cfg.hub_url.trim().trim_end_matches('/').to_string();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        return None;
+    }
+    Some(ClientConfig {
+        hub_url: clean,
+        token: cfg.token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+    })
+}
+
+fn load_client_config() -> Option<ClientConfig> {
+    let path = client_config_path().ok()?;
+    load_client_config_from(&path)
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vesper");
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to write {}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to save {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn save_client_config_to(path: &Path, cfg: &ClientConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())? + "\n";
+    write_private_file_atomic(path, raw.as_bytes())
+}
+
+fn save_client_config(cfg: &ClientConfig) -> Result<PathBuf, String> {
+    let path = client_config_path()?;
+    save_client_config_to(&path, cfg)?;
+    Ok(path)
+}
+
+fn resolve_transport_with(
+    cli: &Cli,
+    saved: Option<ClientConfig>,
+    env_hub: Option<String>,
+    env_token: Option<String>,
+) -> Transport {
+    let default_sock = PathBuf::from(DEFAULT_CTL_SOCKET);
+    if cli.local {
+        return Transport::Local(cli.socket.clone().unwrap_or(default_sock));
+    }
+    if let Some(ref sock) = cli.socket {
+        return Transport::Local(sock.clone());
+    }
+
+    if let Some(hub_url) = cli.hub.as_deref().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).or(env_hub) {
+        let token = cli
+            .token
+            .clone()
+            .or(env_token)
+            .or_else(|| saved.filter(|c| c.hub_url == hub_url).and_then(|c| c.token));
+        return Transport::Remote { hub_url, token };
+    }
+
+    if is_strictly_local_command(&cli.command) {
+        return Transport::Local(default_sock);
+    }
+
+    if let Some(cfg) = saved {
+        let token = cli.token.clone().or(env_token).or(cfg.token);
+        return Transport::Remote {
+            hub_url: cfg.hub_url,
+            token,
+        };
+    }
+
+    Transport::Local(default_sock)
+}
+
+fn resolve_transport(cli: &Cli) -> Transport {
+    let env_hub = std::env::var("VESPER_HUB_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let env_token = std::env::var("VESPER_GUARDIAN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    resolve_transport_with(cli, load_client_config(), env_hub, env_token)
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
+    let transport = resolve_transport(&cli);
     match cli.command {
-        Commands::Doctor => return run_doctor(&cli.socket, cli.json).await,
+        Commands::Login { hub_url, tailscale, token_file } => {
+            return run_login(&hub_url, tailscale, token_file.as_deref(), cli.token.as_deref(), cli.json).await;
+        }
+        Commands::Logout => return run_logout(cli.json),
+        Commands::ConsoleUrl { route } => {
+            return run_console_url(&transport, route.as_deref(), cli.json).await;
+        }
+        Commands::Hub { action } => return run_hub_migration(&transport, action, cli.json).await,
+        Commands::Doctor => return run_doctor(&transport, cli.json).await,
         Commands::Tailscale { action } => return run_tailscale(action, cli.json),
-        Commands::Watch => return run_watch(&cli.socket).await,
+        Commands::Watch => return run_watch(&transport).await,
         Commands::Remote { action: RemoteCliAction::View { target, host, video } } => {
-            return run_remote_view(&cli.socket, &target, host.as_deref(), video.as_deref()).await;
+            return run_remote_view(&transport, &target, host.as_deref(), video.as_deref()).await;
         }
         Commands::Setup { action: SetupCliAction::Pam { enable, disable } } => {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
@@ -448,6 +701,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
+        Commands::Token { action } => match action {
+            TokenCliAction::Create { label } => Request::CreateGuardianToken { label },
+            TokenCliAction::List => Request::ListGuardianTokens,
+            TokenCliAction::Revoke { token_id } => Request::RevokeGuardianToken { token_id },
+        },
         Commands::Sync { action } => match action {
             SyncCliAction::Status => Request::SyncStatus,
             SyncCliAction::Unclaimed => Request::ListUnclaimedDevices,
@@ -456,6 +714,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             SyncCliAction::Remove { device_id } => Request::RemoveSyncDevice { device_id },
             SyncCliAction::RotateToken => Request::RotateSyncToken,
+            SyncCliAction::MigrateSpokes { new_hub_url, clear } => {
+                Request::SetSpokeRedirect {
+                    new_hub_url: if clear { None } else { new_hub_url },
+                }
+            }
         },
         Commands::Setup { action } => match action {
             SetupCliAction::Status => Request::GetSetupStatus,
@@ -482,6 +745,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::PairAccept => Request::AcceptPairingChallenge,
             SetupCliAction::PairReject => Request::RejectPairingChallenge,
             SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
+            SetupCliAction::SetHub { hub_url } => Request::SetSpokeHubUrl { hub_url },
             SetupCliAction::Unpair { keep_children } => Request::UnpairSpoke { keep_children },
             SetupCliAction::Pam { .. } => unreachable!(),
         },
@@ -518,10 +782,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Reboot { device } => Request::RunMaintJob { device_id: device, action: MaintAction::Reboot, source: None, package_name: None },
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
-        Commands::Doctor | Commands::Watch | Commands::Tailscale { .. } => unreachable!(),
+        Commands::Doctor
+        | Commands::Watch
+        | Commands::Tailscale { .. }
+        | Commands::Login { .. }
+        | Commands::Logout
+        | Commands::ConsoleUrl { .. }
+        | Commands::Hub { .. } => unreachable!(),
     };
 
-    let resp = send_request(&cli.socket, &req).await?;
+    let resp = send_request(&transport, &req).await?;
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
         return match resp { Response::Ok { .. } => Ok(()), Response::Error { message, .. } => Err(message) };
@@ -561,7 +831,7 @@ fn resolve_ssh_key_input(raw: Option<String>) -> Result<String, String> {
         .ok_or_else(|| "no SSH public key provided".to_string())
 }
 
-async fn run_remote_view(socket: &Path, target: &str, host: Option<&str>, video: Option<&str>) -> Result<(), String> {
+async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>, video: Option<&str>) -> Result<(), String> {
     let ssh_target = if target.contains('@') {
         target.trim().to_string()
     } else if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
@@ -570,12 +840,12 @@ async fn run_remote_view(socket: &Path, target: &str, host: Option<&str>, video:
         let child = target.trim();
         let mut resolved = None;
         if let Ok(Response::Ok { data: ResponseData::Status { children, .. } }) =
-            send_request(socket, &Request::GetStatus { username: Some(child.to_string()) }).await
+            send_request(transport, &Request::GetStatus { username: Some(child.to_string()) }).await
         {
             resolved = children.first().and_then(|s| s.active_ssh_host.clone());
         }
         if resolved.is_none()
-            && let Ok(Response::Ok { data: ResponseData::RemoteStatus(r) }) = send_request(socket, &Request::GetRemoteStatus).await
+            && let Ok(Response::Ok { data: ResponseData::RemoteStatus(r) }) = send_request(transport, &Request::GetRemoteStatus).await
         {
             resolved = r.tailscale_host;
         }
@@ -642,12 +912,34 @@ fn parse_day_mask(spec: &str) -> Result<u8, String> {
     }
 }
 
-fn read_pin_from_stdin(prompt: &str) -> Result<String, String> {
+fn read_secret_from_stdin(prompt: &str, allow_empty: bool) -> Result<String, String> {
     if std::io::IsTerminal::is_terminal(&io::stdin()) { eprint!("{prompt}"); let _ = io::stderr().flush(); }
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).map_err(|e| format!("failed reading PIN from stdin: {e}"))?;
+    io::stdin().lock().read_line(&mut line).map_err(|e| format!("failed reading input from stdin: {e}"))?;
     let trimmed = line.trim().to_string();
-    if trimmed.is_empty() { Err("empty PIN provided on stdin".to_string()) } else { Ok(trimmed) }
+    if !allow_empty && trimmed.is_empty() { Err("empty input provided on stdin".to_string()) } else { Ok(trimmed) }
+}
+
+fn read_pin_from_stdin(prompt: &str) -> Result<String, String> {
+    read_secret_from_stdin(prompt, false).map_err(|_| "empty PIN provided on stdin".to_string())
+}
+
+fn read_passphrase(passphrase_file: Option<&Path>, prompt: &str) -> Result<String, String> {
+    if let Some(path) = passphrase_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read passphrase file {}: {e}", path.display()))?;
+        let clean = raw.trim().to_string();
+        if clean.is_empty() {
+            return Err(format!("passphrase file {} is empty", path.display()));
+        }
+        return Ok(clean);
+    }
+    if let Ok(env_pass) = std::env::var("VESPER_MIGRATION_PASSPHRASE")
+        && !env_pass.trim().is_empty()
+    {
+        return Ok(env_pass.trim().to_string());
+    }
+    read_secret_from_stdin(prompt, false)
 }
 
 async fn connect_and_send(socket: &Path, req: &Request) -> Result<BufReader<UnixStream>, String> {
@@ -659,7 +951,7 @@ async fn connect_and_send(socket: &Path, req: &Request) -> Result<BufReader<Unix
     Ok(BufReader::new(stream))
 }
 
-async fn send_request(socket: &Path, req: &Request) -> Result<Response, String> {
+async fn send_request_local(socket: &Path, req: &Request) -> Result<Response, String> {
     let mut reader = connect_and_send(socket, req).await?;
     let mut resp_line = String::new();
     reader.read_line(&mut resp_line).await.map_err(|e| format!("read error: {e}"))?;
@@ -667,16 +959,369 @@ async fn send_request(socket: &Path, req: &Request) -> Result<Response, String> 
     serde_json::from_str(&resp_line).map_err(|e| format!("invalid response JSON: {e}"))
 }
 
-async fn run_watch(socket: &Path) -> Result<(), String> {
-    let mut reader = connect_and_send(socket, &Request::SubscribeEvents).await?;
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        if reader.read_line(&mut buf).await.map_err(|e| format!("stream read error: {e}"))? == 0 { break; }
-        print!("{buf}");
-        let _ = io::stdout().flush();
+async fn send_request_remote(hub_url: &str, token: Option<&str>, req: &Request) -> Result<Response, String> {
+    let endpoint = format!("{}/api/rpc", hub_url.trim_end_matches('/'));
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let hdrs = [("Content-Type", "application/json".to_string())];
+    let (status, resp_bytes, _) = curl_request_raw("POST", &endpoint, 15, &hdrs, token, None, Some(&body)).await?;
+    if status == 200 {
+        return serde_json::from_slice(&resp_bytes).map_err(|e| format!("invalid Hub RPC response: {e}"));
+    }
+    let detail = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    if status == 401 || status == 403 {
+        return Err(format!("Hub authentication failed ({detail}). Run `vesperctl login <hub-url>` with a Guardian API token or authorized Tailscale account."));
+    }
+    Err(format!("Hub RPC failed ({status}): {detail}"))
+}
+
+async fn send_request(transport: &Transport, req: &Request) -> Result<Response, String> {
+    match transport {
+        Transport::Local(sock) => send_request_local(sock, req).await,
+        Transport::Remote { hub_url, token } => send_request_remote(hub_url, token.as_deref(), req).await,
+    }
+}
+
+async fn run_watch(transport: &Transport) -> Result<(), String> {
+    match transport {
+        Transport::Local(socket) => {
+            let mut reader = connect_and_send(socket, &Request::SubscribeEvents).await?;
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                if reader.read_line(&mut buf).await.map_err(|e| format!("stream read error: {e}"))? == 0 { break; }
+                print!("{buf}");
+                let _ = io::stdout().flush();
+            }
+            Ok(())
+        }
+        Transport::Remote { hub_url, token } => {
+            let endpoint = format!("{}/api/events", hub_url.trim_end_matches('/'));
+            let (mut child, _secret_guard) = spawn_sse_stream(&endpoint, token.as_deref())?;
+            let stdout = child.stdout.take().ok_or_else(|| "missing SSE stdout".to_string())?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.map_err(|e| format!("SSE read error: {e}"))? == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if let Some(data) = trimmed.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if !payload.is_empty() {
+                        println!("{payload}");
+                        let _ = io::stdout().flush();
+                    }
+                }
+            }
+            let _ = child.wait().await;
+            Ok(())
+        }
+    }
+}
+
+async fn run_login(
+    raw_hub_url: &str,
+    tailscale_only: bool,
+    token_file: Option<&Path>,
+    cli_token: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let hub_url = raw_hub_url.trim().trim_end_matches('/').to_string();
+    if !(hub_url.starts_with("https://") || hub_url.starts_with("http://"))
+        || hub_url.len() > 256
+        || hub_url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid Hub URL (expected https://<hub>.ts.net:8443 or http://<lan-ip>:8480)".to_string());
+    }
+
+    let token = if tailscale_only {
+        None
+    } else if let Some(path) = token_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?;
+        let clean = raw.trim().to_string();
+        if clean.is_empty() {
+            return Err(format!("token file {} is empty", path.display()));
+        }
+        Some(clean)
+    } else if let Some(t) = cli_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t.to_string())
+    } else if let Ok(env_t) = std::env::var("VESPER_GUARDIAN_TOKEN")
+        && !env_t.trim().is_empty()
+    {
+        Some(env_t.trim().to_string())
+    } else {
+        let entered = read_secret_from_stdin(
+            "Enter Guardian API token (or press Enter to use Tailscale SSO): ",
+            true,
+        )?;
+        (!entered.is_empty()).then_some(entered)
+    };
+
+    // Verify Guardian access against the Hub before saving credentials.
+    let ping = send_request_remote(&hub_url, token.as_deref(), &Request::Ping).await?;
+    let hub_version = match ping {
+        Response::Ok { data: ResponseData::Pong { version, .. } } => version,
+        Response::Error { message, .. } => return Err(message),
+        _ => "unknown".to_string(),
+    };
+    let status = send_request_remote(&hub_url, token.as_deref(), &Request::GetStatus { username: None }).await?;
+    let child_count = match status {
+        Response::Ok { data: ResponseData::Status { is_admin, children, .. } } => {
+            if !is_admin {
+                return Err("remote Hub did not grant Guardian privileges".to_string());
+            }
+            children.len()
+        }
+        Response::Error { message, .. } => return Err(message),
+        _ => 0,
+    };
+
+    let cfg = ClientConfig {
+        hub_url: hub_url.clone(),
+        token: token.clone(),
+    };
+    let saved_path = save_client_config(&cfg)?;
+    let auth_mode = if token.is_some() { "guardian-token" } else { "tailscale-sso" };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "hub_url": hub_url,
+                "auth_mode": auth_mode,
+                "hub_version": hub_version,
+                "child_count": child_count,
+                "config_path": saved_path,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Connected to Vesper Hub {hub_url} (v{hub_version}, {child_count} child account(s), auth={auth_mode}).\nSaved client config to {} (0600).\n`vesperctl`, `vesper-console`, and the Omarchy bar will now manage this Hub automatically.",
+            saved_path.display()
+        );
     }
     Ok(())
+}
+
+fn run_logout(as_json: bool) -> Result<(), String> {
+    let path = client_config_path()?;
+    let removed = if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+        true
+    } else {
+        false
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "ok": true, "removed": removed, "config_path": path }))
+                .map_err(|e| e.to_string())?
+        );
+    } else if removed {
+        println!("Disconnected from remote Hub (removed {}). Reverted to local vesperd.", path.display());
+    } else {
+        println!("No remote Hub login configured (already using local vesperd).");
+    }
+    Ok(())
+}
+
+fn append_console_route(url: &str, route: Option<&str>) -> String {
+    let Some(clean) = route
+        .map(|r| r.trim().trim_start_matches('#').trim_start_matches('/'))
+        .filter(|r| !r.is_empty() && r.len() <= 96 && r.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-')))
+    else {
+        return url.to_string();
+    };
+    if url.contains("#ticket=") {
+        format!("{url}&next={clean}")
+    } else {
+        let base = url.split('#').next().unwrap_or(url);
+        format!("{base}#{clean}")
+    }
+}
+
+async fn run_console_url(transport: &Transport, route: Option<&str>, as_json: bool) -> Result<(), String> {
+    let url = match transport {
+        Transport::Remote { hub_url, .. } => {
+            if hub_url.starts_with("https://") {
+                append_console_route(hub_url, route)
+            } else {
+                // On LAN HTTP, mint a short-lived launch ticket via Guardian RPC so the browser signs in cleanly.
+                let base = match send_request(transport, &Request::IssueWebTicket).await {
+                    Ok(Response::Ok { data: ResponseData::WebTicket { ticket, .. } }) => {
+                        format!("{}/#ticket={ticket}", hub_url.trim_end_matches('/'))
+                    }
+                    _ => hub_url.clone(),
+                };
+                append_console_route(&base, route)
+            }
+        }
+        Transport::Local(_) => {
+            let mut resolved = None;
+            if let Ok(Response::Ok { data: ResponseData::SetupStatus(st) }) =
+                send_request(transport, &Request::GetSetupStatus).await
+                && st.tailscale.serve_active
+                && let Some(u) = st.tailscale.serve_url.filter(|u| u.starts_with("https://"))
+            {
+                resolved = Some(u);
+            }
+            let base = match resolved {
+                Some(u) => u,
+                None => match send_request(transport, &Request::IssueWebTicket).await? {
+                    Response::Ok { data: ResponseData::WebTicket { url, .. } } => url,
+                    Response::Error { message, .. } => return Err(message),
+                    _ => return Err("unexpected response while minting console ticket".to_string()),
+                },
+            };
+            append_console_route(&base, route)
+        }
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "url": url })).map_err(|e| e.to_string())?);
+    } else {
+        println!("{url}");
+    }
+    Ok(())
+}
+
+/// Resolves an authenticated HTTP `(base_url, bearer_token, session_cookie)` tuple for binary
+/// snapshot upload/download on either a remote Hub or a local daemon.
+async fn resolve_snapshot_http(transport: &Transport) -> Result<(String, Option<String>, Option<String>), String> {
+    match transport {
+        Transport::Remote { hub_url, token } => Ok((hub_url.clone(), token.clone(), None)),
+        Transport::Local(sock) => {
+            let (ticket, url) = match send_request_local(sock, &Request::IssueWebTicket).await? {
+                Response::Ok { data: ResponseData::WebTicket { ticket, url } } => (ticket, url),
+                Response::Error { message, .. } => return Err(message),
+                _ => return Err("failed to obtain local admin web ticket".to_string()),
+            };
+            let base = url.split("/#").next().unwrap_or("http://127.0.0.1:8480").trim_end_matches('/').to_string();
+            let body = serde_json::to_vec(&json!({ "ticket": ticket })).map_err(|e| e.to_string())?;
+            let hdrs = [("Content-Type", "application/json".to_string())];
+            let (status, resp_bytes, raw_hdrs) =
+                curl_request_raw("POST", &format!("{base}/api/auth/ticket"), 10, &hdrs, None, None, Some(&body)).await?;
+            if status != 200 {
+                let detail = String::from_utf8_lossy(&resp_bytes);
+                return Err(format!("local web ticket exchange failed ({status}): {detail}"));
+            }
+            let cookie = raw_hdrs
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("set-cookie") {
+                        let first = v.trim().split(';').next()?.trim();
+                        if first.starts_with("vesper_session=") {
+                            return Some(first.to_string());
+                        }
+                    }
+                    None
+                })
+                .ok_or_else(|| "daemon did not return a session cookie".to_string())?;
+            Ok((base, None, Some(cookie)))
+        }
+    }
+}
+
+async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json: bool) -> Result<(), String> {
+    match action {
+        HubCliAction::Export { output, passphrase_file } => {
+            let passphrase = read_passphrase(
+                passphrase_file.as_deref(),
+                "Enter passphrase to encrypt Hub migration archive (min 8 chars): ",
+            )?;
+            let (base, bearer, cookie) = resolve_snapshot_http(transport).await?;
+            let (status, raw_db, _) = curl_request_raw(
+                "GET",
+                &format!("{base}/api/hub/snapshot"),
+                30,
+                &[],
+                bearer.as_deref(),
+                cookie.as_deref(),
+                None,
+            )
+            .await?;
+            if status != 200 {
+                let detail = String::from_utf8_lossy(&raw_db);
+                return Err(format!("failed to export Hub snapshot ({status}): {detail}"));
+            }
+            let sealed = seal_hub_migration(&passphrase, &raw_db)?;
+            write_private_file_atomic(&output, &sealed)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "output": output,
+                        "snapshot_bytes": raw_db.len(),
+                        "archive_bytes": sealed.len(),
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Exported encrypted full Hub migration archive to {} ({} bytes, mode 0600).\nIncludes owner record, Parent PIN hash, Spoke sync token, Guardian tokens, Gliff SSH keys, policies, and history.",
+                    output.display(),
+                    sealed.len()
+                );
+            }
+            Ok(())
+        }
+        HubCliAction::Import { file, passphrase_file } => {
+            let sealed = std::fs::read(&file)
+                .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+            let passphrase = read_passphrase(
+                passphrase_file.as_deref(),
+                "Enter passphrase to decrypt Hub migration archive: ",
+            )?;
+            let raw_db = open_hub_migration(&passphrase, &sealed)?;
+            let (base, bearer, cookie) = resolve_snapshot_http(transport).await?;
+            let hdrs = [("Content-Type", "application/vnd.sqlite3".to_string())];
+            let (status, resp_bytes, _) = curl_request_raw(
+                "POST",
+                &format!("{base}/api/hub/snapshot"),
+                60,
+                &hdrs,
+                bearer.as_deref(),
+                cookie.as_deref(),
+                Some(&raw_db),
+            )
+            .await?;
+            if status != 200 {
+                let detail = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToOwned::to_owned))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&resp_bytes).trim().to_string());
+                return Err(format!("failed to import Hub snapshot ({status}): {detail}"));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "file": file,
+                        "restored_bytes": raw_db.len(),
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Restored full Hub migration archive from {} ({} bytes).\nNext steps:\n  1. Expose this new Hub via Tailscale (`vesperctl tailscale setup`) or LAN (`vesperctl setup lan --enable`).\n  2. On the old Hub, run `vesperctl sync migrate-spokes <new-hub-url>` so all paired Spokes cut over automatically on their next heartbeat (or reuse the old Hub's Tailscale hostname).",
+                    file.display(),
+                    raw_db.len()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn run_tailscale(action: TailscaleAction, as_json: bool) -> Result<(), String> {
@@ -712,30 +1357,63 @@ fn run_tailscale(action: TailscaleAction, as_json: bool) -> Result<(), String> {
     }
 }
 
-async fn run_doctor(socket: &Path, as_json: bool) -> Result<(), String> {
+async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> {
     let mut checks = Vec::new();
-    let daemon_ok = matches!(send_request(socket, &Request::Ping).await, Ok(Response::Ok { data: ResponseData::Pong { .. } }));
-    checks.push(json!({ "name": "vesperd_socket", "ok": daemon_ok, "detail": format!("{} at {}", if daemon_ok { "reachable" } else { "not reachable" }, socket.display()) }));
-
-    if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(socket, &Request::ListChildren).await {
-        for c in children {
-            let is_admin = username_is_admin(&c.username).unwrap_or(false);
-            checks.push(json!({
-                "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
-                "detail": if is_admin { format!("WARNING: {} is in wheel/sudo/vesper-admin!", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
-            }));
+    let ping_res = send_request(transport, &Request::Ping).await;
+    let daemon_ok = matches!(ping_res, Ok(Response::Ok { data: ResponseData::Pong { .. } }));
+    match transport {
+        Transport::Local(socket) => {
+            checks.push(json!({ "name": "vesperd_socket", "ok": daemon_ok, "detail": format!("{} at {}", if daemon_ok { "reachable" } else { "not reachable" }, socket.display()) }));
+        }
+        Transport::Remote { hub_url, token } => {
+            checks.push(json!({ "name": "remote_hub", "ok": daemon_ok, "detail": format!("{} at {hub_url} (auth={})", if daemon_ok { "reachable" } else { "not reachable" }, if token.is_some() { "guardian-token" } else { "tailscale-sso" }) }));
         }
     }
+
+    let mut local_children = 0usize;
+    let mut remote_children = 0usize;
+    if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(transport, &Request::ListChildren).await {
+        for c in children {
+            if c.uid >= 1_000_000 {
+                remote_children += 1;
+                continue;
+            }
+            local_children += 1;
+            if matches!(transport, Transport::Local(_)) {
+                let is_admin = username_is_admin(&c.username).unwrap_or(false);
+                checks.push(json!({
+                    "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
+                    "detail": if is_admin { format!("WARNING: {} is in wheel/sudo/vesper-admin!", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
+                }));
+            }
+        }
+    }
+    let sync_role = match send_request(transport, &Request::SyncStatus).await {
+        Ok(Response::Ok { data: ResponseData::SyncStatus { role, .. } }) => Some(role),
+        _ => None,
+    };
+
     let ntp_ok = Command::new("timedatectl").args(["show", "-p", "NTPSynchronized", "--value"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
     checks.push(json!({ "name": "ntp_sync", "ok": ntp_ok, "detail": if ntp_ok { "system clock synchronized via NTP" } else { "NTP sync not confirmed" } }));
     let ts_ok = Command::new("tailscale").arg("version").output().is_ok_and(|o| o.status.success());
     checks.push(json!({ "name": "tailscale_cli", "ok": ts_ok, "detail": if ts_ok { "tailscale installed (ready for tailscale serve)" } else { "tailscale binary not found" } }));
-    let (pam_ok, pam_target) = probe_pam_file_in(Path::new("/etc/pam.d"));
-    checks.push(json!({
-        "name": "pam_login_gate", "ok": pam_ok,
-        "detail": if pam_ok { format!("vesper-pam-check active in {}", pam_target.as_deref().unwrap_or("/etc/pam.d")) }
-            else { format!("not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})", pam_target.as_deref().unwrap_or("none found")) }
-    }));
+
+    if matches!(transport, Transport::Local(_)) {
+        let is_headless_hub = sync_role == Some(SyncRole::Hub) && local_children == 0;
+        let (pam_ok, pam_target) = probe_pam_file_in(Path::new("/etc/pam.d"));
+        if is_headless_hub && !pam_ok {
+            checks.push(json!({
+                "name": "pam_login_gate", "ok": true,
+                "detail": format!("not needed on headless Hub ({remote_children} remote child account(s) enforced on Spokes)")
+            }));
+        } else {
+            checks.push(json!({
+                "name": "pam_login_gate", "ok": pam_ok,
+                "detail": if pam_ok { format!("vesper-pam-check active in {}", pam_target.as_deref().unwrap_or("/etc/pam.d")) }
+                    else { format!("not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})", pam_target.as_deref().unwrap_or("none found")) }
+            }));
+        }
+    }
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&json!({ "checks": checks })).map_err(|e| e.to_string())?);
@@ -1311,6 +1989,89 @@ mod tests {
         assert_eq!(
             format_request_eligibility_note(&usage_cd),
             " | next request: after 15m screen time (10m before expiry)"
+        );
+    }
+
+    #[test]
+    fn client_config_saves_0600_and_transport_precedence_is_strict() {
+        let base = std::env::temp_dir().join(format!(
+            "vesper-client-cfg-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cfg_path = base.join("vesper/client.json");
+        let saved_cfg = ClientConfig {
+            hub_url: "https://hub.example.ts.net:8443/".into(),
+            token: Some("vsp_tok_secret_1234567890".into()),
+        };
+        save_client_config_to(&cfg_path, &saved_cfg).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "client.json must be mode 0600");
+        }
+        let loaded = load_client_config_from(&cfg_path).expect("loaded config");
+        assert_eq!(loaded.hub_url, "https://hub.example.ts.net:8443");
+        assert_eq!(loaded.token.as_deref(), Some("vsp_tok_secret_1234567890"));
+
+        // Default status uses saved remote Hub.
+        let cli_status = Cli::try_parse_from(["vesperctl", "status"]).unwrap();
+        match resolve_transport_with(&cli_status, Some(loaded.clone()), None, None) {
+            Transport::Remote { hub_url, token } => {
+                assert_eq!(hub_url, "https://hub.example.ts.net:8443");
+                assert_eq!(token.as_deref(), Some("vsp_tok_secret_1234567890"));
+            }
+            other => panic!("expected Remote transport, got {other:?}"),
+        }
+
+        // --local overrides saved remote Hub.
+        let cli_local = Cli::try_parse_from(["vesperctl", "--local", "status"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_local, Some(loaded.clone()), None, None),
+            Transport::Local(p) if p.as_os_str() == DEFAULT_CTL_SOCKET
+        ));
+
+        // Explicit --socket overrides saved remote Hub.
+        let cli_sock = Cli::try_parse_from(["vesperctl", "--socket", "/tmp/custom.sock", "status"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_sock, Some(loaded.clone()), None, None),
+            Transport::Local(p) if p.as_os_str() == "/tmp/custom.sock"
+        ));
+
+        // Strictly local commands (e.g. setup set-hub, setup unpair) stay on local socket even when logged in.
+        let cli_set_hub = Cli::try_parse_from(["vesperctl", "setup", "set-hub", "https://new.ts.net:8443"]).unwrap();
+        assert!(matches!(
+            resolve_transport_with(&cli_set_hub, Some(loaded.clone()), None, None),
+            Transport::Local(_)
+        ));
+
+        // Explicit --hub to a different host does NOT leak saved token from the other Hub!
+        let cli_other_hub = Cli::try_parse_from(["vesperctl", "--hub", "https://other.ts.net:8443", "status"]).unwrap();
+        match resolve_transport_with(&cli_other_hub, Some(loaded), None, None) {
+            Transport::Remote { hub_url, token } => {
+                assert_eq!(hub_url, "https://other.ts.net:8443");
+                assert!(token.is_none(), "saved token for Hub A must never be sent to Hub B");
+            }
+            other => panic!("expected Remote transport, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn append_console_route_handles_tickets_and_plain_urls() {
+        assert_eq!(
+            append_console_route("https://hub.example.ts.net:8443", Some("requests")),
+            "https://hub.example.ts.net:8443#requests"
+        );
+        assert_eq!(
+            append_console_route("http://192.168.1.50:8480/#ticket=abc123", Some("#settings/access")),
+            "http://192.168.1.50:8480/#ticket=abc123&next=settings/access"
+        );
+        assert_eq!(
+            append_console_route("https://hub.example.ts.net:8443", Some("bad route;drop")),
+            "https://hub.example.ts.net:8443"
         );
     }
 }
