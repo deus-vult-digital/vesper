@@ -33,6 +33,12 @@ pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
             ));
         }
     }
+    if let Some(ref host) = policy.dns_hostname {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            validate_domain(trimmed)?;
+        }
+    }
     if policy.blocked_domains.len() > MAX_DOMAINS || policy.allowed_domains.len() > MAX_DOMAINS {
         return Err(format!("domain lists cannot exceed {MAX_DOMAINS} entries"));
     }
@@ -285,6 +291,7 @@ fn merge_browser_policies(policies: &[&WebFilterPolicy]) -> WebFilterPolicy {
     let mut out = WebFilterPolicy {
         enabled: true,
         dns_server: None,
+        dns_hostname: None,
         block_doh_dot: false,
         apply_browser_policies: true,
         force_safe_search: false,
@@ -358,6 +365,7 @@ mod tests {
         let mut pol = WebFilterPolicy {
             enabled: true,
             dns_server: Some("1.1.1.3".to_string()),
+            dns_hostname: None,
             block_doh_dot: true,
             apply_browser_policies: true,
             force_safe_search: true,
@@ -381,6 +389,7 @@ mod tests {
         let pol = WebFilterPolicy {
             enabled: true,
             dns_server: Some("1.1.1.3".to_string()),
+            dns_hostname: None,
             block_doh_dot: true,
             apply_browser_policies: true,
             force_safe_search: true,
@@ -437,6 +446,7 @@ mod tests {
         let router_with_dot_block = WebFilterPolicy {
             enabled: true,
             dns_server: None,
+            dns_hostname: None,
             block_doh_dot: true,
             apply_browser_policies: false,
             force_safe_search: false,
@@ -453,6 +463,7 @@ mod tests {
         let passthrough = WebFilterPolicy {
             enabled: false,
             dns_server: None,
+            dns_hostname: None,
             block_doh_dot: false,
             apply_browser_policies: true,
             force_safe_search: true,

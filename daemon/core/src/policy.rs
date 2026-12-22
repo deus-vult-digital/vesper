@@ -409,12 +409,24 @@ pub fn grant_target_matches_app(target: &str, app_key: &str, rule: Option<&AppRu
         }
     }
     let t_cat = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:"));
+    let t_android = t.strip_prefix("android:").or_else(|| t.strip_prefix("ANDROID:"));
+    let t_ios = t.strip_prefix("ios:").or_else(|| t.strip_prefix("IOS:"));
     if let Some(r) = rule {
         if t == r.id || t.eq_ignore_ascii_case(&r.match_value) {
             return true;
         }
         if r.match_type == crate::protocol::AppMatchType::Category
             && t_cat.is_some_and(|c| c.eq_ignore_ascii_case(&r.match_value))
+        {
+            return true;
+        }
+        if r.match_type == crate::protocol::AppMatchType::AndroidPackage
+            && t_android.is_some_and(|p| p.eq_ignore_ascii_case(&r.match_value))
+        {
+            return true;
+        }
+        if r.match_type == crate::protocol::AppMatchType::AppleBundleId
+            && t_ios.is_some_and(|p| p.eq_ignore_ascii_case(&r.match_value))
         {
             return true;
         }

@@ -1,11 +1,7 @@
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-};
-use rand_core::OsRng;
 use std::ffi::{CStr, CString};
 
 use crate::protocol::Request;
+pub use vesper_core::crypto::{hash_pin, verify_pin};
 
 pub const ADMIN_GROUPS: &[&str] = &["wheel", "sudo", "vesper-admin"];
 
@@ -363,32 +359,6 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
             }
         }
     }
-}
-
-/// Validates and hashes a Parent PIN with Argon2id.
-pub fn hash_pin(pin: &str) -> Result<String, String> {
-    let trimmed = pin.trim();
-    if trimmed.len() < 4 || trimmed.len() > 32 {
-        return Err("PIN must be between 4 and 32 characters".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("PIN cannot contain whitespace or control characters".to_string());
-    }
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(trimmed.as_bytes(), &salt)
-        .map(|h| h.to_string())
-        .map_err(|e| format!("failed to hash PIN: {e}"))
-}
-
-/// Verifies a candidate PIN against a stored Argon2id PHC string.
-pub fn verify_pin(pin: &str, stored_hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(stored_hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(pin.trim().as_bytes(), &parsed)
-        .is_ok()
 }
 
 #[cfg(test)]

@@ -574,6 +574,7 @@ mod tests {
 
         let resp = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
             device_id: "alex-laptop".into(), device_name: "Alex Laptop".into(), version: "0.5.0".into(),
+            platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: Some("alex-laptop.example.ts.net".into()), lan_ip: Some("192.168.1.55".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: true,
@@ -745,7 +746,7 @@ mod tests {
         // 1. Spoke announces itself without a code yet (always discoverable while unclaimed).
         let announce_idle = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
-            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.42".into()),
+            distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
             candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
             nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
@@ -764,7 +765,7 @@ mod tests {
         assert!(spoke.get_pair_code_info(false).challenge_hub_name.as_deref() == Some("odin"));
         let announce_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
-            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.42".into()),
+            distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
             candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
             nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
         }).unwrap();
@@ -793,7 +794,7 @@ mod tests {
         let (_, nonce2, _) = spoke2.local_pair_params();
         let ann2 = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
-            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.43".into()),
+            distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
             candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
             nonce: nonce2.clone(), commitment: String::new(),
         }).unwrap();
@@ -809,7 +810,7 @@ mod tests {
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await.starts_with("HTTP/1.1 409"));
         let ann2_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
-            distro: "Arch Linux".into(), is_omarchy: true, transport: "lan".into(), address: Some("192.168.1.43".into()),
+            distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
             candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
             nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
         }).unwrap();
@@ -952,6 +953,7 @@ mod tests {
             version: "0.9.1".into(),
             distro: "Arch Linux".into(),
             is_omarchy: true,
+            platform: Default::default(),
             transport: "lan".into(),
             address: Some("192.168.1.77".into()),
             candidate_users: vec![CandidateAccount {
@@ -981,6 +983,7 @@ mod tests {
             version: "0.9.1".into(),
             distro: "Arch Linux".into(),
             is_omarchy: true,
+            platform: Default::default(),
             transport: "lan".into(),
             address: Some("192.168.1.77".into()),
             candidate_users: vec![CandidateAccount {
@@ -1019,6 +1022,7 @@ mod tests {
             device_id: "kid-laptop-auto".into(),
             device_name: "Kid Laptop".into(),
             version: "0.9.1".into(),
+            platform: Default::default(),
             usage_today: vec![],
             pending_requests: vec![],
             maint_status: None,
@@ -1076,6 +1080,7 @@ mod tests {
         // Simulate a paired online Spoke with an active child session.
         let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
             device_id: "kid-pc".into(), device_name: "Kid PC".into(), version: "0.9.0".into(),
+            platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
@@ -1117,6 +1122,7 @@ mod tests {
         // Child logs out / becomes idle on Spoke -> auto-update triggers ONCE (Spoke first, Hub last)!
         let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
             device_id: "kid-pc".into(), device_name: "Kid PC".into(), version: "0.9.0".into(),
+            platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
@@ -2467,6 +2473,7 @@ mod tests {
             device_id: "spoke-big".into(),
             device_name: "Kids PC".into(),
             version: "0.13.0".into(),
+            platform: Default::default(),
             usage_today: vec![],
             pending_requests: vec![],
             maint_status: None,
@@ -2659,6 +2666,7 @@ mod tests {
             device_id: "spoke-legacy".into(),
             device_name: "Kid PC".into(),
             version: "0.13.1".into(),
+            platform: Default::default(),
             usage_today: vec![],
             pending_requests: vec![],
             maint_status: None,
@@ -3369,6 +3377,7 @@ mod tests {
                 device_name: "kid-laptop".into(),
                 is_local: false,
                 online: true,
+                platform: Default::default(),
                 distro: "omarchy".into(),
                 is_omarchy: true,
                 pkg_manager: "pacman".into(),
@@ -3413,6 +3422,7 @@ mod tests {
             device_name: "nix-spoke".into(),
             is_local: false,
             online: true,
+            platform: Default::default(),
             distro: "nixos".into(),
             is_omarchy: false,
             pkg_manager: "nixos".into(),
@@ -3454,5 +3464,97 @@ mod tests {
             }
             other => panic!("unexpected UpdateAllDevices response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn android_spoke_syncs_apps_and_is_excluded_from_linux_maintenance() {
+        let store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-main".into(),
+            device_name: "Home Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-android-test-123456".into()),
+            interval_secs: 30,
+        };
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        hub.lock_store().add_child(2001, "alex", "Alex").unwrap();
+
+        let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "kids-tablet".into(),
+            device_name: "Kids Tablet".into(),
+            version: "0.15.2".into(),
+            platform: vesper_common::protocol::DevicePlatform::Android,
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: None,
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: Some("192.168.1.88".into()),
+            active_users: vec!["alex".into()],
+            local_users: vec![],
+            gliff_ready: false,
+            installed_apps: vec![
+                InstalledApp {
+                    label: "Mattermost".into(),
+                    match_type: AppMatchType::AndroidPackage,
+                    match_value: "com.mattermost.rn".into(),
+                    source: "android".into(),
+                    category: Some("chat".into()),
+                    device_name: Some("Kids Tablet".into()),
+                },
+                InstalledApp {
+                    label: "Chrome".into(),
+                    match_type: AppMatchType::AndroidPackage,
+                    match_value: "com.android.chrome".into(),
+                    source: "android".into(),
+                    category: Some("browsers".into()),
+                    device_name: Some("Kids Tablet".into()),
+                },
+            ],
+            bank_redemptions: vec![],
+            app_usage_today: vec![],
+            recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
+            pin_unlocks: vec![],
+        }).unwrap();
+
+        // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
+        match hub.handle_request(&admin, Request::SyncStatus) {
+            Response::Ok { data: ResponseData::SyncStatus { devices, .. } } => {
+                let tab = devices.iter().find(|d| d.device_id == "kids-tablet").expect("tablet device");
+                assert_eq!(tab.platform, vesper_common::protocol::DevicePlatform::Android);
+            }
+            other => panic!("unexpected SyncStatus: {other:?}"),
+        }
+        match hub.handle_request(&admin, Request::DiscoverApps) {
+            Response::Ok { data: ResponseData::InstalledApps { apps } } => {
+                assert!(apps.iter().any(|a| a.match_type == AppMatchType::AndroidPackage && a.match_value == "com.mattermost.rn"));
+            }
+            other => panic!("unexpected DiscoverApps: {other:?}"),
+        }
+
+        // UpdateAllDevices skips Android tablets and RunMaintJob rejects Linux jobs for them.
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: false }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert!(!jobs.iter().any(|j| j.device_id == "kids-tablet"), "Android tablet must be skipped by Linux UpdateAllDevices");
+            }
+            other => panic!("unexpected UpdateAllDevices: {other:?}"),
+        }
+        let overview = hub.build_maint_overview();
+        let tab_maint = overview.devices.iter().find(|d| d.device_id == "kids-tablet").expect("tablet maint entry");
+        assert_eq!(tab_maint.platform, vesper_common::protocol::DevicePlatform::Android);
+        assert_eq!(tab_maint.pkg_manager, "apk");
+        assert!(matches!(
+            hub.handle_request(&admin, Request::RunMaintJob {
+                device_id: Some("kids-tablet".into()),
+                action: MaintAction::SystemUpdate,
+                source: None,
+                package_name: None,
+            }),
+            Response::Error { code: ErrorCode::BadRequest, .. }
+        ));
     }
 }

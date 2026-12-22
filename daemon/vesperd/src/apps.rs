@@ -1371,7 +1371,9 @@ impl InstalledAppIndex {
                         });
                     }
                 }
-                AppMatchType::Category => {}
+                AppMatchType::Category
+                | AppMatchType::AndroidPackage
+                | AppMatchType::AppleBundleId => {}
             }
         }
     }
@@ -2022,6 +2024,8 @@ pub fn canonical_installed_app_key(app: &InstalledApp) -> String {
         ),
         AppMatchType::Binary => format!("bin:{}", val.strip_prefix("bin:").unwrap_or(val).to_ascii_lowercase()),
         AppMatchType::Category => format!("category:{}", val.strip_prefix("category:").unwrap_or(val).to_ascii_lowercase()),
+        AppMatchType::AndroidPackage => format!("android:{}", val.strip_prefix("android:").unwrap_or(val)),
+        AppMatchType::AppleBundleId => format!("ios:{}", val.strip_prefix("ios:").unwrap_or(val)),
     }
 }
 
@@ -2124,6 +2128,7 @@ pub fn rule_matches_app(rule: &AppRule, app: &RunningApp) -> bool {
                 .map(|c| c.eq_ignore_ascii_case(clean))
                 .unwrap_or(false)
         }
+        AppMatchType::AndroidPackage | AppMatchType::AppleBundleId => false,
     }
 }
 
@@ -2135,6 +2140,7 @@ pub fn find_matching_rule<'a>(rules: &'a [AppRule], app: &RunningApp) -> Option<
     let specificity = |mt: AppMatchType| -> u8 {
         match mt {
             AppMatchType::SteamAppId => 5,
+            AppMatchType::AndroidPackage | AppMatchType::AppleBundleId => 5,
             AppMatchType::Flatpak => 4,
             AppMatchType::DesktopId => 3,
             AppMatchType::Binary => 2,

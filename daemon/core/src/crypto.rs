@@ -1,7 +1,12 @@
-use argon2::Argon2;
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+};
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use rand_core::{OsRng, RngCore};
+
+use crate::protocol::{PairingGrantPayload, SealedGrant};
 
 type Blake2b256 = Blake2b<U32>;
 
@@ -170,6 +175,183 @@ fn compute_migration_mac(
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Validates and hashes a Parent PIN with Argon2id.
+pub fn hash_pin(pin: &str) -> Result<String, String> {
+    let trimmed = pin.trim();
+    if trimmed.len() < 4 || trimmed.len() > 32 {
+        return Err("PIN must be between 4 and 32 characters".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("PIN cannot contain whitespace or control characters".to_string());
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(trimmed.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("failed to hash PIN: {e}"))
+}
+
+/// Verifies a candidate PIN against a stored Argon2id PHC string.
+pub fn verify_pin(pin: &str, stored_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(pin.trim().as_bytes(), &parsed)
+        .is_ok()
+}
+
+pub fn generate_pair_code_digits() -> String {
+    let mut bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut bytes);
+    let n = u32::from_le_bytes(bytes) % 1_000_000;
+    format!("{n:06}")
+}
+
+pub fn format_pair_code(digits: &str) -> String {
+    if digits.len() == 6 {
+        format!("{}-{}", &digits[..3], &digits[3..])
+    } else {
+        digits.to_string()
+    }
+}
+
+pub fn normalize_pair_code(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 6 {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Derives a slow, memory-hard 32-byte pairing secret via Argon2id(code, spoke_nonce)
+/// so even an active Wi-Fi sniffer capturing the commitment cannot offline-crack 6-digit codes.
+fn derive_pair_base_secret(spoke_nonce: &str, code_digits: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let salt = if spoke_nonce.len() >= 8 {
+        spoke_nonce.as_bytes()
+    } else {
+        b"vesper-pair-salt"
+    };
+    if Argon2::default()
+        .hash_password_into(code_digits.as_bytes(), salt, &mut out)
+        .is_err()
+    {
+        let mut fallback = Blake2b256::new();
+        fallback.update(b"vesper-pair-fallback:");
+        fallback.update(salt);
+        fallback.update(code_digits.as_bytes());
+        out.copy_from_slice(&fallback.finalize());
+    }
+    out
+}
+
+pub fn compute_commitment(nonce_hex: &str, code_digits: &str) -> String {
+    let base = derive_pair_base_secret(nonce_hex, code_digits);
+    let mut hasher = Blake2b256::new();
+    hasher.update(b"vesper-pair-commit-v2:");
+    hasher.update(base);
+    hex_encode(&hasher.finalize())
+}
+
+fn derive_pair_key(domain: &[u8], base_secret: &[u8; 32], hub_nonce: &str) -> [u8; 32] {
+    let mut hasher = Blake2b256::new();
+    hasher.update(domain);
+    hasher.update(b":");
+    hasher.update(base_secret);
+    hasher.update(b":");
+    hasher.update(hub_nonce.as_bytes());
+    let out = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&out);
+    key
+}
+
+fn pair_xor_keystream(enc_key: &[u8; 32], input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for (idx, chunk) in input.chunks(32).enumerate() {
+        let mut h = Blake2b256::new();
+        h.update(b"vesper-pair-ks-v1:");
+        h.update(enc_key);
+        h.update((idx as u32).to_le_bytes());
+        let block = h.finalize();
+        for (b, k) in chunk.iter().zip(block.iter()) {
+            out.push(b ^ k);
+        }
+    }
+    out
+}
+
+fn compute_pair_mac(
+    mac_key: &[u8; 32],
+    spoke_nonce: &str,
+    hub_nonce: &str,
+    ciphertext: &[u8],
+) -> String {
+    let mut h = Blake2b256::new();
+    h.update(b"vesper-pair-mac-v1:");
+    h.update(mac_key);
+    h.update(spoke_nonce.as_bytes());
+    h.update(b":");
+    h.update(hub_nonce.as_bytes());
+    h.update(b":");
+    h.update(ciphertext);
+    hex_encode(&h.finalize())
+}
+
+pub fn seal_pairing_grant(
+    spoke_nonce: &str,
+    hub_nonce: &str,
+    code_digits: &str,
+    payload: &PairingGrantPayload,
+) -> Result<SealedGrant, String> {
+    let plain = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let base = derive_pair_base_secret(spoke_nonce, code_digits);
+    let enc_key = derive_pair_key(b"vesper-pair-enc-v2", &base, hub_nonce);
+    let mac_key = derive_pair_key(b"vesper-pair-auth-v2", &base, hub_nonce);
+    let ciphertext = pair_xor_keystream(&enc_key, &plain);
+    let mac_hex = compute_pair_mac(&mac_key, spoke_nonce, hub_nonce, &ciphertext);
+    Ok(SealedGrant {
+        hub_nonce: hub_nonce.to_string(),
+        ciphertext_hex: hex_encode(&ciphertext),
+        mac_hex,
+    })
+}
+
+pub fn open_pairing_grant(
+    spoke_nonce: &str,
+    code_digits: &str,
+    sealed: &SealedGrant,
+) -> Result<PairingGrantPayload, String> {
+    let ciphertext = hex_decode(&sealed.ciphertext_hex)
+        .ok_or_else(|| "invalid ciphertext hex in pairing grant".to_string())?;
+    let base = derive_pair_base_secret(spoke_nonce, code_digits);
+    let mac_key = derive_pair_key(b"vesper-pair-auth-v2", &base, &sealed.hub_nonce);
+    let expected_mac = compute_pair_mac(&mac_key, spoke_nonce, &sealed.hub_nonce, &ciphertext);
+    if !constant_time_eq(&expected_mac, &sealed.mac_hex) {
+        return Err(
+            "pairing grant authentication failed (wrong code or tampered payload)".to_string(),
+        );
+    }
+    let enc_key = derive_pair_key(b"vesper-pair-enc-v2", &base, &sealed.hub_nonce);
+    let plain = pair_xor_keystream(&enc_key, &ciphertext);
+    serde_json::from_slice(&plain).map_err(|e| format!("invalid pairing grant payload: {e}"))
+}
+
+pub fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    let s = raw.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

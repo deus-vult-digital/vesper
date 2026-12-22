@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::protocol::{
-    AuditSeverity, DeviceMaintStatus, Event, MaintAction, MaintJob, MaintJobStatus, PackageSource,
-    SyncRole,
+    AuditSeverity, DeviceMaintStatus, DevicePlatform, Event, MaintAction, MaintJob, MaintJobStatus,
+    PackageSource, SyncRole,
 };
 
 use crate::state::DaemonState;
@@ -118,6 +118,7 @@ pub fn probe_local_maint_status(
         device_name: device_name.to_string(),
         is_local: true,
         online: true,
+        platform: DevicePlatform::Linux,
         distro,
         is_omarchy,
         pkg_manager,

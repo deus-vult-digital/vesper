@@ -292,6 +292,64 @@ pub enum AppMatchType {
     SteamAppId,
     DesktopId,
     Category,
+    AndroidPackage,
+    AppleBundleId,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    #[default]
+    Linux,
+    Android,
+    Ipados,
+    Ios,
+    Macos,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DevicePlatform {
+    pub fn is_linux(self) -> bool {
+        self == Self::Linux
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::Ipados | Self::Ios)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Android => "android",
+            Self::Ipados => "ipados",
+            Self::Ios => "ios",
+            Self::Macos => "macos",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" | "" => Self::Linux,
+            "android" => Self::Android,
+            "ipados" => Self::Ipados,
+            "ios" => Self::Ios,
+            "macos" => Self::Macos,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::Android => "Android",
+            Self::Ipados => "iPadOS",
+            Self::Ios => "iOS",
+            Self::Macos => "macOS",
+            Self::Unknown => "Unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +377,8 @@ pub struct DeviceRecord {
     pub version: String,
     pub last_seen: DateTime<Utc>,
     pub online: bool,
+    #[serde(default)]
+    pub platform: DevicePlatform,
     #[serde(default)]
     pub ssh_host: Option<String>,
     #[serde(default)]
@@ -380,6 +440,8 @@ pub struct UnclaimedDevice {
     pub version: String,
     pub distro: String,
     pub is_omarchy: bool,
+    #[serde(default)]
+    pub platform: DevicePlatform,
     pub transport: String,
     pub address: Option<String>,
     #[serde(default)]
@@ -391,6 +453,60 @@ pub struct UnclaimedDevice {
     pub challenged: bool,
     #[serde(default)]
     pub code_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairAnnounceBody {
+    pub device_id: String,
+    pub hostname: String,
+    pub version: String,
+    #[serde(default)]
+    pub distro: String,
+    #[serde(default)]
+    pub is_omarchy: bool,
+    #[serde(default)]
+    pub platform: DevicePlatform,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub candidate_users: Vec<CandidateAccount>,
+    pub nonce: String,
+    pub commitment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingGrantPayload {
+    pub hub_url: String,
+    pub sync_token: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub kids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedGrant {
+    pub hub_nonce: String,
+    pub ciphertext_hex: String,
+    pub mac_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairPollResponse {
+    pub status: String,
+    #[serde(default)]
+    pub grant: Option<SealedGrant>,
+    #[serde(default)]
+    pub hub_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairLocalDecisionBody {
+    pub device_id: String,
+    pub nonce: String,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +666,8 @@ pub struct SyncHeartbeatRequest {
     pub device_id: String,
     pub device_name: String,
     pub version: String,
+    #[serde(default)]
+    pub platform: DevicePlatform,
     pub usage_today: Vec<ChildSyncUsage>,
     #[serde(default)]
     pub pending_requests: Vec<TimeRequest>,
@@ -626,6 +744,10 @@ pub struct WebFilterPolicy {
     pub enabled: bool,
     /// Filtered DNS server IPv4/IPv6 (e.g. 1.1.1.3 or local AdGuard Home IP).
     pub dns_server: Option<String>,
+    /// Optional DNS-over-TLS / DNS-over-HTTPS hostname for mobile Spokes
+    /// (e.g. `family.cloudflare-dns.com` for Android Private DNS or Apple managed DNS).
+    #[serde(default)]
+    pub dns_hostname: Option<String>,
     /// Enforce per-UID nftables DNS redirect + reject DoT (853) and disable browser DoH.
     #[serde(default = "default_true_flag")]
     pub block_doh_dot: bool,
@@ -806,6 +928,8 @@ pub struct DeviceMaintStatus {
     pub is_local: bool,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub platform: DevicePlatform,
     pub distro: String,
     pub is_omarchy: bool,
     pub pkg_manager: String,

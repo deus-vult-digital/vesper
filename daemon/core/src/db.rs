@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use thiserror::Error;
@@ -11,7 +12,7 @@ use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildRecord, DaySchedule,
-    DeviceMaintStatus, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind,
+    DeviceMaintStatus, DevicePlatform, DeviceRecord, FocusModeState, FocusWindow, Grant, GrantKind,
     GuardianTokenRecord, InstalledApp, MaintAction, MaintJob, MaintJobStatus, PackageSource,
     RemoteKey, RequestKind, RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest,
     TimeWindow, UsageDay, UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction,
@@ -42,7 +43,7 @@ const PIN_ESCALATION_THRESHOLD: usize = 3;
 const CHILD_COLS: &str = "uid, username, display_name, enabled, manual_lock_until, created_at";
 const REQUEST_SELECT: &str = "SELECT r.id, r.child_uid, c.username, r.kind, r.target, r.requested_mins, r.note, r.status, r.created_at, r.resolved_at, r.resolved_by FROM requests r JOIN children c ON c.uid = r.child_uid";
 const MAINT_JOB_COLS: &str = "id, device_id, device_name, action, source, package_name, requested_by, status, exit_code, summary, log_tail, created_at, started_at, finished_at";
-const DEVICE_MAINT_COLS: &str = "device_id, device_name, distro, is_omarchy, pkg_manager, has_flatpak, pending_system_updates, pending_flatpak_updates, pending_packages_json, reboot_required, last_checked_at, last_updated_at, active_job_id";
+const DEVICE_MAINT_COLS: &str = "device_id, device_name, platform, distro, is_omarchy, pkg_manager, has_flatpak, pending_system_updates, pending_flatpak_updates, pending_packages_json, reboot_required, last_checked_at, last_updated_at, active_job_id";
 
 #[derive(Debug, Clone)]
 pub struct NewGrant<'a> {
@@ -84,9 +85,11 @@ impl Store {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         let store = Self { conn };
         store.init()?;
@@ -285,12 +288,14 @@ impl Store {
             "#,
         )?;
         for (tbl, col, def) in [
+            ("sync_devices", "platform", "TEXT NOT NULL DEFAULT 'linux'"),
             ("sync_devices", "ssh_host", "TEXT"),
             ("sync_devices", "lan_ip", "TEXT"),
             ("sync_devices", "active_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "local_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "gliff_ready", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "installed_apps_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("device_maint_status", "platform", "TEXT NOT NULL DEFAULT 'linux'"),
             ("children", "focus_until", "TEXT"),
             ("children", "focus_pause_budget", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "focus_reason", "TEXT"),
@@ -1334,12 +1339,21 @@ impl Store {
         Ok(out)
     }
 
+    pub fn set_sync_device_platform(&self, device_id: &str, platform: DevicePlatform) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE sync_devices SET platform = ?2 WHERE device_id = ?1",
+            params![device_id, platform.as_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         self.query_vec(
-            "SELECT device_id, device_name, role, version, last_seen, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
+            "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
                 let last_seen = parse_dt(&r.get::<_, String>(4)?);
+                let platform_raw: String = r.get(5)?;
                 Ok(DeviceRecord {
                     device_id: r.get(0)?,
                     device_name: r.get(1)?,
@@ -1347,11 +1361,12 @@ impl Store {
                     version: r.get(3)?,
                     last_seen,
                     online: (now - last_seen).num_seconds() <= 120,
-                    ssh_host: r.get(5)?,
-                    lan_ip: r.get(6)?,
-                    active_users: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    local_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-                    gliff_ready: r.get::<_, i64>(9)? != 0,
+                    platform: DevicePlatform::parse_str(&platform_raw),
+                    ssh_host: r.get(6)?,
+                    lan_ip: r.get(7)?,
+                    active_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+                    local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                    gliff_ready: r.get::<_, i64>(10)? != 0,
                 })
             },
         )
@@ -1793,14 +1808,14 @@ impl Store {
 
     pub fn upsert_device_maint_status(&self, st: &DeviceMaintStatus) -> DbResult<()> {
         self.conn.execute(
-            &format!("INSERT INTO device_maint_status ({DEVICE_MAINT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-             ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name, distro=excluded.distro, is_omarchy=excluded.is_omarchy,
+            &format!("INSERT INTO device_maint_status ({DEVICE_MAINT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name, platform=excluded.platform, distro=excluded.distro, is_omarchy=excluded.is_omarchy,
              pkg_manager=excluded.pkg_manager, has_flatpak=excluded.has_flatpak, pending_system_updates=excluded.pending_system_updates,
              pending_flatpak_updates=excluded.pending_flatpak_updates, pending_packages_json=excluded.pending_packages_json,
              reboot_required=excluded.reboot_required, last_checked_at=COALESCE(excluded.last_checked_at, device_maint_status.last_checked_at),
              last_updated_at=COALESCE(excluded.last_updated_at, device_maint_status.last_updated_at), active_job_id=excluded.active_job_id"),
             params![
-                st.device_id, st.device_name, st.distro, i64::from(st.is_omarchy), st.pkg_manager, i64::from(st.has_flatpak),
+                st.device_id, st.device_name, st.platform.as_str(), st.distro, i64::from(st.is_omarchy), st.pkg_manager, i64::from(st.has_flatpak),
                 i64::from(st.pending_system_updates), i64::from(st.pending_flatpak_updates), serde_json::to_string(&st.pending_packages_sample)?,
                 i64::from(st.reboot_required), st.last_checked_at.map(|d| d.to_rfc3339()), st.last_updated_at.map(|d| d.to_rfc3339()), st.active_job_id,
             ],
@@ -1958,22 +1973,24 @@ fn row_to_maint_job(row: &Row<'_>) -> rusqlite::Result<MaintJob> {
 }
 
 fn row_to_device_maint_status(row: &Row<'_>) -> rusqlite::Result<DeviceMaintStatus> {
+    let platform_raw: String = row.get(2)?;
     Ok(DeviceMaintStatus {
         device_id: row.get(0)?,
         device_name: row.get(1)?,
         is_local: false,
         online: false,
-        distro: row.get(2)?,
-        is_omarchy: row.get::<_, i64>(3)? != 0,
-        pkg_manager: row.get(4)?,
-        has_flatpak: row.get::<_, i64>(5)? != 0,
-        pending_system_updates: row.get::<_, i64>(6)?.max(0) as u32,
-        pending_flatpak_updates: row.get::<_, i64>(7)?.max(0) as u32,
-        pending_packages_sample: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
-        reboot_required: row.get::<_, i64>(9)? != 0,
-        last_checked_at: row.get::<_, Option<String>>(10)?.as_deref().map(parse_dt),
-        last_updated_at: row.get::<_, Option<String>>(11)?.as_deref().map(parse_dt),
-        active_job_id: row.get(12)?,
+        platform: DevicePlatform::parse_str(&platform_raw),
+        distro: row.get(3)?,
+        is_omarchy: row.get::<_, i64>(4)? != 0,
+        pkg_manager: row.get(5)?,
+        has_flatpak: row.get::<_, i64>(6)? != 0,
+        pending_system_updates: row.get::<_, i64>(7)?.max(0) as u32,
+        pending_flatpak_updates: row.get::<_, i64>(8)?.max(0) as u32,
+        pending_packages_sample: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
+        reboot_required: row.get::<_, i64>(10)? != 0,
+        last_checked_at: row.get::<_, Option<String>>(11)?.as_deref().map(parse_dt),
+        last_updated_at: row.get::<_, Option<String>>(12)?.as_deref().map(parse_dt),
+        active_job_id: row.get(13)?,
     })
 }
 

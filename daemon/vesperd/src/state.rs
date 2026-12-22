@@ -2263,9 +2263,16 @@ impl DaemonState {
         }
         for sd in sync_devices {
             if seen.insert(sd.device_id.clone()) {
+                let (distro, pkg_manager) = match sd.platform {
+                    vesper_common::protocol::DevicePlatform::Android => ("android", "apk"),
+                    vesper_common::protocol::DevicePlatform::Ipados => ("ipados", "appstore"),
+                    vesper_common::protocol::DevicePlatform::Ios => ("ios", "appstore"),
+                    vesper_common::protocol::DevicePlatform::Macos => ("macos", "brew"),
+                    _ => ("linux", "unknown"),
+                };
                 devices.push(DeviceMaintStatus {
                     device_id: sd.device_id, device_name: sd.device_name, is_local: false, online: sd.online,
-                    distro: "linux".to_string(), is_omarchy: false, pkg_manager: "unknown".to_string(),
+                    platform: sd.platform, distro: distro.to_string(), is_omarchy: false, pkg_manager: pkg_manager.to_string(),
                     has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0,
                     pending_packages_sample: Vec::new(), reboot_required: false,
                     last_checked_at: None, last_updated_at: None, active_job_id: None,
@@ -2400,7 +2407,7 @@ impl DaemonState {
 
         let mut queued = Vec::new();
         for dev in targets {
-            if !dev.online || dev.active_job_id.is_some() || is_declarative_pkg_manager(&dev.pkg_manager) {
+            if !dev.online || dev.active_job_id.is_some() || !dev.platform.is_linux() || is_declarative_pkg_manager(&dev.pkg_manager) {
                 continue;
             }
             if !dev.is_local && !info.auto_update.include_spokes {
@@ -2529,13 +2536,13 @@ impl DaemonState {
             _ => (None, None),
         };
 
-        let (target_id, target_name, is_local) = match device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => (self.sync.device_id.clone(), self.sync.device_name.clone(), true),
-            Some(id) if id == self.sync.device_id || id == "local" => (self.sync.device_id.clone(), self.sync.device_name.clone(), true),
+        let (target_id, target_name, is_local, target_platform) = match device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux),
+            Some(id) if id == self.sync.device_id || id == "local" => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux),
             Some(id) => {
                 let store = self.lock_store();
                 if let Some(d) = store.list_sync_devices(Utc::now()).unwrap_or_default().into_iter().find(|d| d.device_id == id || d.device_name == id) {
-                    (d.device_id, d.device_name, false)
+                    (d.device_id, d.device_name, false, d.platform)
                 } else {
                     return Response::err(ErrorCode::NotFound, format!("unknown target device '{id}'"));
                 }
@@ -2543,6 +2550,16 @@ impl DaemonState {
         };
 
         let target_maint = self.lock_store().get_device_maint_status(&target_id).ok().flatten();
+        let effective_platform = target_maint.as_ref().map(|st| st.platform).filter(|p| !p.is_linux()).unwrap_or(target_platform);
+        if !effective_platform.is_linux() {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!(
+                    "'{target_name}' is a {} device and does not support Linux maintenance jobs (it updates via the app).",
+                    effective_platform.display_name()
+                ),
+            );
+        }
         if let Some(ref st) = target_maint
             && is_declarative_pkg_manager(&st.pkg_manager)
             && !matches!(action, MaintAction::Reboot)
@@ -3126,7 +3143,7 @@ impl DaemonState {
 
         let mut queued = Vec::new();
         for dev in devices {
-            if !dev.online || dev.active_job_id.is_some() || is_declarative_pkg_manager(&dev.pkg_manager) {
+            if !dev.online || dev.active_job_id.is_some() || !dev.platform.is_linux() || is_declarative_pkg_manager(&dev.pkg_manager) {
                 continue;
             }
             let version_behind = if dev.is_local {
@@ -4260,6 +4277,8 @@ fn canonical_rule_app_key(rule: &AppRule) -> String {
         ),
         AppMatchType::Binary => format!("bin:{}", val.strip_prefix("bin:").unwrap_or(val).to_ascii_lowercase()),
         AppMatchType::Category => format!("category:{}", val.strip_prefix("category:").unwrap_or(val).to_ascii_lowercase()),
+        AppMatchType::AndroidPackage => format!("android:{}", val.strip_prefix("android:").unwrap_or(val)),
+        AppMatchType::AppleBundleId => format!("ios:{}", val.strip_prefix("ios:").unwrap_or(val)),
     }
 }
 

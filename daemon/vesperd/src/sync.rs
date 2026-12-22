@@ -1,8 +1,9 @@
 use chrono::{DateTime, Local, Utc};
 use vesper_common::protocol::{
     AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, Event, Grant, GrantKind, MaintJobStatus, RequestStatus, SpokePinUnlock,
-    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, SyncedRequestResolution,
+    ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, MaintJobStatus, RequestStatus,
+    SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
+    SyncedRequestResolution,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -116,6 +117,7 @@ pub fn handle_hub_heartbeat(
                 now,
             )
             .map_err(|e| e.to_string())?;
+        let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
         let apps_opt = if req.installed_apps.is_empty() {
             None
         } else {
@@ -140,6 +142,7 @@ pub fn handle_hub_heartbeat(
         if let Some(mut st) = req.maint_status {
             st.device_id = req.device_id.trim().to_string();
             st.device_name = req.device_name.trim().to_string();
+            st.platform = req.platform;
             st.is_local = false;
             st.online = true;
             let _ = store.upsert_device_maint_status(&st);
@@ -933,6 +936,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         device_id: state.sync.device_id.clone(),
         device_name: state.effective_device_name(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: DevicePlatform::Linux,
         usage_today,
         pending_requests,
         maint_status,

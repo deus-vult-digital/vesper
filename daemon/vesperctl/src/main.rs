@@ -279,6 +279,7 @@ enum WebCliAction {
     Set {
         username: String,
         #[arg(long)] dns: Option<String>,
+        #[arg(long)] dns_hostname: Option<String>,
         #[arg(long)] disable: bool,
         #[arg(long)] allow_doh_dot: bool,
         #[arg(long)] browser_policies: bool,
@@ -690,11 +691,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         },
         Commands::Web { action } => match action {
             WebCliAction::Show { username } => Request::GetWebPolicy { username },
-            WebCliAction::Set { username, dns, disable, allow_doh_dot, browser_policies, no_safe_search, allow_incognito, disable_devtools, blocked_domains, allowed_domains } => {
+            WebCliAction::Set { username, dns, dns_hostname, disable, allow_doh_dot, browser_policies, no_safe_search, allow_incognito, disable_devtools, blocked_domains, allowed_domains } => {
                 Request::SetWebPolicy {
                     username,
                     policy: WebFilterPolicy {
-                        enabled: !disable, dns_server: dns, block_doh_dot: !allow_doh_dot,
+                        enabled: !disable, dns_server: dns, dns_hostname, block_doh_dot: !allow_doh_dot,
                         apply_browser_policies: browser_policies, force_safe_search: !no_safe_search,
                         disable_incognito: !allow_incognito, disable_devtools, blocked_domains, allowed_domains,
                     },
@@ -869,6 +870,12 @@ fn parse_app_target(target: &str) -> (AppMatchType, String, String) {
     } else if let Some(r) = target.strip_prefix("desktop:") {
         let c = r.trim().trim_end_matches(".desktop");
         (AppMatchType::DesktopId, c.to_string(), c.to_string())
+    } else if let Some(r) = target.strip_prefix("android:") {
+        let t = r.trim();
+        (AppMatchType::AndroidPackage, t.to_string(), t.rsplit('.').next().unwrap_or(t).to_string())
+    } else if let Some(r) = target.strip_prefix("ios:") {
+        let t = r.trim();
+        (AppMatchType::AppleBundleId, t.to_string(), t.rsplit('.').next().unwrap_or(t).to_string())
     } else if let Some(r) = target.strip_prefix("category:") {
         (AppMatchType::Category, r.trim().to_string(), format!("Category: {}", r.trim()))
     } else {

@@ -1,9 +1,4 @@
-use argon2::Argon2;
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
 use chrono::{DateTime, Utc};
-use rand_core::{OsRng, RngCore};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -13,7 +8,15 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
-use vesper_common::protocol::{CandidateAccount, Event, SpokePairCodeInfo, UnclaimedDevice};
+pub use vesper_common::crypto::{
+    compute_commitment, format_pair_code, generate_pair_code_digits, normalize_pair_code,
+    open_pairing_grant, seal_pairing_grant,
+};
+use vesper_common::crypto::generate_random_hex;
+pub use vesper_common::protocol::{
+    PairAnnounceBody, PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, SealedGrant,
+};
+use vesper_common::protocol::{DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
 
 use crate::maint::probe_local_maint_status;
 use crate::setup::discover_spoke_accounts;
@@ -26,60 +29,6 @@ const CHALLENGE_TTL_SECS: i64 = 5 * 60;
 const UNCLAIMED_TTL_SECS: i64 = 90;
 const MAX_UNCLAIMED_DEVICES: usize = 32;
 const MAX_CODE_ATTEMPTS: u8 = 5;
-
-type Blake2b256 = Blake2b<U32>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairAnnounceBody {
-    pub device_id: String,
-    pub hostname: String,
-    pub version: String,
-    #[serde(default)]
-    pub distro: String,
-    #[serde(default)]
-    pub is_omarchy: bool,
-    #[serde(default)]
-    pub transport: String,
-    #[serde(default)]
-    pub address: Option<String>,
-    #[serde(default)]
-    pub candidate_users: Vec<CandidateAccount>,
-    pub nonce: String,
-    pub commitment: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingGrantPayload {
-    pub hub_url: String,
-    pub sync_token: String,
-    pub device_name: String,
-    #[serde(default)]
-    pub kids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealedGrant {
-    pub hub_nonce: String,
-    pub ciphertext_hex: String,
-    pub mac_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairPollResponse {
-    pub status: String,
-    #[serde(default)]
-    pub grant: Option<SealedGrant>,
-    #[serde(default)]
-    pub hub_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairLocalDecisionBody {
-    pub device_id: String,
-    pub nonce: String,
-    #[serde(default)]
-    pub code: Option<String>,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct ChallengeOptions {
@@ -160,6 +109,7 @@ impl HubPairingRegistry {
             existing.device.version = clean_version;
             existing.device.distro = clean_distro;
             existing.device.is_omarchy = body.is_omarchy;
+            existing.device.platform = body.platform;
             existing.device.transport = transport;
             if body.address.is_some() {
                 existing.device.address = body.address;
@@ -203,6 +153,7 @@ impl HubPairingRegistry {
                         version: clean_version,
                         distro: clean_distro,
                         is_omarchy: body.is_omarchy,
+                        platform: body.platform,
                         transport,
                         address: body.address,
                         candidate_users: body.candidate_users.into_iter().take(16).collect(),
@@ -572,163 +523,8 @@ impl LocalPairSession {
     }
 }
 
-pub fn generate_pair_code_digits() -> String {
-    let mut bytes = [0u8; 4];
-    OsRng.fill_bytes(&mut bytes);
-    let n = u32::from_le_bytes(bytes) % 1_000_000;
-    format!("{n:06}")
-}
-
-pub fn format_pair_code(digits: &str) -> String {
-    if digits.len() == 6 {
-        format!("{}-{}", &digits[..3], &digits[3..])
-    } else {
-        digits.to_string()
-    }
-}
-
-pub fn normalize_pair_code(raw: &str) -> Option<String> {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 6 {
-        Some(digits)
-    } else {
-        None
-    }
-}
-
-/// Derives a slow, memory-hard 32-byte pairing secret via Argon2id(code, spoke_nonce)
-/// so even an active Wi-Fi sniffer capturing the commitment cannot offline-crack 6-digit codes.
-fn derive_base_secret(spoke_nonce: &str, code_digits: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    // `spoke_nonce` is always 32 hex chars (>= 8 bytes required by Argon2 salt).
-    let salt = if spoke_nonce.len() >= 8 {
-        spoke_nonce.as_bytes()
-    } else {
-        b"vesper-pair-salt"
-    };
-    if Argon2::default()
-        .hash_password_into(code_digits.as_bytes(), salt, &mut out)
-        .is_err()
-    {
-        let mut fallback = Blake2b256::new();
-        fallback.update(b"vesper-pair-fallback:");
-        fallback.update(salt);
-        fallback.update(code_digits.as_bytes());
-        out.copy_from_slice(&fallback.finalize());
-    }
-    out
-}
-
-pub fn compute_commitment(nonce_hex: &str, code_digits: &str) -> String {
-    let base = derive_base_secret(nonce_hex, code_digits);
-    let mut hasher = Blake2b256::new();
-    hasher.update(b"vesper-pair-commit-v2:");
-    hasher.update(base);
-    hex_encode(&hasher.finalize())
-}
-
-fn derive_key(domain: &[u8], base_secret: &[u8; 32], hub_nonce: &str) -> [u8; 32] {
-    let mut hasher = Blake2b256::new();
-    hasher.update(domain);
-    hasher.update(b":");
-    hasher.update(base_secret);
-    hasher.update(b":");
-    hasher.update(hub_nonce.as_bytes());
-    let out = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&out);
-    key
-}
-
-fn xor_keystream(enc_key: &[u8; 32], input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    for (idx, chunk) in input.chunks(32).enumerate() {
-        let mut h = Blake2b256::new();
-        h.update(b"vesper-pair-ks-v1:");
-        h.update(enc_key);
-        h.update((idx as u32).to_le_bytes());
-        let block = h.finalize();
-        for (b, k) in chunk.iter().zip(block.iter()) {
-            out.push(b ^ k);
-        }
-    }
-    out
-}
-
-fn compute_mac(mac_key: &[u8; 32], spoke_nonce: &str, hub_nonce: &str, ciphertext: &[u8]) -> String {
-    let mut h = Blake2b256::new();
-    h.update(b"vesper-pair-mac-v1:");
-    h.update(mac_key);
-    h.update(spoke_nonce.as_bytes());
-    h.update(b":");
-    h.update(hub_nonce.as_bytes());
-    h.update(b":");
-    h.update(ciphertext);
-    hex_encode(&h.finalize())
-}
-
-pub fn seal_pairing_grant(
-    spoke_nonce: &str,
-    hub_nonce: &str,
-    code_digits: &str,
-    payload: &PairingGrantPayload,
-) -> Result<SealedGrant, String> {
-    let plain = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let base = derive_base_secret(spoke_nonce, code_digits);
-    let enc_key = derive_key(b"vesper-pair-enc-v2", &base, hub_nonce);
-    let mac_key = derive_key(b"vesper-pair-auth-v2", &base, hub_nonce);
-    let ciphertext = xor_keystream(&enc_key, &plain);
-    let mac_hex = compute_mac(&mac_key, spoke_nonce, hub_nonce, &ciphertext);
-    Ok(SealedGrant {
-        hub_nonce: hub_nonce.to_string(),
-        ciphertext_hex: hex_encode(&ciphertext),
-        mac_hex,
-    })
-}
-
-pub fn open_pairing_grant(
-    spoke_nonce: &str,
-    code_digits: &str,
-    sealed: &SealedGrant,
-) -> Result<PairingGrantPayload, String> {
-    let ciphertext = hex_decode(&sealed.ciphertext_hex)
-        .ok_or_else(|| "invalid ciphertext hex in pairing grant".to_string())?;
-    let base = derive_base_secret(spoke_nonce, code_digits);
-    let mac_key = derive_key(b"vesper-pair-auth-v2", &base, &sealed.hub_nonce);
-    let expected_mac = compute_mac(&mac_key, spoke_nonce, &sealed.hub_nonce, &ciphertext);
-    if !constant_time_eq(&expected_mac, &sealed.mac_hex) {
-        return Err("pairing grant authentication failed (wrong code or tampered payload)".to_string());
-    }
-    let enc_key = derive_key(b"vesper-pair-enc-v2", &base, &sealed.hub_nonce);
-    let plain = xor_keystream(&enc_key, &ciphertext);
-    serde_json::from_slice(&plain).map_err(|e| format!("invalid pairing grant payload: {e}"))
-}
-
 fn random_hex(bytes_len: usize) -> String {
-    let mut buf = vec![0u8; bytes_len];
-    OsRng.fill_bytes(&mut buf);
-    hex_encode(&buf)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn hex_decode(raw: &str) -> Option<Vec<u8>> {
-    let s = raw.trim();
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
-        out.push(byte);
-    }
-    Some(out)
+    generate_random_hex(bytes_len)
 }
 
 fn is_hex_len(raw: &str, min_len: usize, max_len: usize) -> bool {
@@ -966,6 +762,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         version: env!("CARGO_PKG_VERSION").to_string(),
                         distro: maint.distro.clone(),
                         is_omarchy: maint.is_omarchy,
+                        platform: DevicePlatform::Linux,
                         transport: transport.clone(),
                         address: addr.clone(),
                         candidate_users: candidates.clone(),
@@ -1343,6 +1140,7 @@ async fn discover_tailscale_hubs() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vesper_common::protocol::CandidateAccount;
 
     #[test]
     fn seal_and_open_grant_authenticates_code_and_detects_tampering() {
@@ -1389,6 +1187,7 @@ mod tests {
                 version: "0.6.0".to_string(),
                 distro: "Arch Linux".to_string(),
                 is_omarchy: true,
+                platform: DevicePlatform::Linux,
                 transport: "lan".to_string(),
                 address: Some("192.168.1.42".to_string()),
                 candidate_users: vec![CandidateAccount {
@@ -1441,6 +1240,7 @@ mod tests {
             version: "0.13.0".to_string(),
             distro: "Arch Linux".to_string(),
             is_omarchy: true,
+            platform: DevicePlatform::Linux,
             transport: "lan".to_string(),
             address: Some("192.168.1.42".to_string()),
             candidate_users: vec![CandidateAccount {
@@ -1509,6 +1309,7 @@ mod tests {
             version: "0.13.0".to_string(),
             distro: "Arch Linux".to_string(),
             is_omarchy: true,
+            platform: DevicePlatform::Linux,
             transport: "lan".to_string(),
             address: Some("192.168.1.43".to_string()),
             candidate_users: vec![],
@@ -1523,6 +1324,7 @@ mod tests {
             version: "0.13.0".to_string(),
             distro: "Arch Linux".to_string(),
             is_omarchy: true,
+            platform: DevicePlatform::Linux,
             transport: "lan".to_string(),
             address: Some("192.168.1.43".to_string()),
             candidate_users: vec![],
