@@ -3493,12 +3493,14 @@
             declarative
               ? null
               : btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
-            state.confirmRebootDevice === d.device_id
-              ? el("div", { class: "btn-row", style: "gap:4px;" },
-                  btn("Confirm Reboot", "danger sm", () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); }),
-                  btn("Cancel", "sm", () => { state.confirmRebootDevice = ""; renderSettings(); })
-                )
-              : btn("Reboot", d.reboot_required ? "danger sm" : "sm", () => { state.confirmRebootDevice = d.device_id; renderSettings(); })
+            declarative
+              ? null
+              : state.confirmRebootDevice === d.device_id
+                ? el("div", { class: "btn-row", style: "gap:4px;" },
+                    btn("Confirm Reboot", "danger sm", () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); }),
+                    btn("Cancel", "sm", () => { state.confirmRebootDevice = ""; renderSettings(); })
+                  )
+                : btn("Reboot", d.reboot_required ? "danger sm" : "sm", () => { state.confirmRebootDevice = d.device_id; renderSettings(); })
           )
         );
       }),
