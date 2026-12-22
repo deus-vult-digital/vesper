@@ -3351,4 +3351,108 @@ mod tests {
         let child = dst.lock_store().get_child_by_username("remote_kid_z").unwrap().expect("remote child created");
         assert!(child.uid >= crate::state::REMOTE_UID_BASE);
     }
+
+    #[test]
+    fn migrated_hub_prunes_old_hub_maint_row_and_skips_declarative_nixos_hosts() {
+        let mut old_hub = make_state(15);
+        old_hub.sync.device_id = "old-hub".into();
+        old_hub.sync.device_name = "old-hub".into();
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+
+        // Populate old-hub's local device_maint_status row and one real paired Spoke.
+        let _ = old_hub.build_maint_overview();
+        {
+            let store = old_hub.lock_store();
+            store.upsert_sync_device("kid-laptop", "kid-laptop", SyncRole::Spoke, "0.14.0", chrono::Utc::now()).unwrap();
+            store.upsert_device_maint_status(&vesper_common::protocol::DeviceMaintStatus {
+                device_id: "kid-laptop".into(),
+                device_name: "kid-laptop".into(),
+                is_local: false,
+                online: true,
+                distro: "omarchy".into(),
+                is_omarchy: true,
+                pkg_manager: "pacman".into(),
+                has_flatpak: false,
+                pending_system_updates: 2,
+                pending_flatpak_updates: 0,
+                pending_packages_sample: vec![],
+                reboot_required: false,
+                last_checked_at: None,
+                last_updated_at: None,
+                active_job_id: None,
+            }).unwrap();
+        }
+        let snap = old_hub.export_hub_snapshot_bytes().unwrap();
+
+        // Restore onto a new Hub with a different device_id: old-hub's ghost row must be pruned.
+        let mut new_hub = make_state(15);
+        new_hub.sync.device_id = "ks-hub".into();
+        new_hub.sync.device_name = "ks-hub".into();
+        new_hub.restore_hub_snapshot_bytes(&snap, "parent").unwrap();
+
+        let ov = new_hub.build_maint_overview();
+        let ids: Vec<&str> = ov.devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert!(ids.contains(&"ks-hub"), "new Hub local row must be present");
+        assert!(ids.contains(&"kid-laptop"), "paired Spoke row must be preserved");
+        assert!(!ids.contains(&"old-hub"), "migrated old Hub ghost row must be pruned: {ids:?}");
+
+        // Orphans cannot be targeted by RunMaintJob.
+        assert!(matches!(
+            new_hub.handle_request(&admin, Request::RunMaintJob {
+                device_id: Some("old-hub".into()),
+                action: MaintAction::CheckUpdates,
+                source: None,
+                package_name: None,
+            }),
+            Response::Error { code: ErrorCode::NotFound, .. }
+        ));
+
+        // Declarative NixOS host rejects imperative update/install jobs while allowing Reboot.
+        new_hub.lock_store().upsert_device_maint_status(&vesper_common::protocol::DeviceMaintStatus {
+            device_id: "nix-spoke".into(),
+            device_name: "nix-spoke".into(),
+            is_local: false,
+            online: true,
+            distro: "nixos".into(),
+            is_omarchy: false,
+            pkg_manager: "nixos".into(),
+            has_flatpak: false,
+            pending_system_updates: 0,
+            pending_flatpak_updates: 0,
+            pending_packages_sample: vec![],
+            reboot_required: false,
+            last_checked_at: None,
+            last_updated_at: None,
+            active_job_id: None,
+        }).unwrap();
+        new_hub.lock_store().upsert_sync_device("nix-spoke", "nix-spoke", SyncRole::Spoke, "0.14.0", chrono::Utc::now()).unwrap();
+
+        assert!(matches!(
+            new_hub.handle_request(&admin, Request::RunMaintJob {
+                device_id: Some("nix-spoke".into()),
+                action: MaintAction::SystemUpdate,
+                source: None,
+                package_name: None,
+            }),
+            Response::Error { code: ErrorCode::BadRequest, .. }
+        ));
+        assert!(matches!(
+            new_hub.handle_request(&admin, Request::RunMaintJob {
+                device_id: Some("nix-spoke".into()),
+                action: MaintAction::Reboot,
+                source: None,
+                package_name: None,
+            }),
+            Response::Ok { data: ResponseData::MaintJob(_) }
+        ));
+
+        // UpdateAllDevices skips nix-spoke while still queueing kid-laptop.
+        match new_hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: false }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert!(jobs.iter().any(|j| j.device_id == "kid-laptop"), "pacman Spoke should be queued");
+                assert!(!jobs.iter().any(|j| j.device_id == "nix-spoke"), "declarative NixOS host must be skipped");
+            }
+            other => panic!("unexpected UpdateAllDevices response: {other:?}"),
+        }
+    }
 }

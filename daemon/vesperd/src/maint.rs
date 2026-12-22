@@ -79,6 +79,12 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+/// Returns true when the host uses a declarative OS (such as NixOS) where imperative
+/// `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
+pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
+    pkg_manager.eq_ignore_ascii_case("nixos")
+}
+
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
     device_id: &str,
@@ -92,7 +98,9 @@ pub fn probe_local_maint_status(
     } else {
         detect_os_release_id().unwrap_or_else(|| "linux".to_string())
     };
-    let pkg_manager = if command_exists("pacman") {
+    let pkg_manager = if distro == "nixos" || Path::new("/etc/NIXOS").exists() {
+        "nixos"
+    } else if command_exists("pacman") {
         "pacman"
     } else if command_exists("apt-get") {
         "apt"

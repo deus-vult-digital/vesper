@@ -37,8 +37,9 @@ use crate::apps::{
     is_trackable_user_app_with_index,
 };
 use crate::maint::{
-    DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release, is_newer_semver,
-    poll_local_maint_jobs, probe_local_maint_status, read_log_tail, validate_package_name,
+    DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release,
+    is_declarative_pkg_manager, is_newer_semver, poll_local_maint_jobs, probe_local_maint_status,
+    read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::pair::{
@@ -431,6 +432,7 @@ impl DaemonState {
             if r.is_ok() {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
+                let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
                 let _ = store.append_audit(
                     AuditSeverity::Warn,
                     actor,
@@ -2239,6 +2241,7 @@ impl DaemonState {
 
     pub fn build_maint_overview(&self) -> MaintOverview {
         let store = self.lock_store();
+        let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
         let sync_devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
         let online_map: HashMap<String, bool> = sync_devices.iter().map(|d| (d.device_id.clone(), d.online)).collect();
 
@@ -2250,9 +2253,11 @@ impl DaemonState {
         let mut devices = vec![local_status];
         let mut seen = HashSet::from([self.sync.device_id.clone()]);
         for mut st in store.list_device_maint_statuses().unwrap_or_default() {
-            if seen.insert(st.device_id.clone()) {
+            if let Some(&online) = online_map.get(&st.device_id)
+                && seen.insert(st.device_id.clone())
+            {
                 st.is_local = false;
-                st.online = online_map.get(&st.device_id).copied().unwrap_or(false);
+                st.online = online;
                 devices.push(st);
             }
         }
@@ -2395,7 +2400,7 @@ impl DaemonState {
 
         let mut queued = Vec::new();
         for dev in targets {
-            if !dev.online || dev.active_job_id.is_some() {
+            if !dev.online || dev.active_job_id.is_some() || is_declarative_pkg_manager(&dev.pkg_manager) {
                 continue;
             }
             if !dev.is_local && !info.auto_update.include_spokes {
@@ -2531,13 +2536,25 @@ impl DaemonState {
                 let store = self.lock_store();
                 if let Some(d) = store.list_sync_devices(Utc::now()).unwrap_or_default().into_iter().find(|d| d.device_id == id || d.device_name == id) {
                     (d.device_id, d.device_name, false)
-                } else if let Some(m) = store.get_device_maint_status(id).ok().flatten() {
-                    (m.device_id, m.device_name, false)
                 } else {
                     return Response::err(ErrorCode::NotFound, format!("unknown target device '{id}'"));
                 }
             }
         };
+
+        let target_maint = self.lock_store().get_device_maint_status(&target_id).ok().flatten();
+        if let Some(ref st) = target_maint
+            && is_declarative_pkg_manager(&st.pkg_manager)
+            && !matches!(action, MaintAction::Reboot)
+            && !(matches!(action, MaintAction::InstallPackage | MaintAction::RemovePackage)
+                && clean_source == Some(PackageSource::Flatpak)
+                && st.has_flatpak)
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("'{target_name}' runs declarative NixOS; update or install system packages via nixos-rebuild / your NixOS config instead."),
+            );
+        }
 
         let job = MaintJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -3109,7 +3126,9 @@ impl DaemonState {
 
         let mut queued = Vec::new();
         for dev in devices {
-            if !dev.online || dev.active_job_id.is_some() { continue; }
+            if !dev.online || dev.active_job_id.is_some() || is_declarative_pkg_manager(&dev.pkg_manager) {
+                continue;
+            }
             let version_behind = if dev.is_local {
                 latest_ver.is_some()
             } else {

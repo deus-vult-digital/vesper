@@ -91,8 +91,9 @@ function buildFixture() {
     ],
     maint: {
       devices: [
-        { device_id: 'hub-desktop', device_name: 'Living Room Hub', is_local: true, online: true, is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', is_local: false, online: true, is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'hub-server', device_name: 'hub-server', is_local: true, online: true, distro: 'nixos', is_omarchy: false, pkg_manager: 'nixos', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', is_local: false, online: false, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', is_local: false, online: true, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
       ],
       jobs: [],
       release: { current_version: '0.11.1', latest_version: '0.11.1', update_available: false, source: 'pkg.deusvult.dev', auto_update: { enabled: true, only_when_idle: true, include_spokes: true } },
@@ -800,11 +801,20 @@ async function main() {
       const sections = ['01', '02', '03', '04', '05', '06', '07'].every((n) => txt.includes(n));
       const mayaRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop'));
       const outdatedHot = Boolean(mayaRow && Array.from(mayaRow.querySelectorAll('button')).some((b) => b.textContent === 'Update Now' && b.classList.contains('hot')));
+      const nixRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('hub-server'));
+      const nixDeclarative = Boolean(nixRow && nixRow.textContent.includes('NixOS (declarative)') && nixRow.textContent.includes('Declarative') && !Array.from(nixRow.querySelectorAll('button')).some((b) => b.textContent === 'Update Now'));
+      const offlineRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('alex-laptop'));
+      const showsOffline = Boolean(offlineRow && offlineRow.textContent.includes('offline'));
+      const targetOpts = Array.from(document.querySelectorAll('#sec-settings-maint select')[0]?.options || []).map((o) => o.value);
+      const nixExcludedFromPkgSelect = !targetOpts.includes('hub-server') && targetOpts.includes('maya-desktop');
       const hasQuietPill = txt.includes('Quiet 21:30–07:00');
-      return { sections, outdatedHot, hasQuietPill };
+      return { sections, outdatedHot, nixDeclarative, showsOffline, nixExcludedFromPkgSelect, hasQuietPill };
     })()`);
     assert.equal(setupCheck.sections, true, 'Setup must show unified 01-07 section numbers');
     assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
+    assert.equal(setupCheck.nixDeclarative, true, 'NixOS host must display NixOS (declarative) with Declarative pill and no Update Now button');
+    assert.equal(setupCheck.showsOffline, true, 'Offline Spoke must display offline indicator in System Maintenance');
+    assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS host without Flatpak must be excluded from imperative package target dropdown');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
 
     // Expand 03 Access & Security -> create & revoke Parent Desktop token

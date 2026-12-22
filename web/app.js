@@ -1041,7 +1041,7 @@
       ));
     } else {
       const outdatedFleet = maintDevs.filter((d) => {
-        if (!d.online || d.active_job_id) return false;
+        if (!d.online || d.active_job_id || d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos") return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
         const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
         return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
@@ -3400,10 +3400,13 @@
     // 4. Collapsible: System Updates & Remote App Installs
     const maint = state.overview.maint || { devices: [], jobs: [] };
     const maintDevices = maint.devices || [], maintJobs = maint.jobs || [];
+    const isDeclarativeHost = (d) => d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
+    const updatableDevices = maintDevices.filter((d) => !isDeclarativeHost(d));
+    const pkgTargetDevices = maintDevices.filter((d) => !isDeclarativeHost(d) || d.has_flatpak);
     const totalPending = maintDevices.reduce((a, d) => a + (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0), 0);
     const anyReboot = maintDevices.some((d) => d.reboot_required);
     const anyRunning = maintDevices.some((d) => Boolean(d.active_job_id));
-    const devSelect = el("select", null, ...maintDevices.map((d) => el("option", { value: d.device_id }, `${d.device_name}${d.is_local ? " (this host)" : d.online ? " (online)" : " (offline)"}`)));
+    const devSelect = el("select", null, ...(pkgTargetDevices.length > 0 ? pkgTargetDevices : maintDevices).map((d) => el("option", { value: d.device_id }, `${d.device_name}${d.is_local ? " (this host)" : d.online ? " (online)" : " (offline)"}`)));
     const srcSelect = el("select", null, el("option", { value: "system" }, "System package (pacman / apt / dnf)"), el("option", { value: "flatpak" }, "Flatpak (Flathub App ID)"));
     const pkgInput = el("input", { type: "text", class: "mono", placeholder: "e.g. blender, vlc, or org.gimp.GIMP", required: "true" });
     const triggerMaint = (payload, msg) => act("POST", "/api/maint/jobs", payload, msg);
@@ -3413,7 +3416,7 @@
     const runPkgAction = async (action, verb) => {
       const pkg = pkgInput.value.trim();
       if (!pkg) { showToast(`Enter a package name or Flatpak ID to ${verb}`); return; }
-      await triggerMaint({ device_id: devSelect.value || maintDevices[0]?.device_id || null, action, source: srcSelect.value, package_name: pkg }, `Queued ${verb} of ${pkg}`);
+      await triggerMaint({ device_id: devSelect.value || pkgTargetDevices[0]?.device_id || maintDevices[0]?.device_id || null, action, source: srcSelect.value, package_name: pkg }, `Queued ${verb} of ${pkg}`);
       pkgInput.value = "";
     };
     const hubVerSet = state.overview.version || "";
@@ -3444,9 +3447,9 @@
               const r = res?.data?.payload;
               return r?.update_available ? `Vesper v${r.latest_version} is available!` : `Up to date (v${r?.current_version || hubVerSet})`;
             })),
-            relInfo.update_available
-              ? btn(maintDevices.length > 1 ? `Update All (${maintDevices.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`))
-              : (maintDevices.length > 1 ? btn("Update All Machines", "sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null)
+            updatableDevices.length > 0 && relInfo.update_available
+              ? btn(updatableDevices.length > 1 ? `Update All (${updatableDevices.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`))
+              : (updatableDevices.length > 1 ? btn("Update All Machines", "sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null)
           )
         ),
         el("form", {
@@ -3469,14 +3472,27 @@
         const sd = syncList.find((x) => x.device_id === d.device_id);
         const devVer = d.is_local ? hubVerSet : (sd?.version || "");
         const isOutdated = !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
+        const declarative = isDeclarativeHost(d);
+        const osLabel = d.is_omarchy
+          ? `Omarchy (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`
+          : declarative
+            ? `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
+            : `${d.distro || "Linux"} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`;
+        const statusTail = declarative
+          ? `${devVer ? ` · v${devVer}` : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
+          : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
           el("div", null,
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
-            el("div", { class: "kid-sub mono" }, `${d.is_omarchy ? "Omarchy" : (d.distro || "Linux")} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})${devVer ? ` · v${devVer}` : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`)
+            el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`)
           ),
           el("div", { class: "btn-row gap-6" },
-            btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
-            btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
+            declarative
+              ? makePill("", "Declarative")
+              : btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
+            declarative
+              ? null
+              : btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
             state.confirmRebootDevice === d.device_id
               ? el("div", { class: "btn-row", style: "gap:4px;" },
                   btn("Confirm Reboot", "danger sm", () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); }),

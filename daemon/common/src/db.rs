@@ -1815,6 +1815,18 @@ impl Store {
     pub fn list_device_maint_statuses(&self) -> DbResult<Vec<DeviceMaintStatus>> {
         self.query_vec(&format!("SELECT {DEVICE_MAINT_COLS} FROM device_maint_status ORDER BY device_name ASC"), [], row_to_device_maint_status)
     }
+
+    /// Removes stale maintenance status rows for hosts that are neither this host nor paired Spokes
+    /// (for example, the old Hub's local row carried over inside a migrated Hub snapshot).
+    pub fn prune_orphaned_device_maint_statuses(&self, local_device_id: &str) -> DbResult<usize> {
+        let affected = self.conn.execute(
+            "DELETE FROM device_maint_status
+             WHERE device_id != ?1
+               AND device_id NOT IN (SELECT device_id FROM sync_devices)",
+            params![local_device_id],
+        )?;
+        Ok(affected)
+    }
 }
 
 fn parse_json_col<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<T> {
