@@ -69,6 +69,17 @@ Ui.Panel {
     if (spec.key === "") return spec.fallback
     return spec.arg !== "" ? strings.t(spec.key).arg(spec.arg) : strings.t(spec.key)
   }
+  readonly property var localAiState: famState && famState.localAi ? famState.localAi : Model.defaultLocalAi()
+  readonly property bool showLocalAiSection: isKidView && famState.daemonReachable && famState.managed && famState.allowed && localAiState.enabled && localAiState.models.length > 0
+  readonly property bool canSwitchAiHarness: famService !== null && famService.hasPiHarness === true && famService.hasOmpHarness === true
+  property string selectedAiHarness: ""
+  readonly property string effectiveAiHarness: {
+    if (selectedAiHarness === "pi" || selectedAiHarness === "omp") return selectedAiHarness
+    if (localAiState.preferredHarness === "pi" || localAiState.preferredHarness === "omp") return localAiState.preferredHarness
+    if (famService && famService.hasPiHarness) return "pi"
+    if (famService && famService.hasOmpHarness) return "omp"
+    return "auto"
+  }
 
   function kidSummaryStatus(kid) {
     if (!kid) return ""
@@ -221,6 +232,13 @@ Ui.Panel {
       message: strings.t("request.appMessage").arg(label),
       enforced: false
     })
+  }
+
+  function launchLocalAiModel(modelItem) {
+    if (!modelItem || !famService || !root.localAiState.host || !modelItem.recipe) return
+    var harness = root.effectiveAiHarness
+    famService.launchLocalAi(root.localAiState.host, modelItem.recipe, harness)
+    root.close()
   }
 
   Ui.BarIconButton {
@@ -748,6 +766,146 @@ Ui.Panel {
             visible: !root.famState.allowed && root.famState.nextAllowed !== ""
             label: strings.t("status.backAt")
             value: root.famState.nextAllowed
+          }
+        }
+
+        // Household Local AI quick launcher (kid view, hidden when locked or disabled)
+        Column {
+          visible: root.showLocalAiSection
+          width: parent.width
+          spacing: Style.space(4)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(localAiHeading.implicitHeight, harnessToggleRow.implicitHeight)
+
+            SectionHeader {
+              id: localAiHeading
+              text: strings.t("localAi.section")
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Row {
+              id: harnessToggleRow
+              visible: root.canSwitchAiHarness
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(4)
+
+              Repeater {
+                model: [{ id: "pi", label: "Pi" }, { id: "omp", label: "OMP" }]
+                delegate: Ui.CursorSurface {
+                  id: harnessPill
+                  required property var modelData
+                  readonly property bool activeChoice: root.effectiveAiHarness === modelData.id
+                  implicitWidth: harnessPillText.implicitWidth + Style.space(10)
+                  implicitHeight: harnessPillText.implicitHeight + Style.space(4)
+                  foreground: root.panelForeground
+                  accent: root.panelAccent
+                  hasCursor: activeChoice || harnessPillMa.containsMouse
+
+                  Text {
+                    id: harnessPillText
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: harnessPill.modelData.label
+                    color: harnessPill.activeChoice ? root.panelAccent : root.panelForeground
+                    opacity: harnessPill.activeChoice ? 1.0 : 0.65
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.caption
+                    font.bold: harnessPill.activeChoice
+                  }
+
+                  MouseArea {
+                    id: harnessPillMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.selectedAiHarness = harnessPill.modelData.id
+                  }
+                }
+              }
+            }
+          }
+
+          Repeater {
+            model: root.localAiState.models
+            delegate: Ui.CursorSurface {
+              id: localAiRow
+              required property var modelData
+              readonly property bool canLaunch: modelData.active === true && (!root.famService || !root.famService.actionBusy)
+              width: parent.width
+              implicitHeight: localAiRowContent.implicitHeight + Style.space(8)
+              foreground: root.panelForeground
+              accent: root.panelAccent
+              hasCursor: localAiRow.canLaunch && localAiMa.containsMouse
+
+              Item {
+                id: localAiRowContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                implicitHeight: Math.max(localAiMeta.implicitHeight, localAiAction.implicitHeight)
+
+                Row {
+                  id: localAiMeta
+                  anchors.left: parent.left
+                  anchors.right: localAiAction.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    width: Style.space(6)
+                    height: Style.space(6)
+                    radius: width / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
+                    opacity: localAiRow.modelData.active ? 0.95 : 0.55
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: localAiRow.modelData.name + (root.localAiState.host !== "" ? (" · " + root.localAiState.host) : "")
+                    elide: Text.ElideRight
+                    width: Math.max(40, localAiMeta.width - Style.space(12))
+                    color: root.panelForeground
+                    opacity: localAiRow.modelData.active ? 0.9 : 0.55
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+
+                Text {
+                  id: localAiAction
+                  textFormat: Text.PlainText
+                  text: localAiRow.modelData.active
+                    ? (root.effectiveAiHarness === "omp" ? "OMP" : (root.effectiveAiHarness === "pi" ? "Pi" : strings.t("localAi.open")))
+                    : strings.t("localAi.offline")
+                  color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
+                  opacity: localAiRow.modelData.active ? 1.0 : 0.65
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: localAiRow.modelData.active
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                id: localAiMa
+                anchors.fill: parent
+                enabled: localAiRow.canLaunch
+                hoverEnabled: localAiRow.canLaunch
+                cursorShape: localAiRow.canLaunch ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                  if (localAiRow.canLaunch) root.launchLocalAiModel(localAiRow.modelData)
+                }
+              }
+            }
           }
         }
 

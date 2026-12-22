@@ -134,5 +134,10 @@
   "focus.bannerPaused": "Focus Mode · %1 (play budget paused)",
   "bank.section": "Saved time · %1m",
   "bank.use": "Use %1m",
-  "bank.redeemed": "Added +%1m from your time bank"
+  "bank.redeemed": "Added +%1m from your time bank",
+  "localAi.section": "Local AI",
+  "localAi.open": "Open",
+  "localAi.openIn": "Open in %1",
+  "localAi.offline": "Offline",
+  "localAi.launched": "Opened %1"
 }

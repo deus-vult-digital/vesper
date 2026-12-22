@@ -73,6 +73,37 @@ Item {
 
       compare(panel.isKidView, true)
       compare(panel.showGamePicker, true)
+      compare(panel.showLocalAiSection, false)
+
+      // Exercise kid Local AI launcher section + Pi|OMP switcher when both harnesses exist.
+      svc.hasPiHarness = true
+      svc.hasOmpHarness = true
+      svc.familyState = Object.assign({}, svc.familyState, {
+        localAi: {
+          enabled: true,
+          host: "dad-spark",
+          dns: "dad-spark.tail1234.ts.net",
+          revision: 2,
+          preferredHarness: "auto",
+          ompAutoApprove: false,
+          models: [
+            { recipe: "qwen3.8-27b-gufo", name: "Qwen3.8 27B", vendor: "qwen", unit: "active", active: true, ctx: 131072 },
+            { recipe: "inkling-2-mini", name: "Inkling 2 Mini", vendor: "thinking-machines", unit: "inactive", active: false, ctx: 262144 }
+          ]
+        }
+      })
+      wait(10)
+      compare(panel.showLocalAiSection, true)
+      compare(panel.canSwitchAiHarness, true)
+      compare(panel.effectiveAiHarness, "pi")
+      panel.selectedAiHarness = "omp"
+      compare(panel.effectiveAiHarness, "omp")
+
+      // Locked child must hide Local AI section.
+      svc.familyState = Object.assign({}, svc.familyState, { allowed: false })
+      wait(10)
+      compare(panel.showLocalAiSection, false)
+      svc.familyState = Object.assign({}, svc.familyState, { allowed: true })
 
       // Also exercise parent household view (kidRowItem Ui.CursorSurface delegate).
       svc.familyState = Object.assign({}, svc.familyState, {
@@ -396,6 +427,12 @@ Item {
       svc.setupState = ({ serveUrl: "https://hub.example.ts.net:8443" })
       verify(svc.openDashboard("requests"))
       compare(openProc.command, ["vesper-console", "requests"])
+
+      // Auto-republish on a signed-in remote parent desktop omits --socket and guards against clobbering another host.
+      var aiPublishProc = findChild(svc, "aiPublishProc")
+      verify(aiPublishProc !== null, "aiPublishProc should be discoverable")
+      svc.publishLocalAiHost()
+      compare(aiPublishProc.command, ["vesperctl", "ai", "publish", "--quiet", "--if-published-host"])
 
       svc.destroy()
     }

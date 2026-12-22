@@ -818,4 +818,61 @@ TestCase {
     compare(relEvt.latestVersion, "0.15.0")
     compare(relEvt.updateAvailable, true)
   }
+
+  function test_local_ai_summary_and_event_parsing() {
+    var kidStatus = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: true,
+          is_admin: false,
+          caller_is_child: true,
+          local_ai_published: true,
+          children: [{
+            child: { uid: 1001, username: "alex", display_name: "Alex" },
+            online: true,
+            session_locked: false,
+            idle: false,
+            access: { allowed: true, active_secs_today: 600, daily_limit_secs: 7200, remaining_secs: 6600 },
+            active_grants: [],
+            pending_requests: 0,
+            local_ai: {
+              enabled: true,
+              host: "dad-spark",
+              dns: "dad-spark.tail1234.ts.net",
+              revision: 4,
+              preferred_harness: "omp",
+              omp_auto_approve: false,
+              models: [
+                { recipe: "qwen3.8-27b-gufo", name: "Qwen3.8 27B", vendor: "qwen", unit: "active", ctx: 131072 },
+                { recipe: "inkling-2-mini", name: "Inkling 2 Mini", vendor: "thinking-machines", unit: "inactive", ctx: 262144 }
+              ]
+            }
+          }]
+        }
+      }
+    }))
+    // Child status never exposes localAiPublished (parent-only Hub flag).
+    compare(kidStatus.localAiPublished, false)
+    compare(kidStatus.localAi.enabled, true)
+    compare(kidStatus.localAi.host, "dad-spark")
+    compare(kidStatus.localAi.revision, 4)
+    compare(kidStatus.localAi.preferredHarness, "omp")
+    compare(kidStatus.localAi.ompAutoApprove, false)
+    compare(kidStatus.localAi.models.length, 2)
+    compare(kidStatus.localAi.models[0].active, true)
+    compare(kidStatus.localAi.models[1].active, false)
+
+    var aiEvt = Model.parseEventLine(JSON.stringify({
+      event: "local_ai_changed",
+      child_uid: 1001,
+      username: "alex",
+      revision: 5
+    }))
+    verify(aiEvt !== null)
+    compare(aiEvt.event, "local_ai_changed")
+    compare(aiEvt.childUid, 1001)
+    compare(aiEvt.revision, 5)
+  }
 }

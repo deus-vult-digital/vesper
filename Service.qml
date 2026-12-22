@@ -66,6 +66,10 @@ Item {
   property int refreshGeneration: 0
   property int reconnectBackoffMs: 2000
   property int activeRefreshGeneration: 0
+  property bool hasPiHarness: false
+  property bool hasOmpHarness: false
+  property string userHomeDir: ""
+  property string lastAppliedLocalAiKey: ""
 
   signal statusUpdated(var nextState)
   signal requestSent(bool ok, string message)
@@ -75,6 +79,16 @@ Item {
   Commons.WatchedFile {
     id: diskManifestFile
     path: root.pluginSourceDir !== "" ? (root.pluginSourceDir.replace(/\/$/, "") + "/manifest.json") : ""
+  }
+
+  Commons.WatchedFile {
+    id: omarchyLocalAiStatusFile
+    path: (root.userHomeDir !== "" && root.familyState && Model.isParentView(root.familyState) && root.familyState.localAiPublished)
+      ? (root.userHomeDir.replace(/\/$/, "") + "/.local/state/omarchy/agent-local/status.json")
+      : ""
+    onTextChanged: {
+      if (path !== "" && text !== "") localAiPublishDebounce.restart()
+    }
   }
 
   onSocketPathChanged: scheduleReconfigure()
@@ -283,6 +297,34 @@ Item {
 
   function updateVesperFleet() { return runAction("update_all", ["maint", "update-all"]) }
 
+  function probeLocalAiHarnesses() {
+    if (aiHarnessProc.running) return
+    aiHarnessProc.command = ctlArgs(["ai", "harnesses"], true)
+    aiHarnessProc.running = true
+  }
+
+  function applyLocalAi() {
+    if (aiApplyProc.running) return
+    aiApplyProc.command = ctlArgs(["ai", "apply", "--quiet"], false)
+    aiApplyTimeout.restart()
+    aiApplyProc.running = true
+  }
+
+  function publishLocalAiHost() {
+    if (aiPublishProc.running) return
+    aiPublishProc.command = ctlArgs(["ai", "publish", "--quiet", "--if-published-host"], false)
+    aiPublishTimeout.restart()
+    aiPublishProc.running = true
+  }
+
+  function launchLocalAi(host, recipe, harness) {
+    var safeHost = Model.sanitizePlainText(host || "", 64)
+    var safeRecipe = Model.sanitizePlainText(recipe || "", 128)
+    if (!safeHost || !safeRecipe) return false
+    var h = (harness === "pi" || harness === "omp") ? harness : "auto"
+    return runAction("ai_launch", ["ai", "launch", safeHost + "/" + safeRecipe, "--harness", h])
+  }
+
   function submitPinUnlock(pin, grantMins, targetUser, targetApp) {
     if (pinProc.running) return false
     if (!Model.validatePinInput(pin)) {
@@ -372,6 +414,12 @@ Item {
       refreshSetup()
     } else if (evt.event === "release_checked" || evt.event === "maint_job_updated") {
       if (isParent) refresh()
+    } else if (evt.event === "local_ai_changed") {
+      if (!isParent) {
+        root.lastAppliedLocalAiKey = ""
+        root.applyLocalAi()
+      }
+      refresh()
     }
   }
 
@@ -381,9 +429,9 @@ Item {
     watchProc.running = true
   }
 
-  Component.onCompleted: { refresh(); startWatch() }
+  Component.onCompleted: { refresh(); startWatch(); probeLocalAiHarnesses() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc]) {
+    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc]) {
       if (p.running) p.running = false
     }
   }
@@ -424,8 +472,18 @@ Item {
             root.refreshPendingRequestsFallback()
           }
           if (next.daemonReachable && !root.setupState.loaded) root.refreshSetup()
-        } else if (wasBlocked && next.managed && next.allowed) {
-          root.hideOverlay()
+        } else {
+          if (wasBlocked && next.managed && next.allowed) {
+            root.hideOverlay()
+          }
+          if (next.daemonReachable && next.managed) {
+            var ai = next.localAi || Model.defaultLocalAi()
+            var aiKey = (ai.enabled ? "1" : "0") + ":" + ai.host + ":" + ai.revision + ":" + ai.models.length + ":" + ai.preferredHarness + ":" + (ai.ompAutoApprove ? "1" : "0")
+            if (aiKey !== root.lastAppliedLocalAiKey) {
+              root.lastAppliedLocalAiKey = aiKey
+              root.applyLocalAi()
+            }
+          }
         }
       }
     }
@@ -492,7 +550,7 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished" }
+            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished", ai_launch: "Opening Local AI…" }
             if (actionProc.actionKind === "update_all" && parsed.data && parsed.data.kind === "maint_batch" && parsed.data.payload && Array.isArray(parsed.data.payload.jobs)) {
               const jobCount = parsed.data.payload.jobs.length
               msg = jobCount === 0
@@ -635,6 +693,38 @@ Item {
   }
 
   Process { id: notifyProc; objectName: "notifyProc" }
+
+  Process {
+    id: aiHarnessProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(this.text || "{}")
+          if (parsed && typeof parsed === "object") {
+            root.hasPiHarness = parsed.pi === true
+            root.hasOmpHarness = parsed.omp === true
+            if (typeof parsed.home === "string" && parsed.home.trim() !== "") {
+              root.userHomeDir = parsed.home.trim()
+            }
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: aiApplyProc
+    onExited: { aiApplyTimeout.stop() }
+  }
+  Timer { id: aiApplyTimeout; interval: 8000; onTriggered: { if (aiApplyProc.running) aiApplyProc.signal(9) } }
+
+  Timer { id: localAiPublishDebounce; interval: 1500; onTriggered: root.publishLocalAiHost() }
+  Process {
+    id: aiPublishProc
+    objectName: "aiPublishProc"
+    onExited: { aiPublishTimeout.stop() }
+  }
+  Timer { id: aiPublishTimeout; interval: 15000; onTriggered: { if (aiPublishProc.running) aiPublishProc.signal(9) } }
 
   Timer {
     id: shellRestartTimeout
