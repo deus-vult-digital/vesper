@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.15.1] — 2026-12-22
+
+### Fixed
+- **Migrated Hub Maintenance Cleanup & Declarative NixOS Hosts (`vesper-common`, `vesperd`, `web/app.js`)**:
+  - Pruned orphaned `device_maint_status` rows belonging to neither the local host nor paired `sync_devices` during Hub snapshot restore and `build_maint_overview`, eliminating ghost old-Hub rows after migrating to a new server, and prevented `RunMaintJob` from targeting orphaned maintenance rows.
+  - Detected NixOS hosts as `pkg_manager = "nixos"`, skipped declarative hosts in `UpdateAllDevices` and safe auto-update, rejected imperative update/package jobs on NixOS with a clear message while preserving `Reboot`, and rendered `NixOS (declarative)` with a `Declarative` pill (excluding it from imperative package targets) plus `offline` badges on offline Spokes in **Setup → 04 · System Maintenance**.
+
 ## [0.15.0] — 2026-12-22
 
 ### Added
