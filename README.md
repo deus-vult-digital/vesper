@@ -68,6 +68,7 @@ Enable **Tailscale Serve** or **Home Wi-Fi (LAN)** in **Setup → 03 · Access &
 - **Apps, Steam & Android rules**: Block, allow, or cap Steam, Wine/Proton, Lutris, Heroic, Flatpak, desktop, and Android (`android:<pkg>`) apps plus `category:games` and `category:browsers`, with per-game unlock requests and cooldowns.
 - **Web filtering & Activity**: Keep your router DNS or set per-child `nftables` (Linux) and Tailscale-safe **Private DNS** (Android), enforce Website Rules and browser policies, and inspect the **All Children** 7-day Activity view with CSV export.
 - **Headless Hub, assist & updates**: Run headless with revocable Guardian API tokens, migrate Hubs via encrypted `.vesper` snapshots, assist kids over tamper-proof **Gliff** SSH screen viewing, and run remote updates without giving kids `sudo`.
+- **Omarchy Local AI sharing (`pi` & `omp`)**: Share local models from a parent Omarchy GPU host to kids' Omarchy laptops over Tailscale without giving kids SSH access, with per-child model allowlists, automatic `pi`/`omp` provisioning, and a 1-click bar launcher.
 - **Native Omarchy integration**: Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) with live dark/light theme syncing across desktop and PWA.
 
 ## Architecture
@@ -86,7 +87,7 @@ sudo ./packaging/install.sh          # pass --headless for a server Hub (or: cd 
 ./tests/check.sh && node tests/ui-smoke.mjs
 ```
 
-- [Setup, Hardening & CLI Reference](docs/SETUP.md): Full installation, headless Hub & migration, remote parent desktops, Open Daytime, Website Rules, PAM gates, Gliff assist, remote maintenance, and CLI reference.
+- [Setup, Hardening & CLI Reference](docs/SETUP.md): Full installation, headless Hub & migration, remote parent desktops, Open Daytime, Website Rules, PAM gates, Gliff assist, remote maintenance, Omarchy Local AI sharing, and CLI reference.
 - [Android Tablet Spoke (Device Owner DPC)](docs/ANDROID_SPOKE.md): ADB and factory-reset QR provisioning, browser blocking, Private DNS, decommissioning, and building the APK from source.
 - [Changelog](CHANGELOG.md): Release history through `v0.16.0`.
 - [Contributing](CONTRIBUTING.md) and [Security Policy](SECURITY.md): Development workflow and private vulnerability reporting.

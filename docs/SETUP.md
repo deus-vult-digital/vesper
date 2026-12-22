@@ -321,7 +321,54 @@ vesperctl maint reboot [--device alex-laptop]
 vesperctl maint log <job-id>
 ```
 
-## 11. Guardian Console Tabs & CLI Reference
+## 11. Omarchy Local AI Sharing (`pi` & `omp`, Zero-SSH Tailnet)
+
+Share local coding models running on a parent's Omarchy 4.6+ GPU machine (`omarchy-local-ai`) with children's Omarchy laptops over Tailscale **without giving kids SSH access or admin credentials**, managed from **Setup → 08 · Local AI Sharing** or `vesperctl ai`:
+
+### Prerequisites
+
+- **Parent GPU host**: Omarchy 4.6+ with `omarchy-local-ai`, Tailscale running with MagicDNS + HTTPS certificates (`sudo tailscale set --operator=$USER`), and at least one text model shared via Omarchy's Agents panel (Tailscale icon) or `omarchy models share <recipe>`. If your Vesper Hub runs on a separate headless server (e.g. NixOS), sign the parent GPU host into the Hub once with `vesperctl login <hub-url> [--tailscale]` (no local `vesperd` required).
+- **Kids' Omarchy laptops**: Paired as Linux Spokes with Tailscale running on the same tailnet, plus `pi` and/or `omp` (`oh-my-pi`) installed (`omarchy-install-ai-cli pi` / `omarchy-install-ai-cli omp`). *(Omarchy's native remote-model client requires Tailscale HTTPS on port 443, so LAN-only households without Tailscale cannot use this feature. Android tablet Spokes never receive the Omarchy host key.)*
+
+### Quick setup
+
+1. **Publish the parent host once** (from the parent user's desktop session on the Omarchy GPU machine — works both on a desktop Hub and from a remote parent desktop signed in via `vesperctl login`):
+   ```bash
+   vesperctl ai publish
+   ```
+   `vesperctl` runs `omarchy-local-ai share --export` and `status --json` locally as the parent user and publishes the host's Tailscale DNS, key, and shared text models to the Hub (`POST /api/rpc` over Tailscale/Guardian auth when remote, or `/run/vesper/ctl.sock` when local), stored in `vesperd`'s `0600` SQLite database. While Vesper's parent tray plugin is running on that GPU machine, `Service.qml` watches `~/.local/state/omarchy/agent-local/status.json` and automatically re-publishes with `--if-published-host` whenever you start, stop, or share models (other signed-in parent PCs will not overwrite the published GPU host).
+2. **Grant access per child** in **Setup → 08 · Local AI Sharing** (or via CLI):
+   - Toggle each child **Enable / Disable**.
+   - Allow all shared text models or restrict the child to specific recipe checkboxes.
+   - Pick the default agent harness (**Auto**, **Pi**, or **OMP**). **`omp` launches without `--auto-approve` by default**; opt in per child only if you want unattended tool execution.
+3. **Automatic provisioning & bar launcher on kids' PCs**:
+   - On the next Hub-Spoke heartbeat (or immediately on a shared Hub PC), `Service.qml` runs `vesperctl ai apply --quiet` inside the child's own user session.
+   - `vesperctl ai apply` writes `~/.config/omarchy/agent-local/remotes/<host>.{json,key}` (`0600`, under `remotes/.lock`, tagged `vesper_managed: true` with no `ssh` field so manually paired hosts are never touched), ensures `~/.pi/agent` exists, runs `omarchy-local-ai network --write` (updating Omarchy's Agents panel and `~/.pi/agent/extensions/omarchy-local.ts` for `pi`), and generates `~/.omp/agent/extensions/vesper-local-ai.ts` for `omp` using `!cat -- <key_path>` (never embedding the raw key).
+   - While the child's session is allowed, their Omarchy bar popout shows a compact **Local AI** section listing their authorized models (plus a `Pi | OMP` toggle pill when both harnesses are installed). Clicking an active model opens it via `vesperctl ai launch`, and the section hides automatically during lockouts or downtime.
+
+### Security & revocation boundary
+
+- **Sandbox preserved**: `vesperd.service` keeps `ProtectSystem=strict` and `ProtectHome=read-only` untouched, and zero LLM traffic passes through `vesperd`.
+- **Key isolation**: The host API key is never returned in `vesperctl status`, real-time events, `ShellIpc`, or Guardian Console HTTP responses (`POST /api/rpc` explicitly rejects `GetMyLocalAiGrant` with `403`, and Android Spokes never receive `local_ai_host`). `Request::GetMyLocalAiGrant` returns the key only over local `/run/vesper/ctl.sock` to the authenticated `SO_PEERCRED` child UID when enabled, and Hub heartbeats send `local_ai_host: None` to wipe Spokes' cached key whenever no child is enabled.
+- **Soft vs. hard revocation**: Disabling a child runs `omarchy-local-ai forget <host>` and removes `~/.omp/agent/extensions/vesper-local-ai.ts` on their PC. Because `omarchy-local-ai` uses one host-wide key, hard revocation against a child who copied `~/.config/omarchy/agent-local/remotes/<host>.key` beforehand requires rotating `~/.config/omarchy/agent-local/key` on the parent host, restarting the running model container, and re-running `vesperctl ai publish` (which automatically re-syncs all still-authorized children).
+
+### CLI reference
+
+```bash
+# Parent / Hub commands (work locally or over remote `vesperctl login`)
+vesperctl ai status
+vesperctl ai publish [--quiet] [--if-published-host]
+vesperctl ai enable alex [--recipes qwen3.8-27b-gufo] [--harness auto|pi|omp] [--omp-auto-approve]
+vesperctl ai disable alex
+vesperctl ai clear
+
+# Child / user-session commands (local Unix socket only; also invoked automatically by Service.qml)
+vesperctl ai apply [--quiet]
+vesperctl ai launch <host>/<recipe> [--harness auto|pi|omp]
+vesperctl ai harnesses [--json]
+```
+
+## 12. Guardian Console Tabs & CLI Reference
 
 ### Guardian Console Tabs
 
@@ -331,7 +378,7 @@ vesperctl maint log <job-id>
 | **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
 | **Rules** | Per-child **01 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **02 · Scheduled Focus Windows**, **03 · Apps, Steam & Flatpak Rules** (including **`+ Block All Browsers`** and Android package IDs), **04 · Web & DNS Filtering** (including tablet Private DNS), and **Copy Rules to Siblings**. |
 | **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
-| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), and **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover). |
+| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI Sharing** (Omarchy Tailnet models for `pi` & `omp`). |
 
 ### CLI Reference (`vesperctl`)
 
@@ -364,7 +411,7 @@ vesperctl grant <kid> 30 --kind app-unlock --target steam:413150
 vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
 vesperctl requests list | approve <id> | deny <id>
 
-# Apps, web filters, remote assist & fleet maintenance
+# Apps, web filters, remote assist, Local AI & fleet maintenance
 vesperctl app discover
 vesperctl app limit <kid> category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
 vesperctl app allow <kid> steam:413150 --label "Stardew Valley"
@@ -378,6 +425,8 @@ vesperctl report <kid> --days 7 [--json]
 vesperctl backup export [--output backup.json] | import <file>
 vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
 vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
+vesperctl ai status | publish | clear | enable <kid> [--recipes r1,r2] [--harness auto|pi|omp] [--omp-auto-approve] | disable <kid>
+vesperctl ai apply | launch <host>/<recipe> [--harness auto|pi|omp] | harnesses
 vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot [--device <machine>]
 vesperctl doctor [--json]
 ```
