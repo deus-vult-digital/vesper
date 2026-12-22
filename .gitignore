@@ -19,3 +19,15 @@
 
 # Amp orb runtime portals
 .amp/portals/*
+
+# Android build outputs & generated UniFFI/JNI artifacts
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+/android/app/src/main/java/uniffi/
+*.keystore
+*.jks
+*.apk
+*.aab

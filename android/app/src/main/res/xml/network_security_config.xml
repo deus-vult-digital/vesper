@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Vesper Hub LAN access uses plaintext HTTP on Home Wi-Fi (port 8480), while Tailscale
+  and remote Hub URLs use HTTPS. SyncClient enforces HTTPS for all non-RFC1918/non-local
+  hosts in code so cleartext traffic is only ever sent to private LAN addresses.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
