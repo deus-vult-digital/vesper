@@ -10,14 +10,15 @@
   ];
 
   const DNS_PROVIDERS = [
-    { id: "network", label: "Router / Network DNS", sub: "Use existing DNS (UDM, Pi-hole)", ip: null },
-    { id: "cloudflare", label: "Cloudflare Family", sub: "1.1.1.3 · Malware + Adult", ip: "1.1.1.3" },
-    { id: "opendns", label: "OpenDNS Family", sub: "208.67.222.123 · Safe", ip: "208.67.222.123" },
-    { id: "quad9", label: "Quad9", sub: "9.9.9.9 · Malware", ip: "9.9.9.9" },
-    { id: "custom", label: "Custom DNS IP", sub: "Specific IPv4 / IPv6", ip: "" },
+    { id: "network", label: "Router / Network DNS", sub: "Use existing DNS (UDM, Pi-hole)", ip: null, host: null },
+    { id: "cloudflare", label: "Cloudflare Family", sub: "1.1.1.3 · Malware + Adult", ip: "1.1.1.3", host: "family.cloudflare-dns.com" },
+    { id: "opendns", label: "OpenDNS Family", sub: "208.67.222.123 · Safe", ip: "208.67.222.123", host: "doh.familyshield.opendns.com" },
+    { id: "quad9", label: "Quad9", sub: "9.9.9.9 · Malware", ip: "9.9.9.9", host: "dns.quad9.net" },
+    { id: "custom", label: "Custom DNS", sub: "Specific IP / DoT Host", ip: "", host: "" },
   ];
 
   const QUICK_APP_RULES = [
+    { label: "Block All Browsers", ruleLabel: "All Browsers", match_type: "category", match_value: "browsers", action: "block", daily_limit_mins: null },
     { label: "Block All Games", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null },
     { label: "Limit All Games (1h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 60 },
     { label: "Games: Weekends Only (2h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 120, allowed_day_mask: 0b1100000 },
@@ -757,6 +758,8 @@
     if (mt === "steam_app_id") return mv.startsWith("steam:") ? mv : `steam:${mv}`;
     if (mt === "flatpak") return mv.startsWith("flatpak:") ? mv : `flatpak:${mv}`;
     if (mt === "desktop_id") return mv.startsWith("desktop:") ? mv : `desktop:${mv.replace(/\.desktop$/i, "")}`;
+    if (mt === "android_package") return mv.startsWith("android:") ? mv : `android:${mv}`;
+    if (mt === "apple_bundle_id") return mv.startsWith("ios:") ? mv : `ios:${mv}`;
     if (mt === "binary") return mv.startsWith("bin:") ? mv.toLowerCase() : `bin:${mv.toLowerCase()}`;
     return mv;
   }
@@ -805,6 +808,16 @@
       const dt = raw.slice(8).trim().replace(/\.desktop$/i, "");
       const parts = dt.split(".");
       return titleCaseToken(parts[parts.length - 1] || dt);
+    }
+    if (low.startsWith("android:")) {
+      const pkg = raw.slice(8).trim();
+      const parts = pkg.split(".");
+      return titleCaseToken(parts[parts.length - 1] || pkg);
+    }
+    if (low.startsWith("ios:")) {
+      const bid = raw.slice(4).trim();
+      const parts = bid.split(".");
+      return titleCaseToken(parts[parts.length - 1] || bid);
     }
     if (low.startsWith("steam:")) return `Steam Game #${raw.slice(6).trim()}`;
     return raw;
@@ -1041,7 +1054,7 @@
       ));
     } else {
       const outdatedFleet = maintDevs.filter((d) => {
-        if (!d.online || d.active_job_id || d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos") return false;
+        if (!d.online || d.active_job_id || (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore" || d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos") return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
         const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
         return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
@@ -1927,6 +1940,8 @@
     const labelInput = el("input", { type: "text", placeholder: "e.g. Stardew Valley or All Games", required: "true" });
     const matchTypeSel = el("select", null,
       el("option", { value: "category" }, "Category (games, browsers, chat, terminals)"),
+      el("option", { value: "android_package" }, "Android Package ID"),
+      el("option", { value: "apple_bundle_id" }, "iPad / iOS Bundle ID"),
       el("option", { value: "steam_app_id" }, "Steam AppID"),
       el("option", { value: "flatpak" }, "Flatpak App ID"),
       el("option", { value: "binary" }, "Binary Name"),
@@ -1945,7 +1960,7 @@
     const appWinEnd = el("input", { type: "time" });
     const appDaysWrap = field("Allowed days (optional)", appDaysSel);
     const appWinWrap = el("div", { class: "field" }, el("span", null, "Allowed hours (optional, blank = anytime)"), el("div", { class: "time-range" }, appWinStart, el("span", { class: "time-sep" }, "to"), appWinEnd));
-    const ph = { category: "games, browsers, chat, or terminals", steam_app_id: "e.g. 413150 (Stardew Valley)", flatpak: "e.g. com.discordapp.Discord", binary: "e.g. firefox", desktop_id: "e.g. org.prismlauncher.PrismLauncher" };
+    const ph = { category: "games, browsers, chat, or terminals", android_package: "e.g. com.mattermost.rn", apple_bundle_id: "e.g. com.mattermost.rnbeta", steam_app_id: "e.g. 413150 (Stardew Valley)", flatpak: "e.g. com.discordapp.Discord", binary: "e.g. firefox", desktop_id: "e.g. org.prismlauncher.PrismLauncher" };
     matchTypeSel.addEventListener("change", () => { matchValInput.placeholder = ph[matchTypeSel.value] || "match value"; });
     actionSel.addEventListener("change", () => {
       limitWrap.classList.toggle("hidden", actionSel.value !== "limit");
@@ -1985,7 +2000,14 @@
     };
 
     const discovered = state.installedApps || [];
-    const counts = { all: discovered.length, steam: discovered.filter((a) => a.source === "steam").length, flatpak: discovered.filter((a) => a.source === "flatpak").length, desktop: discovered.filter((a) => a.source === "desktop").length };
+    const counts = {
+      all: discovered.length,
+      android: discovered.filter((a) => a.source === "android").length,
+      ios: discovered.filter((a) => a.source === "ios").length,
+      steam: discovered.filter((a) => a.source === "steam").length,
+      flatpak: discovered.filter((a) => a.source === "flatpak").length,
+      desktop: discovered.filter((a) => a.source === "desktop").length,
+    };
     const pickerSearch = el("input", { type: "text", value: state.appSearch, placeholder: "Search installed Steam games, Flatpaks, and apps..." });
     pickerSearch.addEventListener("input", () => { state.appSearch = pickerSearch.value; renderPickerRows(); });
     if (state.showAppPicker) renderPickerRows();
@@ -2039,7 +2061,9 @@
       ),
       state.showAppPicker ? el("div", { class: "app-picker-box" },
         el("div", { class: "btn-row mb-10" },
-          ...[["all", "All"], ["steam", "Steam"], ["flatpak", "Flatpak"], ["desktop", "Desktop"]].map(([k, lbl]) =>
+          ...[["all", "All"], ["android", "Android"], ["ios", "iPad/iOS"], ["steam", "Steam"], ["flatpak", "Flatpak"], ["desktop", "Desktop"]]
+            .filter(([k]) => k === "all" || counts[k] > 0 || ["steam", "flatpak", "desktop"].includes(k))
+            .map(([k, lbl]) =>
             btn(`${lbl} (${counts[k]})`, `chip${state.appFilterSource === k ? " selected" : ""}`, () => { state.appFilterSource = k; renderRules(); })
           ),
           btn("Rescan", "sm ml-auto", () => loadInstalledApps(true))
@@ -2204,11 +2228,14 @@
     );
 
     const initialDns = (wp.enabled && wp.dns_server) ? wp.dns_server.trim() : "";
-    let dnsMode = !initialDns
+    const initialDnsHost = (wp.dns_hostname || "").trim();
+    let dnsMode = (!initialDns && !initialDnsHost)
       ? "network"
-      : (DNS_PROVIDERS.find((p) => p.ip && p.ip === initialDns)?.id || "custom");
+      : (DNS_PROVIDERS.find((p) => (p.ip && p.ip === initialDns) || (p.host && p.host === initialDnsHost))?.id || "custom");
     const wfDns = el("input", { type: "text", value: initialDns, placeholder: "e.g. 1.1.1.3 or local AdGuard IP" });
-    const wfDnsWrap = field("Filtered DNS server IP", wfDns);
+    const wfDnsHost = el("input", { type: "text", value: initialDnsHost, placeholder: "e.g. family.cloudflare-dns.com (Android / iPad Private DNS)" });
+    const wfDnsWrap = field("Filtered DNS server IP (Linux)", wfDns);
+    const wfDnsHostWrap = field("Private DNS / DoT hostname (Tablets & Mobile, optional)", wfDnsHost);
     const wfDoh = makeCheckbox(Boolean(wp.enabled && wp.block_doh_dot !== false), "Block encrypted DNS bypass (DoT port 853 & browser DoH — keeps kids on your DNS)");
     const wfBrowser = makeCheckbox(wp.apply_browser_policies === true, "Apply Chromium / Brave / Vivaldi / Firefox browser safety (SafeSearch & No Incognito — applies system-wide on shared PCs)");
     const wfSafe = makeCheckbox(wp.force_safe_search !== false, "Force SafeSearch & YouTube Restricted Mode");
@@ -2220,6 +2247,7 @@
     const providerGrid = el("div", { class: "provider-grid" });
     const syncDnsUi = () => {
       wfDnsWrap.classList.toggle("hidden", dnsMode === "network");
+      wfDnsHostWrap.classList.toggle("hidden", dnsMode === "network");
       clear(providerGrid);
       for (const p of DNS_PROVIDERS) {
         const isSel = dnsMode === p.id;
@@ -2229,8 +2257,10 @@
             dnsMode = p.id;
             if (p.id === "network") {
               wfDns.value = "";
+              wfDnsHost.value = "";
             } else if (p.ip) {
               wfDns.value = p.ip;
+              wfDnsHost.value = p.host || "";
             } else {
               wfDns.focus();
             }
@@ -2242,7 +2272,8 @@
     syncDnsUi();
     wfDns.addEventListener("input", () => {
       const val = wfDns.value.trim();
-      dnsMode = !val ? "network" : (DNS_PROVIDERS.find((p) => p.ip && p.ip === val)?.id || "custom");
+      const hostVal = wfDnsHost.value.trim();
+      dnsMode = (!val && !hostVal) ? "network" : (DNS_PROVIDERS.find((p) => p.ip && p.ip === val)?.id || "custom");
       syncDnsUi();
     });
 
@@ -2252,7 +2283,7 @@
           await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain: dom, action: "block" });
         }
         await api("PUT", `/api/kids/${kidEnc}/web-filter`, {
-          enabled: Boolean(wp.enabled), dns_server: wp.dns_server || null, block_doh_dot: wp.block_doh_dot !== false,
+          enabled: Boolean(wp.enabled), dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, block_doh_dot: wp.block_doh_dot !== false,
           apply_browser_policies: wp.apply_browser_policies === true, force_safe_search: wp.force_safe_search !== false,
           disable_incognito: wp.disable_incognito !== false, disable_devtools: false,
           blocked_domains: [], allowed_domains: wp.allowed_domains || [],
@@ -2269,20 +2300,21 @@
       onSubmit: (e) => {
         e.preventDefault();
         const dnsVal = dnsMode === "network" ? null : (wfDns.value.trim() || null);
+        const dnsHostVal = dnsMode === "network" ? null : (wfDnsHost.value.trim() || null);
         const doh = wfDoh.input.checked;
-        const enabled = Boolean(dnsVal || doh);
+        const enabled = Boolean(dnsVal || dnsHostVal || doh);
         act("PUT", `/api/kids/${kidEnc}/web-filter`, {
-          enabled, dns_server: dnsVal, block_doh_dot: doh,
+          enabled, dns_server: dnsVal, dns_hostname: dnsHostVal, block_doh_dot: doh,
           apply_browser_policies: wfBrowser.input.checked, force_safe_search: wfSafe.input.checked,
           disable_incognito: wfIncog.input.checked, disable_devtools: false,
           blocked_domains: legacyBlocked, allowed_domains: wp.allowed_domains || [],
-        }, dnsVal ? `DNS set to ${dnsVal}` : (doh ? "Using Router / Network DNS (DoT/DoH bypass blocked)" : "Using Router / Network DNS (unchanged)"));
+        }, dnsVal ? `DNS set to ${dnsVal}${dnsHostVal ? ` (${dnsHostVal})` : ""}` : (dnsHostVal ? `Private DNS set to ${dnsHostVal}` : (doh ? "Using Router / Network DNS (DoT/DoH bypass blocked)" : "Using Router / Network DNS (unchanged)")));
       },
     },
       el("div", { class: "row-title", style: "margin-bottom:4px;" }, "DNS & Browser Safety"),
-      el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (per-child DNS never affects parent accounts)."),
+      el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (Linux) and Private DNS (Android / iPad)."),
       el("div", { class: "form-grid" },
-        providerGrid, wfDnsWrap, wfDoh.row, wfBrowser.row, wfBrowserSub,
+        providerGrid, wfDnsWrap, wfDnsHostWrap, wfDoh.row, wfBrowser.row, wfBrowserSub,
         legacyBlocked.length > 0 ? el("div", { class: "sub-box" },
           el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
             el("div", null,
@@ -2614,7 +2646,7 @@
       }
 
       // Build Apps & Games list
-      const prefixMap = [["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
+      const prefixMap = [["android:", "android_package"], ["ios:", "apple_bundle_id"], ["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
       const matchAppRule = (kidOv, a) => {
         const kidAppRules = kidOv?.app_rules || [];
         const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
@@ -3204,9 +3236,10 @@
           const newUsers = (d.local_users || []).filter((u) => u.username && !enrolledNames.has(u.username) && u.username.toLowerCase() !== ownerU);
           return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
             el("div", null, el("div", { class: "row-title" }, d.device_name),
-              el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
+              el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.platform && d.platform !== "linux" ? ` · ${d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)}` : ""}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
             el("div", { class: "btn-row gap-6" },
               ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset))),
+              d.platform && d.platform !== "linux" ? makePill("plan", d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)) : null,
               d.gliff_ready ? makePill("ok", "Gliff") : null,
               makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
               state.confirmRemoveDevice === d.device_id
@@ -3264,7 +3297,25 @@
             el("div", { class: "form-grid two" }, field("Kid's machine name", pairName), field("Child Linux username", pairKid)),
             el("div", { class: "btn-row mt-10" }, submitBtn(state.hubPairing ? "Refresh Pairing Command" : "Generate Manual Spoke Command", "hot sm"))
           ),
-          state.hubPairing ? el("div", { class: "mt-10" }, el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied")))) : null
+          state.hubPairing ? el("div", { class: "mt-10" },
+            el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"))),
+            el("div", { class: "kid-sub mt-10 mb-6" }, "Android Tablet Spoke (paste JSON in Vesper Android app, and run ADB once for Device Owner lock):"),
+            (() => {
+              const tabUrl = state.hubPairing.hub_url || state.hubPairing.lan_hub_url || "";
+              const tabJson = JSON.stringify({
+                vesper_pair: true,
+                hub_url: tabUrl,
+                sync_token: state.hubPairing.sync_token || "",
+                device_name: state.pairingMachineName || "kids-tablet",
+                child_username: state.pairingKidName || undefined,
+              });
+              const adbCmd = "adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver";
+              return el("div", { class: "form-grid" },
+                codeLine(tabJson, "Tablet pairing JSON copied", "Copy Tablet JSON"),
+                codeLine(adbCmd, "ADB Device Owner command copied", "Copy ADB DPC")
+              );
+            })()
+          ) : null
         ) : null
       ) : null
     ));
@@ -3401,8 +3452,10 @@
     const maint = state.overview.maint || { devices: [], jobs: [] };
     const maintDevices = maint.devices || [], maintJobs = maint.jobs || [];
     const isDeclarativeHost = (d) => d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
-    const updatableDevices = maintDevices.filter((d) => !isDeclarativeHost(d));
-    const pkgTargetDevices = maintDevices.filter((d) => !isDeclarativeHost(d) || d.has_flatpak);
+    const isMobileHost = (d) => (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore";
+    const isSelfManagedHost = (d) => isDeclarativeHost(d) || isMobileHost(d);
+    const updatableDevices = maintDevices.filter((d) => !isSelfManagedHost(d));
+    const pkgTargetDevices = maintDevices.filter((d) => !isSelfManagedHost(d) || (isDeclarativeHost(d) && d.has_flatpak));
     const totalPending = maintDevices.reduce((a, d) => a + (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0), 0);
     const anyReboot = maintDevices.some((d) => d.reboot_required);
     const anyRunning = maintDevices.some((d) => Boolean(d.active_job_id));
@@ -3427,6 +3480,7 @@
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
     const anyOutdated = maintDevices.some((d) => {
+      if (isSelfManagedHost(d)) return false;
       const sd = syncList.find((x) => x.device_id === d.device_id);
       const devVer = d.is_local ? hubVerSet : (sd?.version || "");
       return !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
@@ -3471,15 +3525,20 @@
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
         const sd = syncList.find((x) => x.device_id === d.device_id);
         const devVer = d.is_local ? hubVerSet : (sd?.version || "");
-        const isOutdated = !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
         const declarative = isDeclarativeHost(d);
+        const mobile = isMobileHost(d);
+        const selfManaged = declarative || mobile;
+        const isOutdated = !selfManaged && !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
+        const mobileLabel = d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : "Android";
         const osLabel = d.is_omarchy
           ? `Omarchy (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`
-          : declarative
-            ? `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
-            : `${d.distro || "Linux"} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`;
-        const statusTail = declarative
-          ? `${devVer ? ` · v${devVer}` : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
+          : mobile
+            ? `${mobileLabel} (app self-updates)`
+            : declarative
+              ? `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
+              : `${d.distro || "Linux"} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`;
+        const statusTail = selfManaged
+          ? `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
           : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
           el("div", null,
@@ -3487,13 +3546,13 @@
             el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`)
           ),
           el("div", { class: "btn-row gap-6" },
-            declarative
-              ? makePill("", "Declarative")
+            selfManaged
+              ? makePill(mobile ? "plan" : "", mobile ? mobileLabel : "Declarative")
               : btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
-            declarative
+            selfManaged
               ? null
               : btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
-            declarative
+            selfManaged
               ? null
               : state.confirmRebootDevice === d.device_id
                 ? el("div", { class: "btn-row", style: "gap:4px;" },

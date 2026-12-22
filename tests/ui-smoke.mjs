@@ -81,8 +81,9 @@ function buildFixture() {
       role: 'hub', device_id: 'hub-desktop', device_name: 'Living Room Hub',
       redirect_hub_url: null,
       devices: [
-        { device_id: 'alex-laptop', device_name: 'alex-laptop', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }] },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }] },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }] },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }] },
+        { device_id: 'leo-tablet', device_name: 'leo-tablet', platform: 'android', version: '0.11.1', online: true, gliff_ready: false, active_users: ['leo'], local_users: [{ username: 'leo', display_name: 'Leo' }] },
       ],
       unclaimed: [],
     },
@@ -91,9 +92,10 @@ function buildFixture() {
     ],
     maint: {
       devices: [
-        { device_id: 'hub-server', device_name: 'hub-server', is_local: true, online: true, distro: 'nixos', is_omarchy: false, pkg_manager: 'nixos', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
-        { device_id: 'alex-laptop', device_name: 'alex-laptop', is_local: false, online: false, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', is_local: false, online: true, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'hub-server', device_name: 'hub-server', platform: 'linux', is_local: true, online: true, distro: 'nixos', is_omarchy: false, pkg_manager: 'nixos', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', is_local: false, online: false, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', is_local: false, online: true, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'leo-tablet', device_name: 'leo-tablet', platform: 'android', is_local: false, online: true, distro: 'android', is_omarchy: false, pkg_manager: 'apk', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
       ],
       jobs: [],
       release: { current_version: '0.11.1', latest_version: '0.11.1', update_available: false, source: 'pkg.deusvult.dev', auto_update: { enabled: true, only_when_idle: true, include_spokes: true } },
@@ -672,12 +674,16 @@ async function main() {
     assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'games' && r.action === 'block'), true, '1-click helper must block All Games');
     assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'chat' && r.action === 'block'), true, '1-click helper must block Chat & Social Apps');
     assert.equal(mayaSaved.web_rules.some((r) => r.domain === 'instagram.com' && r.action === 'block'), true, '1-click helper must ban social media domains');
-    // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules
+    // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules AND Block All Browsers preset
     const hasQuickAppUnlock = await cdp.eval(`(() => {
       const row = Array.from(document.querySelectorAll('#sec-rules-apps .list-row')).find((r) => r.textContent.includes('All Games'));
       return Boolean(row && Array.from(row.querySelectorAll('button')).some((b) => b.textContent === '+30m'));
     })()`);
     assert.equal(hasQuickAppUnlock, true, 'Rules -> 03 Apps must include a quick +30m unlock button on blocked/limited rules');
+    const hasBlockBrowsersBtn = await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-apps button')).some((b) => b.textContent.includes('Block All Browsers'))`);
+    assert.equal(hasBlockBrowsersBtn, true, 'Rules -> 03 Apps must include the Block All Browsers quick preset');
+    const hasPrivateDnsInput = await cdp.eval(`document.getElementById('sec-rules-web').textContent.includes('Private DNS / DoT hostname')`);
+    assert.equal(hasPrivateDnsInput, true, 'Rules -> 04 Web Filtering must include Private DNS / DoT hostname field for tablets');
     // Select Alex back before Activity tab checks
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Alex'))?.click()`);
     await cdp.waitFor(() => document.querySelector('#tab-rules .kid-tabs button.selected')?.textContent.includes('Alex'));
@@ -805,19 +811,23 @@ async function main() {
       const nixRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('hub-server'));
       const nixButtons = nixRow ? Array.from(nixRow.querySelectorAll('button')).map((b) => b.textContent) : [];
       const nixDeclarative = Boolean(nixRow && nixRow.textContent.includes('NixOS (declarative)') && nixRow.textContent.includes('Declarative') && !nixButtons.includes('Update Now') && !nixButtons.includes('Check') && !nixButtons.includes('Reboot'));
+      const androidRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('leo-tablet'));
+      const androidButtons = androidRow ? Array.from(androidRow.querySelectorAll('button')).map((b) => b.textContent) : [];
+      const androidSelfManaged = Boolean(androidRow && androidRow.textContent.includes('Android (app self-updates)') && !androidButtons.includes('Update Now') && !androidButtons.includes('Check') && !androidButtons.includes('Reboot'));
       const offlineRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('alex-laptop'));
       const showsOffline = Boolean(offlineRow && offlineRow.textContent.includes('offline'));
       const targetOpts = Array.from(document.querySelectorAll('#sec-settings-maint select')[0]?.options || []).map((o) => o.value);
-      const nixExcludedFromPkgSelect = !targetOpts.includes('hub-server') && targetOpts.includes('maya-desktop');
+      const nixExcludedFromPkgSelect = !targetOpts.includes('hub-server') && !targetOpts.includes('leo-tablet') && targetOpts.includes('maya-desktop');
       const hasQuietPill = txt.includes('Quiet 21:30–07:00');
-      return { sections, outdatedHot, mayaHasReboot, nixDeclarative, showsOffline, nixExcludedFromPkgSelect, hasQuietPill };
+      return { sections, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill };
     })()`);
     assert.equal(setupCheck.sections, true, 'Setup must show unified 01-07 section numbers');
     assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
     assert.equal(setupCheck.mayaHasReboot, true, 'Non-declarative Spoke must still show Reboot button');
     assert.equal(setupCheck.nixDeclarative, true, 'NixOS host must display NixOS (declarative) with Declarative pill and no Check, Update Now, or Reboot buttons');
+    assert.equal(setupCheck.androidSelfManaged, true, 'Android Spoke must display Android (app self-updates) with no Linux maintenance buttons');
     assert.equal(setupCheck.showsOffline, true, 'Offline Spoke must display offline indicator in System Maintenance');
-    assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS host without Flatpak must be excluded from imperative package target dropdown');
+    assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS and Android devices must be excluded from imperative Linux package target dropdown');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
 
     // Expand 03 Access & Security -> create & revoke Parent Desktop token
