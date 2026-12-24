@@ -44,7 +44,7 @@ impl From<CliSyncRole> for SyncRole {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "vesperd", about = "Vesper privileged Linux parental-control daemon")]
+#[command(name = "vesperd", version, about = "Vesper privileged Linux parental-control daemon")]
 struct Args {
     #[arg(long, default_value = DEFAULT_CTL_SOCKET)] socket: PathBuf,
     #[arg(long, default_value = DEFAULT_WEB_SOCKET)] web_socket: PathBuf,
@@ -910,10 +910,12 @@ mod tests {
         // 4. Fleet Update All Outdated Devices: mark spoke as running an older version "0.6.0" -> UpdateAllDevices queues update for it
         let mut old_hb = build_spoke_heartbeat(&spoke);
         old_hb.version = "0.6.0".into();
+        old_hb.maint_status.as_mut().expect("spoke reports maintenance status").pkg_manager = "pacman".into();
         let _ = handle_hub_heartbeat(&hub, old_hb).unwrap();
         match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
             Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
-                assert!(jobs.iter().any(|j| j.device_id == "kid-laptop" && j.action == MaintAction::SystemUpdate));
+                assert!(jobs.iter().any(|j| j.device_id == "kid-laptop" && j.action == MaintAction::InstallPackage && j.package_name.as_deref() == Some("vesper")));
+                assert!(jobs.iter().all(|j| j.action != MaintAction::SystemUpdate), "Update Now must never run a system update");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -1132,6 +1134,7 @@ mod tests {
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].device_id, "kid-pc", "Spoke should be queued before Hub");
+        assert!(jobs.iter().all(|j| j.action == MaintAction::InstallPackage && j.package_name.as_deref() == Some("vesper")), "auto-update must update only Vesper");
         assert_eq!(hub.get_release_info().last_auto_attempted_version.as_deref(), Some("99.0.0"));
 
         // Second call for the same version must NOT retry-loop!
@@ -3723,6 +3726,37 @@ mod tests {
                 assert_eq!(jobs[0].device_id, "spoke-behind");
             }
             other => panic!("unexpected UpdateAllDevices response: {other:?}"),
+        }
+
+        // A Debian Spoke on 0.17.1 or older would look for "vesper" in apt, so an app-only update is refused
+        // and never offered; later versions can.
+        for (version, allowed) in [("0.17.1", false), ("0.17.2", true)] {
+            {
+                let store = hub.lock_store();
+                store.upsert_sync_device("spoke-debian", "Den PC", SyncRole::Spoke, version, chrono::Utc::now()).unwrap();
+                let mut st = make_maint("spoke-debian", "Den PC", true);
+                st.pkg_manager = "apt".into();
+                st.distro = "debian".into();
+                store.upsert_device_maint_status(&st).unwrap();
+            }
+            let info = hub.get_release_info();
+            let den = info.outdated_devices.iter().find(|d| d.device_id == "spoke-debian").expect("Den PC is behind");
+            assert_eq!(den.can_remote_update, allowed, "v{version}");
+            let run = |action, package_name: Option<&str>| hub.handle_request(&admin, Request::RunMaintJob {
+                device_id: Some("spoke-debian".into()),
+                action,
+                source: None,
+                package_name: package_name.map(str::to_string),
+            });
+            if !allowed {
+                assert!(matches!(run(MaintAction::InstallPackage, Some("vesper")), Response::Error { .. }));
+                continue;
+            }
+            assert!(matches!(run(MaintAction::InstallPackage, Some("vesper")), Response::Ok { .. }));
+        }
+        {
+            let store = hub.lock_store();
+            store.upsert_sync_device("spoke-debian", "Den PC", SyncRole::Spoke, "99.0.0", chrono::Utc::now()).unwrap();
         }
 
         // 3. Clicking UpdateAllDevices again while Kid Laptop is already updating (and Study Laptop is on 99.0.0)

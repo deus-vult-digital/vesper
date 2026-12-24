@@ -42,8 +42,8 @@ use crate::local_ai::{
     to_public_host, validate_child_policy, validate_dns, validate_host, validate_host_key,
 };
 use crate::maint::{
-    DEFAULT_MAINT_DIR, describe_job_action, fetch_latest_vesper_release,
-    is_declarative_pkg_manager, is_newer_semver, poll_local_maint_jobs, probe_local_maint_status,
+    DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
+    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, poll_local_maint_jobs, probe_local_maint_status,
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
@@ -2726,7 +2726,7 @@ impl DaemonState {
             }
             let target = if dev.is_local { None } else { Some(dev.device_id) };
             if let Response::Ok { data: ResponseData::MaintJob(job) } =
-                self.handle_run_maint_job(&actor, target, MaintAction::SystemUpdate, None, None)
+                self.queue_vesper_update(&actor, target)
             {
                 queued.push(*job);
             }
@@ -2816,6 +2816,16 @@ impl DaemonState {
         Response::ok(ResponseData::SpokeUnpaired { children_cleared })
     }
 
+    fn queue_vesper_update(&self, peer: &PeerIdentity, device_id: Option<String>) -> Response {
+        self.handle_run_maint_job(
+            peer,
+            device_id,
+            MaintAction::InstallPackage,
+            Some(PackageSource::System),
+            Some(VESPER_PACKAGE.to_string()),
+        )
+    }
+
     fn handle_run_maint_job(
         &self,
         peer: &PeerIdentity,
@@ -2838,13 +2848,13 @@ impl DaemonState {
             _ => (None, None),
         };
 
-        let (target_id, target_name, is_local, target_platform) = match device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux),
-            Some(id) if id == self.sync.device_id || id == "local" => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux),
+        let (target_id, target_name, is_local, target_platform, target_version) = match device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux, env!("CARGO_PKG_VERSION").to_string()),
+            Some(id) if id == self.sync.device_id || id == "local" => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux, env!("CARGO_PKG_VERSION").to_string()),
             Some(id) => {
                 let store = self.lock_store();
                 if let Some(d) = store.list_sync_devices(Utc::now()).unwrap_or_default().into_iter().find(|d| d.device_id == id || d.device_name == id) {
-                    (d.device_id, d.device_name, false, d.platform)
+                    (d.device_id, d.device_name, false, d.platform, d.version)
                 } else {
                     return Response::err(ErrorCode::NotFound, format!("unknown target device '{id}'"));
                 }
@@ -2872,6 +2882,18 @@ impl DaemonState {
             return Response::err(
                 ErrorCode::BadRequest,
                 format!("'{target_name}' runs declarative NixOS; update or install system packages via nixos-rebuild / your NixOS config instead."),
+            );
+        }
+        if let Some(ref st) = target_maint
+            && !is_local
+            && action == MaintAction::InstallPackage
+            && clean_source == Some(PackageSource::System)
+            && clean_pkg.as_deref() == Some(VESPER_PACKAGE)
+            && needs_system_update_for_vesper(&st.pkg_manager, &target_version)
+        {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("'{target_name}' (v{target_version}) needs one full system update first. After that, Update Now works."),
             );
         }
 
@@ -3454,10 +3476,9 @@ impl DaemonState {
                     .get(&dev.device_id)
                     .is_some_and(|v| is_device_version_behind(v, false, hub_ver, latest_ver))
             };
-            let has_pending = dev.pending_system_updates > 0 || dev.pending_flatpak_updates > 0;
-            if only_outdated && !version_behind && !has_pending { continue; }
+            if only_outdated && !version_behind { continue; }
             let target = if dev.is_local { None } else { Some(dev.device_id) };
-            if let Response::Ok { data: ResponseData::MaintJob(job) } = self.handle_run_maint_job(peer, target, MaintAction::SystemUpdate, None, None) {
+            if let Response::Ok { data: ResponseData::MaintJob(job) } = self.queue_vesper_update(peer, target) {
                 queued.push(*job);
             }
         }

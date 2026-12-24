@@ -65,7 +65,7 @@ Item {
   property bool actionBusy: false
   property bool setupBusy: false
   property bool shellRestarting: false
-  readonly property bool selfUpdateStarting: selfUpdateProc.running
+  readonly property bool selfUpdating: selfUpdateProc.running
   property string notifiedReloadVersion: ""
   property string notifiedUpstreamVersion: ""
   property var lastToastAt: ({})
@@ -308,14 +308,16 @@ Item {
     const summary = root.updateSummary
     if (!summary || !summary.canUpdateNow) return
     if (summary.updatableDevices.length > 0) runAction("update_all", ["maint", "update-all"])
-    if (summary.localBehind) updateThisPc(summary.targetVersion)
+    if (summary.localBehind) updateThisPc()
   }
 
-  function updateThisPc(targetVersion) {
+  function updateThisPc() {
     if (selfUpdateProc.running) return
     // Through env, so a missing helper exits with an error instead of failing silently.
-    selfUpdateProc.command = ["env", "vesper-self-update", targetVersion]
+    selfUpdateProc.command = ["env", "vesper-self-update"]
     selfUpdateProc.running = true
+    // The open popout would hold the keyboard that the password prompt needs.
+    root.panelCommand("close")
   }
 
   function probeLocalAiHarnesses() {
@@ -771,21 +773,27 @@ Item {
     }
   }
 
-  // Exits once Omarchy Update is running in its own terminal, or with the reason it could not start.
+  // Updates only the Vesper package. Its last line of output says what happened.
   Process {
     id: selfUpdateProc
     objectName: "selfUpdateProc"
+    stdout: StdioCollector { id: selfUpdateOut }
     stderr: StdioCollector { id: selfUpdateErr }
     onExited: function(exitCode) {
+      const output = (exitCode === 0 ? selfUpdateOut.text : selfUpdateErr.text).trim().split("\n")
       root.actionOk = exitCode === 0
-      if (exitCode === 0) {
-        // The open popout would hold the keyboard that the password prompt needs.
-        root.panelCommand("close")
-        return
+      root.actionStatus = Model.sanitizePlainText(output[output.length - 1], 200)
+        || (exitCode === 0 ? "Vesper is up to date" : "Could not update Vesper on this PC")
+      root.requestSent(root.actionOk, root.actionStatus)
+      if (root.actionOk && root.actionStatus.startsWith("Vesper updated ")) {
+        // Load the tray that was just installed.
+        root.restartOmarchyShell()
+      } else if (root.actionOk) {
+        // A release can be announced shortly before its package can be downloaded.
+        root.sendNotification("No Vesper update to install yet", "The new version can't be downloaded yet. Try again later.", "normal", "update")
+      } else if (exitCode !== 126) { // 126: the parent cancelled the password prompt.
+        root.sendNotification("Vesper was not updated", root.actionStatus, "critical", "update")
       }
-      root.actionStatus = Model.sanitizePlainText(selfUpdateErr.text, 160) || "Could not start Omarchy Update on this PC"
-      root.requestSent(false, root.actionStatus)
-      root.sendNotification("Vesper update failed", root.actionStatus, "critical", "update")
     }
   }
 

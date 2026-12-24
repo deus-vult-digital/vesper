@@ -263,6 +263,54 @@
     el("span", { class: "url-text" }, url),
     extra ? extra : btn(btnLabel, "sm", () => copyText(url, copyToast))
   );
+  const semverParts = (v) => {
+    const m = typeof v === "string" ? /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim()) : null;
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const semverNewer = (cand, cur) => {
+    const a = semverParts(cand), b = semverParts(cur);
+    if (!a || !b) return false;
+    for (let i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i];
+    }
+    return false;
+  };
+  // The Hub refuses app-only updates on apt/dnf machines running Vesper 0.17.1 or older.
+  const needsFullUpdateFirst = (release, d) => {
+    const info = (release?.outdated_devices || []).find((x) => x.device_id === d.device_id);
+    return Boolean(info && info.online && (info.platform || "linux") === "linux" && !info.declarative && !info.can_remote_update);
+  };
+  // `vesperctl console-url` adds ?pc=<version> when a parent PC opens a remote Hub's console. The Hub
+  // can't update that PC, so the button opens vesper://update, which vesper-console handles there.
+  const thisPcUpdateCard = (rerender) => {
+    const pcVersion = new URLSearchParams(window.location.search).get("pc");
+    const hubVer = state.overview.version || "";
+    const latest = state.overview.maint?.release?.latest_version;
+    const target = semverNewer(latest, hubVer) ? latest : hubVer;
+    if (state.pcUpdateStarted) {
+      return el("div", { class: "card hotp" },
+        makeEyebrow("This PC", "Vesper update started"),
+        el("div", { class: "kid-sub", style: "margin-top:4px;" }, "Enter your password when this PC asks. A notification tells you when Vesper is updated. Then close this window and open Vesper again.")
+      );
+    }
+    if (!semverNewer(target, pcVersion)) return null;
+    return el("div", { class: "card hotp" },
+      el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
+        el("div", { style: "min-width:0;flex:1 1 260px;" },
+          makeEyebrow("This PC", `v${target} available`),
+          el("div", { class: "row-title", style: "margin-top:4px;" }, `This PC is on Vesper v${semverParts(pcVersion).join(".")}`),
+          el("div", { class: "kid-sub" }, "Updates only Vesper on this PC and asks for your password.")
+        ),
+        btn("Update This PC", "hot sm", () => {
+          state.pcUpdateStarted = true;
+          // Drop the old version from the address, so a reload doesn't offer the same update again.
+          try { history.replaceState(null, "", window.location.pathname + window.location.hash); } catch (_) {}
+          window.location.href = "vesper://update";
+          rerender();
+        })
+      )
+    );
+  };
   const cardHead = (eyebrowLead, eyebrowRest, title, sub, pill, monoSub) => el("div", { class: "card-head" },
     el("div", null,
       makeEyebrow(eyebrowLead, eyebrowRest),
@@ -1031,20 +1079,8 @@
       ));
     }
 
-    const parseSemverParts = (v) => {
-      if (typeof v !== "string") return null;
-      const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim());
-      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-    };
-    const isNewerSemver = (cand, cur) => {
-      const a = parseSemverParts(cand), b = parseSemverParts(cur);
-      if (!a || !b) return false;
-      for (let i = 0; i < 3; i++) {
-        if (a[i] > b[i]) return true;
-        if (a[i] < b[i]) return false;
-      }
-      return false;
-    };
+    const pcCard = thisPcUpdateCard(renderOverview);
+    if (pcCard) out.push(pcCard);
     const isSelfManagedDev = (d) =>
       (d.platform && d.platform !== "linux") ||
       d.pkg_manager === "apk" ||
@@ -1055,7 +1091,7 @@
     const hubVer = state.overview.version || "";
     const maintDevs = state.overview.maint?.devices || [];
     const release = state.overview.maint?.release || null;
-    const latestTargetVer = (release?.latest_version && isNewerSemver(release.latest_version, hubVer))
+    const latestTargetVer = (release?.latest_version && semverNewer(release.latest_version, hubVer))
       ? release.latest_version
       : (release?.latest_version || hubVer);
     const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
@@ -1064,15 +1100,15 @@
         if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
         const devVer = d.is_local ? hubVer : (sd?.version || "");
-        const verBehind = devVer ? isNewerSemver(release.latest_version, devVer) : true;
-        return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
+        const verBehind = devVer ? semverNewer(release.latest_version, devVer) : true;
+        return verBehind && !needsFullUpdateFirst(release, d);
       });
       const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
       const localDev = maintDevs.find((d) => d.is_local);
       const hubDeclarative = localDev ? isSelfManagedDev(localDev) : false;
       const subText = onlineReady.length === 0 && hubDeclarative
         ? `Hub (${localDev?.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
-        : `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`;
+        : `Running v${release.current_version} · Signed update via ${release.source || "pkg.deusvult.dev"}. Only Vesper is updated.`;
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
           el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
@@ -1093,16 +1129,16 @@
       const outdatedFleet = maintDevs.filter((d) => {
         if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
-        const verBehind = !d.is_local && sd && latestTargetVer && isNewerSemver(latestTargetVer, sd.version);
-        return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
+        const verBehind = !d.is_local && sd && latestTargetVer && semverNewer(latestTargetVer, sd.version);
+        return verBehind && !needsFullUpdateFirst(release, d);
       });
       if (outdatedFleet.length > 0) {
         out.push(el("div", { class: "card subtle-notice" },
           el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
             el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
-              makeEyebrow("Fleet Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
+              makeEyebrow("Vesper Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
               el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
-              el("div", { class: "kid-sub" }, "Pending system updates or older Vesper version detected across your household machines.")
+              el("div", { class: "kid-sub" }, "These machines run an older Vesper. Only Vesper is updated.")
             ),
             btn(`Update All (${outdatedFleet.length})`, "sm", () =>
               act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
@@ -3501,7 +3537,7 @@
     const srcSelect = el("select", null, el("option", { value: "system" }, "System package (pacman / apt / dnf)"), el("option", { value: "flatpak" }, "Flatpak (Flathub App ID)"));
     const pkgInput = el("input", { type: "text", class: "mono", placeholder: "e.g. blender, vlc, or org.gimp.GIMP", required: "true" });
     const triggerMaint = (payload, msg) => act("POST", "/api/maint/jobs", payload, msg);
-    const fmtMaint = (j) => ({ check_updates: "Check Updates", system_update: "System & Omarchy Update", reboot: "Reboot Machine",
+    const fmtMaint = (j) => j.action === "install_package" && j.source !== "flatpak" && j.package_name === "vesper" ? "Update Vesper" : ({ check_updates: "Check Updates", system_update: "System & Omarchy Update", reboot: "Reboot Machine",
       install_package: `Install ${j.package_name || "app"} (${j.source || "system"})`, remove_package: `Remove ${j.package_name || "app"} (${j.source || "system"})` }[j.action] || j.action);
     const maintPill = (s) => makePill({ succeeded: "ok", failed: "danger", running: "warn" }[s] || "", { succeeded: "Succeeded", failed: "Failed", running: "Running" }[s] || "Queued");
     const runPkgAction = async (action, verb) => {
@@ -3510,20 +3546,6 @@
       await triggerMaint({ device_id: devSelect.value || pkgTargetDevices[0]?.device_id || maintDevices[0]?.device_id || null, action, source: srcSelect.value, package_name: pkg }, `Queued ${verb} of ${pkg}`);
       pkgInput.value = "";
     };
-    const parseVer = (v) => {
-      if (typeof v !== "string") return null;
-      const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim());
-      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-    };
-    const semverNewer = (cand, cur) => {
-      const a = parseVer(cand), b = parseVer(cur);
-      if (!a || !b) return false;
-      for (let i = 0; i < 3; i++) {
-        if (a[i] > b[i]) return true;
-        if (a[i] < b[i]) return false;
-      }
-      return false;
-    };
     const hubVerSet = state.overview.version || "";
     const syncList = state.overview.sync?.devices || [];
     const relInfo = maint.release || { current_version: hubVerSet, latest_version: null, update_available: false, auto_update: { enabled: false, only_when_idle: true, include_spokes: true } };
@@ -3531,7 +3553,7 @@
       ? relInfo.latest_version
       : (relInfo.latest_version || hubVerSet);
     const autoPol = relInfo.auto_update || { enabled: false, only_when_idle: true, include_spokes: true };
-    const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper & system when a new signed release is published");
+    const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper when a new signed release is published (never the whole system)");
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
     const isDeviceBehind = (d) => {
@@ -3540,12 +3562,13 @@
       return Boolean(devVer && maintTargetVer && semverNewer(maintTargetVer, devVer));
     };
     const anyOutdated = maintDevices.some((d) => !isSelfManagedHost(d) && !d.is_local && isDeviceBehind(d));
-    const updatableOutdated = updatableDevices.filter((d) => d.online && !d.active_job_id && (isDeviceBehind(d) || ((d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0)));
+    const updatableOutdated = updatableDevices.filter((d) => d.online && !d.active_job_id && isDeviceBehind(d) && !needsFullUpdateFirst(relInfo, d));
     const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
       : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : anyOutdated ? "Outdated Spoke" : "Up to Date";
     out.push(collapsibleCard("maint", "04 · System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
       makePill(relInfo.update_available || anyReboot || totalPending > 0 || anyOutdated ? "warn" : "ok", maintBadgeText),
       anyRunning || totalPending > 0 || relInfo.update_available || anyOutdated,
+      thisPcUpdateCard(renderSettings),
       el("div", { class: "sub-box mb-10" },
         el("div", { class: "card-head", style: "margin-bottom:8px;" },
           el("div", null,
@@ -3559,7 +3582,7 @@
             })),
             updatableOutdated.length > 0 && (relInfo.update_available || anyOutdated)
               ? btn(updatableOutdated.length > 1 ? `Update All (${updatableOutdated.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${maintTargetVer} update`))
-              : (updatableDevices.length > 1 ? btn("Update All Machines", "sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null)
+              : null
           )
         ),
         el("form", {
@@ -3584,7 +3607,8 @@
         const declarative = isDeclarativeHost(d);
         const mobile = isMobileHost(d);
         const selfManaged = declarative || mobile;
-        const isOutdated = !selfManaged && !d.is_local && isDeviceBehind(d);
+        const isOutdated = !selfManaged && isDeviceBehind(d);
+        const fullFirst = needsFullUpdateFirst(relInfo, d);
         const mobileLabel = d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : "Android";
         const osLabel = d.is_omarchy
           ? `Omarchy (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`
@@ -3599,7 +3623,8 @@
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
           el("div", null,
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
-            el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`)
+            el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`),
+            fullFirst ? el("div", { class: "kid-sub" }, "Needs one full system update. After that, Update Now works.") : null
           ),
           el("div", { class: "btn-row gap-6" },
             selfManaged
@@ -3607,7 +3632,14 @@
               : btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
             selfManaged
               ? null
-              : btn(d.active_job_id ? "Running…" : "Update Now", (pend > 0 || isOutdated) ? "hot sm" : "ok sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued update on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
+              : d.active_job_id
+                ? btn("Running…", "sm", () => {}, { disabled: true })
+                : isOutdated && !fullFirst
+                  ? btn("Update Now", "hot sm", () => triggerMaint({ device_id: d.device_id, action: "install_package", source: "system", package_name: "vesper" }, `Queued Vesper update on ${d.device_name}`), { title: "Updates only Vesper" })
+                  : null,
+            selfManaged || d.active_job_id
+              ? null
+              : btn("Full System Update", fullFirst ? "hot sm" : "sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued full system update on ${d.device_name}`), { title: "Updates every package on this machine" }),
             selfManaged
               ? null
               : state.confirmRebootDevice === d.device_id

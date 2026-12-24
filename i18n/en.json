@@ -52,6 +52,7 @@
   "update.availableTitle": "Vesper v%1 available",
   "update.availableBody": "Running v%1 · signed update via %2.",
   "update.installAction": "Update Now",
+  "update.installing": "Updating…",
   "update.openMaint": "Details",
   "admin.section": "Guardian console",
   "admin.onboardingTitle": "Parent onboarding",

@@ -1,106 +1,175 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
-# Updates this Omarchy PC from the Vesper tray's "Update Now".
+# Updates Vesper on this PC and nothing else. Never runs a system update and never
+# refreshes the system's package lists.
 #
-#   vesper-self-update <version>
-#       Opens Omarchy Update in its usual floating terminal and returns once that
-#       terminal is running. Omarchy Update asks for the sudo password there,
-#       refreshes the package databases, and restarts the shell when it is done.
+#   vesper-self-update
 #
-#   vesper-self-update --run <version> <started-file>
-#       Runs inside that terminal and reports a failed update as a notification.
+# As a normal user (the Omarchy tray, or the Guardian Console through vesper-console)
+# it asks for an administrator password with pkexec, and only when a newer version exists.
+# As root (vesper-maint-runner on Hub-managed PCs) it updates directly.
+#
+# The last line of output says what happened. Exit codes: 0 updated or already current,
+# 126 password prompt cancelled, anything else failed with the old version still in place.
 
-readonly MANUAL_HINT="Run 'omarchy update' in a terminal instead."
-readonly START_TIMEOUT_SECS=15
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin
+export LC_ALL=C
 
-installed_version() {
-  pacman -Q vesper 2>/dev/null | sed -E 's/^vesper ([0-9.]+)-.*/\1/' || true
+readonly PKG_URL="https://pkg.deusvult.dev"
+readonly KEY_FPR="3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F"
+readonly GITHUB_REPO="deus-vult-digital/vesper"
+readonly SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly LOCK_FILE="/run/vesper-self-update.lock"
+
+WORK=""
+trap '[[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
+
+fail() {
+  echo "$*" >&2
+  exit 1
 }
 
-# True when version $1 is the same as or newer than $2.
-version_reached() {
-  [[ -n "$1" && "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+fetch() {
+  curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 300 --max-filesize 104857600 -o "$2" "$1"
 }
 
-notify_failure() {
-  echo "vesper-self-update: $2" >&2 || true # The terminal may already be gone.
-  notify-send -a Vesper -u critical -- "$1" "$2" >/dev/null 2>&1 || true
+# True when version $1 is newer than $2.
+newer() {
+  [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
 }
 
-run_update() {
-  local target="$1" code=0 now
-  : > "$2"
-
-  # Closing the window hangs up this script too; report that instead of vanishing.
-  trap 'notify_failure "Vesper update stopped" "The update window was closed before Omarchy Update finished."; exit 129' HUP
-
-  # -y skips only the "Ready to update?" screen, because the tray click already
-  # answered it. UNATTENDED=0 keeps Omarchy's package conflict and reboot questions.
-  OMARCHY_UPDATE_UNATTENDED=0 omarchy-update -y || code=$?
-  (( code != 130 )) || return 130 # Ctrl-C: the user cancelled.
-
-  now="$(installed_version)"
-  if version_reached "$now" "$target"; then
-    (( code == 0 )) || notify_failure "Omarchy Update had a problem" \
-      "Vesper is now v$now, but the rest of the update did not finish. See /tmp/omarchy-update.log."
-  elif (( code != 0 )); then
-    notify_failure "Vesper update failed" \
-      "This PC is still on v${now:-unknown}. See /tmp/omarchy-update.log, or click Update Now to try again."
-  else
-    notify_failure "Vesper was not updated" \
-      "Omarchy Update finished, but this PC is still on Vesper v${now:-unknown}. Check the [deusvult] repository in /etc/pacman.conf."
-    code=1
-  fi
-  return "$code"
-}
-
-open_terminal() {
-  local target="$1" dir cmd
-  if ! command -v omarchy-update >/dev/null 2>&1 \
-    || ! command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
-    echo "Omarchy Update was not found on this PC." >&2
-    return 1
-  fi
-
-  dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$dir'" EXIT
-  printf -v cmd '%q ' "$(readlink -f "${BASH_SOURCE[0]}")" --run "$target" "$dir/started"
-
-  # Detached, so the update survives the shell restart it ends with.
-  setsid -f omarchy-launch-floating-terminal-with-presentation "$cmd" >/dev/null 2>&1 </dev/null
-
-  local deadline=$((SECONDS + START_TIMEOUT_SECS))
-  while (( SECONDS < deadline )); do
-    [[ ! -e "$dir/started" ]] || return 0
-    sleep 0.1
+# Starts the new programs before installing them. One built against newer system
+# libraries than this PC has fails here, while the working version is untouched.
+check_programs_start() {
+  local dir="$1" version="$2" bin err
+  for bin in vesperd vesperctl vesper-pam-check; do
+    [[ -x "$dir/$bin" ]] || fail "The Vesper $version download is incomplete. Nothing was changed."
+    if ! err="$(timeout 20 "$dir/$bin" --help 2>&1 >/dev/null)"; then
+      echo "$bin: $err" >&2
+      fail "Vesper $version needs newer system libraries. Vesper $CURRENT still works. Run a system update when it suits you, then try again."
+    fi
   done
-  echo "Could not open the update window. $MANUAL_HINT" >&2
-  return 1
+}
+
+# --- Arch and Omarchy: the signed package from pkg.deusvult.dev ---
+
+arch_find_latest() {
+  local arch entry
+  arch="$(uname -m)"
+  CURRENT="$(pacman -Q vesper 2>/dev/null | awk '{ print $2 }')" || true
+  [[ -n "$CURRENT" ]] || fail "Vesper was not installed with pacman on this PC, so it can't be updated here."
+
+  # Read our own package list into a temporary file. The system's lists stay as they are.
+  fetch "$PKG_URL/$arch/deusvult.db.tar.gz" "$WORK/db" || fail "Could not reach $PKG_URL. Check the internet connection and try again."
+  entry="$(tar -xzOf "$WORK/db" --wildcards 'vesper-[0-9]*/desc' 2>/dev/null)" || fail "Could not read the Vesper package list."
+  PKG_FILE="$(awk '/^%FILENAME%$/ { getline; print; exit }' <<<"$entry")"
+  LATEST="$(awk '/^%VERSION%$/ { getline; print; exit }' <<<"$entry")"
+  [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ && "$PKG_FILE" == "vesper-$LATEST-$arch.pkg.tar.zst" ]] \
+    || fail "The Vesper package list has an unexpected entry."
+}
+
+arch_install() {
+  local arch pkg="$WORK/$PKG_FILE" log="$WORK/pacman.log" info sig missing scope=()
+  local -a deps
+  arch="$(uname -m)"
+  fetch "$PKG_URL/$arch/$PKG_FILE" "$pkg" && fetch "$PKG_URL/$arch/$PKG_FILE.sig" "$pkg.sig" \
+    || fail "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
+
+  # Require our own key, not just any key pacman trusts.
+  sig="$(gpg --homedir /etc/pacman.d/gnupg --no-permission-warning --batch --status-fd 1 --verify "$pkg.sig" "$pkg" 2>/dev/null || true)"
+  grep -Eq "^\[GNUPG:\] VALIDSIG (.* )?$KEY_FPR( |$)" <<<"$sig" \
+    || fail "The Vesper $LATEST download is not signed with the Deus Vult key, so it was not installed. Vesper $CURRENT is still installed."
+  info="$(tar -xOf "$pkg" .PKGINFO)"
+  grep -qx 'pkgname = vesper' <<<"$info" && grep -qx "pkgver = $LATEST" <<<"$info" \
+    || fail "The download is not Vesper $LATEST, so it was not installed."
+
+  # A new dependency must not pull other packages from out-of-date lists.
+  mapfile -t deps < <(sed -n 's/^depend = //p' <<<"$info")
+  if (( ${#deps[@]} > 0 )); then
+    missing="$(pacman -T "${deps[@]}" || true)"
+    [[ -z "$missing" ]] || fail "Vesper $LATEST needs newer system packages (${missing//$'\n'/, }). Vesper $CURRENT still works. Run a system update when it suits you, then try again."
+  fi
+
+  mkdir "$WORK/new"
+  tar -xf "$pkg" -C "$WORK/new" usr/bin
+  check_programs_start "$WORK/new/usr/bin" "$LATEST"
+
+  # Outside the desktop session and writing to a file, so a shell restart or logout
+  # can't stop pacman halfway.
+  [[ ! -d /run/systemd/system ]] || scope=(systemd-run --scope --quiet --collect)
+  if ! "${scope[@]}" pacman -U --noconfirm "$pkg" >"$log" 2>&1 </dev/null; then
+    cat "$log" >&2 || true
+    if grep -q 'unable to lock database' "$log"; then
+      fail "Another package update is running on this PC. Try again when it finishes."
+    fi
+    fail "Vesper $LATEST could not be installed: $(grep -m1 '^error:' "$log" || echo 'pacman failed'). Vesper $(pacman -Q vesper | awk '{ print $2 }') is installed."
+  fi
+}
+
+# --- Other distros: the release tarball from GitHub ---
+
+tarball_find_latest() {
+  local bin
+  bin="$(command -v vesperd)" || fail "Vesper is not installed on this PC."
+  PREFIX_DIR="$(dirname "$(dirname "$bin")")"
+  CURRENT="$("$bin" --version 2>/dev/null | awk '{ print $2 }')" || true
+  [[ -n "$CURRENT" ]] || fail "Could not read the installed Vesper version."
+  # The page redirects to the latest tag. GitHub's API would do too, but it limits requests per address.
+  LATEST="$(curl -fsS --proto '=https' --connect-timeout 10 --max-time 30 -o /dev/null -w '%{redirect_url}' "https://github.com/$GITHUB_REPO/releases/latest")" \
+    || fail "Could not reach GitHub. Check the internet connection and try again."
+  LATEST="${LATEST##*/tag/v}"
+  [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Could not find the latest Vesper release."
+}
+
+tarball_install() {
+  local name url="https://github.com/$GITHUB_REPO/releases/download/v$LATEST" args=()
+  name="vesper-v$LATEST-$(uname -m)-unknown-linux-gnu"
+  fetch "$url/$name.tar.gz" "$WORK/$name.tar.gz" && fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS" \
+    || fail "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
+  (cd "$WORK" && grep -F "  $name.tar.gz" SHA256SUMS | sha256sum -c --status -) \
+    || fail "The Vesper $LATEST download is damaged, so it was not installed. Vesper $CURRENT is still installed."
+  tar -xzf "$WORK/$name.tar.gz" -C "$WORK"
+  check_programs_start "$WORK/$name/bin" "$LATEST"
+  [[ -e "$PREFIX_DIR/bin/vesper-console" ]] || args=(--headless)
+  "$WORK/$name/packaging/install.sh" "--prefix=$PREFIX_DIR" "${args[@]}" >&2 \
+    || fail "Vesper $LATEST could not be installed."
 }
 
 main() {
-  if [[ -d /usr/share/omarchy/bin ]]; then
-    export PATH="$PATH:/usr/share/omarchy/bin"
+  local kind=tarball code=0
+  if command -v pacman >/dev/null 2>&1; then
+    kind=arch
+  elif [[ -e /etc/NIXOS ]]; then
+    fail "NixOS updates Vesper through its system configuration."
   fi
 
-  local mode=open
-  if [[ "${1:-}" == "--run" ]]; then
-    mode=run
-    shift
-  fi
-  if [[ ! "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$mode" == run && -z "${2:-}" ]]; then
-    echo "Usage: vesper-self-update <version>" >&2
-    return 2
+  if (( EUID == 0 )); then
+    # The tray and the Hub may both ask; the second waits, then finds nothing to do.
+    exec {lock_fd}>"$LOCK_FILE"
+    flock -w 300 "$lock_fd" || fail "Another Vesper update is still running."
   fi
 
-  if [[ "$mode" == run ]]; then
-    run_update "$1" "$2"
-  else
-    open_terminal "$1"
+  WORK="$(mktemp -d /var/tmp/vesper-update.XXXXXXXX)"
+  "${kind}_find_latest"
+  if ! newer "$LATEST" "$CURRENT"; then
+    echo "Vesper is already up to date ($CURRENT)."
+    return 0
   fi
+
+  if (( EUID != 0 )); then
+    command -v pkexec >/dev/null 2>&1 || fail "pkexec is missing. Run 'sudo vesper-self-update' in a terminal instead."
+    pkexec "$SELF" || code=$?
+    case "$code" in
+      126) echo "Update cancelled. Vesper $CURRENT is still installed." >&2 ;;
+      127) echo "The update was not authorized. Vesper $CURRENT is still installed." >&2 ;;
+    esac
+    return "$code"
+  fi
+
+  "${kind}_install"
+  echo "Vesper updated from $CURRENT to $LATEST."
 }
 
-# One line, so bash has read the whole script before pacman replaces it mid-update.
-main "$@"; exit $?
+# One line, so bash has read the whole script before the update replaces it.
+main; exit $?

@@ -563,25 +563,36 @@ Item {
       var selfUpdateProc = findChild(svc, "selfUpdateProc")
       verify(actionProc !== null && selfUpdateProc !== null)
       updateNowBtn.clicked()
-      compare(selfUpdateProc.command, ["env", "vesper-self-update", "0.16.0"])
+      compare(selfUpdateProc.command, ["env", "vesper-self-update"])
       verify(selfUpdateProc.running)
       verify(!actionProc.running, "must not ask the Hub when only this PC is behind")
       compare(updateNowBtn.enabled, false)
+      verify(!panel.opened, "the popout must give the keyboard back for the password")
 
-      // Failing to start says why in the popout and lets the parent try again.
+      // A failed update says why in the popout, keeps the shell running, and can be tried again.
       panel.open()
-      selfUpdateProc.stderr.text = "Could not open the update window."
+      selfUpdateProc.stderr.text = "error: details\nVesper 0.16.0-1 needs newer system libraries."
       selfUpdateProc.running = false
       selfUpdateProc.exited(1, 0)
-      compare(panel.localFeedback, "Could not open the update window.")
+      compare(panel.localFeedback, "Vesper 0.16.0-1 needs newer system libraries.")
       compare(updateNowBtn.enabled, true)
       verify(panel.opened)
 
-      // Once the update terminal is up, the popout gives the keyboard back for the password.
+      compare(svc.shellRestarting, false)
+
+      // Nothing to install yet: no shell restart.
       updateNowBtn.clicked()
+      selfUpdateProc.stdout.text = "Vesper is already up to date (0.15.2-1)."
       selfUpdateProc.running = false
       selfUpdateProc.exited(0, 0)
-      verify(!panel.opened)
+      compare(svc.shellRestarting, false)
+
+      // An installed update restarts the shell to load the new tray.
+      updateNowBtn.clicked()
+      selfUpdateProc.stdout.text = "Vesper updated from 0.15.2-1 to 0.16.0-1."
+      selfUpdateProc.running = false
+      selfUpdateProc.exited(0, 0)
+      compare(svc.shellRestarting, true)
 
       // 4. This PC and a Kid Laptop behind -> one click updates both
       svc.familyState = Object.assign({}, svc.familyState, {

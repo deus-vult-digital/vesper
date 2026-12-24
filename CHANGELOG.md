@@ -2,6 +2,16 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Update Now Updates Only Vesper (`packaging/vesper-self-update`, `vesperd`, `Service.qml`, `web/app.js`)**:
+  - **Update Now** in the tray and the Guardian Console, `vesperctl maint update-all`, and auto-update now install only the signed Vesper package. They previously ran a full system update.
+  - The update checks the package signature against the Deus Vult key and starts the new programs before installing them. If the new version needs newer system packages, it says so and keeps the installed version.
+  - **Full System Update** is now a separate button in **Setup → 04 · System Maintenance**. Auto-update no longer installs system updates.
+  - The Guardian Console shows **Update This PC** when it is opened from a parent desktop that is behind.
+  - Debian and Fedora computers on 0.17.1 or older need one full system update before Vesper can be updated on its own.
+
 ## [0.17.1] — 2026-12-24
 
 ### Security

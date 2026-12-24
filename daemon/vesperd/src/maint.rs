@@ -79,7 +79,7 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, parse_semver_triple};
+pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -330,8 +330,18 @@ fn parse_exit_file(dir: &Path, job_id: &str) -> Option<(i32, Option<String>)> {
     code.map(|c| (c, summary))
 }
 
+/// "Update Now" is sent as installing the `vesper` package, never as a system update. Spokes
+/// released before app-only updates already understand that action, so they update only Vesper too.
+pub const VESPER_PACKAGE: &str = "vesper";
+
 pub fn describe_job_action(job: &MaintJob) -> String {
     match job.action {
+        MaintAction::InstallPackage
+            if job.source != Some(PackageSource::Flatpak)
+                && job.package_name.as_deref() == Some(VESPER_PACKAGE) =>
+        {
+            "Update Vesper".to_string()
+        }
         MaintAction::CheckUpdates => "Check for updates".to_string(),
         MaintAction::SystemUpdate => "System & Omarchy update".to_string(),
         MaintAction::InstallPackage => format!(

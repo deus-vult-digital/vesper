@@ -349,6 +349,7 @@ async function startMockServer() {
   let activeTheme = DARK_THEME;
   let nextId = 50;
   const recordedGrants = [];
+  const recordedMaintJobs = [];
   const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 
   const readBody = (req) => new Promise((resolve) => {
@@ -445,6 +446,8 @@ async function startMockServer() {
         for (const kid of overview.children) {
           kid.app_rules = kid.app_rules.filter((r) => r.id !== segs[2]);
         }
+      } else if (segs[0] === 'api' && segs[1] === 'maint' && segs[2] === 'jobs' && req.method === 'POST') {
+        recordedMaintJobs.push(body);
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'grant' && req.method === 'POST') {
         recordedGrants.push({ username: segs[2], ...body });
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'web-rules' && req.method === 'POST') {
@@ -485,7 +488,7 @@ async function startMockServer() {
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, port: server.address().port, recordedGrants, overview };
+  return { server, port: server.address().port, recordedGrants, recordedMaintJobs, overview };
 }
 
 class CdpClient {
@@ -579,7 +582,7 @@ async function launchChrome(chromeBin) {
 
 async function main() {
   const chromeBin = findChrome();
-  const { server, port, recordedGrants, overview } = await startMockServer();
+  const { server, port, recordedGrants, recordedMaintJobs, overview } = await startMockServer();
   const { cdp, cleanup } = await launchChrome(chromeBin);
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -875,6 +878,17 @@ async function main() {
     assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS and Android devices must be excluded from imperative Linux package target dropdown');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
     assert.equal(setupCheck.hasLocalAiHost, true, '08 Local AI Sharing must show published host, models, and omp auto-approve option');
+    // Update Now updates only Vesper; the full system update is a separate, named button.
+    const clickMaya = (label) => cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop'));
+      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === '${label}')?.click();
+    })()`);
+    await clickMaya('Update Now');
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Queued Vesper update on maya-desktop'));
+    assert.deepEqual(recordedMaintJobs.at(-1), { device_id: 'maya-desktop', action: 'install_package', source: 'system', package_name: 'vesper' });
+    await clickMaya('Full System Update');
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Queued full system update on maya-desktop'));
+    assert.equal(recordedMaintJobs.at(-1).action, 'system_update');
     await cdp.eval(`(() => {
       const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
       const enableBtn = mayaAiRow && Array.from(mayaAiRow.querySelectorAll('button')).find((b) => b.textContent === 'Enable');
@@ -945,6 +959,22 @@ async function main() {
     await cdp.waitFor(() => document.querySelector('#tab-activity .bar-budget-line') !== null);
     const mobileKidActivityOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.equal(mobileKidActivityOverflow, 0, '390px narrow single-kid Activity must have zero horizontal overflow');
+
+    // 6. A console opened from a parent PC (?pc=) offers to update that PC only when it is behind.
+    const pcCardText = async (pc) => {
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?pc=${pc}` });
+      await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
+      return cdp.eval(`Array.from(document.querySelectorAll('#tab-overview .card')).find((c) => c.textContent.startsWith('This PC'))?.textContent || ''`);
+    };
+    assert.equal(await pcCardText('0.11.1'), '', 'A parent PC on the latest version must not be offered an update');
+    assert.equal(await pcCardText('%3Cimg%20src=x%3E'), '', 'An invalid ?pc= must be ignored');
+    assert.match(await pcCardText('0.10.9'), /v0\.11\.1 available.*v0\.10\.9.*only Vesper/, 'A parent PC that is behind must be offered an app-only update');
+    const pcOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    assert.equal(pcOverflow, 0, '390px This PC card must have zero horizontal overflow');
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-overview button')).find((b) => b.textContent === 'Update This PC').click()`);
+    await cdp.waitFor(() => document.getElementById('tab-overview').textContent.includes('Vesper update started'));
+    assert.equal(await cdp.eval('window.location.search'), '', 'Starting the update must drop the old version from the address');
+    cdp.errors = cdp.errors.filter((e) => !e.includes('vesper://update')); // No handler in the test browser.
 
     assert.deepEqual(cdp.errors, [], `Expected zero browser errors, got: ${cdp.errors.join('; ')}`);
     console.log('UI_SMOKE_OK: all 5 tabs, dark+light themes, 1280px+390px viewports, and interactive flows passed.');

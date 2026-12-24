@@ -241,7 +241,8 @@ Parent management is completely separate from machine-level Spoke sync. A kid's 
 
 Once logged in, **everything on your parent desktop targets the remote Hub automatically**:
 - The **Omarchy bar widget and popout** stream live Hub updates over SSE (`GET /api/events`) and show all children, pending unlock requests, quick time grants, family pause, and Focus controls.
-- **Update Now** in the popout updates this desktop through Omarchy Update (a terminal opens and asks for your password) and asks the Hub to update any kids' machines that are behind.
+- **Update Now** in the popout updates only Vesper, never the whole system. It asks for your password on this desktop, and asks the Hub to update Vesper on any kids' machines that are behind. If the new version needs newer system packages, it says so and keeps the installed version.
+- A Guardian Console opened from this desktop also shows **Update This PC** when this desktop is behind. A console opened another way, such as from a bookmark or a phone, can't update this desktop. In a terminal, run `vesper-self-update`.
 - **`vesper-console`** and the desktop launcher open the remote Hub's Guardian Console (using Tailscale HTTPS or a single-use launch ticket over LAN).
 - **`vesperctl`** commands (`status`, `grant`, `pause`, `focus`, `sync`, `maint`, `remote`, etc.) run against the remote Hub over `POST /api/rpc`. Pass `--local` anytime to inspect the local daemon, or run `vesperctl logout` to disconnect.
 
@@ -303,17 +304,18 @@ vesperctl remote disable alex
 
 ## 10. Remote System Updates & App Installs (No Kid Sudo Required)
 
-Guardians can check for updates, run unattended Omarchy/system and Flatpak updates, enable idle-only Vesper auto-updates, install or remove approved packages (`pacman`, `apt`, `dnf`, or Flathub), and reboot either the local machine or any paired Spoke from **Setup → 04 · System Maintenance** or `vesperctl maint`:
+Guardians can update only Vesper (**Update Now**), check for updates, run unattended Omarchy/system and Flatpak updates (**Full System Update**), enable idle-only Vesper auto-updates, install or remove approved packages (`pacman`, `apt`, `dnf`, or Flathub), and reboot either the local machine or any paired Spoke from **Setup → 04 · System Maintenance** or `vesperctl maint`:
 
 - **Privilege isolation**: `vesperd.service` stays locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes`. Maintenance runs in an isolated PID 1 unit (`vesper-maint@<job-id>.service` → `/usr/bin/vesper-maint-runner`, `KillMode=process`) so upgrades survive daemon restarts.
+- **App-only updates**: **Update Now**, `update-all`, and auto-update install only the signed Vesper package (or the checksum-verified release on other distros). They don't refresh package lists or touch other packages. Debian and Fedora machines on Vesper 0.17.1 or older need one **Full System Update** first.
 - **Strict validation**: Package names and Flatpak reverse-DNS IDs are validated against strict allowlists; arbitrary shell commands are never accepted.
 
 ```bash
 vesperctl maint status
 vesperctl maint check [--device alex-laptop]
 vesperctl maint check-release
-vesperctl maint update [--device alex-laptop]
-vesperctl maint update-all [--all]
+vesperctl maint update [--device alex-laptop]   # full system update
+vesperctl maint update-all [--all]              # only Vesper
 vesperctl maint auto-update --enable
 vesperctl maint install blender [--device alex-laptop]
 vesperctl maint install org.gimp.GIMP --source flatpak [--device alex-laptop]

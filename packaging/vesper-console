@@ -16,6 +16,28 @@ notify_err() {
   fi
 }
 
+tray_version() {
+  sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' /usr/share/vesper/omarchy-plugin/manifest.json 2>/dev/null | head -n 1
+}
+
+# The Guardian Console's "Update Now" for this PC opens vesper://update. A web page can only
+# ask: the link carries no options, and vesper-self-update asks for the administrator password.
+if [[ "${1:-}" == vesper:* ]]; then
+  if [[ "${1%/}" != "vesper://update" ]]; then
+    notify_err "Unknown Vesper link."
+    exit 2
+  fi
+  before="$(tray_version)"
+  code=0
+  result="$(vesper-self-update 2>&1)" || code=$?
+  notify_err "${result##*$'\n'}"
+  if (( code == 0 )) && [[ "$(tray_version)" != "$before" ]] && command -v omarchy-restart-shell >/dev/null 2>&1; then
+    # Load the new tray, as the tray's own Update Now does.
+    systemd-run --user --no-block --collect omarchy-restart-shell
+  fi
+  exit "$code"
+fi
+
 route="${1:-}"
 route="${route#\#}"
 route="${route#/}"

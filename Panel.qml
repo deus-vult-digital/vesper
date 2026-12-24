@@ -161,7 +161,7 @@ Ui.Panel {
     target: root.famService
     ignoreUnknownSignals: true
     function onRequestSent(ok, message) {
-      root.localFeedback = Model.sanitizePlainText(message, 120)
+      root.localFeedback = Model.sanitizePlainText(message, 200)
     }
     function onPanelCommand(action) {
       if (action === "close") {
@@ -573,8 +573,10 @@ Ui.Panel {
                 visible: root.updateSummary && root.updateSummary.canUpdateNow === true
                 width: (parent.width - Style.space(6)) / 2
                 active: true
-                enabled: !root.famService || (!root.famService.actionBusy && !root.famService.selfUpdateStarting)
-                text: (root.updateSummary && root.updateSummary.updateCount > 1)
+                enabled: !root.famService || (!root.famService.actionBusy && !root.famService.selfUpdating)
+                text: (root.famService && root.famService.selfUpdating)
+                  ? strings.t("update.installing")
+                  : (root.updateSummary && root.updateSummary.updateCount > 1)
                   ? root.updateSummary.actionLabel
                   : strings.t("update.installAction")
                 onClicked: {

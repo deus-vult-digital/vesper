@@ -1113,6 +1113,12 @@ pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
     pkg_manager.eq_ignore_ascii_case("nixos")
 }
 
+/// True when a machine can't update only Vesper yet. Releases up to 0.17.1 look for a `vesper`
+/// package in apt or dnf, which doesn't exist; there, only a full system update brings a newer Vesper.
+pub fn needs_system_update_for_vesper(pkg_manager: &str, device_version: &str) -> bool {
+    matches!(pkg_manager, "apt" | "dnf") && !is_newer_semver(device_version, "0.17.1")
+}
+
 /// True when a fleet machine's installed Vesper version is strictly behind the target version.
 ///
 /// A machine already on (or ahead of) the latest release is never treated as behind merely
@@ -1175,7 +1181,10 @@ pub fn build_outdated_devices(
         }
         let declarative =
             is_declarative_pkg_manager(&dev.pkg_manager) || dev.distro.eq_ignore_ascii_case("nixos");
-        let can_remote_update = dev.online && dev.platform.is_linux() && !declarative;
+        let can_remote_update = dev.online
+            && dev.platform.is_linux()
+            && !declarative
+            && (dev.is_local || !needs_system_update_for_vesper(&dev.pkg_manager, current_version));
         out.push(OutdatedDeviceInfo {
             device_id: dev.device_id.clone(),
             device_name: dev.device_name.clone(),

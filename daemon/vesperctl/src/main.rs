@@ -254,7 +254,9 @@ enum BankCliAction {
 enum MaintCliAction {
     Status,
     Check { #[arg(long)] device: Option<String> },
+    /// Run a full system update on one machine.
     Update { #[arg(long)] device: Option<String> },
+    /// Update only Vesper on every online machine that is behind.
     UpdateAll { #[arg(long)] all: bool },
     CheckRelease,
     AutoUpdate {
@@ -1336,15 +1338,18 @@ fn append_console_route(url: &str, route: Option<&str>) -> String {
 async fn run_console_url(transport: &Transport, route: Option<&str>, as_json: bool) -> Result<(), String> {
     let url = match transport {
         Transport::Remote { hub_url, .. } => {
+            // The Hub doesn't know this desktop, so tell the page which Vesper it runs. The page can
+            // then offer to update it through the vesper://update link that vesper-console handles.
+            let page = format!("{}/?pc={}", hub_url.trim_end_matches('/'), env!("CARGO_PKG_VERSION"));
             if hub_url.starts_with("https://") {
-                append_console_route(hub_url, route)
+                append_console_route(&page, route)
             } else {
                 // On LAN HTTP, mint a short-lived launch ticket via Guardian RPC so the browser signs in cleanly.
                 let base = match send_request(transport, &Request::IssueWebTicket).await {
                     Ok(Response::Ok { data: ResponseData::WebTicket { ticket, .. } }) => {
-                        format!("{}/#ticket={ticket}", hub_url.trim_end_matches('/'))
+                        format!("{page}#ticket={ticket}")
                     }
-                    _ => hub_url.clone(),
+                    _ => page,
                 };
                 append_console_route(&base, route)
             }
@@ -1666,7 +1671,7 @@ fn format_status_update_lines(
         && is_newer_semver(target_ver, cv)
     {
         lines.push(format!(
-            "Vesper v{target_ver} available for this PC (installed v{cv}) — update via your system package manager"
+            "Vesper v{target_ver} available for this PC (installed v{cv}) — run 'vesper-self-update'"
         ));
     }
 
@@ -1684,6 +1689,8 @@ fn format_status_update_lines(
                         ", updates in app"
                     } else if !d.online {
                         ", offline"
+                    } else if !d.can_remote_update {
+                        ", needs one full system update"
                     } else {
                         ""
                     };
@@ -1989,7 +1996,7 @@ fn print_human(data: &ResponseData) {
         ResponseData::MaintBatch { jobs } => {
             if jobs.is_empty() { println!("All machines are already up to date (0 jobs queued)."); }
             else {
-                println!("Queued system updates on {} machine(s):", jobs.len());
+                println!("Queued Vesper updates on {} machine(s):", jobs.len());
                 for j in jobs { println!("  {} ({}) -> {:?}", j.device_name, j.id, j.status); }
             }
         }
@@ -2609,6 +2616,10 @@ mod tests {
         assert_eq!(
             append_console_route("http://192.168.1.50:8480/#ticket=abc123", Some("#settings/access")),
             "http://192.168.1.50:8480/#ticket=abc123&next=settings/access"
+        );
+        assert_eq!(
+            append_console_route("https://hub.example.ts.net:8443/?pc=0.17.1", Some("settings/maint")),
+            "https://hub.example.ts.net:8443/?pc=0.17.1#settings/maint"
         );
         assert_eq!(
             append_console_route("https://hub.example.ts.net:8443", Some("bad route;drop")),
