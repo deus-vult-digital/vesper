@@ -13,9 +13,9 @@ val cargoVersion: String = run {
     if (cargoFile.exists()) {
         val match = Regex("""^version\s*=\s*"([^"]+)"""", RegexOption.MULTILINE)
             .find(cargoFile.readText())
-        match?.groupValues?.get(1) ?: "0.17.1"
+        match?.groupValues?.get(1) ?: "0.18.0"
     } else {
-        "0.17.1"
+        "0.18.0"
     }
 }
 

@@ -8,8 +8,8 @@ Security fixes are released on the latest minor release line:
 
 | Version | Supported |
 | ------- | --------- |
-| `0.17.x` (latest) | Yes |
-| `< 0.17.0` | No |
+| `0.18.x` (latest) | Yes |
+| `< 0.18.0` | No |
 
 ## Reporting a Vulnerability
 
