@@ -573,12 +573,12 @@ Ui.Panel {
                 visible: root.updateSummary && root.updateSummary.canUpdateNow === true
                 width: (parent.width - Style.space(6)) / 2
                 active: true
-                enabled: !root.famService || !root.famService.actionBusy
-                text: (root.updateSummary && root.updateSummary.updatableDevices && root.updateSummary.updatableDevices.length > 1)
+                enabled: !root.famService || (!root.famService.actionBusy && !root.famService.selfUpdateStarting)
+                text: (root.updateSummary && root.updateSummary.updateCount > 1)
                   ? root.updateSummary.actionLabel
                   : strings.t("update.installAction")
                 onClicked: {
-                  if (root.famService) root.famService.updateVesperFleet()
+                  if (root.famService) root.famService.updateNow()
                 }
               }
 

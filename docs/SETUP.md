@@ -241,6 +241,7 @@ Parent management is completely separate from machine-level Spoke sync. A kid's 
 
 Once logged in, **everything on your parent desktop targets the remote Hub automatically**:
 - The **Omarchy bar widget and popout** stream live Hub updates over SSE (`GET /api/events`) and show all children, pending unlock requests, quick time grants, family pause, and Focus controls.
+- **Update Now** in the popout updates this desktop through Omarchy Update (a terminal opens and asks for your password) and asks the Hub to update any kids' machines that are behind.
 - **`vesper-console`** and the desktop launcher open the remote Hub's Guardian Console (using Tailscale HTTPS or a single-use launch ticket over LAN).
 - **`vesperctl`** commands (`status`, `grant`, `pause`, `focus`, `sync`, `maint`, `remote`, etc.) run against the remote Hub over `POST /api/rpc`. Pass `--local` anytime to inspect the local daemon, or run `vesperctl logout` to disconnect.
 

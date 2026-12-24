@@ -37,6 +37,7 @@ package() {
   install -Dm755 daemon/target/release/vesper-pam-check "$pkgdir/usr/bin/vesper-pam-check"
   install -Dm755 packaging/vesper-console "$pkgdir/usr/bin/vesper-console"
   install -Dm755 packaging/vesper-remote-gliff "$pkgdir/usr/bin/vesper-remote-gliff"
+  install -Dm755 packaging/vesper-self-update "$pkgdir/usr/bin/vesper-self-update"
   install -Dm755 packaging/vesper-maint-runner "$pkgdir/usr/bin/vesper-maint-runner"
   install -Dm644 packaging/vesper.desktop "$pkgdir/usr/share/applications/vesper.desktop"
   install -Dm644 web/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vesper.svg"

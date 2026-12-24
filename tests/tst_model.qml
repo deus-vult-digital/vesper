@@ -929,7 +929,7 @@ TestCase {
     compare(nixSum.detailLine, "This PC is up to date (v0.16.0).")
 
     // 2. Remote parent PC itself behind (0.15.2) while remote Hub is already up to date (0.16.0):
-    //    flags this PC as behind, hides Update Now (Hub cannot update remote parent desktop),
+    //    flags this PC as behind, offers Update Now (this PC updates itself, not through the Hub),
     //    and does NOT misclassify remote Hub version as a local plugin/daemon mismatch.
     var selfBehind = Model.parseStatusResponse(JSON.stringify({
       type: "ok",
@@ -960,7 +960,10 @@ TestCase {
     var selfSum = Model.buildUpdateSummary(selfBehind, "0.15.2", "0.15.2")
     verify(selfSum.visible)
     verify(selfSum.localBehind)
-    verify(!selfSum.canUpdateNow)
+    verify(selfSum.canUpdateNow)
+    compare(selfSum.updateCount, 1)
+    compare(selfSum.updatableDevices.length, 0)
+    verify(selfSum.summaryLine.indexOf("password") !== -1)
     verify(selfSum.actionable)
     verify(Model.parentBarActive(selfBehind, "0.15.2", "0.15.2"))
     compare(selfSum.titleText, "This PC behind · v0.16.0")
@@ -1030,6 +1033,12 @@ TestCase {
     verify(mixSum.summaryLine.indexOf("Kid Laptop (v0.15.2)") !== -1)
     verify(mixSum.detailLine.indexOf("This PC is up to date (v0.16.0).") !== -1)
     verify(mixSum.detailLine.indexOf("Update Now updates Kid Laptop.") !== -1)
+
+    // This PC behind as well: the button counts it, and the card names everything it updates.
+    var bothSum = Model.buildUpdateSummary(Object.assign({}, mixedFleet, { clientVersion: "0.15.2" }), "0.15.2", "0.15.2")
+    compare(bothSum.updateCount, 2)
+    compare(bothSum.actionLabel, "Update 2 PCs")
+    verify(bothSum.detailLine.indexOf("Update Now updates This PC, Kid Laptop.") !== -1)
 
     // 4. All machines on 0.16.0 -> completely hidden and calm
     var allCurrent = Model.parseStatusResponse(JSON.stringify({

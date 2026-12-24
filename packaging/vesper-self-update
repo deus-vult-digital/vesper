@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Updates this Omarchy PC from the Vesper tray's "Update Now".
+#
+#   vesper-self-update <version>
+#       Opens Omarchy Update in its usual floating terminal and returns once that
+#       terminal is running. Omarchy Update asks for the sudo password there,
+#       refreshes the package databases, and restarts the shell when it is done.
+#
+#   vesper-self-update --run <version> <started-file>
+#       Runs inside that terminal and reports a failed update as a notification.
+
+readonly MANUAL_HINT="Run 'omarchy update' in a terminal instead."
+readonly START_TIMEOUT_SECS=15
+
+installed_version() {
+  pacman -Q vesper 2>/dev/null | sed -E 's/^vesper ([0-9.]+)-.*/\1/' || true
+}
+
+# True when version $1 is the same as or newer than $2.
+version_reached() {
+  [[ -n "$1" && "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+notify_failure() {
+  echo "vesper-self-update: $2" >&2 || true # The terminal may already be gone.
+  notify-send -a Vesper -u critical -- "$1" "$2" >/dev/null 2>&1 || true
+}
+
+run_update() {
+  local target="$1" code=0 now
+  : > "$2"
+
+  # Closing the window hangs up this script too; report that instead of vanishing.
+  trap 'notify_failure "Vesper update stopped" "The update window was closed before Omarchy Update finished."; exit 129' HUP
+
+  # -y skips only the "Ready to update?" screen, because the tray click already
+  # answered it. UNATTENDED=0 keeps Omarchy's package conflict and reboot questions.
+  OMARCHY_UPDATE_UNATTENDED=0 omarchy-update -y || code=$?
+  (( code != 130 )) || return 130 # Ctrl-C: the user cancelled.
+
+  now="$(installed_version)"
+  if version_reached "$now" "$target"; then
+    (( code == 0 )) || notify_failure "Omarchy Update had a problem" \
+      "Vesper is now v$now, but the rest of the update did not finish. See /tmp/omarchy-update.log."
+  elif (( code != 0 )); then
+    notify_failure "Vesper update failed" \
+      "This PC is still on v${now:-unknown}. See /tmp/omarchy-update.log, or click Update Now to try again."
+  else
+    notify_failure "Vesper was not updated" \
+      "Omarchy Update finished, but this PC is still on Vesper v${now:-unknown}. Check the [deusvult] repository in /etc/pacman.conf."
+    code=1
+  fi
+  return "$code"
+}
+
+open_terminal() {
+  local target="$1" dir cmd
+  if ! command -v omarchy-update >/dev/null 2>&1 \
+    || ! command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+    echo "Omarchy Update was not found on this PC." >&2
+    return 1
+  fi
+
+  dir="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$dir'" EXIT
+  printf -v cmd '%q ' "$(readlink -f "${BASH_SOURCE[0]}")" --run "$target" "$dir/started"
+
+  # Detached, so the update survives the shell restart it ends with.
+  setsid -f omarchy-launch-floating-terminal-with-presentation "$cmd" >/dev/null 2>&1 </dev/null
+
+  local deadline=$((SECONDS + START_TIMEOUT_SECS))
+  while (( SECONDS < deadline )); do
+    [[ ! -e "$dir/started" ]] || return 0
+    sleep 0.1
+  done
+  echo "Could not open the update window. $MANUAL_HINT" >&2
+  return 1
+}
+
+main() {
+  if [[ -d /usr/share/omarchy/bin ]]; then
+    export PATH="$PATH:/usr/share/omarchy/bin"
+  fi
+
+  local mode=open
+  if [[ "${1:-}" == "--run" ]]; then
+    mode=run
+    shift
+  fi
+  if [[ ! "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$mode" == run && -z "${2:-}" ]]; then
+    echo "Usage: vesper-self-update <version>" >&2
+    return 2
+  fi
+
+  if [[ "$mode" == run ]]; then
+    run_update "$1" "$2"
+  else
+    open_terminal "$1"
+  fi
+}
+
+# One line, so bash has read the whole script before pacman replaces it mid-update.
+main "$@"; exit $?

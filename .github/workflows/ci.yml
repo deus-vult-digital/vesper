@@ -76,7 +76,7 @@ jobs:
           fi
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner android/build-rust.sh
+          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner packaging/vesper-self-update android/build-rust.sh
           node --check web/app.js
           node --check web/sw.js
           node --check tests/ui-smoke.mjs

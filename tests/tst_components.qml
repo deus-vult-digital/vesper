@@ -537,7 +537,7 @@ Item {
       compare(updateNowBtn.visible, true)
       compare(updateTitle.text, "Vesper v0.16.0 · 2 machines behind")
 
-      // 3. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0 -> shows This PC behind, hides Update Now
+      // 3. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0 -> Update Now updates this PC, not the Hub's fleet
       svc.manifest = ({ id: "dev.deusvult.vesper", version: "0.15.2" })
       svc.familyState = Object.assign({}, svc.familyState, {
         daemonVersion: "0.16.0",
@@ -555,9 +555,46 @@ Item {
       compare(panel.hasUpstreamUpdate, true)
       compare(panel.hasActionableUpdate, true)
       compare(panel.barLabel, "\u2191")
-      compare(updateNowBtn.visible, false)
+      compare(updateNowBtn.visible, true)
       compare(updateTitle.text, "This PC behind · v0.16.0")
       compare(panel.footerVersionLabel, "app.title v0.15.2 · Hub v0.16.0")
+
+      var actionProc = findChild(svc, "actionProc")
+      var selfUpdateProc = findChild(svc, "selfUpdateProc")
+      verify(actionProc !== null && selfUpdateProc !== null)
+      updateNowBtn.clicked()
+      compare(selfUpdateProc.command, ["env", "vesper-self-update", "0.16.0"])
+      verify(selfUpdateProc.running)
+      verify(!actionProc.running, "must not ask the Hub when only this PC is behind")
+      compare(updateNowBtn.enabled, false)
+
+      // Failing to start says why in the popout and lets the parent try again.
+      panel.open()
+      selfUpdateProc.stderr.text = "Could not open the update window."
+      selfUpdateProc.running = false
+      selfUpdateProc.exited(1, 0)
+      compare(panel.localFeedback, "Could not open the update window.")
+      compare(updateNowBtn.enabled, true)
+      verify(panel.opened)
+
+      // Once the update terminal is up, the popout gives the keyboard back for the password.
+      updateNowBtn.clicked()
+      selfUpdateProc.running = false
+      selfUpdateProc.exited(0, 0)
+      verify(!panel.opened)
+
+      // 4. This PC and a Kid Laptop behind -> one click updates both
+      svc.familyState = Object.assign({}, svc.familyState, {
+        releaseOutdatedDevices: [
+          { deviceId: "kid-1", deviceName: "Kid Laptop", currentVersion: "0.15.2", isHub: false, online: true, platform: "linux", pkgManager: "pacman", declarative: false, canRemoteUpdate: true, updating: false }
+        ]
+      })
+      wait(10)
+      compare(updateNowBtn.text, "Update 2 PCs")
+      updateNowBtn.clicked()
+      verify(selfUpdateProc.running)
+      verify(actionProc.running)
+      compare(actionProc.command, ["vesperctl", "--json", "maint", "update-all"])
 
       panel.destroy()
       svc.destroy()

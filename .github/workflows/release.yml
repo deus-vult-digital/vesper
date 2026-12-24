@@ -91,7 +91,7 @@ jobs:
 
       - name: Check shell scripts and PWA JS syntax
         run: |
-          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner
+          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner packaging/vesper-self-update
           node --check web/app.js
           node --check web/sw.js
 
@@ -147,6 +147,7 @@ jobs:
           install -m 0755 packaging/vesper-console "${STAGE_DIR}/packaging/vesper-console"
           install -m 0755 packaging/vesper-remote-gliff "${STAGE_DIR}/packaging/vesper-remote-gliff"
           install -m 0755 packaging/vesper-maint-runner "${STAGE_DIR}/packaging/vesper-maint-runner"
+          install -m 0755 packaging/vesper-self-update "${STAGE_DIR}/packaging/vesper-self-update"
           install -m 0644 packaging/vesper.desktop "${STAGE_DIR}/packaging/vesper.desktop"
           install -m 0644 packaging/vesperd.service "${STAGE_DIR}/packaging/vesperd.service"
           install -m 0644 packaging/vesper-maint@.service "${STAGE_DIR}/packaging/vesper-maint@.service"
@@ -166,7 +167,7 @@ jobs:
           "${STAGE_DIR}/bin/vesperd" --help >/dev/null
           "${STAGE_DIR}/bin/vesperctl" --help >/dev/null
           "${STAGE_DIR}/bin/vesper-pam-check" --help >/dev/null
-          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/install-omarchy.sh" "${STAGE_DIR}/packaging/install-linux.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff" "${STAGE_DIR}/packaging/vesper-maint-runner"
+          bash -n "${STAGE_DIR}/packaging/install.sh" "${STAGE_DIR}/packaging/install-omarchy.sh" "${STAGE_DIR}/packaging/install-linux.sh" "${STAGE_DIR}/packaging/vesper-console" "${STAGE_DIR}/packaging/vesper-remote-gliff" "${STAGE_DIR}/packaging/vesper-maint-runner" "${STAGE_DIR}/packaging/vesper-self-update"
 
           ARCHIVE="${PKG_NAME}.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner \

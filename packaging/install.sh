@@ -55,6 +55,7 @@ if [[ "$ACTION" == "uninstall" ]]; then
     "$BIN_DIR/vesper-pam-check" \
     "$BIN_DIR/vesper-console" \
     "$BIN_DIR/vesper-remote-gliff" \
+    "$BIN_DIR/vesper-self-update" \
     "$BIN_DIR/vesper-maint-runner" \
     "$SHARE_DIR/applications/vesper.desktop" \
     "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg" \
@@ -95,6 +96,7 @@ if (( HEADLESS == 0 )); then
   install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
   install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
   install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
+  install -Dm755 "$ROOT/packaging/vesper-self-update" "$BIN_DIR/vesper-self-update"
   install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"
   install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
   install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf

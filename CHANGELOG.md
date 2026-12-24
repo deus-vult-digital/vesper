@@ -2,6 +2,13 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Update Now on Parent Desktops Signed In to a Remote Hub (`Service.qml`, `Panel.qml`, `lib/Model.js`, `packaging/vesper-self-update`)**:
+  - **Update Now** now updates the parent computer itself. It previously only asked the Hub to update its own machines, so a parent desktop outside that list was never updated, and the button was missing when only that desktop was behind.
+  - The click opens Omarchy Update in its usual terminal, which asks for the password and restarts the shell when it finishes. A notification explains when the update fails, stops early, or leaves Vesper on the old version.
+
 ## [0.17.0] — 2026-12-24
 
 ### Added
