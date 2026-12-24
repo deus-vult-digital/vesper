@@ -2,6 +2,24 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.17.0] — 2026-12-24
+
+### Added
+- **Omarchy Local AI Sharing (`vesper-core`, `vesperd`, `vesperctl ai`, `web/app.js`, Omarchy plugin, `docs/SETUP.md`)**:
+  - Added zero-SSH household sharing of Omarchy local AI models (`omarchy-local-ai`) over Tailscale while keeping `vesperd.service` sandboxing unchanged.
+  - Added Local AI host/policy/grant protocol types, `LocalAiChanged` events, `local_ai_host` and `child_local_ai` SQLite tables, strict host/DNS/recipe/key validators, and `SO_PEERCRED`-scoped `GetMyLocalAiGrant` (never exposing the host key in status, events, `ShellIpc`, or HTTP responses).
+  - Synced per-child Local AI grants across Hub and Spokes, enforcing Spoke wheel-child demotion and wiping cached host keys on Spokes when no child is enabled or on unpair.
+  - Added `vesperctl ai` (`status`, `publish`, `clear`, `enable`, `disable`, `apply`, `launch`, `harnesses`) to manage `~/.config/omarchy/agent-local/remotes/<host>.{json,key}` (`0600`, `vesper_managed`, no SSH), run `omarchy-local-ai network --write` for `pi`, generate `~/.omp/agent/extensions/vesper-local-ai.ts` for `omp` without embedding keys, and launch `omp` without `--auto-approve` by default.
+  - Added the collapsible **08 · Local AI Sharing** card in **Guardian Console → Setup** (`#settings/local_ai`) with published host status, shared model pills, Unpublish action, per-child enable/disable toggle, recipe allowlist, default harness selector (`Auto`, `Pi`, `OMP`), and opt-in `omp --auto-approve`.
+  - Wired the Omarchy bar plugin (`Service.qml`, `Panel.qml`, `lib/Model.js`) to auto-republish on parent Hub sessions when local AI status changes, auto-apply on child sessions, and surface a quiet Local AI section with model status rows, `Pi | OMP` selector, and 1-click launch when enabled and unlocked.
+
+### Fixed
+- **Truthful Parent Tray Update Status & Fleet Queueing (`vesper-core`, `vesperd`, `vesperctl`, `lib/Model.js`, `Service.qml`, `Panel.qml`, `web/app.js`)**:
+  - Exposed per-machine fleet update status (`hub_device_name`, `fleet_checked`, `outdated_devices`) in `VesperReleaseInfo` and client/remote metadata (`client_version`, `remote_hub`) in `ResponseData::Status`, with a legacy-Hub fallback in `vesperctl status` that synthesizes the same breakdown from `GetMaintStatus` and `SyncStatus`.
+  - Updated the Omarchy parent tray and `vesperctl status` to name which machines are behind, distinguish declarative NixOS and self-managed hosts, confirm when this computer is already up to date, label the version footer as `Hub v…` on remote parent desktops, and hide **Update Now** (keeping the bar icon calm) when no behind fleet machine can be remotely updated.
+  - Added local-package update detection for remote parent desktops against the latest release without misreporting a newer remote Hub version as a local plugin/daemon mismatch.
+  - Switched fleet version checks in `UpdateAllDevices` and the Guardian Console from `!= hub_ver` to strict semver comparison and tracked queued maintenance jobs in `active_job_id`, so Spokes already on the latest release (or already queued) are never picked for an update again on repeated clicks.
+
 ## [0.16.0] — 2026-12-22
 
 ### Added

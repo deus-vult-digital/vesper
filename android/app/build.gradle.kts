@@ -13,16 +13,16 @@ val cargoVersion: String = run {
     if (cargoFile.exists()) {
         val match = Regex("""^version\s*=\s*"([^"]+)"""", RegexOption.MULTILINE)
             .find(cargoFile.readText())
-        match?.groupValues?.get(1) ?: "0.16.0"
+        match?.groupValues?.get(1) ?: "0.17.0"
     } else {
-        "0.16.0"
+        "0.17.0"
     }
 }
 
 val computedVersionCode: Int = run {
     val parts = cargoVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
     val major = parts.getOrElse(0) { 0 }
-    val minor = parts.getOrElse(1) { 16 }
+    val minor = parts.getOrElse(1) { 17 }
     val patch = parts.getOrElse(2) { 0 }
     major * 10000 + minor * 100 + patch
 }
