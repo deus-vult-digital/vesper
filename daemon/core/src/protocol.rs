@@ -740,7 +740,7 @@ pub struct SyncHeartbeatResponse {
     /// connectivity to the new Hub with their existing sync token and switch over automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_hub_url: Option<String>,
-    /// Optional Omarchy Local AI host bundle synced to Linux Spokes when at least one child is enabled.
+    /// Optional Omarchy Local AI host bundle synced to a Linux Spoke when a child enrolled on it is enabled.
     /// `None` clears any cached host key on Spokes.
     #[serde(default)]
     pub local_ai_host: Option<LocalAiHostBundle>,

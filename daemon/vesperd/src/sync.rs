@@ -564,9 +564,12 @@ pub fn handle_hub_heartbeat(
             .list_queued_maint_jobs_for_device(req.device_id.trim())
             .unwrap_or_default();
         let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
-        let local_ai_host = if req.platform == DevicePlatform::Linux
-            && store.any_child_local_ai_enabled().unwrap_or(false)
-        {
+        // Spokes report usage for every enrolled child, idle or not, so `usage_today` lists who
+        // is enrolled on this device. (`local_users` omits admin accounts.)
+        let device_has_local_ai_child = bundles
+            .iter()
+            .any(|b| b.local_ai.enabled && req.usage_today.iter().any(|u| u.username == b.username));
+        let local_ai_host = if req.platform == DevicePlatform::Linux && device_has_local_ai_child {
             store.get_local_ai_host().ok().flatten()
         } else {
             None
@@ -2127,5 +2130,60 @@ mod tests {
             Response::Ok { data: ResponseData::LocalAiGrant(grant) } => assert!(grant.is_none()),
             other => panic!("unexpected post-revoke grant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_ai_key_goes_only_to_laptops_with_an_enabled_child() {
+        use vesper_common::protocol::{ChildLocalAiPolicy, LocalAiModelInfo};
+
+        let hub = DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30);
+        let laptop = |device_id: &str, uid: u32, username: &str| {
+            let store = vesper_common::db::Store::open_in_memory().unwrap();
+            store.add_child(uid, username, username).unwrap();
+            let mut spoke = DaemonState::new(store, 15, 30);
+            spoke.sync.role = SyncRole::Spoke;
+            spoke.sync.device_id = device_id.into();
+            spoke
+        };
+        let alex_laptop = laptop("spoke-alex", 2001, "alex");
+        let maya_laptop = laptop("spoke-maya", 2002, "maya");
+        let set_enabled = |uid: u32, enabled: bool| {
+            let policy = ChildLocalAiPolicy { enabled, ..Default::default() };
+            hub.lock_store().set_child_local_ai(uid, &policy).unwrap();
+        };
+        // Neither child has any usage today, so an idle child must still count as enrolled.
+        let has_key_after_sync = |spoke: &DaemonState| {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke)).unwrap();
+            apply_spoke_bundle(spoke, resp).unwrap();
+            spoke.lock_store().get_local_ai_host().unwrap().is_some()
+        };
+
+        {
+            let store = hub.lock_store();
+            store.add_child(1001, "alex", "Alex").unwrap();
+            store.add_child(1002, "maya", "Maya").unwrap();
+            let model = LocalAiModelInfo {
+                recipe: "qwen3.8-27b-gufo".into(),
+                name: "Qwen3.8 27B".into(),
+                vendor: "qwen".into(),
+                unit: "active".into(),
+                ctx: None,
+                max_tokens: None,
+                input: vec!["text".into()],
+            };
+            store
+                .upsert_local_ai_host("dad-spark", "dad-spark.tail1234.ts.net", "host_key_1234567890", &[model])
+                .unwrap();
+        }
+
+        set_enabled(1001, true);
+        assert!(has_key_after_sync(&alex_laptop));
+        assert!(!has_key_after_sync(&maya_laptop), "no enabled child is enrolled on Maya's laptop");
+
+        // Moving access from Alex to Maya wipes Alex's laptop even though a child is still enabled.
+        set_enabled(1001, false);
+        set_enabled(1002, true);
+        assert!(!has_key_after_sync(&alex_laptop));
+        assert!(has_key_after_sync(&maya_laptop));
     }
 }

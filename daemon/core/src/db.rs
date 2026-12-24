@@ -1947,15 +1947,6 @@ impl Store {
         Ok(true)
     }
 
-    pub fn any_child_local_ai_enabled(&self) -> DbResult<bool> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM child_local_ai WHERE enabled != 0",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
-    }
-
     // --- Remote System & App Maintenance ---
 
     pub fn create_maint_job(&self, job: &MaintJob) -> DbResult<()> {
