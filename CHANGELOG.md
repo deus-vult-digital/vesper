@@ -2,9 +2,17 @@
 
 All notable changes to **Vesper** are documented in this file.
 
-## [Unreleased]
+## [0.17.1] — 2026-12-24
+
+### Security
+- **Local AI Key Sent to Laptops Where Local AI Was Off (`vesperd`)**:
+  - Vesper 0.17.0 could send a shared model's access key to laptops where Local AI was off. Once any child had Local AI on, a 0.17.0 Hub sent the key to every paired Linux laptop running 0.17.0. Earlier versions and Android tablets are not affected.
+  - **Updating the Hub to 0.17.1 fixes this.** The Hub now sends the key only to laptops where an enrolled child has Local AI on. Other laptops delete their copy at their next sync, even if they still run 0.17.0.
+  - If someone may have copied the key from a laptop, replace it on the computer that shares the models. See "Soft vs. hard revocation" in `docs/SETUP.md`.
 
 ### Fixed
+- **Local AI Model Details (`vesperctl ai publish`)**:
+  - Shared models now include their output limit and whether they accept images. They were previously listed as text-only with no output limit. Update the computer that shares the models, then run `vesperctl ai publish` there if the list does not refresh by itself.
 - **Update Now on Parent Desktops Signed In to a Remote Hub (`Service.qml`, `Panel.qml`, `lib/Model.js`, `packaging/vesper-self-update`)**:
   - **Update Now** now updates the parent computer itself. It previously only asked the Hub to update its own machines, so a parent desktop outside that list was never updated, and the button was missing when only that desktop was behind.
   - The click opens Omarchy Update in its usual terminal, which asks for the password and restarts the shell when it finishes. A notification explains when the update fails, stops early, or leaves Vesper on the old version.
