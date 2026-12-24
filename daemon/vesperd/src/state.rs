@@ -21,13 +21,13 @@ use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
-    DeviceMaintStatus, ErrorCode, Event, FocusModeState, Grant, GrantKind, InstalledApp,
-    LocalAiAdminStatus, LocalAiModelInfo, LockReason, LoginDecision, MaintAction, MaintJob,
-    MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource, RemoteChildAccess,
-    RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame, Response,
-    ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
+    DeviceMaintStatus, DeviceRecord, ErrorCode, Event, FocusModeState, Grant, GrantKind,
+    InstalledApp, LocalAiAdminStatus, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
+    MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
+    RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
+    Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
     TimeRequest, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
-    WebRuleAction,
+    WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
@@ -178,6 +178,8 @@ pub struct DaemonState {
     last_web_scan: Mutex<Option<Instant>>,
     web_scan_seen: Mutex<HashMap<u32, bool>>,
     last_web_blocked_fingerprint: Mutex<String>,
+    #[cfg(test)]
+    pub local_pkg_manager_override: Option<String>,
 }
 
 impl DaemonState {
@@ -232,6 +234,8 @@ impl DaemonState {
             last_web_scan: Mutex::new(None),
             web_scan_seen: Mutex::new(HashMap::new()),
             last_web_blocked_fingerprint: Mutex::new(String::new()),
+            #[cfg(test)]
+            local_pkg_manager_override: None,
         }
     }
 
@@ -316,6 +320,13 @@ impl DaemonState {
             return self.sync.role;
         }
         let store = self.lock_store();
+        self.effective_sync_role_with_store(&store)
+    }
+
+    fn effective_sync_role_with_store(&self, store: &Store) -> SyncRole {
+        if self.sync.role != SyncRole::Standalone {
+            return self.sync.role;
+        }
         if store.get_setting(SETTING_HUB_ENABLED).ok().flatten().as_deref() == Some("true") {
             SyncRole::Hub
         } else if store.get_setting(SETTING_SPOKE_ENABLED).ok().flatten().as_deref() == Some("true") {
@@ -1701,9 +1712,9 @@ impl DaemonState {
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false }),
                 Err(e) => db_err(e),
             };
         }
@@ -1733,10 +1744,10 @@ impl DaemonState {
         let release = if caller_is_child {
             None
         } else {
-            Some(self.build_release_info(&store))
+            Some(Box::new(self.build_release_info(&store)))
         };
         let local_ai_published = !caller_is_child && store.get_local_ai_host().ok().flatten().is_some();
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, children: statuses, pending_requests, release, local_ai_published })
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, children: statuses, pending_requests, release, local_ai_published })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {
@@ -2454,16 +2465,58 @@ impl DaemonState {
         Response::ok(ResponseData::RemoteSessionRecorded { active: false, guardian_name: clean_guardian })
     }
 
-    pub fn build_maint_overview(&self) -> MaintOverview {
-        let store = self.lock_store();
+    fn collect_fleet_maint_devices(
+        &self,
+        store: &Store,
+        probe_fresh_local: bool,
+    ) -> (Vec<DeviceMaintStatus>, Vec<DeviceRecord>) {
         let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
         let sync_devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
         let online_map: HashMap<String, bool> = sync_devices.iter().map(|d| (d.device_id.clone(), d.online)).collect();
 
+        let active_job_for = |dev_id: &str| -> Option<String> {
+            store
+                .list_running_maint_jobs_for_device(dev_id)
+                .ok()
+                .and_then(|v| v.into_iter().next().map(|j| j.id))
+                .or_else(|| {
+                    store
+                        .list_queued_maint_jobs_for_device(dev_id)
+                        .ok()
+                        .and_then(|v| v.into_iter().next().map(|j| j.id))
+                })
+        };
+
         let existing_local = store.get_device_maint_status(&self.sync.device_id).ok().flatten();
-        let local_active = store.list_running_maint_jobs_for_device(&self.sync.device_id).ok().and_then(|v| v.into_iter().next().map(|j| j.id));
-        let local_status = probe_local_maint_status(&self.sync.device_id, &self.sync.device_name, existing_local.as_ref(), local_active);
-        let _ = store.upsert_device_maint_status(&local_status);
+        let local_active = active_job_for(&self.sync.device_id);
+        let had_existing_local = existing_local.is_some();
+        #[allow(unused_mut)]
+        let mut local_status = match (probe_fresh_local, existing_local) {
+            (false, Some(mut st)) => {
+                st.device_name = self.sync.device_name.clone();
+                st.is_local = true;
+                st.online = true;
+                st.active_job_id = local_active;
+                st
+            }
+            (_, existing) => probe_local_maint_status(
+                &self.sync.device_id,
+                &self.sync.device_name,
+                existing.as_ref(),
+                local_active,
+            ),
+        };
+        #[cfg(test)]
+        if let Some(ref pm) = self.local_pkg_manager_override {
+            local_status.pkg_manager = pm.clone();
+            if is_declarative_pkg_manager(pm) {
+                local_status.distro = pm.to_ascii_lowercase();
+                local_status.is_omarchy = false;
+            }
+        }
+        if probe_fresh_local || !had_existing_local {
+            let _ = store.upsert_device_maint_status(&local_status);
+        }
 
         let mut devices = vec![local_status];
         let mut seen = HashSet::from([self.sync.device_id.clone()]);
@@ -2473,10 +2526,13 @@ impl DaemonState {
             {
                 st.is_local = false;
                 st.online = online;
+                if st.active_job_id.is_none() {
+                    st.active_job_id = active_job_for(&st.device_id);
+                }
                 devices.push(st);
             }
         }
-        for sd in sync_devices {
+        for sd in &sync_devices {
             if seen.insert(sd.device_id.clone()) {
                 let (distro, pkg_manager) = match sd.platform {
                     vesper_common::protocol::DevicePlatform::Android => ("android", "apk"),
@@ -2486,19 +2542,35 @@ impl DaemonState {
                     _ => ("linux", "unknown"),
                 };
                 devices.push(DeviceMaintStatus {
-                    device_id: sd.device_id, device_name: sd.device_name, is_local: false, online: sd.online,
+                    device_id: sd.device_id.clone(), device_name: sd.device_name.clone(), is_local: false, online: sd.online,
                     platform: sd.platform, distro: distro.to_string(), is_omarchy: false, pkg_manager: pkg_manager.to_string(),
                     has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0,
                     pending_packages_sample: Vec::new(), reboot_required: false,
-                    last_checked_at: None, last_updated_at: None, active_job_id: None,
+                    last_checked_at: None, last_updated_at: None, active_job_id: active_job_for(&sd.device_id),
                 });
             }
         }
-        let release = self.build_release_info(&store);
+        (devices, sync_devices)
+    }
+
+    pub fn build_maint_overview(&self) -> MaintOverview {
+        let store = self.lock_store();
+        let (devices, sync_devices) = self.collect_fleet_maint_devices(&store, true);
+        let release = self.build_release_info_with_fleet(&store, &devices, &sync_devices);
         MaintOverview { devices, jobs: store.list_maint_jobs(30).unwrap_or_default(), release: Some(release) }
     }
 
     fn build_release_info(&self, store: &Store) -> VesperReleaseInfo {
+        let (devices, sync_devices) = self.collect_fleet_maint_devices(store, false);
+        self.build_release_info_with_fleet(store, &devices, &sync_devices)
+    }
+
+    fn build_release_info_with_fleet(
+        &self,
+        store: &Store,
+        maint_devices: &[DeviceMaintStatus],
+        sync_devices: &[DeviceRecord],
+    ) -> VesperReleaseInfo {
         let current_version = env!("CARGO_PKG_VERSION").to_string();
         let auto_update = store
             .get_setting(SETTING_AUTO_UPDATE_POLICY)
@@ -2519,6 +2591,17 @@ impl DaemonState {
         let update_available = latest_version
             .as_deref()
             .is_some_and(|latest| is_newer_semver(latest, &current_version));
+        let local_is_hub = self.effective_sync_role_with_store(store) != SyncRole::Spoke;
+        let hub_device_name = local_is_hub
+            .then(|| self.sync.device_name.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let outdated_devices = build_outdated_devices(
+            &current_version,
+            latest_version.as_deref(),
+            maint_devices,
+            sync_devices,
+            local_is_hub,
+        );
         VesperReleaseInfo {
             current_version,
             latest_version,
@@ -2528,6 +2611,9 @@ impl DaemonState {
             checked_at,
             auto_update,
             last_auto_attempted_version,
+            hub_device_name,
+            fleet_checked: true,
+            outdated_devices,
         }
     }
 
@@ -3345,10 +3431,9 @@ impl DaemonState {
     fn handle_update_all_devices(&self, peer: &PeerIdentity, only_outdated: bool) -> Response {
         let hub_ver = env!("CARGO_PKG_VERSION");
         let overview = self.build_maint_overview();
-        let release = overview.release.clone();
-        let latest_ver = release
+        let latest_ver = overview
+            .release
             .as_ref()
-            .filter(|r| r.update_available)
             .and_then(|r| r.latest_version.as_deref());
         let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
         let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
@@ -3363,11 +3448,11 @@ impl DaemonState {
                 continue;
             }
             let version_behind = if dev.is_local {
-                latest_ver.is_some()
+                is_device_version_behind(hub_ver, true, hub_ver, latest_ver)
             } else {
-                ver_by_id.get(&dev.device_id).is_some_and(|v| {
-                    v != hub_ver || latest_ver.is_some_and(|lv| is_newer_semver(lv, v))
-                })
+                ver_by_id
+                    .get(&dev.device_id)
+                    .is_some_and(|v| is_device_version_behind(v, false, hub_ver, latest_ver))
             };
             let has_pending = dev.pending_system_updates > 0 || dev.pending_flatpak_updates > 0;
             if only_outdated && !version_behind && !has_pending { continue; }

@@ -79,11 +79,7 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-/// Returns true when the host uses a declarative OS (such as NixOS) where imperative
-/// `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
-pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
-    pkg_manager.eq_ignore_ascii_case("nixos")
-}
+pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, parse_semver_triple};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -640,25 +636,6 @@ pub fn spawn_maint_monitor(state: Arc<DaemonState>) {
             poll_local_maint_jobs(&state);
         }
     });
-}
-
-/// Parses a `major.minor.patch` tuple (tolerating a leading `v` or trailing `-pkgrel`/`-pre`).
-pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    let cleaned = raw.trim().trim_start_matches('v').trim_start_matches('V');
-    let core = cleaned.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-/// True when `candidate` is strictly newer than `current` by semantic version.
-pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
-        (Some(c), Some(cur)) => c > cur,
-        _ => false,
-    }
 }
 
 /// Extracts the highest `vesper-<ver>-<pkgrel>/...` version from a pacman repo `.db.tar.gz` listing.

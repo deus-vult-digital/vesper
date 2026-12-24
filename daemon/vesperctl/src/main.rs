@@ -15,8 +15,8 @@ use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, GrantKind,
     LocalAiHarness, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
-    RequestKind, Response, ResponseData, SyncRole, TimeWindow, WEEKDAY_MASK, WEEKEND_MASK,
-    WebFilterPolicy,
+    RequestKind, Response, ResponseData, SyncRole, TimeWindow, VesperReleaseInfo, WEEKDAY_MASK,
+    WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
 
@@ -890,7 +890,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         | Commands::Hub { .. } => unreachable!(),
     };
 
-    let resp = send_request(&transport, &req).await?;
+    let mut resp = send_request(&transport, &req).await?;
+    if matches!(req, Request::GetStatus { .. }) {
+        enrich_status_response(&transport, &mut resp).await;
+    }
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
         return match resp { Response::Ok { .. } => Ok(()), Response::Error { message, .. } => Err(message) };
@@ -1087,6 +1090,83 @@ async fn send_request(transport: &Transport, req: &Request) -> Result<Response, 
         Transport::Local(sock) => send_request_local(sock, req).await,
         Transport::Remote { hub_url, token } => send_request_remote(hub_url, token.as_deref(), req).await,
     }
+}
+
+/// Stamps local client metadata onto `ResponseData::Status` and, when talking to an older Hub
+/// that does not populate `release.fleet_checked`, queries maintenance + sync status so the bar
+/// and CLI still know which fleet machines are behind and whether `maint update-all` can update them.
+async fn enrich_status_response(transport: &Transport, resp: &mut Response) {
+    let Response::Ok {
+        data: ResponseData::Status {
+            is_admin,
+            caller_is_child,
+            daemon_version,
+            client_version,
+            remote_hub,
+            release,
+            ..
+        },
+    } = resp
+    else {
+        return;
+    };
+    *client_version = Some(env!("CARGO_PKG_VERSION").to_string());
+    *remote_hub = matches!(transport, Transport::Remote { .. });
+
+    if !*is_admin || *caller_is_child {
+        return;
+    }
+    let Some(rel) = release.as_deref_mut() else {
+        return;
+    };
+    if rel.fleet_checked {
+        return;
+    }
+    if !rel.update_available && !*remote_hub {
+        return;
+    }
+    enrich_legacy_release_info(transport, rel, daemon_version.as_deref()).await;
+}
+
+async fn enrich_legacy_release_info(
+    transport: &Transport,
+    rel: &mut VesperReleaseInfo,
+    daemon_version: Option<&str>,
+) {
+    let (maint_res, sync_res) = tokio::join!(
+        send_request(transport, &Request::GetMaintStatus),
+        send_request(transport, &Request::SyncStatus),
+    );
+    let Ok(Response::Ok { data: ResponseData::MaintStatus(maint) }) = maint_res else {
+        return;
+    };
+    let (sync_role, sync_device_name, sync_devices) = match sync_res {
+        Ok(Response::Ok { data: ResponseData::SyncStatus { role, device_name, devices, .. } }) => {
+            (role, Some(device_name), devices)
+        }
+        _ => (SyncRole::Hub, None, Vec::new()),
+    };
+    let hub_ver = daemon_version
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(rel.current_version.as_str());
+    let local_is_hub = sync_role != SyncRole::Spoke;
+    if local_is_hub && rel.hub_device_name.is_none() {
+        rel.hub_device_name = maint
+            .devices
+            .iter()
+            .find(|d| d.is_local)
+            .map(|d| d.device_name.clone())
+            .or(sync_device_name)
+            .filter(|s| !s.trim().is_empty());
+    }
+    rel.outdated_devices = build_outdated_devices(
+        hub_ver,
+        rel.latest_version.as_deref(),
+        &maint.devices,
+        &sync_devices,
+        local_is_hub,
+    );
+    rel.fleet_checked = true;
 }
 
 async fn run_watch(transport: &Transport) -> Result<(), String> {
@@ -1557,10 +1637,87 @@ fn format_request_eligibility_note(elig: &RequestEligibility) -> String {
     }
 }
 
+fn format_status_update_lines(
+    release: Option<&VesperReleaseInfo>,
+    daemon_version: Option<&str>,
+    client_version: Option<&str>,
+    remote_hub: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(rel) = release else {
+        return lines;
+    };
+    let mut target = rel.latest_version.as_deref().filter(|s| !s.trim().is_empty());
+    if remote_hub
+        && let Some(dv) = daemon_version.filter(|s| !s.trim().is_empty())
+        && target.is_none_or(|t| is_newer_semver(dv, t))
+    {
+        target = Some(dv);
+    }
+    if target.is_none() && !rel.outdated_devices.is_empty() {
+        target = daemon_version.filter(|s| !s.trim().is_empty());
+    }
+    let Some(target_ver) = target else {
+        return lines;
+    };
+
+    if remote_hub
+        && let Some(cv) = client_version.filter(|s| !s.trim().is_empty())
+        && is_newer_semver(target_ver, cv)
+    {
+        lines.push(format!(
+            "Vesper v{target_ver} available for this PC (installed v{cv}) — update via your system package manager"
+        ));
+    }
+
+    if rel.fleet_checked {
+        if !rel.outdated_devices.is_empty() {
+            let parts: Vec<String> = rel
+                .outdated_devices
+                .iter()
+                .map(|d| {
+                    let note = if d.updating {
+                        ", updating"
+                    } else if d.declarative {
+                        ", NixOS"
+                    } else if !d.platform.is_linux() {
+                        ", updates in app"
+                    } else if !d.online {
+                        ", offline"
+                    } else {
+                        ""
+                    };
+                    format!("{} (v{}{note})", d.device_name, d.current_version)
+                })
+                .collect();
+            let can_update = rel.outdated_devices.iter().any(|d| d.can_remote_update && !d.updating);
+            let suffix = if can_update {
+                " — run 'vesperctl maint update-all'"
+            } else if rel.outdated_devices.iter().all(|d| d.declarative) {
+                " — update via NixOS config"
+            } else {
+                ""
+            };
+            lines.push(format!("Vesper v{target_ver} behind: {}{suffix}", parts.join(", ")));
+        }
+    } else if rel.update_available {
+        let who = if remote_hub {
+            rel.hub_device_name.as_deref().unwrap_or("Hub")
+        } else {
+            "this PC"
+        };
+        lines.push(format!(
+            "Vesper v{target_ver} available: {who} running v{} — run 'vesperctl maint update-all'",
+            rel.current_version
+        ));
+    }
+    lines
+}
+
 fn print_human(data: &ResponseData) {
     match data {
         ResponseData::Pong { version, uptime_secs } => println!("vesperd {version} (uptime {uptime_secs}s)"),
-        ResponseData::Status { managed, children, release, .. } => {
+        ResponseData::Status { managed, daemon_version, client_version, remote_hub, children, release, .. } => {
             if !managed || children.is_empty() {
                 println!("No managed child accounts.");
             } else {
@@ -1608,10 +1765,13 @@ fn print_human(data: &ResponseData) {
                     println!("{} ({}) | {} | used {} | remaining {} | pending requests: {}{}{}", st.child.display_name, st.child.username, state, fmt_secs(st.access.active_secs_today), rem, st.pending_requests, req_note, app_note);
                 }
             }
-            if let Some(rel) = release.as_ref().filter(|r| r.update_available)
-                && let Some(latest) = rel.latest_version.as_deref()
-            {
-                println!("Vesper update available: v{latest} (running v{}) — run 'vesperctl maint update-all'", rel.current_version);
+            for line in format_status_update_lines(
+                release.as_deref(),
+                daemon_version.as_deref(),
+                client_version.as_deref(),
+                *remote_hub,
+            ) {
+                println!("{line}");
             }
         }
         ResponseData::Child(c) => println!("{} (username={}, uid={})", c.display_name, c.username, c.uid),
@@ -2454,5 +2614,213 @@ mod tests {
             append_console_route("https://hub.example.ts.net:8443", Some("bad route;drop")),
             "https://hub.example.ts.net:8443"
         );
+    }
+
+    #[test]
+    fn status_update_lines_distinguish_nixos_hub_local_pc_and_updatable_spokes() {
+        use vesper_common::protocol::{AutoUpdatePolicy, DevicePlatform, OutdatedDeviceInfo};
+
+        let base_rel = |outdated: Vec<OutdatedDeviceInfo>, cur: &str, latest: &str, upd: bool| VesperReleaseInfo {
+            current_version: cur.into(),
+            latest_version: Some(latest.into()),
+            update_available: upd,
+            release_url: None,
+            source: Some("pkg.deusvult.dev".into()),
+            checked_at: None,
+            auto_update: AutoUpdatePolicy::default(),
+            last_auto_attempted_version: None,
+            hub_device_name: Some("Home Hub".into()),
+            fleet_checked: true,
+            outdated_devices: outdated,
+        };
+
+        // 1. Remote parent PC up to date (0.16.0), only NixOS Hub behind (0.15.2)
+        let nix_hub = OutdatedDeviceInfo {
+            device_id: "hub-1".into(),
+            device_name: "Home Hub".into(),
+            current_version: "0.15.2".into(),
+            is_hub: true,
+            online: true,
+            platform: DevicePlatform::Linux,
+            pkg_manager: "nixos".into(),
+            declarative: true,
+            can_remote_update: false,
+            updating: false,
+        };
+        let rel_nix_only = base_rel(vec![nix_hub.clone()], "0.15.2", "0.16.0", true);
+        let lines = format_status_update_lines(Some(&rel_nix_only), Some("0.15.2"), Some("0.16.0"), true);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Home Hub (v0.15.2, NixOS)"));
+        assert!(lines[0].contains("NixOS config"));
+        assert!(!lines[0].contains("maint update-all"), "must not suggest maint update-all for NixOS-only hub");
+        assert!(!lines[0].contains("this PC"));
+
+        // 2. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0
+        let rel_hub_current = base_rel(vec![], "0.16.0", "0.16.0", false);
+        let lines_self = format_status_update_lines(Some(&rel_hub_current), Some("0.16.0"), Some("0.15.2"), true);
+        assert_eq!(lines_self.len(), 1);
+        assert!(lines_self[0].contains("for this PC (installed v0.15.2)"));
+        assert!(!lines_self[0].contains("maint update-all"));
+
+        // 3. Remote parent PC up to date, NixOS Hub + updatable Spoke behind -> suggests maint update-all
+        let kid_spoke = OutdatedDeviceInfo {
+            device_id: "kid-1".into(),
+            device_name: "Kid Laptop".into(),
+            current_version: "0.15.2".into(),
+            is_hub: false,
+            online: true,
+            platform: DevicePlatform::Linux,
+            pkg_manager: "pacman".into(),
+            declarative: false,
+            can_remote_update: true,
+            updating: false,
+        };
+        let rel_mixed = base_rel(vec![nix_hub, kid_spoke], "0.15.2", "0.16.0", true);
+        let lines_mixed = format_status_update_lines(Some(&rel_mixed), Some("0.15.2"), Some("0.16.0"), true);
+        assert_eq!(lines_mixed.len(), 1);
+        assert!(lines_mixed[0].contains("Home Hub (v0.15.2, NixOS)"));
+        assert!(lines_mixed[0].contains("Kid Laptop (v0.15.2)"));
+        assert!(lines_mixed[0].contains("vesperctl maint update-all"));
+    }
+
+    #[tokio::test]
+    async fn enrich_status_response_synthesizes_fleet_info_from_legacy_nixos_hub() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use vesper_common::protocol::{AutoUpdatePolicy, DeviceMaintStatus, DevicePlatform, DeviceRecord, MaintOverview};
+
+        // Simulate a legacy v0.15.2 NixOS Hub that does not send fleet_checked/outdated_devices in GetStatus,
+        // while responding normally to GetMaintStatus and SyncStatus over POST /api/rpc.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let resp_json = if req_text.contains("\"get_maint_status\"") {
+                    let ov = MaintOverview {
+                        devices: vec![
+                            DeviceMaintStatus {
+                                device_id: "hub-nix".into(),
+                                device_name: "Home Hub".into(),
+                                is_local: true,
+                                online: true,
+                                platform: DevicePlatform::Linux,
+                                distro: "nixos".into(),
+                                is_omarchy: false,
+                                pkg_manager: "nixos".into(),
+                                has_flatpak: false,
+                                pending_system_updates: 0,
+                                pending_flatpak_updates: 0,
+                                pending_packages_sample: vec![],
+                                reboot_required: false,
+                                last_checked_at: None,
+                                last_updated_at: None,
+                                active_job_id: None,
+                            },
+                            DeviceMaintStatus {
+                                device_id: "laptop-1".into(),
+                                device_name: "Study Laptop".into(),
+                                is_local: false,
+                                online: true,
+                                platform: DevicePlatform::Linux,
+                                distro: "omarchy".into(),
+                                is_omarchy: true,
+                                pkg_manager: "pacman".into(),
+                                has_flatpak: false,
+                                pending_system_updates: 0,
+                                pending_flatpak_updates: 0,
+                                pending_packages_sample: vec![],
+                                reboot_required: false,
+                                last_checked_at: None,
+                                last_updated_at: None,
+                                active_job_id: None,
+                            },
+                        ],
+                        jobs: vec![],
+                        release: None,
+                    };
+                    serde_json::to_string(&Response::ok(ResponseData::MaintStatus(Box::new(ov)))).unwrap()
+                } else {
+                    let sync_resp = Response::ok(ResponseData::SyncStatus {
+                        role: SyncRole::Hub,
+                        device_id: "hub-nix".into(),
+                        device_name: "Home Hub".into(),
+                        hub_url: None,
+                        devices: vec![DeviceRecord {
+                            device_id: "laptop-1".into(),
+                            device_name: "Study Laptop".into(),
+                            role: SyncRole::Spoke,
+                            platform: DevicePlatform::Linux,
+                            version: "0.16.0".into(),
+                            last_seen: chrono::Utc::now(),
+                            online: true,
+                            ssh_host: None,
+                            lan_ip: None,
+                            active_users: vec![],
+                            local_users: vec![],
+                            gliff_ready: false,
+                        }],
+                        redirect_hub_url: None,
+                    });
+                    serde_json::to_string(&sync_resp).unwrap()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            }
+        });
+
+        let transport = Transport::Remote {
+            hub_url: format!("http://{addr}"),
+            token: None,
+        };
+        let mut status_resp = Response::ok(ResponseData::Status {
+            managed: false,
+            is_admin: true,
+            caller_is_child: false,
+            daemon_version: Some("0.15.2".into()),
+            client_version: None,
+            remote_hub: false,
+            children: vec![],
+            pending_requests: vec![],
+            release: Some(Box::new(VesperReleaseInfo {
+                current_version: "0.15.2".into(),
+                latest_version: Some("0.16.0".into()),
+                update_available: true,
+                release_url: None,
+                source: Some("pkg.deusvult.dev".into()),
+                checked_at: None,
+                auto_update: AutoUpdatePolicy::default(),
+                last_auto_attempted_version: None,
+                hub_device_name: None,
+                fleet_checked: false,
+                outdated_devices: vec![],
+            })),
+            local_ai_published: false,
+        });
+
+        enrich_status_response(&transport, &mut status_resp).await;
+        server.await.unwrap();
+
+        match status_resp {
+            Response::Ok { data: ResponseData::Status { remote_hub, client_version, release, .. } } => {
+                assert!(remote_hub);
+                assert_eq!(client_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+                let rel = release.expect("release present");
+                assert!(rel.fleet_checked);
+                assert_eq!(rel.hub_device_name.as_deref(), Some("Home Hub"));
+                assert_eq!(rel.outdated_devices.len(), 1, "Study Laptop on 0.16.0 must not be flagged outdated");
+                assert_eq!(rel.outdated_devices[0].device_name, "Home Hub");
+                assert!(rel.outdated_devices[0].declarative);
+                assert!(!rel.outdated_devices[0].can_remote_update);
+            }
+            other => panic!("unexpected enriched status: {other:?}"),
+        }
     }
 }

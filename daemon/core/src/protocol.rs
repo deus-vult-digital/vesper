@@ -1088,6 +1088,115 @@ impl Default for AutoUpdatePolicy {
     }
 }
 
+/// Parses a `major.minor.patch` tuple (tolerating a leading `v` or trailing `-pkgrel`/`-pre`).
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// True when `candidate` is strictly newer than `current` by semantic version.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+/// Returns true when the host uses a declarative OS (such as NixOS) where imperative
+/// `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
+pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
+    pkg_manager.eq_ignore_ascii_case("nixos")
+}
+
+/// True when a fleet machine's installed Vesper version is strictly behind the target version.
+///
+/// A machine already on (or ahead of) the latest release is never treated as behind merely
+/// because its version differs from an older Hub.
+pub fn is_device_version_behind(
+    device_version: &str,
+    is_hub: bool,
+    hub_version: &str,
+    latest_version: Option<&str>,
+) -> bool {
+    if latest_version.is_some_and(|lv| is_newer_semver(lv, device_version)) {
+        return true;
+    }
+    !is_hub && is_newer_semver(hub_version, device_version)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutdatedDeviceInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub current_version: String,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub platform: DevicePlatform,
+    #[serde(default)]
+    pub pkg_manager: String,
+    #[serde(default)]
+    pub declarative: bool,
+    #[serde(default)]
+    pub can_remote_update: bool,
+    #[serde(default)]
+    pub updating: bool,
+}
+
+/// Computes the list of Hub/Spoke fleet machines whose Vesper version is strictly behind.
+pub fn build_outdated_devices(
+    hub_version: &str,
+    latest_version: Option<&str>,
+    maint_devices: &[DeviceMaintStatus],
+    sync_devices: &[DeviceRecord],
+    local_is_hub: bool,
+) -> Vec<OutdatedDeviceInfo> {
+    let ver_by_id: std::collections::HashMap<&str, &str> = sync_devices
+        .iter()
+        .map(|d| (d.device_id.as_str(), d.version.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    for dev in maint_devices {
+        let is_hub = dev.is_local && local_is_hub;
+        let current_version = if dev.is_local {
+            hub_version
+        } else {
+            ver_by_id.get(dev.device_id.as_str()).copied().unwrap_or("")
+        };
+        if !is_device_version_behind(current_version, is_hub, hub_version, latest_version) {
+            continue;
+        }
+        let declarative =
+            is_declarative_pkg_manager(&dev.pkg_manager) || dev.distro.eq_ignore_ascii_case("nixos");
+        let can_remote_update = dev.online && dev.platform.is_linux() && !declarative;
+        out.push(OutdatedDeviceInfo {
+            device_id: dev.device_id.clone(),
+            device_name: dev.device_name.clone(),
+            current_version: current_version.to_string(),
+            is_hub,
+            online: dev.online,
+            platform: dev.platform,
+            pkg_manager: dev.pkg_manager.clone(),
+            declarative,
+            can_remote_update,
+            updating: dev.active_job_id.is_some(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_hub
+            .cmp(&a.is_hub)
+            .then_with(|| a.device_name.to_ascii_lowercase().cmp(&b.device_name.to_ascii_lowercase()))
+    });
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VesperReleaseInfo {
     pub current_version: String,
@@ -1105,6 +1214,12 @@ pub struct VesperReleaseInfo {
     pub auto_update: AutoUpdatePolicy,
     #[serde(default)]
     pub last_auto_attempted_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_device_name: Option<String>,
+    #[serde(default)]
+    pub fleet_checked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outdated_devices: Vec<OutdatedDeviceInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1700,11 +1815,15 @@ pub enum ResponseData {
         caller_is_child: bool,
         #[serde(default)]
         daemon_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_version: Option<String>,
+        #[serde(default)]
+        remote_hub: bool,
         children: Vec<ChildStatus>,
         #[serde(default)]
         pending_requests: Vec<TimeRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        release: Option<VesperReleaseInfo>,
+        release: Option<Box<VesperReleaseInfo>>,
         #[serde(default)]
         local_ai_published: bool,
     },

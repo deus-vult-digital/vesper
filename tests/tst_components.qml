@@ -436,5 +436,132 @@ Item {
 
       svc.destroy()
     }
+
+    function test_panel_truthful_parent_tray_states_for_remote_hub_and_local_pc() {
+      var svcComp = Qt.createComponent("../Service.qml")
+      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
+      var svc = svcComp.createObject(harness, {
+        manifest: { id: "dev.deusvult.vesper", version: "0.16.0" }
+      })
+      verify(svc !== null)
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+
+      var panelComp = Qt.createComponent("../Panel.qml")
+      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
+      var panel = panelComp.createObject(harness, { bar: fakeBar })
+      verify(panel !== null)
+
+      var updateCard = findChild(panel, "updateCard")
+      var updateTitle = findChild(panel, "updateCardTitle")
+      var updateSummary = findChild(panel, "updateCardSummary")
+      var updateDetail = findChild(panel, "updateCardDetail")
+      var updateNowBtn = findChild(panel, "updateNowBtn")
+      var updateDetailsBtn = findChild(panel, "updateDetailsBtn")
+      verify(updateCard !== null && updateTitle !== null && updateNowBtn !== null && updateDetailsBtn !== null)
+
+      // 1. Remote NixOS Hub behind (0.15.2), this parent PC up to date (0.16.0)
+      svc.familyState = Object.assign({}, svc.familyState, {
+        daemonReachable: true,
+        daemonVersion: "0.15.2",
+        clientVersion: "0.16.0",
+        remoteHub: true,
+        isAdmin: true,
+        callerIsChild: false,
+        managed: false,
+        pendingRequests: 0,
+        releaseCurrentVersion: "0.15.2",
+        releaseLatestVersion: "0.16.0",
+        releaseUpdateAvailable: true,
+        releaseSource: "pkg.deusvult.dev",
+        releaseHubDeviceName: "Home Hub",
+        releaseFleetChecked: true,
+        releaseOutdatedDevices: [
+          {
+            deviceId: "hub-nix",
+            deviceName: "Home Hub",
+            currentVersion: "0.15.2",
+            isHub: true,
+            online: true,
+            platform: "linux",
+            pkgManager: "nixos",
+            declarative: true,
+            canRemoteUpdate: false,
+            updating: false
+          }
+        ]
+      })
+      wait(10)
+      compare(panel.hasUpstreamUpdate, true)
+      compare(panel.hasActionableUpdate, false)
+      compare(panel.barLabel, "")
+      compare(updateCard.visible, true)
+      compare(updateNowBtn.visible, false)
+      compare(updateDetailsBtn.visible, true)
+      compare(updateTitle.text, "Home Hub behind · v0.16.0")
+      verify(updateSummary.text.indexOf("NixOS") !== -1)
+      compare(updateDetail.text, "This PC is up to date (v0.16.0).")
+      compare(panel.footerVersionLabel, "app.title v0.16.0 · Hub v0.15.2")
+
+      // 2. Remote NixOS Hub + updatable Kid Laptop behind -> Update Now appears and bar shows arrow
+      svc.familyState = Object.assign({}, svc.familyState, {
+        releaseOutdatedDevices: [
+          {
+            deviceId: "hub-nix",
+            deviceName: "Home Hub",
+            currentVersion: "0.15.2",
+            isHub: true,
+            online: true,
+            platform: "linux",
+            pkgManager: "nixos",
+            declarative: true,
+            canRemoteUpdate: false,
+            updating: false
+          },
+          {
+            deviceId: "kid-1",
+            deviceName: "Kid Laptop",
+            currentVersion: "0.15.2",
+            isHub: false,
+            online: true,
+            platform: "linux",
+            pkgManager: "pacman",
+            declarative: false,
+            canRemoteUpdate: true,
+            updating: false
+          }
+        ]
+      })
+      wait(10)
+      compare(panel.hasActionableUpdate, true)
+      compare(panel.barLabel, "\u2191")
+      compare(updateNowBtn.visible, true)
+      compare(updateTitle.text, "Vesper v0.16.0 · 2 machines behind")
+
+      // 3. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0 -> shows This PC behind, hides Update Now
+      svc.manifest = ({ id: "dev.deusvult.vesper", version: "0.15.2" })
+      svc.familyState = Object.assign({}, svc.familyState, {
+        daemonVersion: "0.16.0",
+        clientVersion: "0.15.2",
+        remoteHub: true,
+        releaseCurrentVersion: "0.16.0",
+        releaseLatestVersion: "0.16.0",
+        releaseUpdateAvailable: false,
+        releaseFleetChecked: true,
+        releaseOutdatedDevices: []
+      })
+      wait(10)
+      compare(svc.shellReloadRecommended, false)
+      compare(svc.pluginFilesOutdated, false)
+      compare(panel.hasUpstreamUpdate, true)
+      compare(panel.hasActionableUpdate, true)
+      compare(panel.barLabel, "\u2191")
+      compare(updateNowBtn.visible, false)
+      compare(updateTitle.text, "This PC behind · v0.16.0")
+      compare(panel.footerVersionLabel, "app.title v0.15.2 · Hub v0.16.0")
+
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
   }
 }

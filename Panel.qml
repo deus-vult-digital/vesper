@@ -37,13 +37,16 @@ Ui.Panel {
   readonly property string footerVersionLabel: {
     if (pluginVersion === "") return ""
     if (daemonVersion !== "" && daemonVersion !== pluginVersion) {
-      return strings.t("app.title") + " v" + pluginVersion + " · daemon v" + daemonVersion
+      var peerLabel = famState.remoteHub ? "Hub" : "daemon"
+      return strings.t("app.title") + " v" + pluginVersion + " · " + peerLabel + " v" + daemonVersion
     }
     return strings.t("app.title") + " v" + pluginVersion
   }
   readonly property bool isParentView: Model.isParentView(famState)
   readonly property bool isKidView: famState.managed && !isParentView
+  readonly property var updateSummary: (isParentView && famService && famService.updateSummary) ? famService.updateSummary : Model.emptyUpdateSummary()
   readonly property bool hasUpstreamUpdate: isParentView && famService !== null && famService.upstreamUpdateAvailable === true
+  readonly property bool hasActionableUpdate: isParentView && famService !== null && famService.upstreamUpdateActionable === true
   readonly property bool needsShellReload: isParentView && famService !== null && famService.shellReloadRecommended === true
   readonly property bool shouldShowButton: !hideWhenUnmanaged || famState.isAdmin || !famState.daemonReachable || famState.managed || famState.pendingRequests > 0
   readonly property string shieldGlyph: "\u{F0498}"
@@ -55,7 +58,7 @@ Ui.Panel {
     : ""
   readonly property string barRemainingLabel: Model.kidBarRemainingLabel(famState)
   readonly property string barLabel: isParentView
-    ? (famState.pendingRequests > 0 ? String(famState.pendingRequests) : ((hasUpstreamUpdate || needsShellReload) ? "\u2191" : ""))
+    ? (famState.pendingRequests > 0 ? String(famState.pendingRequests) : ((hasActionableUpdate || needsShellReload) ? "\u2191" : ""))
     : (remoteViewing
       ? strings.t("remote.viewingShort").arg(remoteGuardianName)
       : (focusActive ? strings.t("focus.short") : barRemainingLabel))
@@ -250,7 +253,11 @@ Ui.Panel {
     labelText: root.showRemainingText && !vertical ? root.barLabel : ""
     slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing && !root.isParentView ? 4.2 : (root.isParentView ? 2.0 : 2.8)) : 1)
     active: root.isParentView
-      ? (Model.parentBarActive(root.famState) || root.needsShellReload)
+      ? (Model.parentBarActive(
+          root.famState,
+          root.famService ? root.famService.loadedPluginVersion : "",
+          root.famService ? root.famService.diskPluginVersion : ""
+        ) || root.needsShellReload)
       : (root.isUrgent || root.remoteViewing || root.focusActive || root.famState.pendingRequests > 0)
     tooltipText: {
       if (root.opened) return ""
@@ -270,7 +277,9 @@ Ui.Panel {
         }
         if (root.hasUpstreamUpdate) {
           return Model.sanitizePlainText(
-            strings.t("tooltip.updateAvailable").arg(root.famService ? root.famService.latestReleaseVersion : ""),
+            (root.updateSummary && root.updateSummary.tooltipText !== "")
+              ? root.updateSummary.tooltipText
+              : strings.t("tooltip.updateAvailable").arg(root.famService ? root.famService.latestReleaseVersion : ""),
             120
           )
         }
@@ -501,7 +510,7 @@ Ui.Panel {
 
             BodyLabel {
               font.bold: true
-              text: strings.t("update.outdatedTitle").arg(root.pluginVersion).arg(root.daemonVersion)
+              text: strings.t("update.outdatedTitle").arg(root.pluginVersion).arg((root.famService && root.famService.localPeerVersion !== "") ? root.famService.localPeerVersion : root.daemonVersion)
             }
 
             BodyLabel {
@@ -511,15 +520,16 @@ Ui.Panel {
           }
         }
 
-        // Upstream signed Vesper release ready to install (parent view only)
+        // Upstream / fleet / local Vesper update notice (parent view only)
         Rectangle {
+          objectName: "updateCard"
           visible: root.hasUpstreamUpdate
           width: parent.width
           implicitHeight: upstreamUpdateCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
-          color: Qt.alpha(root.panelAccent, 0.12)
+          color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.12) : Qt.alpha(root.panelForeground, 0.06)
           border.width: Math.max(1, Style.normalBorderWidth)
-          border.color: Qt.alpha(root.panelAccent, 0.45)
+          border.color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.45) : Qt.alpha(root.panelForeground, 0.22)
 
           Column {
             id: upstreamUpdateCol
@@ -530,15 +540,28 @@ Ui.Panel {
             spacing: Style.space(6)
 
             BodyLabel {
+              objectName: "updateCardTitle"
               font.bold: true
-              text: strings.t("update.availableTitle").arg(root.famService ? root.famService.latestReleaseVersion : "")
+              text: (root.updateSummary && root.updateSummary.titleText !== "")
+                ? root.updateSummary.titleText
+                : strings.t("update.availableTitle").arg(root.famService ? root.famService.latestReleaseVersion : "")
             }
 
             BodyLabel {
-              opacity: 0.78
-              text: strings.t("update.availableBody")
-                .arg(root.daemonVersion || root.pluginVersion)
-                .arg((root.famService && root.famService.latestReleaseSource !== "") ? root.famService.latestReleaseSource : "pkg.deusvult.dev")
+              objectName: "updateCardSummary"
+              opacity: 0.84
+              text: (root.updateSummary && root.updateSummary.summaryLine !== "")
+                ? root.updateSummary.summaryLine
+                : strings.t("update.availableBody")
+                    .arg(root.daemonVersion || root.pluginVersion)
+                    .arg((root.famService && root.famService.latestReleaseSource !== "") ? root.famService.latestReleaseSource : "pkg.deusvult.dev")
+            }
+
+            BodyLabel {
+              objectName: "updateCardDetail"
+              visible: root.updateSummary && root.updateSummary.detailLine !== ""
+              opacity: 0.68
+              text: root.updateSummary ? root.updateSummary.detailLine : ""
             }
 
             Row {
@@ -546,17 +569,22 @@ Ui.Panel {
               spacing: Style.space(6)
 
               ActionBtn {
+                objectName: "updateNowBtn"
+                visible: root.updateSummary && root.updateSummary.canUpdateNow === true
                 width: (parent.width - Style.space(6)) / 2
                 active: true
                 enabled: !root.famService || !root.famService.actionBusy
-                text: strings.t("update.installAction")
+                text: (root.updateSummary && root.updateSummary.updatableDevices && root.updateSummary.updatableDevices.length > 1)
+                  ? root.updateSummary.actionLabel
+                  : strings.t("update.installAction")
                 onClicked: {
                   if (root.famService) root.famService.updateVesperFleet()
                 }
               }
 
               ActionBtn {
-                width: (parent.width - Style.space(6)) / 2
+                objectName: "updateDetailsBtn"
+                width: (root.updateSummary && root.updateSummary.canUpdateNow === true) ? (parent.width - Style.space(6)) / 2 : parent.width
                 text: strings.t("update.openMaint")
                 onClicked: {
                   if (root.famService && root.famService.openDashboard("settings/maint")) root.close()

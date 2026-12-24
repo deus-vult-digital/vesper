@@ -22,18 +22,25 @@ Item {
   readonly property string loadedPluginVersion: (manifest && manifest.version) ? String(manifest.version).trim() : ""
   readonly property string diskPluginVersion: Model.parseManifestVersion(diskManifestFile.text)
   readonly property string daemonVersion: (familyState && familyState.daemonVersion) ? String(familyState.daemonVersion).trim() : ""
-  readonly property string pluginVersion: loadedPluginVersion || daemonVersion
-  readonly property string updateState: Model.pluginUpdateState(loadedPluginVersion, diskPluginVersion, daemonVersion)
+  readonly property string clientVersion: (familyState && familyState.clientVersion) ? String(familyState.clientVersion).trim() : ""
+  readonly property bool remoteHub: Boolean(familyState && familyState.remoteHub === true)
+  readonly property string localPeerVersion: remoteHub ? clientVersion : daemonVersion
+  readonly property string pluginVersion: loadedPluginVersion || localPeerVersion || daemonVersion
+  readonly property string updateState: Model.pluginUpdateState(loadedPluginVersion, diskPluginVersion, daemonVersion, remoteHub, clientVersion)
   readonly property bool shellReloadRecommended: updateState === "reload_shell"
   readonly property bool pluginFilesOutdated: updateState === "update_plugin"
   readonly property string targetReloadVersion: (diskPluginVersion !== "" && Model.needsPluginReload(loadedPluginVersion, diskPluginVersion))
     ? diskPluginVersion
-    : daemonVersion
-  readonly property string latestReleaseVersion: (familyState && familyState.releaseLatestVersion) ? String(familyState.releaseLatestVersion).trim() : ""
+    : localPeerVersion
+  readonly property var updateSummary: Model.buildUpdateSummary(familyState, loadedPluginVersion, diskPluginVersion)
+  readonly property string latestReleaseVersion: (updateSummary && updateSummary.targetVersion)
+    ? String(updateSummary.targetVersion)
+    : ((familyState && familyState.releaseLatestVersion) ? String(familyState.releaseLatestVersion).trim() : "")
   readonly property string latestReleaseSource: (familyState && familyState.releaseSource) ? String(familyState.releaseSource).trim() : ""
-  readonly property bool upstreamUpdateAvailable: Model.hasUpstreamUpdate(familyState)
+  readonly property bool upstreamUpdateAvailable: Boolean(updateSummary && updateSummary.visible)
     && !shellReloadRecommended
     && !pluginFilesOutdated
+  readonly property bool upstreamUpdateActionable: upstreamUpdateAvailable && Boolean(updateSummary && updateSummary.actionable)
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
   readonly property string helperCommand: {
     let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
@@ -449,7 +456,7 @@ Item {
         root.familyState = next
         root.statusUpdated(next)
         if (Model.isParentView(next)) {
-          if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, next.daemonVersion)
+          if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, root.targetReloadVersion)
               && root.targetReloadVersion !== "" && root.targetReloadVersion !== root.notifiedReloadVersion) {
             root.notifiedReloadVersion = root.targetReloadVersion
             root.sendNotification(
@@ -459,11 +466,12 @@ Item {
               "update"
             )
           } else if (root.upstreamUpdateAvailable
-              && root.latestReleaseVersion !== "" && root.latestReleaseVersion !== root.notifiedUpstreamVersion) {
-            root.notifiedUpstreamVersion = root.latestReleaseVersion
+              && root.updateSummary && root.updateSummary.signature !== ""
+              && root.updateSummary.signature !== root.notifiedUpstreamVersion) {
+            root.notifiedUpstreamVersion = root.updateSummary.signature
             root.sendNotification(
-              "Vesper v" + root.latestReleaseVersion + " available",
-              "Open Vesper in the bar to update or view details in Guardian Console.",
+              root.updateSummary.notificationTitle || ("Vesper v" + root.latestReleaseVersion + " available"),
+              root.updateSummary.notificationBody || "Open Vesper in the bar for details.",
               "normal",
               "update"
             )
@@ -552,10 +560,13 @@ Item {
             ok = true
             const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished", ai_launch: "Opening Local AI…" }
             if (actionProc.actionKind === "update_all" && parsed.data && parsed.data.kind === "maint_batch" && parsed.data.payload && Array.isArray(parsed.data.payload.jobs)) {
-              const jobCount = parsed.data.payload.jobs.length
+              const jobs = parsed.data.payload.jobs
+              const jobCount = jobs.length
               msg = jobCount === 0
                 ? "No online machines needed an update"
-                : (jobCount > 1 ? ("Update queued on " + jobCount + " machines") : okMsgs.update_all)
+                : (jobCount === 1 && jobs[0] && jobs[0].device_name
+                  ? ("Update queued on " + Model.sanitizePlainText(jobs[0].device_name, 48))
+                  : (jobCount > 1 ? ("Update queued on " + jobCount + " machines") : okMsgs.update_all))
             } else {
               msg = okMsgs[actionProc.actionKind] || "Request sent"
             }

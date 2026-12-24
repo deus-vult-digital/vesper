@@ -3604,4 +3604,170 @@ mod tests {
             Response::Error { code: ErrorCode::BadRequest, .. }
         ));
     }
+
+    #[test]
+    fn nixos_hub_skips_up_to_date_spoke_and_reports_truthful_fleet_release_info() {
+        use vesper_common::protocol::DeviceMaintStatus;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut hub = DaemonState::new(store, 0, 60);
+        hub.sync = SyncConfig {
+            role: SyncRole::Hub,
+            device_id: "hub-nixos".into(),
+            device_name: "Home Hub".into(),
+            hub_url: None,
+            sync_token: Some("tok-fleet-ver-123456".into()),
+            interval_secs: 30,
+        };
+        hub.local_pkg_manager_override = Some("nixos".into());
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+
+        let make_maint = |id: &str, name: &str, online: bool| DeviceMaintStatus {
+            device_id: id.into(),
+            device_name: name.into(),
+            is_local: false,
+            online,
+            platform: vesper_common::protocol::DevicePlatform::Linux,
+            distro: "omarchy".into(),
+            is_omarchy: true,
+            pkg_manager: "pacman".into(),
+            has_flatpak: false,
+            pending_system_updates: 0,
+            pending_flatpak_updates: 0,
+            pending_packages_sample: vec![],
+            reboot_required: false,
+            last_checked_at: None,
+            last_updated_at: None,
+            active_job_id: None,
+        };
+
+        // Spoke A is ALREADY on the latest release (99.0.0), ahead of the older NixOS Hub.
+        let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "spoke-current".into(),
+            device_name: "Study Laptop".into(),
+            version: "99.0.0".into(),
+            platform: vesper_common::protocol::DevicePlatform::Linux,
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: Some(make_maint("spoke-current", "Study Laptop", true)),
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: Some("192.168.1.60".into()),
+            active_users: vec![],
+            local_users: vec![],
+            gliff_ready: false,
+            installed_apps: vec![],
+            bank_redemptions: vec![],
+            app_usage_today: vec![],
+            recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
+            pin_unlocks: vec![],
+        }).unwrap();
+
+        // Spoke B is behind on 0.15.0 and online (updatable).
+        let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: "spoke-behind".into(),
+            device_name: "Kid Laptop".into(),
+            version: "0.15.0".into(),
+            platform: vesper_common::protocol::DevicePlatform::Linux,
+            usage_today: vec![],
+            pending_requests: vec![],
+            maint_status: Some(make_maint("spoke-behind", "Kid Laptop", true)),
+            maint_job_updates: vec![],
+            ssh_host: None,
+            lan_ip: Some("192.168.1.61".into()),
+            active_users: vec![],
+            local_users: vec![],
+            gliff_ready: false,
+            installed_apps: vec![],
+            bank_redemptions: vec![],
+            app_usage_today: vec![],
+            recent_events: vec![],
+            web_usage_today: vec![],
+            recent_web_visits: vec![],
+            pin_unlocks: vec![],
+        }).unwrap();
+
+        // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).
+        let _ = hub.record_release_check(
+            Some("99.0.0".into()),
+            Some("https://example.invalid/v99".into()),
+            Some("pkg.deusvult.dev".into()),
+        );
+
+        // 1. Admin GetStatus reports exact fleet breakdown: NixOS Hub (non-updatable) + Kid Laptop (updatable),
+        //    and does NOT mark Study Laptop (already on 99.0.0) as outdated.
+        match hub.handle_request(&admin, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { release, .. } } => {
+                let rel = release.expect("admin status must include release");
+                assert!(rel.fleet_checked);
+                assert_eq!(rel.hub_device_name.as_deref(), Some("Home Hub"));
+                assert!(!rel.outdated_devices.iter().any(|d| d.device_id == "spoke-current"), "Spoke already on latest release must not be listed as outdated");
+                let hub_entry = rel.outdated_devices.iter().find(|d| d.device_id == "hub-nixos").expect("Hub should be listed as behind");
+                assert!(hub_entry.is_hub);
+                assert!(hub_entry.declarative);
+                assert!(!hub_entry.can_remote_update);
+                let kid_entry = rel.outdated_devices.iter().find(|d| d.device_id == "spoke-behind").expect("behind Spoke should be listed");
+                assert!(!kid_entry.is_hub);
+                assert!(kid_entry.can_remote_update);
+                assert!(!kid_entry.updating);
+            }
+            other => panic!("unexpected status response: {other:?}"),
+        }
+
+        // 2. UpdateAllDevices(only_outdated=true) queues ONLY Kid Laptop — skips NixOS Hub AND skips Study Laptop (99.0.0)!
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert_eq!(jobs.len(), 1, "only the behind updatable Spoke should be queued: {jobs:?}");
+                assert_eq!(jobs[0].device_id, "spoke-behind");
+            }
+            other => panic!("unexpected UpdateAllDevices response: {other:?}"),
+        }
+
+        // 3. Clicking UpdateAllDevices again while Kid Laptop is already updating (and Study Laptop is on 99.0.0)
+        //    must queue 0 jobs and must NEVER re-queue Study Laptop.
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert!(jobs.is_empty(), "must not re-queue already-updated Spoke or NixOS Hub: {jobs:?}");
+            }
+            other => panic!("unexpected second UpdateAllDevices response: {other:?}"),
+        }
+
+        // 4. Once Kid Laptop reports v99.0.0 and finishes its job, only NixOS Hub remains behind (can_remote_update=false).
+        {
+            let store = hub.lock_store();
+            store.upsert_sync_device("spoke-behind", "Kid Laptop", SyncRole::Spoke, "99.0.0", chrono::Utc::now()).unwrap();
+            let mut in_flight = store.list_running_maint_jobs_for_device("spoke-behind").unwrap();
+            in_flight.extend(store.list_queued_maint_jobs_for_device("spoke-behind").unwrap());
+            for job in in_flight {
+                store
+                    .update_maint_job(
+                        &job.id,
+                        MaintJobStatus::Succeeded,
+                        Some(0),
+                        Some("updated"),
+                        "",
+                        None,
+                        Some(chrono::Utc::now()),
+                    )
+                    .unwrap();
+            }
+        }
+        match hub.handle_request(&admin, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { release, .. } } => {
+                let rel = release.expect("admin status must include release");
+                assert_eq!(rel.outdated_devices.len(), 1);
+                assert_eq!(rel.outdated_devices[0].device_id, "hub-nixos");
+                assert!(!rel.outdated_devices[0].can_remote_update);
+            }
+            other => panic!("unexpected final status response: {other:?}"),
+        }
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
+                assert!(jobs.is_empty(), "no jobs should be queued when only NixOS Hub is behind: {jobs:?}");
+            }
+            other => panic!("unexpected final UpdateAllDevices response: {other:?}"),
+        }
+    }
 }

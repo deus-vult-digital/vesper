@@ -875,4 +875,190 @@ TestCase {
     compare(aiEvt.childUid, 1001)
     compare(aiEvt.revision, 5)
   }
+
+  function test_remote_parent_tray_truthful_update_summary() {
+    // 1. Remote parent PC up to date (0.16.0), remote NixOS Hub behind (0.15.2), Spoke already on 0.16.0:
+    //    names Hub, confirms this PC is up to date, hides Update Now, and keeps bar calm.
+    var nixHubOnly = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.15.2",
+          client_version: "0.16.0",
+          remote_hub: true,
+          children: [],
+          release: {
+            current_version: "0.15.2",
+            latest_version: "0.16.0",
+            update_available: true,
+            source: "pkg.deusvult.dev",
+            hub_device_name: "Home Hub",
+            fleet_checked: true,
+            outdated_devices: [
+              {
+                device_id: "hub-nix",
+                device_name: "Home Hub",
+                current_version: "0.15.2",
+                is_hub: true,
+                online: true,
+                platform: "linux",
+                pkg_manager: "nixos",
+                declarative: true,
+                can_remote_update: false,
+                updating: false
+              }
+            ]
+          }
+        }
+      }
+    }))
+    var nixSum = Model.buildUpdateSummary(nixHubOnly, "0.16.0", "0.16.0")
+    verify(nixSum.visible)
+    verify(!nixSum.localBehind)
+    verify(!nixSum.canUpdateNow)
+    verify(!nixSum.actionable)
+    verify(!Model.parentBarActive(nixHubOnly, "0.16.0", "0.16.0"))
+    compare(nixSum.titleText, "Home Hub behind · v0.16.0")
+    verify(nixSum.summaryLine.indexOf("Home Hub") !== -1)
+    verify(nixSum.summaryLine.indexOf("v0.15.2") !== -1)
+    verify(nixSum.summaryLine.indexOf("NixOS") !== -1)
+    compare(nixSum.detailLine, "This PC is up to date (v0.16.0).")
+
+    // 2. Remote parent PC itself behind (0.15.2) while remote Hub is already up to date (0.16.0):
+    //    flags this PC as behind, hides Update Now (Hub cannot update remote parent desktop),
+    //    and does NOT misclassify remote Hub version as a local plugin/daemon mismatch.
+    var selfBehind = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.16.0",
+          client_version: "0.15.2",
+          remote_hub: true,
+          children: [],
+          release: {
+            current_version: "0.16.0",
+            latest_version: "0.16.0",
+            update_available: false,
+            source: "pkg.deusvult.dev",
+            hub_device_name: "Home Hub",
+            fleet_checked: true,
+            outdated_devices: []
+          }
+        }
+      }
+    }))
+    compare(Model.pluginUpdateState("0.15.2", "0.15.2", "0.16.0", true, "0.15.2"), "none")
+    compare(Model.pluginUpdateState("0.15.2", "", "0.16.0", true, "0.15.2"), "none")
+    var selfSum = Model.buildUpdateSummary(selfBehind, "0.15.2", "0.15.2")
+    verify(selfSum.visible)
+    verify(selfSum.localBehind)
+    verify(!selfSum.canUpdateNow)
+    verify(selfSum.actionable)
+    verify(Model.parentBarActive(selfBehind, "0.15.2", "0.15.2"))
+    compare(selfSum.titleText, "This PC behind · v0.16.0")
+    verify(selfSum.summaryLine.indexOf("v0.15.2") !== -1)
+    compare(selfSum.detailLine, "Home Hub is up to date (v0.16.0).")
+
+    // 3. Remote parent PC up to date (0.16.0), NixOS Hub behind + updatable Kid Laptop behind:
+    //    offers Update Now ONLY for Kid Laptop while naming both machines.
+    var mixedFleet = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.15.2",
+          client_version: "0.16.0",
+          remote_hub: true,
+          children: [],
+          release: {
+            current_version: "0.15.2",
+            latest_version: "0.16.0",
+            update_available: true,
+            source: "pkg.deusvult.dev",
+            hub_device_name: "Home Hub",
+            fleet_checked: true,
+            outdated_devices: [
+              {
+                device_id: "hub-nix",
+                device_name: "Home Hub",
+                current_version: "0.15.2",
+                is_hub: true,
+                online: true,
+                platform: "linux",
+                pkg_manager: "nixos",
+                declarative: true,
+                can_remote_update: false,
+                updating: false
+              },
+              {
+                device_id: "kid-1",
+                device_name: "Kid Laptop",
+                current_version: "0.15.2",
+                is_hub: false,
+                online: true,
+                platform: "linux",
+                pkg_manager: "pacman",
+                declarative: false,
+                can_remote_update: true,
+                updating: false
+              }
+            ]
+          }
+        }
+      }
+    }))
+    var mixSum = Model.buildUpdateSummary(mixedFleet, "0.16.0", "0.16.0")
+    verify(mixSum.visible)
+    verify(!mixSum.localBehind)
+    verify(mixSum.canUpdateNow)
+    verify(mixSum.actionable)
+    compare(mixSum.updatableDevices.length, 1)
+    compare(mixSum.updatableDevices[0].deviceName, "Kid Laptop")
+    compare(mixSum.titleText, "Vesper v0.16.0 · 2 machines behind")
+    verify(mixSum.summaryLine.indexOf("Home Hub (v0.15.2, NixOS)") !== -1)
+    verify(mixSum.summaryLine.indexOf("Kid Laptop (v0.15.2)") !== -1)
+    verify(mixSum.detailLine.indexOf("This PC is up to date (v0.16.0).") !== -1)
+    verify(mixSum.detailLine.indexOf("Update Now updates Kid Laptop.") !== -1)
+
+    // 4. All machines on 0.16.0 -> completely hidden and calm
+    var allCurrent = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: {
+        kind: "status",
+        payload: {
+          managed: false,
+          is_admin: true,
+          caller_is_child: false,
+          daemon_version: "0.16.0",
+          client_version: "0.16.0",
+          remote_hub: true,
+          children: [],
+          release: {
+            current_version: "0.16.0",
+            latest_version: "0.16.0",
+            update_available: false,
+            source: "pkg.deusvult.dev",
+            hub_device_name: "Home Hub",
+            fleet_checked: true,
+            outdated_devices: []
+          }
+        }
+      }
+    }))
+    var curSum = Model.buildUpdateSummary(allCurrent, "0.16.0", "0.16.0")
+    verify(!curSum.visible)
+    verify(!curSum.actionable)
+    verify(!Model.parentBarActive(allCurrent, "0.16.0", "0.16.0"))
+  }
 }

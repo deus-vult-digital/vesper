@@ -1031,32 +1031,69 @@
       ));
     }
 
+    const parseSemverParts = (v) => {
+      if (typeof v !== "string") return null;
+      const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim());
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    };
+    const isNewerSemver = (cand, cur) => {
+      const a = parseSemverParts(cand), b = parseSemverParts(cur);
+      if (!a || !b) return false;
+      for (let i = 0; i < 3; i++) {
+        if (a[i] > b[i]) return true;
+        if (a[i] < b[i]) return false;
+      }
+      return false;
+    };
+    const isSelfManagedDev = (d) =>
+      (d.platform && d.platform !== "linux") ||
+      d.pkg_manager === "apk" ||
+      d.pkg_manager === "appstore" ||
+      d.pkg_manager === "nixos" ||
+      (d.distro || "").toLowerCase() === "nixos";
+
     const hubVer = state.overview.version || "";
     const maintDevs = state.overview.maint?.devices || [];
     const release = state.overview.maint?.release || null;
+    const latestTargetVer = (release?.latest_version && isNewerSemver(release.latest_version, hubVer))
+      ? release.latest_version
+      : (release?.latest_version || hubVer);
     const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
     if (release && release.update_available && release.latest_version) {
-      const onlineReady = maintDevs.filter((d) => d.online && !d.active_job_id);
+      const onlineReady = maintDevs.filter((d) => {
+        if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
+        const sd = syncDevices.find((x) => x.device_id === d.device_id);
+        const devVer = d.is_local ? hubVer : (sd?.version || "");
+        const verBehind = devVer ? isNewerSemver(release.latest_version, devVer) : true;
+        return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
+      });
       const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
+      const localDev = maintDevs.find((d) => d.is_local);
+      const hubDeclarative = localDev ? isSelfManagedDev(localDev) : false;
+      const subText = onlineReady.length === 0 && hubDeclarative
+        ? `Hub (${localDev?.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
+        : `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`;
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
           el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
             makeEyebrow("Vesper Update Available", `v${release.latest_version}`),
             el("div", { class: "row-title", style: "margin-top:4px;" }, `Vesper v${release.latest_version} is ready`),
-            el("div", { class: "kid-sub" }, `Running v${release.current_version} · GPG-verified via ${release.source || "pkg.deusvult.dev"} with automatic Omarchy snapshot.`)
+            el("div", { class: "kid-sub" }, subText)
           ),
           el("div", { class: "btn-row gap-6" },
             anyMaintRunning
               ? btn("Updating…", "sm", () => navigate("settings/maint"))
-              : btn(label, "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${release.latest_version} update`))
+              : (onlineReady.length > 0
+                ? btn(label, "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${release.latest_version} update`))
+                : btn("Details", "sm", () => navigate("settings/maint")))
           )
         )
       ));
     } else {
       const outdatedFleet = maintDevs.filter((d) => {
-        if (!d.online || d.active_job_id || (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore" || d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos") return false;
+        if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
-        const verBehind = !d.is_local && sd && hubVer && sd.version !== hubVer;
+        const verBehind = !d.is_local && sd && latestTargetVer && isNewerSemver(latestTargetVer, sd.version);
         return verBehind || (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0;
       });
       if (outdatedFleet.length > 0) {
@@ -3473,19 +3510,37 @@
       await triggerMaint({ device_id: devSelect.value || pkgTargetDevices[0]?.device_id || maintDevices[0]?.device_id || null, action, source: srcSelect.value, package_name: pkg }, `Queued ${verb} of ${pkg}`);
       pkgInput.value = "";
     };
+    const parseVer = (v) => {
+      if (typeof v !== "string") return null;
+      const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim());
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    };
+    const semverNewer = (cand, cur) => {
+      const a = parseVer(cand), b = parseVer(cur);
+      if (!a || !b) return false;
+      for (let i = 0; i < 3; i++) {
+        if (a[i] > b[i]) return true;
+        if (a[i] < b[i]) return false;
+      }
+      return false;
+    };
     const hubVerSet = state.overview.version || "";
     const syncList = state.overview.sync?.devices || [];
     const relInfo = maint.release || { current_version: hubVerSet, latest_version: null, update_available: false, auto_update: { enabled: false, only_when_idle: true, include_spokes: true } };
+    const maintTargetVer = (relInfo.latest_version && semverNewer(relInfo.latest_version, hubVerSet))
+      ? relInfo.latest_version
+      : (relInfo.latest_version || hubVerSet);
     const autoPol = relInfo.auto_update || { enabled: false, only_when_idle: true, include_spokes: true };
     const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper & system when a new signed release is published");
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
-    const anyOutdated = maintDevices.some((d) => {
-      if (isSelfManagedHost(d)) return false;
+    const isDeviceBehind = (d) => {
       const sd = syncList.find((x) => x.device_id === d.device_id);
       const devVer = d.is_local ? hubVerSet : (sd?.version || "");
-      return !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
-    });
+      return Boolean(devVer && maintTargetVer && semverNewer(maintTargetVer, devVer));
+    };
+    const anyOutdated = maintDevices.some((d) => !isSelfManagedHost(d) && !d.is_local && isDeviceBehind(d));
+    const updatableOutdated = updatableDevices.filter((d) => d.online && !d.active_job_id && (isDeviceBehind(d) || ((d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0) > 0)));
     const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
       : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : anyOutdated ? "Outdated Spoke" : "Up to Date";
     out.push(collapsibleCard("maint", "04 · System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
@@ -3502,8 +3557,8 @@
               const r = res?.data?.payload;
               return r?.update_available ? `Vesper v${r.latest_version} is available!` : `Up to date (v${r?.current_version || hubVerSet})`;
             })),
-            updatableDevices.length > 0 && relInfo.update_available
-              ? btn(updatableDevices.length > 1 ? `Update All (${updatableDevices.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${relInfo.latest_version} update`))
+            updatableOutdated.length > 0 && (relInfo.update_available || anyOutdated)
+              ? btn(updatableOutdated.length > 1 ? `Update All (${updatableOutdated.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${maintTargetVer} update`))
               : (updatableDevices.length > 1 ? btn("Update All Machines", "sm", () => act("POST", "/api/maint/update-all", { only_outdated: false }, "Queued updates across all online machines")) : null)
           )
         ),
@@ -3529,7 +3584,7 @@
         const declarative = isDeclarativeHost(d);
         const mobile = isMobileHost(d);
         const selfManaged = declarative || mobile;
-        const isOutdated = !selfManaged && !d.is_local && devVer && hubVerSet && devVer !== hubVerSet;
+        const isOutdated = !selfManaged && !d.is_local && isDeviceBehind(d);
         const mobileLabel = d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : "Android";
         const osLabel = d.is_omarchy
           ? `Omarchy (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`
