@@ -88,8 +88,10 @@ pub fn detect_harnesses() -> DetectedHarnesses {
     }
 }
 
-/// Runs `omarchy-local-ai share --export` and `omarchy-local-ai status --json` as the parent user
-/// and assembles the validated host share payload to send to `vesperd`.
+/// Runs `omarchy-local-ai share --export` and `omarchy-local-ai status --json` as the parent user,
+/// enriches shared models with `~/.local/state/omarchy/agent-local/shared.json` (which carries
+/// `max_tokens` and multimodal `input` omitted by `status --json`), and assembles the validated
+/// host share payload to send to `vesperd`.
 pub fn export_local_ai_host() -> Result<ExportedHostShare, String> {
     let engine = find_binary("omarchy-local-ai").ok_or_else(|| {
         "omarchy-local-ai is not installed on this machine (requires Omarchy 4.6+)".to_string()
@@ -113,13 +115,46 @@ pub fn export_local_ai_host() -> Result<ExportedHostShare, String> {
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
 
-    parse_export_and_status(&export_out.stdout, status_json.as_ref())
+    let shared_json = current_user_home()
+        .ok()
+        .and_then(|home| read_omarchy_shared_listing(&home));
+
+    parse_export_and_status(&export_out.stdout, status_json.as_ref(), shared_json.as_ref())
 }
 
-/// Pure parser for `omarchy-local-ai share --export` + `status --json` output.
+fn omarchy_state_dir(home: &Path) -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("omarchy").join("agent-local")
+    } else {
+        home.join(".local")
+            .join("state")
+            .join("omarchy")
+            .join("agent-local")
+    }
+}
+
+fn read_omarchy_shared_listing(home: &Path) -> Option<Value> {
+    let path = omarchy_state_dir(home).join("shared.json");
+    let raw = fs::read(&path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn extract_input_modalities(val: &Value) -> Option<Vec<String>> {
+    let arr = val.get("input")?.as_array()?;
+    let items: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
+}
+
+/// Pure parser for `omarchy-local-ai share --export`, `status --json`, and `shared.json` output.
 pub fn parse_export_and_status(
     export_bytes: &[u8],
     status_val: Option<&Value>,
+    shared_val: Option<&Value>,
 ) -> Result<ExportedHostShare, String> {
     let exported: Value = serde_json::from_slice(export_bytes)
         .map_err(|e| format!("invalid JSON from omarchy-local-ai share --export: {e}"))?;
@@ -160,6 +195,9 @@ pub fn parse_export_and_status(
     let status_models = status_val
         .and_then(|v| v.get("models"))
         .and_then(Value::as_object);
+    let shared_models = shared_val
+        .and_then(|v| v.get("models"))
+        .and_then(Value::as_array);
 
     let mut models = Vec::new();
     let mut seen = HashSet::new();
@@ -167,41 +205,45 @@ pub fn parse_export_and_status(
         if !seen.insert(recipe.clone()) {
             continue;
         }
-        if let Some(m) = status_models.and_then(|map| map.get(&recipe)) {
-            let kind = m.get("kind").and_then(Value::as_str).unwrap_or("text");
+        let status_m = status_models.and_then(|map| map.get(&recipe));
+        let shared_m = shared_models.and_then(|arr| {
+            arr.iter()
+                .find(|m| m.get("recipe").and_then(Value::as_str) == Some(recipe.as_str()))
+        });
+        if status_m.is_some() || shared_m.is_some() {
+            let kind = status_m
+                .and_then(|m| m.get("kind").and_then(Value::as_str))
+                .or_else(|| shared_m.and_then(|m| m.get("kind").and_then(Value::as_str)))
+                .unwrap_or("text");
             if kind != "text" {
                 continue;
             }
-            let name = m
-                .get("name")
-                .and_then(Value::as_str)
+            let name = status_m
+                .and_then(|m| m.get("name").and_then(Value::as_str))
+                .or_else(|| shared_m.and_then(|m| m.get("name").and_then(Value::as_str)))
                 .unwrap_or(&recipe)
                 .to_string();
-            let vendor = m
-                .get("vendor")
-                .and_then(Value::as_str)
+            let vendor = status_m
+                .and_then(|m| m.get("vendor").and_then(Value::as_str))
+                .or_else(|| shared_m.and_then(|m| m.get("vendor").and_then(Value::as_str)))
                 .unwrap_or("")
                 .to_string();
-            let unit = m
-                .get("unit")
-                .and_then(Value::as_str)
+            let unit = status_m
+                .and_then(|m| m.get("unit").and_then(Value::as_str))
+                .or_else(|| shared_m.and_then(|m| m.get("unit").and_then(Value::as_str)))
                 .unwrap_or("inactive")
                 .to_string();
-            let ctx = m.get("ctx").and_then(Value::as_u64).map(|v| v as u32);
-            let max_tokens = m
-                .get("max_tokens")
-                .and_then(Value::as_u64)
+            let ctx = status_m
+                .and_then(|m| m.get("ctx").and_then(Value::as_u64))
+                .or_else(|| shared_m.and_then(|m| m.get("ctx").and_then(Value::as_u64)))
                 .map(|v| v as u32);
-            let input = m
-                .get("input")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .filter(|v: &Vec<String>| !v.is_empty())
+            let max_tokens = status_m
+                .and_then(|m| m.get("max_tokens").and_then(Value::as_u64))
+                .or_else(|| shared_m.and_then(|m| m.get("max_tokens").and_then(Value::as_u64)))
+                .map(|v| v as u32);
+            let input = status_m
+                .and_then(extract_input_modalities)
+                .or_else(|| shared_m.and_then(extract_input_modalities))
                 .unwrap_or_else(|| vec!["text".to_string()]);
             models.push(LocalAiModelInfo {
                 recipe,
@@ -662,24 +704,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_omarchy_export_and_filters_non_text_models() {
+    fn parses_omarchy_export_enriches_from_shared_listing_and_filters_non_text_models() {
         let export = br#"{
             "schema": 1,
             "host": "dad-spark",
             "dns": "dad-spark.tail1234.ts.net",
             "key": "host_key_value_1234567890",
-            "shared": ["qwen3.8-27b-gufo", "flux-dev-image"]
+            "shared": ["muse-glimmer-1.5-30b-llamacpp", "flux-dev-image"]
         }"#;
+        // Real `omarchy-local-ai status --json` omits `max_tokens` and `input`.
         let status = json!({
             "models": {
-                "qwen3.8-27b-gufo": {
+                "muse-glimmer-1.5-30b-llamacpp": {
                     "kind": "text",
-                    "name": "Qwen3.8 27B",
-                    "vendor": "qwen",
+                    "name": "Muse Glimmer 1.5 30B",
+                    "vendor": "muse",
                     "unit": "active",
-                    "ctx": 131072,
-                    "max_tokens": 16384,
-                    "input": ["text"]
+                    "ctx": 131072
                 },
                 "flux-dev-image": {
                     "kind": "image",
@@ -689,11 +730,41 @@ mod tests {
                 }
             }
         });
-        let parsed = parse_export_and_status(export, Some(&status)).unwrap();
+        // Real `~/.local/state/omarchy/agent-local/shared.json` (served as `/local-ai/models.json`)
+        // carries `max_tokens` and multimodal `input`.
+        let shared = json!({
+            "schema": 1,
+            "host": "dad-spark",
+            "dns": "dad-spark.tail1234.ts.net",
+            "models": [
+                {
+                    "recipe": "muse-glimmer-1.5-30b-llamacpp",
+                    "kind": "text",
+                    "name": "Muse Glimmer 1.5 30B",
+                    "vendor": "muse",
+                    "unit": "inactive",
+                    "ctx": 131072,
+                    "max_tokens": 65536,
+                    "input": ["text", "image"]
+                },
+                {
+                    "recipe": "flux-dev-image",
+                    "kind": "image",
+                    "name": "Flux Dev",
+                    "vendor": "bfl",
+                    "unit": "active"
+                }
+            ]
+        });
+        let parsed = parse_export_and_status(export, Some(&status), Some(&shared)).unwrap();
         assert_eq!(parsed.host, "dad-spark");
         assert_eq!(parsed.models.len(), 1);
-        assert_eq!(parsed.models[0].recipe, "qwen3.8-27b-gufo");
-        assert_eq!(parsed.models[0].ctx, Some(131072));
+        let m = &parsed.models[0];
+        assert_eq!(m.recipe, "muse-glimmer-1.5-30b-llamacpp");
+        assert_eq!(m.unit, "active", "live status unit should win over shared.json");
+        assert_eq!(m.ctx, Some(131072));
+        assert_eq!(m.max_tokens, Some(65536));
+        assert_eq!(m.input, vec!["text".to_string(), "image".to_string()]);
     }
 
     #[test]
