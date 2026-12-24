@@ -1,8 +1,8 @@
 # Vesper
 
-Self-hosted, tamper-resistant **Linux family management** for any systemd desktop, with first-class [Omarchy](https://omarchy.org) integration.
+Self-hosted, tamper-resistant **family screen-time and device management** for systemd Linux desktops (with native [Omarchy](https://omarchy.org) integration) and **Android tablets** (Device Owner DPC, no Google Play or root required).
 
-Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
+Run the Hub on a **dedicated headless Linux server** with remote parent desktops and phones, or directly on a **parent PC**, and pool screen time, schedules, app rules, and web filters across every kid's Linux laptop and Android tablet. Published by **Deus Vult Digital** (`dev.deusvult.vesper`).
 
 ![Vesper Guardian Console preview](preview.png)
 
@@ -10,148 +10,85 @@ Published by **Deus Vult Digital** (Omarchy plugin ID `dev.deusvult.vesper`).
 
 ## Quick Start
 
-### 1. Install on your parent PC (Hub)
+### 1. Set up your Hub
 
-**Omarchy / Arch Linux** (adds the signed `[deusvult]` pacman repo, installs `vesperd`, `vesperctl`, `vesper-pam-check`, and the pacman-managed Omarchy shell plugin so updates arrive automatically via `pacman -Syu` / `omarchy update`):
-
-```bash
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-vesperctl setup claim-owner
-```
-
-**Fedora, Ubuntu, Debian, Bazzite, or any systemd Linux** (downloads verified `x86_64` or `aarch64` release binaries with `SHA256SUMS` verification):
+**Option A · Headless Server Hub + Remote Parent Desktop** *(recommended for multi-device homes)*:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
-vesperctl setup claim-owner
+# On any systemd Linux server (Debian, Ubuntu, Fedora, Arch, or VM)
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
+  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
+vesperctl pin set
+
+# On each parent Omarchy/Arch desktop (remote bar widget, vesper-console & vesperctl)
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
+  --parent --hub https://vesper-hub.your-tailnet.ts.net:8443 --tailscale
 ```
 
-### 2. Open the Guardian Console & enroll your first child
+No Tailscale? Omit `--owner` and `--tailscale`, run `vesperctl setup lan --enable` and `vesperctl token create "Parent Laptop"` on the Hub, then `vesperctl login <hub-url>` on your desktop. Migrating an existing Hub? Use `vesperctl hub export` / `import` and `vesperctl sync migrate-spokes` for zero-re-pair cutover ([migration guide](docs/SETUP.md#migrating-an-existing-hub-to-a-new-server-zero-spoke-re-pairing)).
 
-1. Launch **Vesper** from your app launcher (`Super + Space` on Omarchy), click the shield icon in the Omarchy bar, or run `vesper-console`.
-2. In **Setup → 03 · Access & Security**, set a **Parent PIN**.
-3. If your child shares this PC, enroll their standard non-admin Linux account in **Setup → 02 · Household Accounts** (if they use their own computer, pair it in Step 3 instead).
-4. Open **Rules** and pick a starting preset such as **Open Daytime (Bedtime Only)** or a daily screen-time budget.
-5. *(Recommended)* Block fresh logins during bedtime or lockouts with the backup-protected PAM gate (`root` and parent accounts are never blocked):
+**Option B · Desktop Hub** *(single PC or parent-hosted desktop)*:
 
 ```bash
-sudo vesperctl setup pam --enable
+# Omarchy / Arch Linux (pacman auto-updates + Omarchy bar plugin)
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash && vesperctl setup claim-owner
+
+# Fedora, Ubuntu, Debian, Bazzite, or any systemd Linux
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash && vesperctl setup claim-owner
 ```
 
-### 3. Add a kid's computer (optional multi-machine sync)
+Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN, enroll any local non-admin child account, and optionally enable bedtime login gating (`sudo vesperctl setup pam --enable`).
 
-Run the same install command on the kid's PC with no flags or tokens:
+### 2. Add kids' devices (Spokes)
+
+**Linux & Omarchy laptops:** Install with no flags or tokens:
 
 ```bash
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash   # or install-linux.sh on non-Arch
 ```
 
-*(Use `install-linux.sh` on non-Arch distros.)*
+The laptop auto-discovers your Hub over Tailscale or Home Wi-Fi. Click **Claim** in **Setup → 01 · Kid's Computers** and approve on the kid's screen (or enter the 6-digit code) to pool screen time, rules, and updates.
 
-1. **Auto-discovery**: The kid's PC finds your Hub over **Home Wi-Fi (LAN)** or **Tailscale** with no inbound firewall rules needed on the kid's machine. *(For Home Wi-Fi, enable LAN in **Setup → 03 · Access & Security** and allow `8480/tcp` and `8481/udp` on the Hub if `ufw` is active.)*
-2. **1-Click Claim**: Open **Overview** or **Setup → 01 · Kid's Computers** on your parent Hub and click **Claim**. Approve either by clicking **Accept & Connect** on the kid's screen or by entering the 6-digit code shown there.
-3. **Automatic sync**: Vesper creates the child profile on both machines (even when the kid has no Linux account on the parent PC) and syncs schedules, pooled screen time, pooled app limits, website rules, your Parent PIN, Gliff remote-assist keys, and fleet updates.
-
-### 4. Access from your phone (optional)
-
-Open **Setup → 03 · Access & Security** to enable either:
-
-- **Home Wi-Fi (LAN)** (`http://<hub-lan-ip>:8480`): Sign in from any phone or laptop on your network using your Parent PIN.
-- **Tailscale Serve** (`https://<host>.<tailnet>.ts.net:8443`): Automatic HTTPS, Tailscale SSO, co-guardians, and zero open LAN ports.
-
-Once open on your phone, add the Guardian Console PWA to your home screen for 1-tap approvals.
-
-### Build from source
+**Android tablets (Device Owner DPC, Android 10+):** Download `vesper-android-vX.Y.Z.apk` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) (no Play Store or root), temporarily remove accounts on the tablet, enable USB debugging, and run:
 
 ```bash
-cargo build --release --locked --manifest-path daemon/Cargo.toml
-sudo ./packaging/install.sh
-vesperctl setup claim-owner
+adb install -r vesper-android-vX.Y.Z.apk
+adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver
 ```
 
-*(To build the Arch package locally instead, run `cd packaging && makepkg -si`.)*
+Open **Vesper** and tap **Scan Home Wi-Fi for Hub** (or paste **Tablet Pairing JSON** from **Setup → 01 · Kid's Computers**). Click **`+ Block All Browsers`** in **Rules → 03** to suspend all browsers at the OS level while keeping approved apps like Mattermost online, and set a **Private DNS** hostname in **Rules → 04** for Tailscale-safe DNS filtering. Tablets share pooled screen time, Lock Task Mode bedtime locks with offline Parent PIN unlock, and silent self-updates ([ADB, factory-reset QR & setup guide](docs/ANDROID_SPOKE.md)).
+
+### 3. Phone access (optional)
+
+Enable **Tailscale Serve** or **Home Wi-Fi (LAN)** in **Setup → 03 · Access & Security**, then add the Guardian Console PWA to your phone's home screen for 1-tap approvals.
 
 ## What Vesper Does
 
-- **Flexible schedules & Open Daytime**: Enforce weekday/weekend screen-time budgets or **Open Daytime** (unlimited daytime use with bedtime/downtime enforcement plus game, app, and website limits), optional per-day overrides, idle-aware `systemd-logind` tracking, 15m/5m/1m warnings, session locking, and PAM login gates.
-- **Everyday family controls**: Trigger instant **Pause All** (such as Dinner), manual or scheduled **Focus / Homework Mode**, **Earned Time Bank** chore credits kids redeem from their bar, and 1-click **No School Today** weekend overrides.
-- **App, game & Steam limits**: Block, allow, or cap Steam games (native, Flatpak, and Snap), Wine/Proton, Lutris, Heroic, Bottles, Flatpak apps, desktop apps, and categories, with cross-machine installed-app discovery and **Copy Rules to Siblings**.
-- **Per-game unlock requests & cooldowns**: Kids can click any blocked rule or pick an installed game from the Omarchy bar to ask for temporary access; approving a single Steam game lets Steam host only that game. Rate limits cap each child to one pending request at a time and wait until 10 minutes before an approved grant expires before allowing the next request.
-- **Website Rules & Router/Network DNS**: Keep your existing router DNS (UniFi, Pi-hole, AdGuard) in **Router / Network DNS** mode or set per-child `nftables` DNS overrides, optionally block DoT/DoH bypasses, apply managed browser policies, and add per-site **Website Rules** (ban, pause, daily limits, and allowed windows).
-- **Combined Activity & browser URL tracking**: Start on an **All Children** 7-day Activity view (with per-child filter and CSV export) covering screen time, apps and games, audit events, and visited domains/URLs across Brave, Brave Origin, Chrome, Chromium, Vivaldi, Firefox, Zen, and LibreWolf.
-- **Hub-Spoke sync & remote maintenance**: Pool daily screen time and app limits across machines, sync Parent PIN unlocks and rules even across offline gaps, troubleshoot with tamper-proof **Gliff** remote screen assist (with a visible guardian-viewing banner), and run system/Flatpak updates or install approved packages without giving kids `sudo`.
-- **Native Omarchy integration**: Ships as an Omarchy shell plugin (`service`, `bar-widget`, `overlay`) with live Omarchy theme syncing (dark and light) across both the desktop plugin and the Guardian Console PWA.
-
-## Using the Guardian Console
-
-| Tab | What you manage there |
-| --- | --- |
-| **Overview** | Live status cards for every child, **Pause All** / **Dinner**, **No School Today**, Focus Mode, Time Bank awards, inline per-game `+30m` unlocks, and `Req Pending` / `Cooldown` badges. |
-| **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
-| **Rules** | Per-child **01 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **02 · Scheduled Focus Windows**, **03 · Apps, Steam & Flatpak Rules**, **04 · Web & DNS Filtering**, and **Copy Rules to Siblings**. |
-| **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
-| **Setup** | **01 · Kid's Computers**, **02 · Household Accounts**, **03 · Access & Security**, **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), and **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore). |
-
-## Common CLI Commands
-
-```bash
-# Setup, pairing & access
-vesperctl setup status
-vesperctl setup claim-owner [--enable-tailscale]
-vesperctl setup lan --enable | --disable
-vesperctl setup tailscale --https-port 8443
-vesperctl setup guardian add <tailscale-login>
-sudo vesperctl setup pam --enable
-vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url> | unpair [--keep-children]
-vesperctl sync status | unclaimed | approve <id> <code> [--kid <kid>] | remove <id> | rotate-token
-
-# Kids, schedules, Open Daytime & everyday controls
-vesperctl status [--user <kid>] [--json]
-vesperctl kid add <username> --display-name "Alex"
-vesperctl schedule set <kid> --weekday 120 --weekend 240 --window 07:00-20:00
-vesperctl schedule set <kid> --weekday unlimited --weekend unlimited --window 07:00-20:30 --weekend-window 07:30-21:30
-vesperctl holiday [<kid>] [--off]
-vesperctl pause [--minutes 60] [--reason "Dinner"] / vesperctl resume
-vesperctl focus <kid> 45 --pause-budget --reason "Homework" / vesperctl focus <kid> --off
-vesperctl focus-window add <kid> "Homework" 15:30-17:00 --days weekdays
-vesperctl bank add <kid> 30 --reason "Chores" / vesperctl bank redeem 15
-vesperctl grant <kid> 30 --reason "Finished homework"
-vesperctl grant <kid> 30 --kind app-unlock --target steam:413150
-vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
-vesperctl requests list | approve <id> | deny <id>
-
-# Apps, web filters, remote assist & fleet maintenance
-vesperctl app discover
-vesperctl app limit <kid> category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
-vesperctl app allow <kid> steam:413150 --label "Stardew Valley"
-vesperctl app block <kid> flatpak:com.discordapp.Discord
-vesperctl web show <kid>
-vesperctl web set <kid> --dns 1.1.1.3 --block tiktok.com
-vesperctl pin set
-vesperctl report <kid> --days 7 [--json]
-vesperctl backup export [--output backup.json] | import <file>
-vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
-vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
-vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot [--device <machine>]
-vesperctl doctor [--json]
-```
+- **Schedules & everyday controls**: Daily budgets or **Open Daytime** (bedtime only), per-day overrides, PAM login gates, **Pause All**, **Focus Mode**, **Time Bank**, and **No School Today**.
+- **Apps, Steam & Android rules**: Block, allow, or cap Steam, Wine/Proton, Lutris, Heroic, Flatpak, desktop, and Android (`android:<pkg>`) apps plus `category:games` and `category:browsers`, with per-game unlock requests and cooldowns.
+- **Web filtering & Activity**: Keep your router DNS or set per-child `nftables` (Linux) and Tailscale-safe **Private DNS** (Android), enforce Website Rules and browser policies, and inspect the **All Children** 7-day Activity view with CSV export.
+- **Headless Hub, assist & updates**: Run headless with revocable Guardian API tokens, migrate Hubs via encrypted `.vesper` snapshots, assist kids over tamper-proof **Gliff** SSH screen viewing, and run remote updates without giving kids `sudo`.
+- **Native Omarchy integration**: Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) with live dark/light theme syncing across desktop and PWA.
 
 ## Architecture
 
-- **`daemon/`**: Root-owned Rust daemon (`vesperd`), CLI (`vesperctl`), and PAM helper (`vesper-pam-check`). Stores state in `/var/lib/vesper/state.db` (`0600` WAL SQLite), authenticates local IPC (`/run/vesper/ctl.sock`) via kernel `SO_PEERCRED`, and enforces sessions, `/proc` app rules, browser policies, and `nftables` rules locally even when offline.
-- **`web/`**: Installable Guardian Console PWA embedded in `vesperd` (`127.0.0.1:8480` by default, optional LAN `0.0.0.0:8480`, plus root-only `/run/vesper/web.sock` for Tailscale Serve) with live Omarchy theme syncing.
-- **Omarchy Plugin (`manifest.json`, `Service.qml`, `Panel.qml`, `Overlay.qml`, `lib/Model.js`, `i18n/en.json`)**: Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) for countdowns, Focus status, Time Bank redemption, time and per-game unlock requests, stdin-only Parent PIN unlock, and pairing popups.
-- **`packaging/` & `docs/`**: Omarchy (`install-omarchy.sh`), universal Linux (`install-linux.sh`), and source (`install.sh`) installers, Arch `PKGBUILD`, hardened `vesperd.service`, launcher entry, and setup/release guides.
+- **`daemon/`**: Rust workspace with `vesper-core` (shared engine + UniFFI), `vesperd` (root daemon, `--headless` mode, `SO_PEERCRED` IPC, `nftables` + `/proc` enforcement), `vesperctl` (local/remote CLI), and `vesper-pam-check`.
+- **`android/`**: Kotlin & Compose Android Device Owner (DPC) tablet Spoke embedding `libvesper_core.so`.
+- **`web/`**: Embedded Guardian Console PWA (`127.0.0.1:8480` default, opt-in LAN, `/run/vesper/web.sock` for Tailscale Serve).
+- **Omarchy Plugin** (`manifest.json`, `*.qml`, `lib/Model.js`): Bar widget and overlays for local or remote Hubs.
+- **`packaging/` & `docs/`**: Omarchy, universal Linux, and source installers, Arch `PKGBUILD`, systemd units, and guides.
 
-## Development & Verification
+## Build from Source & Docs
 
 ```bash
-./tests/check.sh
-node tests/ui-smoke.mjs
+cargo build --release --locked --manifest-path daemon/Cargo.toml
+sudo ./packaging/install.sh          # pass --headless for a server Hub (or: cd packaging && makepkg -si)
+./tests/check.sh && node tests/ui-smoke.mjs
 ```
 
-- [Setup & Hardening Guide](docs/SETUP.md): Full installation, Open Daytime, Website Rules, Router DNS, PAM login gates, multi-machine sync, Gliff assist, and remote updates.
-- [Changelog](CHANGELOG.md): Release history through `v0.14.0`.
+- [Setup, Hardening & CLI Reference](docs/SETUP.md): Full installation, headless Hub & migration, remote parent desktops, Open Daytime, Website Rules, PAM gates, Gliff assist, remote maintenance, and CLI reference.
+- [Android Tablet Spoke (Device Owner DPC)](docs/ANDROID_SPOKE.md): ADB and factory-reset QR provisioning, browser blocking, Private DNS, decommissioning, and building the APK from source.
+- [Changelog](CHANGELOG.md): Release history through `v0.16.0`.
 - [Contributing](CONTRIBUTING.md) and [Security Policy](SECURITY.md): Development workflow and private vulnerability reporting.
 
 ## License

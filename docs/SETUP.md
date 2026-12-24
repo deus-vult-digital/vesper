@@ -124,6 +124,8 @@ vesperctl app discover
 vesperctl app limit alex category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
 vesperctl app allow alex steam:413150 --label "Stardew Valley"
 vesperctl app block alex flatpak:com.discordapp.Discord --label "Discord"
+vesperctl app block alex category:browsers --label "All Browsers"
+vesperctl app block alex android:com.example.game --label "Tablet Game"
 
 # Grant extra general time or temporary access to one specific blocked game/app
 vesperctl grant alex 30 --reason "Finished homework"
@@ -141,7 +143,7 @@ vesperctl grant alex 30 --kind app-unlock --target steam:413150
 Configure web filtering per child in **Rules → 04 · Web & DNS Filtering** (or via `vesperctl web`):
 
 - **Router / Network DNS (Default)**: Preserves your router or network DNS (such as UniFi UDM, Pi-hole, or AdGuard) without forcing a port-53 `nftables` redirect. You can still toggle **Block encrypted DNS bypass (DoT port 853 & browser DoH)** and managed browser policies independently.
-- **Per-Child DNS Override**: Optionally redirect DNS for one child via per-UID `nftables` rules (`vesperctl web set alex --dns 1.1.1.3`) without affecting parent accounts.
+- **Per-Child DNS Override**: Optionally redirect DNS for one child via per-UID `nftables` rules on Linux (`vesperctl web set alex --dns 1.1.1.3`) and/or set a Tailscale-safe **Private DNS / DoT hostname** for Android tablets (`vesperctl web set alex --dns-hostname family.cloudflare-dns.com`) without affecting parent accounts.
 - **Website Rules & Managed Browser Policies**: Add per-site **Website Rules** (ban, pause, daily time limits, or allowed windows) or quick bundles (**Video & Streams**, **Social Media**, **Gaming Portals**). Vesper writes managed enterprise policies for Brave, Chromium, Chrome, Vivaldi (`/etc/vivaldi/policies/managed/vesper.json`), and Firefox (`/etc/firefox/policies/policies.json`).
 - **Combined Activity & Browser URL Tracking**: The **Activity** tab defaults to an **All Children** 7-day view with a per-child filter, screen-time chart, Apps & Games breakdown, Websites & Recent URLs, Audit Trail, and CSV export. Vesper tracks browser histories across Brave, Brave Origin, Chrome, Chromium, Vivaldi, Firefox, Zen, and LibreWolf (native, Flatpak, and Snap).
 
@@ -193,6 +195,10 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    ```
 
 Spokes continue enforcing their last synced policy even if the Hub goes offline.
+
+### Android Tablet Spokes (Device Owner DPC)
+
+Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Tablet Pairing JSON** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and use **`+ Block All Browsers`** (`category:browsers`) plus **Private DNS** to block all browsers while keeping approved internet apps like Mattermost online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
 
 ## 8. Dedicated Headless Server Hub, Parent Desktop Access & Hub Migration
 
@@ -313,4 +319,65 @@ vesperctl maint install org.gimp.GIMP --source flatpak [--device alex-laptop]
 vesperctl maint remove blender [--device alex-laptop]
 vesperctl maint reboot [--device alex-laptop]
 vesperctl maint log <job-id>
+```
+
+## 11. Guardian Console Tabs & CLI Reference
+
+### Guardian Console Tabs
+
+| Tab | What you manage there |
+| --- | --- |
+| **Overview** | Live status cards for every child, **Pause All** / **Dinner**, **No School Today**, Focus Mode, Time Bank awards, inline per-game `+30m` unlocks, and `Req Pending` / `Cooldown` badges. |
+| **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
+| **Rules** | Per-child **01 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **02 · Scheduled Focus Windows**, **03 · Apps, Steam & Flatpak Rules** (including **`+ Block All Browsers`** and Android package IDs), **04 · Web & DNS Filtering** (including tablet Private DNS), and **Copy Rules to Siblings**. |
+| **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
+| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), and **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover). |
+
+### CLI Reference (`vesperctl`)
+
+```bash
+# Setup, pairing, remote parent desktop & Hub migration
+vesperctl setup status
+vesperctl setup claim-owner [--enable-tailscale] [--https-port 8443]
+vesperctl setup lan --enable | --disable
+vesperctl setup tailscale --https-port 8443
+vesperctl setup guardian add <tailscale-login>
+sudo vesperctl setup pam --enable | --disable
+vesperctl token create "<label>" | list | revoke <token-id>
+vesperctl login <hub-url> [--tailscale] / vesperctl logout / vesperctl console-url
+vesperctl hub export <file.vesper> | import <file.vesper>
+vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url> | set-hub <hub-url> | unpair [--keep-children]
+vesperctl sync status | unclaimed | approve <id> <code> [--kid <kid>] | remove <id> | rotate-token | migrate-spokes <new-hub-url>
+
+# Kids, schedules, Open Daytime & everyday controls
+vesperctl status [--user <kid>] [--json]
+vesperctl kid add <username> --display-name "Alex" | list | remove <username>
+vesperctl schedule set <kid> --weekday 120 --weekend 240 --window 07:00-20:00
+vesperctl schedule set <kid> --weekday unlimited --weekend unlimited --window 07:00-20:30 --weekend-window 07:30-21:30
+vesperctl holiday [<kid>] [--off]
+vesperctl pause [--minutes 60] [--reason "Dinner"] / vesperctl resume
+vesperctl focus <kid> 45 --pause-budget --reason "Homework" / vesperctl focus <kid> --off
+vesperctl focus-window add <kid> "Homework" 15:30-17:00 --days weekdays
+vesperctl bank add <kid> 30 --reason "Chores" / vesperctl bank redeem 15
+vesperctl grant <kid> 30 --reason "Finished homework"
+vesperctl grant <kid> 30 --kind app-unlock --target steam:413150
+vesperctl lock <kid> [--minutes 60] / vesperctl unlock <kid>
+vesperctl requests list | approve <id> | deny <id>
+
+# Apps, web filters, remote assist & fleet maintenance
+vesperctl app discover
+vesperctl app limit <kid> category:games 60 --label "Weekend Games" --days weekends --window 14:00-20:00
+vesperctl app allow <kid> steam:413150 --label "Stardew Valley"
+vesperctl app block <kid> flatpak:com.discordapp.Discord
+vesperctl app block <kid> category:browsers
+vesperctl app block <kid> android:com.example.app
+vesperctl web show <kid>
+vesperctl web set <kid> --dns 1.1.1.3 --dns-hostname family.cloudflare-dns.com --block tiktok.com
+vesperctl pin set
+vesperctl report <kid> --days 7 [--json]
+vesperctl backup export [--output backup.json] | import <file>
+vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
+vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
+vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot [--device <machine>]
+vesperctl doctor [--json]
 ```
