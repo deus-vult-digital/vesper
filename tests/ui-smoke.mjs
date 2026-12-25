@@ -98,7 +98,8 @@ function buildFixture() {
         { device_id: 'leo-tablet', device_name: 'leo-tablet', platform: 'android', is_local: false, online: true, distro: 'android', is_omarchy: false, pkg_manager: 'apk', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
       ],
       jobs: [],
-      release: { current_version: '0.11.1', latest_version: '0.11.1', update_available: false, source: 'pkg.deusvult.dev', auto_update: { enabled: true, only_when_idle: true, include_spokes: true } },
+      release: { current_version: '0.11.1', latest_version: '0.11.0', // An older release check than the Hub itself.
+        update_available: false, source: 'pkg.deusvult.dev', auto_update: { enabled: true, only_when_idle: true, include_spokes: true } },
     },
     remote: {
       gliff_server_installed: true, sshd_active: true, sshd_config_installed: true, tailscale_host: 'hub.family.ts.net',
@@ -350,7 +351,8 @@ async function startMockServer() {
   let nextId = 50;
   const recordedGrants = [];
   const recordedMaintJobs = [];
-  const live = { streams: new Set(), status: 200, overviewReads: 0 };
+  const sent = []; // Every write the console makes: ['PUT /api/...', body].
+  const live = { streams: new Set(), status: 200, overviewReads: 0, signedOut: false };
   const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 
   const readBody = (req) => new Promise((resolve) => {
@@ -365,6 +367,17 @@ async function startMockServer() {
       activeTheme = url.searchParams.get('mode') === 'light' ? LIGHT_THEME : DARK_THEME;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname.startsWith('/api/auth/')) {
+      live.signedOut = url.pathname === '/api/auth/logout';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (live.signedOut && url.pathname.startsWith('/api/')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Sign in required', auth_required: true }));
       return;
     }
     if (url.pathname === '/api/overview') {
@@ -424,10 +437,12 @@ async function startMockServer() {
       if (live.status !== 200) { live.status = 200; res.end(); return; }
       res.write('retry: 100\n\n');
       live.streams.add(res);
+      res.on('close', () => live.streams.delete(res));
       return;
     }
     if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
       const body = await readBody(req);
+      sent.push([`${req.method} ${url.pathname}`, body]);
       const segs = url.pathname.split('/').filter(Boolean);
       if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
@@ -492,7 +507,7 @@ async function startMockServer() {
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, port: server.address().port, recordedGrants, recordedMaintJobs, overview, live };
+  return { server, port: server.address().port, recordedGrants, recordedMaintJobs, overview, reportsByKid, live, sent };
 }
 
 class CdpClient {
@@ -547,7 +562,7 @@ async function launchChrome(chromeBin) {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vesper-ui-smoke-'));
   const proc = spawn(chromeBin, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-    '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+    '--disable-features=BackForwardCache', '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
   const wsUrl = await new Promise((resolve, reject) => {
@@ -586,7 +601,7 @@ async function launchChrome(chromeBin) {
 
 async function main() {
   const chromeBin = findChrome();
-  const { server, port, recordedGrants, recordedMaintJobs, overview, live } = await startMockServer();
+  const { server, port, recordedGrants, recordedMaintJobs, overview, reportsByKid, live, sent } = await startMockServer();
   const { cdp, cleanup } = await launchChrome(chromeBin);
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -757,15 +772,26 @@ async function main() {
     // Unsaved edits survive a live update from the Hub and opening the day override form.
     const weekdayMins = `document.querySelector('#sec-rules-schedule input[type=number]')`;
     await cdp.eval(`(() => { const i = ${weekdayMins}; i.focus(); i.value = '77'; i.dispatchEvent(new Event('input', { bubbles: true })); i.blur(); })()`);
-    const readsBefore = live.overviewReads;
-    for (const stream of live.streams) stream.write(`event: vesper\ndata: ${JSON.stringify({ event: 'status_changed', username: 'maya' })}\n\n`);
-    for (let i = 0; i < 100 && live.overviewReads === readsBefore; i++) await new Promise((r) => setTimeout(r, 30));
-    await new Promise((r) => setTimeout(r, 200));
+    const liveUpdate = async () => {
+      const readsBefore = live.overviewReads;
+      for (const stream of live.streams) stream.write(`event: vesper\ndata: ${JSON.stringify({ event: 'status_changed', username: 'maya' })}\n\n`);
+      for (let i = 0; i < 100 && live.overviewReads === readsBefore; i++) await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 200));
+    };
+    await liveUpdate();
     assert.equal(await cdp.eval(`${weekdayMins}.value`), '77', 'a live update must not reset a rule being edited');
     await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === '+ Add Day Override').click()`);
     assert.equal(await cdp.eval(`${weekdayMins}.value`), '77', 'opening the day override form must not reset the schedule');
     await redrawSchedule(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Schedule').click()`);
     assert.equal(mayaSaved.schedules[0].daily_limit_mins, 77);
+    const dnsChoice = () => cdp.eval(`document.querySelector('.provider-btn.selected .provider-title').textContent`);
+    const savedDns = await dnsChoice();
+    await cdp.eval(`document.querySelectorAll('.provider-btn:not(.selected)')[0].click()`);
+    const pickedDns = await dnsChoice();
+    assert.notEqual(pickedDns, savedDns);
+    await liveUpdate();
+    assert.equal(await dnsChoice(), pickedDns, 'a live update must not reset a DNS provider being chosen');
+    await redrawSchedule(`document.getElementById('refreshBtn').click()`);
 
     // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules AND Block All Browsers preset
     const hasQuickAppUnlock = await cdp.eval(`(() => {
@@ -846,31 +872,35 @@ async function main() {
     })()`);
     assert.equal(urlsAllCheck, true, 'All-kids Recent URLs must label visits with child tags');
 
-    // Filter down to Alex via the child selector pill and verify single-kid 7-day chart budget line geometry & Apps & Games pills
-    await cdp.eval(`document.querySelector('#tab-activity .kid-tabs button[data-kid="alex"]')?.click()`);
-    await cdp.waitFor(() => document.querySelector('#tab-activity .bar-budget-line') !== null);
+    // Filter down to Alex: each bar is judged by that day's own budget, and drawn against it.
+    const weekdayBit = (iso) => 1 << ((new Date(`${iso}T12:00:00`).getDay() + 6) % 7);
+    const alexKid = overview.children.find((k) => k.status.child.username === 'alex');
+    const alexBars = reportsByKid.alex.report.days;
+    const yesterday = weekdayBit(alexBars[5].date);
+    alexKid.schedules = [[0b0011111, 120], [0b1100000, 60], [yesterday, 240]].map(([day_mask, daily_limit_mins]) => ({ day_mask, daily_limit_mins, allowed_windows: [] }));
+    const budgetMins = (d) => (weekdayBit(d.date) === yesterday ? 240 : weekdayBit(d.date) & 0b1100000 ? 60 : 120);
+    await cdp.eval(`document.getElementById('refreshBtn').click(); document.querySelector('#tab-activity .kid-tabs button[data-kid="alex"]')?.click()`);
+    await cdp.waitFor(() => Array.from(document.querySelectorAll('#tab-activity .bar-budget-line')).some((l) => l.textContent === '4h 00m'));
     const chartCheck = await cdp.eval(`(() => {
-      const lineTop = document.querySelector('.bar-budget-line').getBoundingClientRect().top;
-      const bars = Array.from(document.querySelectorAll('.bar-col .bar-fill')).map((el) => el.getBoundingClientRect().top);
-      const hasBlocked = document.getElementById('tab-activity').textContent.includes('Unblock');
-      const selectedChip = document.querySelector('#tab-activity .kid-tabs button.selected')?.getAttribute('data-kid');
+      const lines = Array.from(document.querySelectorAll('.bar-budget-line')).map((l) => l.getBoundingClientRect());
+      const bars = Array.from(document.querySelectorAll('.bar-col')).map((c) => {
+        const r = c.querySelector('.bar-fill').getBoundingClientRect();
+        const line = lines.find((l) => l.left <= r.left + r.width / 2 && l.right >= r.left + r.width / 2);
+        return { over: c.classList.contains('is-over'), aboveLine: line ? line.top - r.top > 1 : null };
+      });
       const auditText = document.getElementById('sec-activity-audit')?.textContent || '';
-      // Index 3 is 2h 15m (8100s > 7200s budget), index 5 is 2h 43m (9780s > 7200s budget) -> smaller top Y than lineTop!
       return {
-        over3: bars[3] < lineTop,
-        over5: bars[5] < lineTop,
-        under0: bars[0] > lineTop,
-        hasBlocked,
-        selectedChip,
+        bars,
+        hasBlocked: document.getElementById('tab-activity').textContent.includes('Unblock'),
+        selectedChip: document.querySelector('#tab-activity .kid-tabs button.selected')?.getAttribute('data-kid'),
         hash: window.location.hash,
         auditScopedToAlex: auditText.includes('App Blocked') && !auditText.includes('Household Resumed'),
       };
     })()`);
     assert.equal(chartCheck.selectedChip, 'alex', 'Selecting Alex pill must filter Activity to Alex');
     assert.equal(chartCheck.hash, '#activity/alex', 'Selecting Alex pill must update hash to #activity/alex');
-    assert.equal(chartCheck.over3, true, '2h 15m bar must rise above 2h 00m budget line');
-    assert.equal(chartCheck.over5, true, '2h 43m bar must rise above 2h 00m budget line');
-    assert.equal(chartCheck.under0, true, '1h 10m bar must stay below 2h 00m budget line');
+    const overBudget = alexBars.map((d) => d.active_secs > budgetMins(d) * 60);
+    assert.deepEqual(chartCheck.bars, overBudget.map((over) => ({ over, aboveLine: over })), 'Weekend and override days must use their own budget, not the weekday one');
     assert.equal(chartCheck.hasBlocked, true, 'Apps & Games must show Unblock control for blocked apps');
     assert.equal(chartCheck.auditScopedToAlex, true, 'Single-kid Activity must scope Audit Trail to the selected child');
 
@@ -919,7 +949,7 @@ async function main() {
       return { sections, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill, hasLocalAiHost };
     })()`);
     assert.equal(setupCheck.sections, true, 'Setup must show unified 01-08 section numbers');
-    assert.equal(setupCheck.outdatedHot, true, 'Outdated Spoke with 0 pending OS updates must highlight Update Now');
+    assert.equal(setupCheck.outdatedHot, true, 'A Spoke behind the Hub must highlight Update Now, even when the last release check is older');
     assert.equal(setupCheck.mayaHasReboot, true, 'Non-declarative Spoke must still show Reboot button');
     assert.equal(setupCheck.nixDeclarative, true, 'NixOS host must display NixOS (declarative) with Declarative pill and no Check, Update Now, or Reboot buttons');
     assert.equal(setupCheck.androidSelfManaged, true, 'Android Spoke must display Android (app self-updates) with no Linux maintenance buttons');
@@ -1042,6 +1072,134 @@ async function main() {
     await cdp.waitFor(() => document.getElementById('tab-overview').textContent.includes('Vesper update started'));
     assert.equal(await cdp.eval('window.location.search'), '', 'Starting the update must drop the old version from the address');
     cdp.errors = cdp.errors.filter((e) => !e.includes('vesper://update')); // No handler in the test browser.
+
+    // 7. Signing in, and what each rule form and confirmation sends to the Hub.
+    const click = (scope, label) => cdp.eval(`(() => {
+      const b = Array.from(document.querySelectorAll('${scope} button')).find((x) => x.textContent === ${JSON.stringify(label)});
+      if (!b) throw new Error(${JSON.stringify(`No "${label}" button in ${scope}`)});
+      b.click();
+    })()`);
+    // Sets fields by the start of their label; an array fills a from/to pair.
+    const fill = (scope, values) => cdp.eval(`(() => {
+      for (const [label, value] of Object.entries(${JSON.stringify(values)})) {
+        const field = Array.from(document.querySelectorAll('${scope} .field')).find((f) => f.textContent.startsWith(label));
+        if (!field) throw new Error('No field ' + label);
+        [value].flat().forEach((v, i) => {
+          const input = field.querySelectorAll('input, select')[i];
+          input.value = v;
+          if (input.value !== v) throw new Error(label + ' does not accept ' + v);
+          for (const type of ['input', 'change']) input.dispatchEvent(new Event(type, { bubbles: true }));
+        });
+      }
+    })()`);
+    // Clicks, waits for the tab to be drawn again, and returns the writes that reached the Hub.
+    const submit = async (scope, label) => {
+      sent.length = 0;
+      await cdp.eval(`document.querySelector('.tab-panel.active').firstChild.dataset.old = '1'`);
+      await click(scope, label);
+      await cdp.waitFor(() => !document.querySelector('.tab-panel.active > [data-old]'));
+      return [...sent];
+    };
+    const signIn = () => cdp.eval(`document.getElementById('authPinInput').value = '1234'; document.getElementById('authForm').requestSubmit()`);
+    const gateShown = () => !document.getElementById('authGate').classList.contains('hidden');
+
+    // A link opened before sign-in keeps its child, and the app list still loads.
+    const pausedUntil = (mins) => new Date(Date.now() + mins * 60000).toISOString();
+    const monWedFriMask = 0b0010101;
+    mayaSaved.focus_windows = [{ id: 'fw9', label: 'Piano', day_mask: monWedFriMask, window: { start: '16:00:00', end: '17:00:00' }, pause_budget: false }];
+    mayaSaved.app_rules = [{ id: 'ar9', label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', action: 'limit', daily_limit_mins: 30, allowed_day_mask: monWedFriMask, allowed_window: { start: '15:00:00', end: '18:00:00' } }];
+    mayaSaved.web_rules = [
+      { id: 'wr9', domain: 'timed.example', action: 'pause', paused_until: pausedUntil(9.5) },
+      { id: 'wr10', domain: 'expired.example', action: 'pause', paused_until: pausedUntil(-5) },
+      { id: 'wr11', domain: 'open.example', action: 'pause', paused_until: null },
+    ];
+    overview.auth_mode = 'cookie';
+    live.signedOut = true;
+    await cdp.setViewport(1280, 900);
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await cdp.send('Page.navigate', { url: `${baseUrl}/#rules/maya/apps` });
+    await cdp.waitFor(() => document.getElementById('authGate')?.classList.contains('hidden') === false);
+    await signIn();
+    await cdp.waitFor(() => document.getElementById('sec-rules-apps') !== null);
+    assert.match(await cdp.eval(`document.querySelector('#tab-rules .kid-tabs .selected').textContent`), /Maya/, 'A rules link opened before sign-in must keep its child');
+    await click('#sec-rules-apps', 'Browse Installed Apps (0)');
+    await cdp.waitFor(() => document.querySelector('.app-picker-list')?.textContent.includes('No matching installed apps'));
+    cdp.errors = cdp.errors.filter((e) => !e.includes('401'));
+
+    // Copying rules sends a timed pause's remaining minutes, an open-ended pause without an end, and no expired pause.
+    await click('#tab-rules', 'Copy Rules to Siblings…');
+    const zoeRules = (await submit('#tab-rules', 'Copy Selected Rules')).filter(([path]) => path === 'POST /api/kids/zoe/web-rules').map(([, body]) => body);
+    assert.deepEqual(zoeRules, [{ domain: 'timed.example', action: 'pause', pause_mins: 10 }, { domain: 'open.example', action: 'pause' }]);
+
+    // Editing keeps days the menu does not list.
+    const focus = { label: 'Piano', day_mask: monWedFriMask, window: '16:00-17:00', pause_budget: false };
+    await click('#sec-rules-focus', 'Edit');
+    assert.deepEqual(await submit('#sec-rules-focus', 'Save Changes'), [['POST /api/kids/maya/focus-windows', focus], ['DELETE /api/focus-windows/fw9', {}]]);
+    await click('#sec-rules-focus', '+ Add Window');
+    await fill('#sec-rules-focus form', { 'Window label': 'Reading', Days: '96', 'Focus hours': ['09:00', '10:15'] });
+    assert.deepEqual(await submit('#sec-rules-focus', 'Add Focus Window'), [['POST /api/kids/maya/focus-windows', { label: 'Reading', day_mask: 96, window: '09:00-10:15', pause_budget: true }]]);
+
+    const krita = { label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', action: 'limit', daily_limit_mins: 45, allowed_day_mask: monWedFriMask, allowed_window: '15:00-18:00' };
+    await click('#sec-rules-apps', 'Edit');
+    await fill('#sec-rules-apps form', { 'Daily limit': '45' });
+    assert.deepEqual(await submit('#sec-rules-apps', 'Save Changes'), [['POST /api/kids/maya/apps', krita], ['DELETE /api/apps/ar9', {}]]);
+    await click('#sec-rules-apps', '+ Custom Rule');
+    await fill('#sec-rules-apps form', { 'Rule label': 'Firefox', 'Match type': 'binary', 'Match value': 'firefox', Action: 'allow', 'Allowed days': '31', 'Allowed hours': ['16:00', '18:00'] });
+    assert.deepEqual(await submit('#sec-rules-apps', 'Add App Rule'), [['POST /api/kids/maya/apps', { label: 'Firefox', match_type: 'binary', match_value: 'firefox', action: 'allow', daily_limit_mins: null, allowed_day_mask: 31, allowed_window: '16:00-18:00' }]]);
+
+    mayaSaved.web_rules = [];
+    await submit('.topbar', 'Refresh R');
+    for (const [fields, rule] of [
+      [{ 'Rule action': 'block' }, { action: 'block' }],
+      [{ 'Rule action': 'pause:1440' }, { action: 'pause', pause_mins: 1440 }],
+      [{ 'Rule action': 'limit:custom', 'Daily limit': '25' }, { action: 'limit', daily_limit_mins: 25 }],
+    ]) {
+      await fill('#sec-rules-web form', { 'Website domain': 'site.example', ...fields });
+      const saved = [['POST /api/kids/maya/web-rules', { domain: 'site.example', ...rule }]];
+      assert.deepEqual(await submit('#sec-rules-web', 'Add Website Rule'), saved);
+      await click('#sec-rules-web', 'Edit');
+      await fill('#sec-rules-web form', fields);
+      assert.deepEqual(await submit('#sec-rules-web', 'Save Changes'), saved);
+    }
+
+    const filter = {
+      enabled: true, dns_server: '9.9.9.9', dns_hostname: 'dns.quad9.net', block_doh_dot: true, apply_browser_policies: false,
+      force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [],
+    };
+    const pickDns = (name) => cdp.eval(`Array.from(document.querySelectorAll('.provider-btn')).find((b) => b.textContent.startsWith('${name}')).click()`);
+    await pickDns('Quad9');
+    assert.deepEqual(await submit('#sec-rules-web', 'Save Web & DNS Settings'), [['PUT /api/kids/maya/web-filter', filter]]);
+    await pickDns('Router');
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-web .check-row')).find((r) => r.textContent.startsWith('Block encrypted DNS')).click()`);
+    assert.deepEqual(await submit('#sec-rules-web', 'Save Web & DNS Settings'), [['PUT /api/kids/maya/web-filter', { ...filter, enabled: false, dns_server: null, dns_hostname: null, block_doh_dot: false }]]);
+
+    // Two-step confirmations: the first click sends nothing, Cancel goes back, the second click acts.
+    await cdp.eval(`window.location.hash = '#settings/maint'`);
+    await cdp.waitFor(() => document.querySelector('#sec-settings-maint .divider') !== null);
+    await submit('#sec-settings-computers', '+ Add Computer');
+    for (const [scope, label, confirm, request] of [
+      ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
+      ['#sec-settings-computers', 'Rotate Sync Token', 'Confirm Rotate Token', ['POST /api/sync/rotate-token', {}]],
+      ['#sec-settings-accounts', 'Remove', 'Confirm Remove', ['DELETE /api/kids/alex', {}]],
+      ['#sec-settings-maint', 'Reboot', 'Confirm Reboot', ['POST /api/maint/jobs', { device_id: 'alex-laptop', action: 'reboot' }]],
+    ]) {
+      assert.deepEqual(await submit(scope, label), [], `${label} must ask first`);
+      assert.deepEqual(await submit(scope, 'Cancel'), []);
+      await submit(scope, label);
+      assert.deepEqual(await submit(scope, confirm), [request]);
+    }
+
+    // Sign Out closes the live stream, and signing in opens one again.
+    await cdp.eval(`window.location.hash = '#settings/access'`);
+    await cdp.waitFor(() => document.querySelector('#sec-settings-access .divider') !== null);
+    assert.equal(live.streams.size, 1);
+    await click('#sec-settings-access', 'Sign Out');
+    await cdp.waitFor(gateShown);
+    for (let i = 0; i < 30 && live.streams.size > 0; i++) await new Promise((r) => setTimeout(r, 30));
+    assert.equal(live.streams.size, 0, 'Sign Out must close the live event stream');
+    await signIn();
+    await cdp.waitFor(() => document.getElementById('sseLabel').textContent === 'Live');
+    assert.equal(live.streams.size, 1, 'Signing in again must reopen the live event stream');
 
     assert.deepEqual(cdp.errors, [], `Expected zero browser errors, got: ${cdp.errors.join('; ')}`);
     console.log('UI_SMOKE_OK: all 5 tabs, dark+light themes, 1280px+390px viewports, and interactive flows passed.');

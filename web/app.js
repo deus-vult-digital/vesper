@@ -33,6 +33,11 @@
     { label: "+ Gaming Portals", domains: ["roblox.com", "poki.com", "crazygames.com"] },
   ];
 
+  const DAY_BITS = [
+    [1 << 0, "Monday"], [1 << 1, "Tuesday"], [1 << 2, "Wednesday"],
+    [1 << 3, "Thursday"], [1 << 4, "Friday"], [1 << 5, "Saturday"], [1 << 6, "Sunday"],
+  ];
+
   const INSTALL_CMD = "curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash";
 
   const AUDIT_CATEGORIES = [
@@ -59,7 +64,7 @@
     focus_mode_updated: "Focus Mode Updated",
     focus_window_added: "Focus Schedule Added",
     focus_window_removed: "Focus Schedule Removed",
-    holiday_updated: "No School Toggled",
+    holiday_override_updated: "No School Toggled",
     time_bank_adjusted: "Time Bank Updated",
     time_bank_redeemed: "Time Bank Redeemed",
     login_denied: "Login Blocked",
@@ -78,7 +83,8 @@
     remote_session_ended: "Gliff Assist Ended",
     remote_key_added: "Gliff Key Added",
     remote_key_removed: "Gliff Key Removed",
-    remote_child_updated: "Gliff Access Updated",
+    remote_enabled: "Gliff Access Enabled",
+    remote_disabled: "Gliff Access Disabled",
     owner_claimed: "Owner Configured",
     co_guardian_added: "Co-Guardian Added",
     co_guardian_removed: "Co-Guardian Removed",
@@ -86,10 +92,11 @@
     maint_job_queued: "Maintenance Queued",
     maint_job_succeeded: "Maintenance Completed",
     maint_job_failed: "Maintenance Failed",
-    auto_update_configured: "Auto-Update Updated",
+    auto_update_policy_updated: "Auto-Update Updated",
     tailscale_serve_configured: "Tailscale Enabled",
     tailscale_serve_disabled: "Tailscale Disabled",
-    web_lan_updated: "Home Wi-Fi Updated",
+    web_lan_enabled: "Home Wi-Fi Enabled",
+    web_lan_disabled: "Home Wi-Fi Disabled",
     hub_pairing_prepared: "Pairing Prepared",
     spoke_paired: "Computer Paired",
     spoke_unpaired: "Computer Unpaired",
@@ -210,6 +217,10 @@
     createdGuardianToken: null,
     pairingMachineName: "kids-pc",
     pairingKidName: "",
+    overviewRequests: 0,
+    signedOutAfter: 0, // Replies to this request and older ones must not reopen the console.
+    overviewShown: 0, // Number of the request that state.overview came from.
+    liveStream: null,
     sseConnected: false,
     sseDisconnectedOnce: false,
     loadedVersion: "",
@@ -276,6 +287,11 @@
     }
     return false;
   };
+  // The version machines should be on: the latest release, or the Hub's own when the release check is older.
+  const targetVersion = () => {
+    const latest = state.overview.maint?.release?.latest_version, hubVer = state.overview.version || "";
+    return semverNewer(latest, hubVer) ? latest : hubVer;
+  };
   // The Hub refuses app-only updates on apt/dnf machines running Vesper 0.17.1 or older.
   const needsFullUpdateFirst = (release, d) => {
     const info = (release?.outdated_devices || []).find((x) => x.device_id === d.device_id);
@@ -285,9 +301,7 @@
   // can't update that PC, so the button opens vesper://update, which vesper-console handles there.
   const thisPcUpdateCard = (rerender) => {
     const pcVersion = new URLSearchParams(window.location.search).get("pc");
-    const hubVer = state.overview.version || "";
-    const latest = state.overview.maint?.release?.latest_version;
-    const target = semverNewer(latest, hubVer) ? latest : hubVer;
+    const target = targetVersion();
     if (state.pcUpdateStarted) {
       return el("div", { class: "card hotp" },
         makeEyebrow("This PC", "Vesper update started"),
@@ -488,10 +502,14 @@
   }
 
   async function refreshOverview(fromBackground) {
+    const request = ++state.overviewRequests;
     try {
-      const data = await api("GET", "/api/overview");
+      const reply = await api("GET", "/api/overview");
+      if (request <= state.signedOutAfter) return;
       setAuthGate(false);
-      state.overview = data;
+      // An older reply that arrives late is dropped; the newer one is drawn again instead.
+      if (request > state.overviewShown) { state.overviewShown = request; state.overview = reply; }
+      const data = state.overview;
       if (data.theme) applyTheme(data.theme);
       if (data.version) {
         if (!state.loadedVersion) {
@@ -529,10 +547,26 @@
       if (!fromBackground || !isEditingForm()) renderCurrentTab();
       if (state.tab === "activity" && !fromBackground) loadActivityReports();
       if (!state.sseConnected) connectSse();
+      if (state.pendingRoute) {
+        const route = state.pendingRoute;
+        state.pendingRoute = "";
+        applyRoute(route, { fromHash: true });
+      }
     } catch (err) {
       if (err && err.authRequired) { setAuthGate(true, ""); return; }
+      if (!state.overview) { renderStartFailed(err); return; }
       if (!fromBackground) showToast(err.message);
     }
+  }
+
+  // The first load failed, so there is nothing to draw yet. A link opened meanwhile waits in pendingRoute.
+  function renderStartFailed(err) {
+    setLiveLabel(false, "Offline");
+    mountKeepScroll(document.getElementById("tab-overview"), [el("div", { class: "card hotp" },
+      el("div", { class: "kid-name" }, err.status ? "The Vesper Hub answered with an error" : "Can't reach the Vesper Hub"),
+      el("div", { class: "kid-sub" }, err.status ? err.message : "Check that the Hub computer is on, and that this device is on your home Wi-Fi or Tailscale."),
+      el("div", { class: "btn-row mt-10" }, btn("Try Again", "hot", (e) => { e.target.disabled = true; e.target.textContent = "Trying…"; refreshOverview(); }))
+    )]);
   }
 
   async function loadReport(username) {
@@ -1092,17 +1126,14 @@
     const hubVer = state.overview.version || "";
     const maintDevs = state.overview.maint?.devices || [];
     const release = state.overview.maint?.release || null;
-    const latestTargetVer = (release?.latest_version && semverNewer(release.latest_version, hubVer))
-      ? release.latest_version
-      : (release?.latest_version || hubVer);
+    const latestTargetVer = targetVersion();
     const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
     if (release && release.update_available && release.latest_version) {
       const onlineReady = maintDevs.filter((d) => {
         if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
         const sd = syncDevices.find((x) => x.device_id === d.device_id);
         const devVer = d.is_local ? hubVer : (sd?.version || "");
-        const verBehind = devVer ? semverNewer(release.latest_version, devVer) : true;
-        return verBehind && !needsFullUpdateFirst(release, d);
+        return semverNewer(latestTargetVer, devVer) && !needsFullUpdateFirst(release, d);
       });
       const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
       const localDev = maintDevs.find((d) => d.is_local);
@@ -1695,9 +1726,12 @@
               }
               if (cpWeb.input.checked) {
                 for (const r of (current.web_rules || [])) {
+                  // Without paused_until a pause has no end, and is copied without one.
+                  const pauseMins = r.action === "pause" && r.paused_until ? Math.ceil((new Date(r.paused_until).getTime() - Date.now()) / 60000) : null;
+                  if (pauseMins !== null && pauseMins <= 0) continue;
                   const body = { domain: r.domain, action: r.action };
                   if (r.action === "limit") body.daily_limit_mins = r.daily_limit_mins || 30;
-                  if (r.action === "pause") body.pause_mins = 60;
+                  if (pauseMins !== null) body.pause_mins = pauseMins;
                   await api("POST", `/api/kids/${tEnc}/web-rules`, body);
                 }
                 if (current.web_policy) {
@@ -1716,8 +1750,8 @@
         el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
           makeEyebrow("Bulk Apply", `Copy from ${current.status.child.display_name}`),
           el("div", { class: "btn-row gap-6" },
-            btn("All", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = true; }); }),
-            btn("None", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = false; }); })
+            btn("All", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = true; }); state.unsaved = true; }),
+            btn("None", "sm", () => { sibBoxes.forEach((x) => { x.box.input.checked = false; }); state.unsaved = true; })
           )
         ),
         el("div", { class: "kid-sub mb-10" }, `Apply ${current.status.child.display_name}'s selected policies to sibling profiles in one click (existing matching app/focus rules are kept without duplicating).`),
@@ -1739,12 +1773,14 @@
     }
 
     // 1. Daily Schedule & Bedtime
-    const DAY_BITS = [
-      [1 << 0, "Monday"], [1 << 1, "Tuesday"], [1 << 2, "Wednesday"],
-      [1 << 3, "Thursday"], [1 << 4, "Friday"], [1 << 5, "Saturday"], [1 << 6, "Sunday"],
-    ];
     const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || DAY_BITS.filter(([b]) => m & b).map(([, name]) => name.slice(0, 3)).join(", ");
     const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
+    // Selects the saved days, adding an option for days the menu doesn't list (e.g. Mon, Wed, Fri).
+    const selectDays = (sel, mask) => {
+      const value = String(mask || "");
+      if (![...sel.options].some((o) => o.value === value)) sel.append(el("option", { value }, fmtDayMask(mask)));
+      sel.value = value;
+    };
     const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
     // The form edits the weekday and weekend rows. Rows for any other days are listed as overrides and saved
     // unchanged. A day without a row has no limit.
@@ -1986,7 +2022,7 @@
               el("option", { value: String(0b1100000) }, "Weekends (Sat–Sun)"),
               el("option", { value: String(0b1111111) }, "Every Day")
             );
-            eDays.value = String(fw.day_mask || 0b0011111);
+            selectDays(eDays, fw.day_mask || 0b0011111);
             const eStart = el("input", { type: "time", value: String(fw.window?.start || "15:30").slice(0, 5), required: "true" });
             const eEnd = el("input", { type: "time", value: String(fw.window?.end || "17:00").slice(0, 5), required: "true" });
             const ePause = makeCheckbox(fw.pause_budget !== false, "Pause daily play-budget burn during this window");
@@ -2111,7 +2147,11 @@
       desktop: discovered.filter((a) => a.source === "desktop").length,
     };
     const pickerSearch = el("input", { type: "text", value: state.appSearch, placeholder: "Search installed Steam games, Flatpaks, and apps..." });
-    pickerSearch.addEventListener("input", () => { state.appSearch = pickerSearch.value; renderPickerRows(); });
+    pickerSearch.addEventListener("input", (e) => {
+      e.stopPropagation(); // A search is not an unsaved edit.
+      state.appSearch = pickerSearch.value;
+      renderPickerRows();
+    });
     if (state.showAppPicker) renderPickerRows();
 
     const applyQuickAppRule = async (qr) => {
@@ -2211,7 +2251,7 @@
               el("option", { value: String(0b0011111) }, "Weekdays only"),
               el("option", { value: String(0b1100000) }, "Weekends only")
             );
-            eDays.value = r.allowed_day_mask ? String(r.allowed_day_mask) : "";
+            selectDays(eDays, r.allowed_day_mask);
             const eStart = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.start).slice(0, 5) : "" });
             const eEnd = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.end).slice(0, 5) : "" });
             const eDaysWrap = field("Allowed days", eDays);
@@ -2357,6 +2397,7 @@
           class: `provider-btn${isSel ? " selected" : ""}`, type: "button",
           onClick: () => {
             dnsMode = p.id;
+            state.unsaved = true;
             if (p.id === "network") {
               wfDns.value = "";
               wfDnsHost.value = "";
@@ -2623,7 +2664,6 @@
     } else {
       let days = [];
       let totalSecs = 0;
-      let budgetSecs = 0;
       let kidTotals = [];
 
       if (isAllKids) {
@@ -2658,11 +2698,16 @@
         const repData = state.reportCache[activeKidUsername];
         days = (repData?.report?.days || []).map((d) => ({ ...d, byKid: null }));
         totalSecs = Number(repData?.report?.total_active_secs || 0);
-        const wdSched = (activeKidOverview?.schedules || []).find((s) => s.day_mask === 0b0011111)
-          || (activeKidOverview?.schedules || []).find((s) => (s.day_mask & 0b0011111) !== 0);
-        const budgetMins = wdSched?.daily_limit_mins ?? null;
-        budgetSecs = budgetMins && budgetMins > 0 ? budgetMins * 60 : 0;
-        if (wdSched && budgetSecs === 0) {
+        // Same choice as the Hub: the row covering the fewest days wins, and "No School Today" uses Saturday's.
+        const schedules = activeKidOverview?.schedules || [];
+        for (const d of days) {
+          const isHoliday = d.date === todayIso && activeKidOverview?.status.holiday_today;
+          const bit = 1 << (isHoliday ? 5 : (new Date(`${d.date}T12:00:00`).getDay() + 6) % 7);
+          const dayCount = (s) => DAY_BITS.filter(([b]) => s.day_mask & b).length;
+          const row = schedules.filter((s) => s.day_mask & bit).sort((a, b) => dayCount(a) - dayCount(b))[0];
+          d.budgetSecs = row?.daily_limit_mins == null ? null : row.daily_limit_mins * 60;
+        }
+        if (schedules.length > 0 && days.every((d) => d.budgetSecs === null)) {
           chartCard.appendChild(el("div", { class: "kid-sub mb-8" }, "Open daytime schedule — no overall daily cap (bedtime, Focus, app & website limits still apply)."));
         }
       }
@@ -2684,14 +2729,14 @@
         ));
       }
 
-      const maxSecs = Math.max(60, budgetSecs, ...days.map((d) => d.active_secs));
+      const maxSecs = Math.max(60, ...days.flatMap((d) => [d.active_secs, d.budgetSecs || 0]));
       const dayMeta = days.map((d) => {
         const info = formatDayCol(d.date);
         const pct = Math.max(4, Math.round((d.active_secs / maxSecs) * 1000) / 10);
-        const isOver = budgetSecs > 0 && d.active_secs > budgetSecs;
+        const isOver = d.budgetSecs != null && d.active_secs > d.budgetSecs;
         let tip = `${info.full}: ${fmtSecs(d.active_secs)}`;
-        if (budgetSecs > 0) {
-          tip += ` (weekday budget ${fmtSecs(budgetSecs)})`;
+        if (d.budgetSecs != null) {
+          tip += ` (budget ${fmtSecs(d.budgetSecs)})`;
         } else if (d.byKid && d.byKid.length > 0) {
           const parts = [...d.byKid]
             .sort((a, b) => b.active_secs - a.active_secs)
@@ -2708,10 +2753,19 @@
           el("div", { class: "bar-fill", style: `height:${pct}%` })
         )
       ));
-      if (budgetSecs > 0) {
-        const budgetPct = Math.min(100, Math.round((budgetSecs / maxSecs) * 1000) / 10);
-        plotEl.appendChild(el("div", { class: "bar-budget-line", style: `bottom:${budgetPct}%;` },
-          el("span", { class: "bar-budget-tag" }, `${fmtSecs(budgetSecs)} budget`)
+      // One line per run of days with the same budget.
+      const runs = [];
+      days.forEach(({ budgetSecs = null }, start) => {
+        if (runs.at(-1)?.budgetSecs === budgetSecs) runs.at(-1).length += 1;
+        else runs.push({ budgetSecs, start, length: 1 });
+      });
+      for (const { budgetSecs, start, length } of runs) {
+        if (budgetSecs === null) continue;
+        const pct = Math.round((budgetSecs / maxSecs) * 1000) / 10;
+        const col = `(100% + 10px) / ${days.length}`; // .bar-plot has a 10px gap.
+        plotEl.appendChild(el("div", { class: "bar-budget-line", style: `bottom:${pct}%;left:calc(${col} * ${start});width:calc(${col} * ${length} - 10px);` },
+          // Near the top the tag goes under its line, clear of the values above the bars.
+          el("span", { class: "bar-budget-tag", style: pct > 80 ? "top:4px;bottom:auto;" : null }, `${fmtSecs(budgetSecs)}${runs.length === 1 ? " budget" : ""}`)
         ));
       }
       const labelsRow = el("div", { class: "bar-labels" }, ...dayMeta.map(({ info, tip }) =>
@@ -2900,7 +2954,7 @@
     const rulesByKid = new Map();
     for (const k of targetKids) {
       const u = k.status.child.username;
-      const list = state.reportCache[u]?.web_rules || k.web_rules || [];
+      const list = k.web_rules || [];
       const map = new Map();
       for (const r of list) {
         if (r.action === "pause" && r.paused_until && new Date(r.paused_until).getTime() <= Date.now()) continue;
@@ -3494,7 +3548,7 @@
             btn(webAccess.lan_enabled ? "Disable LAN" : "Enable LAN", webAccess.lan_enabled ? "danger sm" : "hot sm", () =>
               act("POST", "/api/setup/lan", { enabled: !webAccess.lan_enabled, port: Number(lanPort.value) || 8480 },
                 !webAccess.lan_enabled ? "Home Wi-Fi (LAN) enabled" : "LAN disabled (loopback only)")),
-            state.overview.auth_mode === "cookie" ? btn("Sign Out", "sm", () => act("POST", "/api/auth/logout", {}, null, { refresh: false, onSuccess: () => setAuthGate(true, "Signed out") })) : null
+            state.overview.auth_mode === "cookie" ? btn("Sign Out", "sm", () => act("POST", "/api/auth/logout", {}, null, { refresh: false, onSuccess: signedOut })) : null
           )
         )
       ),
@@ -3578,9 +3632,7 @@
     const hubVerSet = state.overview.version || "";
     const syncList = state.overview.sync?.devices || [];
     const relInfo = maint.release || { current_version: hubVerSet, latest_version: null, update_available: false, auto_update: { enabled: false, only_when_idle: true, include_spokes: true } };
-    const maintTargetVer = (relInfo.latest_version && semverNewer(relInfo.latest_version, hubVerSet))
-      ? relInfo.latest_version
-      : (relInfo.latest_version || hubVerSet);
+    const maintTargetVer = targetVersion();
     const autoPol = relInfo.auto_update || { enabled: false, only_when_idle: true, include_spokes: true };
     const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper when a new signed release is published (never the whole system)");
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
@@ -4038,25 +4090,41 @@
     mountKeepScroll(root, out);
   }
 
+  function setLiveLabel(live, text, mobileText = text) {
+    document.getElementById("sseDot").classList.toggle("live", live);
+    document.getElementById("sseLabel").textContent = text;
+    document.getElementById("mobileLivePill").className = `pill ${live ? "ok" : "warn"} mobile-live`;
+    document.getElementById("mobileSseLabel").textContent = mobileText;
+  }
+
+  function signedOut() {
+    state.liveStream?.close();
+    state.liveStream = null;
+    state.sseConnected = false;
+    state.signedOutAfter = state.overviewRequests;
+    setLiveLabel(false, "Signed Out");
+    setAuthGate(true, "Signed out");
+  }
+
   function connectSse() {
     if (state.sseConnected) return;
     state.sseConnected = true;
-    const dot = document.getElementById("sseDot"), label = document.getElementById("sseLabel");
-    const mPill = document.getElementById("mobileLivePill"), mLabel = document.getElementById("mobileSseLabel");
-    const es = new EventSource("/api/events");
+    const es = state.liveStream = new EventSource("/api/events");
     es.onopen = () => {
-      dot.classList.add("live"); label.textContent = "Live"; mPill.className = "pill ok mobile-live"; mLabel.textContent = "Live";
+      setLiveLabel(true, "Live");
       if (state.sseDisconnectedOnce) { state.sseDisconnectedOnce = false; refreshOverview(true); }
     };
     // The browser reconnects by itself, except after an HTTP error, which closes the stream for good.
     const reopen = () => setTimeout(async () => {
+      if (state.liveStream !== es) return; // Signed out, or already reconnected.
       await refreshOverview(true);
-      const signedOut = !document.getElementById("authGate").classList.contains("hidden");
-      if (!state.sseConnected && !signedOut) reopen();
+      const gateShown = !document.getElementById("authGate").classList.contains("hidden");
+      if (!state.sseConnected && !gateShown) reopen();
     }, 3000);
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) { state.sseConnected = false; reopen(); }
-      state.sseDisconnectedOnce = true; dot.classList.remove("live"); label.textContent = "Reconnecting"; mPill.className = "pill warn mobile-live"; mLabel.textContent = "Syncing";
+      state.sseDisconnectedOnce = true;
+      setLiveLabel(false, "Reconnecting", "Syncing");
     };
     es.addEventListener("vesper", (ev) => {
       try {
@@ -4079,7 +4147,9 @@
   document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.tab)));
   document.getElementById("refreshBtn").addEventListener("click", () => refreshOverview(false));
   window.addEventListener("hashchange", () => {
-    if (state.overview) applyRoute(window.location.hash, { fromHash: true });
+    // Going back to the address the console was opened with (no hash) means Overview.
+    const route = window.location.hash || "overview";
+    if (state.overview) applyRoute(route, { fromHash: true }); else state.pendingRoute = route;
   });
   document.addEventListener("keydown", (e) => {
     const tag = (e.target?.tagName || "").toUpperCase();
@@ -4112,24 +4182,21 @@
 
   (async function bootstrap() {
     const hash = window.location.hash || "";
-    let initialRoute = "";
     if (hash.startsWith("#ticket=")) {
       const rest = hash.slice("#ticket=".length);
       const nextIdx = rest.indexOf("&next=");
       const ticket = decodeURIComponent(nextIdx >= 0 ? rest.slice(0, nextIdx) : rest);
-      initialRoute = nextIdx >= 0 ? decodeURIComponent(rest.slice(nextIdx + "&next=".length)) : "";
+      const initialRoute = nextIdx >= 0 ? decodeURIComponent(rest.slice(nextIdx + "&next=".length)) : "";
       const cleanUrl = window.location.pathname + window.location.search + (initialRoute ? `#${initialRoute.replace(/^#\/?/, "")}` : "");
       try { history.replaceState(null, "", cleanUrl); } catch (_) {}
+      state.pendingRoute = initialRoute;
       if (ticket) {
         try { await api("POST", "/api/auth/ticket", { ticket }); }
         catch (err) { setAuthGate(true, err.message || "Launch ticket expired — sign in with Parent PIN"); return; }
       }
-    } else if (hash) {
-      initialRoute = hash;
+    } else {
+      state.pendingRoute = hash;
     }
     await refreshOverview(false);
-    const routeToApply = state.pendingRoute || initialRoute;
-    state.pendingRoute = "";
-    if (routeToApply) applyRoute(routeToApply, { fromHash: true });
   })();
 })();
