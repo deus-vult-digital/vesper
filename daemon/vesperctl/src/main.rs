@@ -2256,12 +2256,13 @@ async fn run_ai_launch(
     };
 
     let home = local_ai::current_user_home()?;
-    let engine = local_ai::find_binary("omarchy-local-ai");
     let harnesses = local_ai::detect_harnesses();
+    // No engine: its network scan waits 4s on any peer that drops port 443, and neither
+    // `omarchy-agent --local-model` nor omp needs it. `ai apply` runs the scan.
     let _ = local_ai::apply_local_ai_grant(
         &home,
         Some(&grant),
-        engine.as_deref(),
+        None,
         harnesses.pi,
         harnesses.omp,
     );

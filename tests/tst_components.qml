@@ -434,6 +434,19 @@ Item {
       svc.publishLocalAiHost()
       compare(aiPublishProc.command, ["vesperctl", "ai", "publish", "--quiet", "--if-published-host"])
 
+      // The popout is closed by the time a model launch fails, so the reason must reach a notification.
+      var aiLaunchProc = findChild(svc, "aiLaunchProc")
+      var notifyProc = findChild(svc, "notifyProc")
+      verify(aiLaunchProc !== null && notifyProc !== null)
+      notifyProc.running = false
+      verify(svc.launchLocalAi("dad-spark", "qwen3.8-27b-gufo", "pi"))
+      compare(aiLaunchProc.command, ["vesperctl", "--json", "ai", "launch", "dad-spark/qwen3.8-27b-gufo", "--harness", "pi"])
+      aiLaunchProc.stderr.text = "vesperctl: pi is not installed\n"
+      aiLaunchProc.running = false
+      aiLaunchProc.exited(1, 0)
+      verify(notifyProc.running)
+      compare(notifyProc.command[notifyProc.command.length - 1], "pi is not installed")
+
       svc.destroy()
     }
 

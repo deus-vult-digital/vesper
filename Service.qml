@@ -343,9 +343,11 @@ Item {
   function launchLocalAi(host, recipe, harness) {
     var safeHost = Model.sanitizePlainText(host || "", 64)
     var safeRecipe = Model.sanitizePlainText(recipe || "", 128)
-    if (!safeHost || !safeRecipe) return false
+    if (!safeHost || !safeRecipe || aiLaunchProc.running) return false
     var h = (harness === "pi" || harness === "omp") ? harness : "auto"
-    return runAction("ai_launch", ["ai", "launch", safeHost + "/" + safeRecipe, "--harness", h])
+    aiLaunchProc.command = ctlArgs(["ai", "launch", safeHost + "/" + safeRecipe, "--harness", h])
+    aiLaunchProc.running = true
+    return true
   }
 
   function submitPinUnlock(pin, grantMins, targetUser, targetApp) {
@@ -454,7 +456,7 @@ Item {
 
   Component.onCompleted: { refresh(); startWatch(); probeLocalAiHarnesses() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc]) {
+    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc, aiLaunchProc]) {
       if (p.running) p.running = false
     }
   }
@@ -575,7 +577,7 @@ Item {
           let parsed = JSON.parse(this.text || "{}")
           if (parsed && parsed.type === "ok") {
             ok = true
-            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished", ai_launch: "Opening Local AI…" }
+            const okMsgs = { grant: "Time granted", approve_request: "Request approved", deny_request: "Request denied", pause: "All kids paused", resume: "All kids resumed", redeem: "Redeemed from time bank", pair_accept: "Accepted pairing — connecting…", pair_reject: "Pairing declined", update_all: "Update queued — Vesper will restart when finished" }
             if (actionProc.actionKind === "update_all" && parsed.data && parsed.data.kind === "maint_batch" && parsed.data.payload && Array.isArray(parsed.data.payload.jobs)) {
               const jobs = parsed.data.payload.jobs
               const jobCount = jobs.length
@@ -745,6 +747,18 @@ Item {
     onExited: { aiApplyTimeout.stop() }
   }
   Timer { id: aiApplyTimeout; interval: 8000; onTriggered: { if (aiApplyProc.running) aiApplyProc.signal(9) } }
+
+  // The popout closes on click, so a failed launch explains itself in a notification.
+  Process {
+    id: aiLaunchProc
+    objectName: "aiLaunchProc"
+    stderr: StdioCollector { id: aiLaunchErr }
+    onExited: function(exitCode) {
+      if (exitCode === 0) return
+      const why = String(aiLaunchErr.text || "").trim().replace(/^vesperctl: /, "")
+      root.sendNotification("Could not open the AI model", why || "Try again in a moment", "normal", "local-ai")
+    }
+  }
 
   Timer { id: localAiPublishDebounce; interval: 1500; onTriggered: root.publishLocalAiHost() }
   Process {
