@@ -417,10 +417,10 @@ enum ScheduleAction {
         username: String,
         /// Weekday daily limit in minutes, or "unlimited" / "none" for no daily cap.
         #[arg(long, value_parser = parse_limit_mins)]
-        weekday: Option<Option<u32>>,
+        weekday: Option<LimitMins>,
         /// Weekend daily limit in minutes, or "unlimited" / "none" for no daily cap.
         #[arg(long, value_parser = parse_limit_mins)]
-        weekend: Option<Option<u32>>,
+        weekend: Option<LimitMins>,
         #[arg(long = "window")] weekday_windows: Vec<String>,
         #[arg(long = "weekend-window")] weekend_windows: Vec<String>,
     },
@@ -987,7 +987,10 @@ fn parse_app_target(target: &str) -> (AppMatchType, String, String) {
     }
 }
 
-fn parse_limit_mins(spec: &str) -> Result<Option<u32>, String> {
+/// `None` is unlimited. An alias because clap reads a literal `Option<Option<T>>` as an optional value and panics.
+type LimitMins = Option<u32>;
+
+fn parse_limit_mins(spec: &str) -> Result<LimitMins, String> {
     let s = spec.trim().to_ascii_lowercase();
     if matches!(s.as_str(), "unlimited" | "none" | "off") {
         return Ok(None);
@@ -2326,38 +2329,31 @@ fn probe_pam_file_in(pam_dir: &Path) -> (bool, Option<String>) {
 
 fn configure_pam_in_dir(pam_dir: &Path, backup_dir: &Path, helper_bin: &Path, enable: bool) -> Result<(PathBuf, Option<PathBuf>, bool), String> {
     if enable && !helper_bin.is_file() { return Err(format!("PAM helper binary not found at {}", helper_bin.display())); }
-    let target = PAM_CANDIDATES.iter().map(|c| pam_dir.join(c)).find(|p| p.is_file())
+    let target = probe_pam_file_in(pam_dir).1.map(PathBuf::from)
         .ok_or_else(|| format!("no supported PAM account file found in {}", pam_dir.display()))?;
     let original = std::fs::read_to_string(&target).map_err(|e| format!("failed to read {} (run with sudo): {e}", target.display()))?;
-    let already_present = has_pam_gate(&original);
-    if enable == already_present { return Ok((target, None, false)); }
+
+    let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
+    lines.retain(|l| !(l.contains("pam_exec.so") && l.contains("vesper-pam-check")));
+    if enable {
+        // The gate must come before every other account line: Debian's pam_unix line skips the line
+        // after it, so a gate placed there is skipped and logins fall through to pam_deny.
+        let is_account = |l: &String| l.trim_start().trim_start_matches('-').starts_with("account");
+        let at = lines.iter().position(is_account).unwrap_or(lines.len());
+        lines.insert(at, format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}", helper_bin.display()));
+    }
+    let updated = format!("{}\n", lines.join("\n"));
+    if updated.trim_end() == original.trim_end() { return Ok((target, None, false)); }
 
     std::fs::create_dir_all(backup_dir).map_err(|e| format!("failed to create backup dir {}: {e}", backup_dir.display()))?;
     let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("pam");
     let backup_path = backup_dir.join(format!("{fname}.{}.bak", chrono::Utc::now().format("%Y%m%d%H%M%S")));
     std::fs::write(&backup_path, &original).map_err(|e| format!("failed to write PAM backup {}: {e}", backup_path.display()))?;
 
-    let gate_line = format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}", helper_bin.display());
-    let updated = if enable {
-        let (mut lines, mut inserted) = (Vec::new(), false);
-        for line in original.lines() {
-            lines.push(line.to_string());
-            let t = line.trim();
-            if !inserted && !t.starts_with('#') && t.starts_with("account") && t.contains("pam_unix.so") {
-                lines.push(gate_line.clone());
-                inserted = true;
-            }
-        }
-        if !inserted { lines.push(gate_line); }
-        format!("{}\n", lines.join("\n"))
-    } else {
-        let mut lines: Vec<&str> = original.lines().filter(|l| !(l.contains("pam_exec.so") && l.contains("vesper-pam-check"))).collect();
-        if lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
-        format!("{}\n", lines.join("\n"))
-    };
-
     let tmp_path = target.with_extension("vesper-tmp");
     std::fs::write(&tmp_path, &updated).map_err(|e| format!("failed to write {}: {e} (run with sudo)", tmp_path.display()))?;
+    // Screen lockers read this file as the user, so keep it readable whatever root's umask is.
+    if let Ok(meta) = std::fs::metadata(&target) { let _ = std::fs::set_permissions(&tmp_path, meta.permissions()); }
     std::fs::rename(&tmp_path, &target).map_err(|e| format!("failed to replace {}: {e}", target.display()))?;
     Ok((target, Some(backup_path), true))
 }
@@ -2460,9 +2456,8 @@ mod tests {
         let (target, bak, changed) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("enable pam");
         assert!(changed && bak.expect("backup created").is_file() && probe_pam_file_in(&pam_dir).0);
         let content = std::fs::read_to_string(&target).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        let unix_idx = lines.iter().position(|l| l.contains("account required pam_unix.so")).unwrap();
-        assert!(lines[unix_idx + 1].contains("vesper-pam-check"));
+        let first_account = |s: &str| s.lines().find(|l| l.trim_start_matches('-').starts_with("account")).unwrap().to_string();
+        assert!(first_account(&content).contains("vesper-pam-check"));
 
         let (_, bak2, changed2) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("idempotent");
         assert!(!changed2 && bak2.is_none());
@@ -2470,6 +2465,24 @@ mod tests {
         let (_, bak3, changed3) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, false).expect("disable pam");
         assert!(changed3 && bak3.expect("disable backup").is_file() && !probe_pam_file_in(&pam_dir).0);
         assert!(!std::fs::read_to_string(&target).unwrap().contains("vesper-pam-check"));
+
+        // Debian and Ubuntu: `success=1` skips the next account line, so a gate right after pam_unix
+        // would be skipped and every login, root included, would land on pam_deny.
+        let debian = "# local modules\naccount\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so \naccount\trequisite\t\t\tpam_deny.so\naccount\trequired\t\t\tpam_permit.so\n";
+        let gate = format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}\n", helper.display());
+        let expected = debian.replacen("account\t[success=1", &format!("{gate}account\t[success=1"), 1);
+        std::fs::remove_file(&target).unwrap();
+        let common = pam_dir.join("common-account");
+        std::fs::write(&common, debian).unwrap();
+        configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("enable on Debian");
+        assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
+
+        // Enabling again repairs a gate that an older Vesper put in the skipped position.
+        std::fs::write(&common, debian.replacen("account\trequisite", &format!("{gate}account\trequisite"), 1)).unwrap();
+        assert!(configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("repair").2);
+        assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
+        configure_pam_in_dir(&pam_dir, &backup_dir, &helper, false).expect("disable on Debian");
+        assert_eq!(std::fs::read_to_string(&common).unwrap(), debian);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2483,6 +2496,19 @@ mod tests {
         assert_eq!(parse_limit_mins("1440").unwrap(), Some(1440));
         assert!(parse_limit_mins("1441").is_err());
         assert!(parse_limit_mins("abc").is_err());
+    }
+
+    #[test]
+    fn schedule_set_reads_its_limits() {
+        let limits = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["vesperctl", "schedule", "set", "alex"].iter().chain(args)).unwrap();
+            match cli.command {
+                Commands::Schedule { action: ScheduleAction::Set { weekday, weekend, .. } } => (weekday, weekend),
+                other => panic!("parsed as {other:?}"),
+            }
+        };
+        assert_eq!(limits(&[]), (None, None));
+        assert_eq!(limits(&["--weekday", "90", "--weekend", "unlimited"]), (Some(Some(90)), Some(None)));
     }
 
     #[test]

@@ -45,7 +45,18 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+has_login_gate() { grep -Eqs '^[^#]*pam_exec\.so.*vesper-pam-check' /etc/pam.d/*; }
+
 if [[ "$ACTION" == "uninstall" ]]; then
+  # A login gate that points at a deleted program refuses every login, root included.
+  if has_login_gate; then
+    "$BIN_DIR/vesperctl" --local setup pam --disable || true
+    if has_login_gate; then
+      echo "Vesper's bedtime login gate is still in /etc/pam.d, and removing Vesper now would lock everyone out." >&2
+      echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. Nothing was removed." >&2
+      exit 1
+    fi
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now vesperd.service 2>/dev/null || true
   fi
@@ -95,6 +106,8 @@ install -d -m755 /etc/vesper
 
 if (( HEADLESS == 0 )); then
   install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
+  # Versions before 0.18.2 put the gate where Debian and Ubuntu skip it, which blocked every login.
+  ! has_login_gate || "$BIN_DIR/vesperctl" --local setup pam --enable || echo "Could not check the bedtime login gate. Run: sudo vesperctl setup pam --enable" >&2
   install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
   install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
   install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"

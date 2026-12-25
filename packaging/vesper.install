@@ -19,6 +19,11 @@ post_upgrade() {
 }
 
 pre_remove() {
+  # A login gate that points at a deleted program refuses every login, root included.
+  local file
+  for file in $(grep -ls 'pam_exec\.so.*vesper-pam-check' /etc/pam.d/*); do
+    sed -i '/pam_exec\.so.*vesper-pam-check/d' "$file"
+  done
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now vesperd.service >/dev/null 2>&1 || true
   fi
