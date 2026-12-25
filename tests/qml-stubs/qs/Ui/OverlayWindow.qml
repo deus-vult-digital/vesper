@@ -3,6 +3,7 @@ import Quickshell.Wayland
 
 Item {
   id: root
+  anchors.fill: parent
   property bool shown: false
   property int shownLayer: WlrLayer.Overlay
   property int shownKeyboardFocus: WlrKeyboardFocus.Exclusive

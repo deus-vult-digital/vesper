@@ -564,12 +564,17 @@ TestCase {
     compare(Model.appLimitTargetKey({ matchType: "flatpak", matchValue: "org.vinegarhq.Sober" }), "flatpak:org.vinegarhq.Sober")
     compare(Model.appLimitTargetKey({ matchType: "desktop_id", matchValue: "com.discordapp.Discord.desktop" }), "desktop:com.discordapp.Discord")
     compare(Model.appLimitTargetKey({ matchType: "binary", matchValue: "Steam" }), "bin:steam")
+    compare(Model.appLimitTargetKey({ matchType: "android_package", matchValue: "com.roblox.client" }), "android:com.roblox.client")
+    compare(Model.appLimitTargetKey({ matchType: "android_package", matchValue: "android:com.roblox.client" }), "android:com.roblox.client")
+    compare(Model.appLimitTargetKey({ matchType: "apple_bundle_id", matchValue: "com.burbn.instagram" }), "ios:com.burbn.instagram")
 
     compare(Model.formatAppTarget("category:games"), "All Games")
     compare(Model.formatAppTarget("category:chat"), "Chat & Social Apps")
     compare(Model.formatAppTarget("flatpak:org.vinegarhq.Sober"), "Sober")
     compare(Model.formatAppTarget("bin:steam"), "Steam")
     compare(Model.formatAppTarget("steam:413150"), "Steam Game #413150")
+    compare(Model.formatAppTarget("android:com.roblox.client"), "Client")
+    compare(Model.formatAppTarget("ios:com.burbn.instagram"), "Instagram")
 
     var gameStatus = Model.parseStatusResponse(JSON.stringify({
       type: "ok",
@@ -819,6 +824,16 @@ TestCase {
     compare(relEvt.updateAvailable, true)
   }
 
+  function test_large_and_incomplete_status_replies() {
+    var games = []
+    for (var i = 0; i < 1000; i++) games.push({ app_key: "steam:" + i, label: "A game with quite a long name, number " + i, allowed_now: true })
+    var raw = JSON.stringify({ type: "ok", data: { kind: "status", payload: { is_admin: true, children: [null, { child: { username: "alex" }, requestable_games: games }] } } })
+    verify(raw.length > 65536)
+    var st = Model.parseStatusResponse(raw)
+    compare(st.daemonReachable, true)
+    compare(st.children[0].username, "alex")
+  }
+
   function test_local_ai_summary_and_event_parsing() {
     var kidStatus = Model.parseStatusResponse(JSON.stringify({
       type: "ok",
@@ -874,6 +889,27 @@ TestCase {
     compare(aiEvt.event, "local_ai_changed")
     compare(aiEvt.childUid, 1001)
     compare(aiEvt.revision, 5)
+  }
+
+  function test_child_pc_behind_a_hub_newer_than_the_last_release_check() {
+    var st = Model.parseStatusResponse(JSON.stringify({
+      type: "ok",
+      data: { kind: "status", payload: {
+        is_admin: true,
+        daemon_version: "0.18.1",
+        children: [],
+        release: {
+          current_version: "0.18.1",
+          latest_version: "0.18.0",
+          update_available: false,
+          fleet_checked: true,
+          outdated_devices: [{ device_id: "kid-1", device_name: "Kid Laptop", current_version: "0.18.0", platform: "linux", online: true, can_remote_update: true }]
+        }
+      } }
+    }))
+    compare(Model.buildUpdateSummary(st, "0.18.1", "0.18.1").titleText, "Kid Laptop behind \u00b7 v0.18.1")
+    // An up-to-date household stays quiet.
+    verify(!Model.buildUpdateSummary(Object.assign({}, st, { releaseOutdatedDevices: [] }), "0.18.1", "0.18.1").visible)
   }
 
   function test_remote_parent_tray_truthful_update_summary() {

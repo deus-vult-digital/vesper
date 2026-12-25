@@ -1,4 +1,4 @@
 module Quickshell.Wayland
-typeinfo plugins.qmltypes
-singleton WlrLayer 1.0 WlrLayer.qml
-singleton WlrKeyboardFocus 1.0 WlrKeyboardFocus.qml
+WlrLayer 1.0 WlrLayer.qml
+WlrKeyboardFocus 1.0 WlrKeyboardFocus.qml
+singleton WlrLayershell 1.0 WlrLayershell.qml

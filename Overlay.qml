@@ -59,6 +59,8 @@ Item {
 
   function open(payloadJson) {
     var payload = Model.parseOverlayPayload(payloadJson)
+    // A lock screen stays until the child may continue. Nothing they can close may take its place.
+    if (opened && enforced && !payload.enforced) return
     mode = payload.mode
     reason = payload.reason
     appKey = payload.appKey
@@ -70,6 +72,7 @@ Item {
     enforced = payload.enforced
     graceRemaining = payload.graceSecs
     showPinForm = (payload.mode === "pin")
+    selectedMinutes = 30
     feedbackText = ""
     feedbackOk = false
     waitingApproval = false
@@ -178,7 +181,8 @@ Item {
     shown: root.opened
     shownLayer: WlrLayer.Overlay
     shownKeyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
-    WlrLayershell.namespace: "dev-deusvult-vesper"
+    // Assigned here because the QML test stubs can't declare attached properties. The first open comes later.
+    Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper"
 
     Item {
       id: overlayRoot
@@ -261,7 +265,7 @@ Item {
               height: Style.space(40)
               radius: Style.cornerRadius
               color: Qt.alpha(root.surfaceAccent, 0.14)
-              border.width: Math.max(1, Style.normalBorderWidth)
+              border.width: Style.normalBorderWidth
               border.color: Qt.alpha(root.surfaceAccent, 0.45)
               anchors.top: parent.top
 
@@ -346,7 +350,7 @@ Item {
               implicitHeight: codeBoxCol.implicitHeight + Style.space(28)
               radius: Style.cornerRadius
               color: Qt.alpha(root.surfaceAccent, 0.10)
-              border.width: Math.max(1, Style.normalBorderWidth)
+              border.width: Style.normalBorderWidth
               border.color: Qt.alpha(root.surfaceAccent, 0.42)
 
               Column {
@@ -378,7 +382,7 @@ Item {
                   text: root.pairCode
                   color: root.surfaceForeground
                   font.family: Style.font.menuFamily
-                  font.pixelSize: Math.max(Style.font.display + 6, Style.space(32))
+                  font.pixelSize: Math.max(Style.font.displayLarge, Style.space(32))
                   font.bold: true
                   font.letterSpacing: Style.space(4)
                 }
@@ -449,7 +453,7 @@ Item {
               implicitHeight: blockHintText.implicitHeight + Style.space(14)
               radius: Style.cornerRadius
               color: Qt.alpha(root.surfaceAccent, 0.12)
-              border.width: Math.max(1, Style.normalBorderWidth)
+              border.width: Style.normalBorderWidth
               border.color: Qt.alpha(root.surfaceAccent, 0.42)
 
               Text {

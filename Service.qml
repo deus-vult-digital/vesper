@@ -62,7 +62,7 @@ Item {
   property var familyState: Model.defaultState()
   // Whether a status has ever said whose account this is. Failed polls keep the last answer.
   readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
-  property string heldWatchLine: ""
+  property var heldWatchLines: []
   property var setupState: Model.defaultSetupState()
   property bool busy: false
   property bool actionBusy: false
@@ -77,6 +77,8 @@ Item {
   property int refreshGeneration: 0
   property int reconnectBackoffMs: 2000
   property int activeRefreshGeneration: 0
+  property bool refreshAgain: false
+  property var waitingToasts: []
   property bool hasPiHarness: false
   property bool hasOmpHarness: false
   property string userHomeDir: ""
@@ -105,8 +107,10 @@ Item {
   onSocketPathChanged: scheduleReconfigure()
   onHelperCommandChanged: scheduleReconfigure()
 
+  // Through env, because Quickshell never emits exited for a program that can't start, and env does start:
+  // it exits with 127 when the program is missing.
   function ctlArgs(extra, jsonMode) {
-    var base = [root.helperCommand]
+    var base = ["env", root.helperCommand]
     if (root.socketPath !== "" && root.socketPath !== "/run/vesper/ctl.sock") {
       base.push("--socket", root.socketPath)
     }
@@ -133,7 +137,12 @@ Item {
   }
 
   function refresh() {
-    if (statusProc.running) return
+    if (statusProc.running) {
+      // The running poll may have read the status before this change, so poll once more when it ends.
+      refreshAgain = true
+      return
+    }
+    refreshAgain = false
     refreshGeneration += 1
     activeRefreshGeneration = refreshGeneration
     busy = true
@@ -177,7 +186,7 @@ Item {
       : ""
     openProc.fallbackUrl = fallback
     openProc.usedFallback = false
-    openProc.command = safeRoute ? ["vesper-console", safeRoute] : ["vesper-console"]
+    openProc.command = safeRoute ? ["env", "vesper-console", safeRoute] : ["env", "vesper-console"]
     openProc.running = true
     return true
   }
@@ -210,7 +219,7 @@ Item {
   }
 
   function sendNotification(summary, body, urgency, replaceTag) {
-    if (!root.notificationsEnabled || notifyProc.running) return
+    if (!root.notificationsEnabled) return
     var safeSummary = Model.sanitizePlainText(summary, 96)
     if (!safeSummary) return
     var safeBody = Model.sanitizePlainText(body, 200)
@@ -232,7 +241,13 @@ Item {
       cmd.push("-h", "string:x-canonical-private-synchronous:vesper-" + rawTag)
     }
     cmd.push("--", safeSummary, safeBody)
-    notifyProc.command = cmd
+    root.waitingToasts.push(cmd)
+    showNextToast()
+  }
+
+  function showNextToast() {
+    if (notifyProc.running || root.waitingToasts.length === 0) return
+    notifyProc.command = root.waitingToasts.shift()
     notifyProc.running = true
   }
 
@@ -250,11 +265,12 @@ Item {
 
   function submitTimeRequest(minutes, kind, note, target) {
     var safeKind = (kind === "downtime-bypass" || kind === "unlock-app") ? kind : "more-time"
+    // --option=value, because a separate value that starts with "-" is read as an option.
     var args = ["requests", "submit", String(Model.clampMinutes(minutes)), "--kind", safeKind]
     var safeTarget = Model.sanitizePlainText(target || "", 96)
     var safeNote = Model.sanitizePlainText(note || "", Model.MAX_NOTE_LEN)
-    if (safeTarget) { args.push("--target"); args.push(safeTarget) }
-    if (safeNote) { args.push("--note"); args.push(safeNote) }
+    if (safeTarget) args.push("--target=" + safeTarget)
+    if (safeNote) args.push("--note=" + safeNote)
     return runAction("request", args)
   }
 
@@ -300,7 +316,7 @@ Item {
     var mins = Math.round(Number(minutes) || 0)
     if (mins > 0) { args.push("--minutes"); args.push(String(Math.min(1440, mins))) }
     var safeReason = Model.sanitizePlainText(reason || "", 48)
-    if (safeReason) { args.push("--reason"); args.push(safeReason) }
+    if (safeReason) args.push("--reason=" + safeReason)
     return runAction("pause", args)
   }
 
@@ -363,11 +379,11 @@ Item {
     let args = ["pin", "unlock", "--minutes", String(Model.clampMinutes(grantMins))]
     let safeUser = Model.sanitizePlainText(targetUser || "", 64)
     if (safeUser && root.familyState && root.familyState.isAdmin && !root.familyState.callerIsChild) {
-      args.push("--user"); args.push(safeUser)
+      args.push("--user=" + safeUser)
     }
     let safeTarget = Model.sanitizePlainText(targetApp || "", 96)
     if (safeTarget) {
-      args.push("--target"); args.push(safeTarget)
+      args.push("--target=" + safeTarget)
     }
     actionBusy = true; actionStatus = ""; actionOk = false
     pinProc.lastStderr = ""
@@ -384,7 +400,7 @@ Item {
     if (!evt) return
     if (evt.username && !root.accountKnown) {
       // Parents receive every child's events, so wait to learn whose screen this is.
-      root.heldWatchLine = line
+      root.heldWatchLines.push(line)
       refresh()
       return
     }
@@ -529,11 +545,6 @@ Item {
             }
           }
         }
-        if (root.heldWatchLine !== "") {
-          const held = root.heldWatchLine
-          root.heldWatchLine = ""
-          root.handleWatchLine(held)
-        }
       }
     }
     onExited: function(exitCode) {
@@ -545,6 +556,10 @@ Item {
         offline.errorMessage = "vesperd unreachable"
         root.statusFailed(offline)
       }
+      if (root.accountKnown) {
+        for (const held of root.heldWatchLines.splice(0)) root.handleWatchLine(held)
+      }
+      if (root.refreshAgain && !statusProc.running) root.refresh()
     }
   }
 
@@ -575,6 +590,7 @@ Item {
 
   Process {
     id: watchProc
+    objectName: "watchProc"
     stdout: SplitParser { onRead: function(data) { root.reconnectBackoffMs = 2000; root.handleWatchLine(data) } }
     onExited: {
       reconnectTimer.interval = root.reconnectBackoffMs
@@ -593,6 +609,7 @@ Item {
     property string actionKind: ""
     stdout: StdioCollector {
       onStreamFinished: {
+        if (!root.actionBusy) return // Timed out, and already reported.
         actionTimeout.stop()
         root.actionBusy = false
         var ok = false, msg = "Request failed"
@@ -635,7 +652,7 @@ Item {
   }
 
   Timer {
-    id: actionTimeout; interval: 16000 // Like statusTimeout: giving up early invites granting twice.
+    id: actionTimeout; objectName: "actionTimeout"; interval: 16000 // Like statusTimeout: giving up early invites granting twice.
     onTriggered: {
       root.actionBusy = false
       if (actionProc.running) actionProc.signal(9)
@@ -646,6 +663,7 @@ Item {
 
   Process {
     id: pinProc
+    objectName: "pinProc"
     property string pendingPin: ""
     property string lastStderr: ""
     stdinEnabled: true
@@ -687,7 +705,7 @@ Item {
   }
 
   Timer {
-    id: pinTimeout; interval: 8000
+    id: pinTimeout; interval: 16000
     onTriggered: {
       pinProc.pendingPin = ""; root.actionBusy = false
       if (pinProc.running) pinProc.signal(9)
@@ -745,7 +763,8 @@ Item {
     }
   }
 
-  Process { id: notifyProc; objectName: "notifyProc" }
+  // runningChanged, unlike exited, also fires when notify-send can't start.
+  Process { id: notifyProc; objectName: "notifyProc"; onRunningChanged: root.showNextToast() }
 
   Process {
     id: aiHarnessProc

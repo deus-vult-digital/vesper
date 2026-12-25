@@ -1,5 +1,9 @@
 import QtQuick
 import QtTest
+import Quickshell.Hyprland
+import Quickshell.Wayland
+import qs.Commons
+import "../lib/Model.js" as Model
 
 Item {
   id: harness
@@ -13,11 +17,34 @@ Item {
     property bool vertical: false
     property int barSize: 26
     property var shell: null
+    property var moduleWidgets: function(id) { return [] }
   }
 
   TestCase {
     name: "VesperQmlComponents"
     when: windowShown
+
+    function create(file, properties) {
+      var component = Qt.createComponent("../" + file)
+      compare(component.status, Component.Ready, file + " failed to load: " + component.errorString())
+      return component.createObject(harness, properties || {})
+    }
+
+    // Every item under one, matching a test.
+    function itemsWhere(item, matches) {
+      var found = []
+      for (var i = 0; i < item.children.length; i++) {
+        if (matches(item.children[i])) found.push(item.children[i])
+        found = found.concat(itemsWhere(item.children[i], matches))
+      }
+      return found
+    }
+
+    // As in Quickshell, a program that can't start only stops running. env can start, and exits with 127.
+    function failToStart(proc) {
+      proc.running = false
+      if (proc.command[0] === "env") proc.exited(127, 0)
+    }
 
     function test_service_and_panel_instantiate_with_cursor_surface_rows() {
       var svcComp = Qt.createComponent("../Service.qml")
@@ -396,6 +423,17 @@ Item {
       verify(notifyProc.command.indexOf("critical") !== -1)
       verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-security") !== -1)
 
+      // A toast that arrives while another is being sent waits for its turn.
+      svc.sendNotification("Second", "", "normal", "a")
+      svc.sendNotification("Third", "", "normal", "b")
+      verify(notifyProc.command.indexOf("critical") !== -1)
+      notifyProc.running = false
+      compare(notifyProc.command.slice(-2), ["Second", ""])
+      notifyProc.running = false
+      compare(notifyProc.command.slice(-2), ["Third", ""])
+      notifyProc.running = false
+      compare(notifyProc.running, false)
+
       svc.destroy()
     }
 
@@ -405,6 +443,17 @@ Item {
       wait(3300) // A remote Hub may take up to 15s to answer.
       compare(svc.actionBusy, true, "the grant must stay pending, or the parent grants it again")
       compare(svc.actionStatus, "")
+
+      // Past that, the parent hears about it once.
+      var messages = []
+      svc.requestSent.connect(function(ok, message) { messages.push(message) })
+      var actionProc = findChild(svc, "actionProc")
+      findChild(svc, "actionTimeout").triggered()
+      actionProc.stdout.text = ""
+      actionProc.stdout.streamFinished()
+      actionProc.running = false
+      actionProc.exited(9, 0)
+      compare(messages, ["Request timed out"])
       svc.destroy()
     }
 
@@ -446,12 +495,183 @@ Item {
       })
       statusProc = findChild(svc, "statusProc")
       svc.handleWatchLine(lockAlex)
+      svc.handleWatchLine(JSON.stringify({ event: "status_changed", child_uid: 1001, username: "alex" }))
       poll(alex(false))
       compare(shown, ["lock"])
       poll(null)
       poll(alex(true))
       compare(hidden, 1, "the lock screen must clear after a failed poll")
       svc.destroy()
+    }
+
+    function test_an_event_during_a_poll_polls_again() {
+      var svc = create("Service.qml")
+      var statusProc = findChild(svc, "statusProc")
+      var finish = function() {
+        statusProc.running = false
+        statusProc.stdout.text = JSON.stringify({ type: "ok", data: { kind: "status", payload: { managed: true, children: [] } } })
+        statusProc.stdout.streamFinished()
+        statusProc.exited(0, 0)
+      }
+      compare(statusProc.running, true)
+      svc.handleWatchLine(JSON.stringify({ event: "status_changed" }))
+      svc.handleWatchLine(JSON.stringify({ event: "status_changed" }))
+      finish()
+      compare(statusProc.running, true, "the first poll may have read the status before the change")
+      finish()
+      compare(statusProc.running, false, "one more poll is enough")
+      svc.destroy()
+    }
+
+    function test_programs_that_cannot_start_are_noticed() {
+      var svc = create("Service.qml")
+      var watchProc = findChild(svc, "watchProc")
+      wait(200) // Reading the settings at startup restarts it once.
+      compare(watchProc.running, true)
+      failToStart(watchProc)
+      compare(watchProc.running, false)
+      tryCompare(watchProc, "running", true, 3000, "the event watcher must try again")
+
+      var openProc = findChild(svc, "openProc")
+      svc.setupState = ({ serveUrl: "https://hub.example.ts.net:8443" })
+      verify(svc.openDashboard("requests"))
+      failToStart(openProc)
+      compare(openProc.command, ["xdg-open", "https://hub.example.ts.net:8443#requests"])
+      compare(openProc.running, true)
+
+      verify(svc.launchLocalAi("dad-spark", "qwen3.8-27b-gufo", "pi"))
+      failToStart(findChild(svc, "aiLaunchProc"))
+      var notifyProc = findChild(svc, "notifyProc")
+      compare(notifyProc.running, true)
+      verify(notifyProc.command.indexOf("Could not open the AI model") !== -1)
+      svc.destroy()
+    }
+
+    function test_text_that_starts_with_a_dash_is_not_read_as_an_option() {
+      var svc = create("Service.qml")
+      var actionProc = findChild(svc, "actionProc")
+      verify(svc.submitTimeRequest(15, "unlock-app", "-please", "-app"))
+      compare(actionProc.command.slice(-2), ["--target=-app", "--note=-please"])
+      actionProc.running = false
+      verify(svc.pauseFamily(60, "-dinner"))
+      compare(actionProc.command.slice(-1), ["--reason=-dinner"])
+      svc.familyState = Object.assign({}, svc.familyState, { isAdmin: true })
+      verify(svc.submitPinUnlock("1234", 15, "-alex", "-app"))
+      compare(findChild(svc, "pinProc").command.slice(-2), ["--user=-alex", "--target=-app"])
+      svc.destroy()
+    }
+
+    function test_the_lock_screen_cannot_be_replaced_by_one_that_closes() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({
+        services: ({ "dev.deusvult.vesper": svc }),
+        summon: function(id, json) { overlay.open(json) },
+        hide: function(id) { overlay.close() }
+      })
+      svc.shell = overlay.shell
+      compare(WlrLayershell.namespace, "dev-deusvult-vesper")
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, allowed: false, username: "alex", lockReason: "daily_limit_reached" })
+      svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "daily_limit_reached", grace_secs: 15, message: "Time is up" }))
+      compare(overlay.mode, "lock")
+
+      svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: "steam:1", app_label: "Game" }))
+      compare(overlay.mode, "lock")
+      Array.from(svc.resources).find(item => item.target === svc.pluginId).showOverlay()
+      compare(overlay.mode, "lock")
+      overlay.dismiss()
+      verify(overlay.opened, "the child must not be able to close the lock screen")
+
+      // A later lock still updates it, and once unlocked the next overlay opens as usual, with fresh minutes.
+      svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "manual_lock", grace_secs: 0 }))
+      compare(overlay.reason, "manual_lock")
+      overlay.selectedMinutes = 60
+      svc.hideOverlay()
+      svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: "steam:1", app_label: "Game" }))
+      compare(overlay.mode, "app_blocked")
+      compare(overlay.selectedMinutes, 30)
+      overlay.destroy()
+      svc.destroy()
+    }
+
+    function test_ipc_opens_one_panel_on_the_focused_monitor() {
+      var svc = create("Service.qml")
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, isAdmin: true })
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var left = create("Panel.qml", { bar: fakeBar, screenName: "DP-1" })
+      var right = create("Panel.qml", { bar: fakeBar, screenName: "DP-2" })
+      fakeBar.moduleWidgets = function(id) { return id === "dev.deusvult.vesper" ? [left, right] : [] }
+      var opened = function() { return [left.opened, right.opened] }
+
+      Hyprland.focusedMonitor = { name: "DP-2" }
+      svc.panelCommand("toggle")
+      compare(opened(), [false, true])
+      svc.panelCommand("open")
+      compare(opened(), [false, true])
+      Hyprland.focusedMonitor = { name: "DP-1" }
+      svc.panelCommand("toggle")
+      compare(opened(), [false, false], "toggle must close the open popout, not move it")
+      svc.panelCommand("open")
+      compare(opened(), [true, false])
+      svc.panelCommand("close")
+      compare(opened(), [false, false])
+
+      Hyprland.focusedMonitor = null
+      fakeBar.moduleWidgets = function(id) { return [] }
+      left.destroy()
+      right.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
+
+    function test_panel_tells_a_parent_about_one_uncapped_or_disabled_child() {
+      var svc = create("Service.qml")
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      var show = function(access) {
+        svc.familyState = Model.parseStatusResponse(JSON.stringify({ type: "ok", data: { kind: "status", payload: {
+          managed: true, is_admin: true, children: [{ child: { username: "alex", display_name: "Alex" }, access: access }]
+        } } }))
+        panel.localFeedback = "All kids paused"
+        return itemsWhere(panel, item => item.visible && item.text === "All kids paused").length
+      }
+      compare(show({ allowed: true, daily_limit_secs: null }), 1, "no cap")
+      compare(show({ allowed: true, daily_limit_secs: 3600, remaining_secs: 600 }), 1, "a cap")
+      compare(show({ allowed: false, lock_reason: "disabled" }), 1)
+      compare(panel.kidSummaryStatus(svc.familyState.children[0]), "parent.statusDisabled")
+
+      // The disabled child's own tray.
+      svc.familyState = Object.assign({}, svc.familyState, { isAdmin: false, callerIsChild: true })
+      verify(itemsWhere(panel, item => item.visible && item.text === "lock.disabled").length > 0)
+      compare(itemsWhere(panel, item => item.slotSize !== undefined)[0].tooltipText, "lock.disabled")
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
+
+    function test_panel_follows_the_theme_and_the_shells_label_width() {
+      var svc = create("Service.qml")
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, username: "alex", dailyLimitSecs: 7200, remainingSecs: 3600 })
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      var button = itemsWhere(panel, item => item.slotSize !== undefined)[0]
+      compare(button.labelText, "1h 00m")
+      compare(button.implicitWidth, Style.bar.iconSlot + 40, "the label's width must be added once")
+      button.labelExtent = undefined // As in Omarchy 4.6.0-rc1 and older.
+      compare(button.slotSize, Style.bar.iconSlot * 2.8)
+
+      var overlay = create("Overlay.qml")
+      // Every card tints its border. Other rectangles only have Qt's default one, which isn't drawn.
+      var borders = () => itemsWhere(panel, item => item.border !== undefined && item.border.color.a < 1)
+        .concat(itemsWhere(overlay, item => item.border !== undefined && item.border.color.a < 1)).map(item => item.border.width)
+      verify(borders().length >= 7 && borders().every(width => width === 1))
+      Style.normalBorderWidth = 0
+      verify(borders().every(width => width === 0), "the theme asks for no borders")
+      Style.normalBorderWidth = 1
+      overlay.destroy()
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
     }
 
     function test_service_remote_hub_ctl_args_and_console_launch() {
@@ -464,8 +684,8 @@ Item {
       verify(svc !== null)
 
       // Default socketPath omits --socket so vesperctl honors remote parent client.json.
-      compare(svc.ctlArgs(["status"]), ["vesperctl", "--json", "status"])
-      compare(svc.ctlArgs(["watch"], false), ["vesperctl", "watch"])
+      compare(svc.ctlArgs(["status"]), ["env", "vesperctl", "--json", "status"])
+      compare(svc.ctlArgs(["watch"], false), ["env", "vesperctl", "watch"])
 
       // Custom socketPath explicitly passes --socket.
       var customSvc = svcComp.createObject(harness, {
@@ -473,7 +693,7 @@ Item {
         settings: ({ socketPath: "/tmp/custom-vesper.sock" })
       })
       verify(customSvc !== null)
-      compare(customSvc.ctlArgs(["status"]), ["vesperctl", "--socket", "/tmp/custom-vesper.sock", "--json", "status"])
+      compare(customSvc.ctlArgs(["status"]), ["env", "vesperctl", "--socket", "/tmp/custom-vesper.sock", "--json", "status"])
       customSvc.destroy()
 
       // openDashboard delegates to vesper-console (which honors remote Hub login).
@@ -481,13 +701,13 @@ Item {
       verify(openProc !== null, "openProc should be discoverable")
       svc.setupState = ({ serveUrl: "https://hub.example.ts.net:8443" })
       verify(svc.openDashboard("requests"))
-      compare(openProc.command, ["vesper-console", "requests"])
+      compare(openProc.command, ["env", "vesper-console", "requests"])
 
       // Auto-republish on a signed-in remote parent desktop omits --socket and guards against clobbering another host.
       var aiPublishProc = findChild(svc, "aiPublishProc")
       verify(aiPublishProc !== null, "aiPublishProc should be discoverable")
       svc.publishLocalAiHost()
-      compare(aiPublishProc.command, ["vesperctl", "ai", "publish", "--quiet", "--if-published-host"])
+      compare(aiPublishProc.command, ["env", "vesperctl", "ai", "publish", "--quiet", "--if-published-host"])
 
       // The popout is closed by the time a model launch fails, so the reason must reach a notification.
       var aiLaunchProc = findChild(svc, "aiLaunchProc")
@@ -495,7 +715,7 @@ Item {
       verify(aiLaunchProc !== null && notifyProc !== null)
       notifyProc.running = false
       verify(svc.launchLocalAi("dad-spark", "qwen3.8-27b-gufo", "pi"))
-      compare(aiLaunchProc.command, ["vesperctl", "--json", "ai", "launch", "dad-spark/qwen3.8-27b-gufo", "--harness", "pi"])
+      compare(aiLaunchProc.command, ["env", "vesperctl", "--json", "ai", "launch", "dad-spark/qwen3.8-27b-gufo", "--harness", "pi"])
       aiLaunchProc.stderr.text = "vesperctl: pi is not installed\n"
       aiLaunchProc.running = false
       aiLaunchProc.exited(1, 0)
@@ -673,7 +893,7 @@ Item {
       updateNowBtn.clicked()
       verify(selfUpdateProc.running)
       verify(actionProc.running)
-      compare(actionProc.command, ["vesperctl", "--json", "maint", "update-all"])
+      compare(actionProc.command, ["env", "vesperctl", "--json", "maint", "update-all"])
 
       panel.destroy()
       svc.destroy()

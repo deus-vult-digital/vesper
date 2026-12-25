@@ -58,7 +58,7 @@ QtObject {
 
   property int cornerRadius: 0
   property int gapsOut: 5
-  readonly property int normalBorderWidth: 1
+  property int normalBorderWidth: 1
   property bool reduceMotion: false
   readonly property var easeOut: [0.23, 1.0, 0.32, 1.0, 1.0, 1.0]
 

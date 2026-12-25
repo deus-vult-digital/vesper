@@ -22,6 +22,9 @@ Item {
   property real opticalSize: Style.bar.iconCanvas
   property real iconSize: Math.min(Style.bar.iconSize, opticalSize)
   property string labelText: ""
+  // The current shell widens the slot by its label. 4.6.0-rc1 and older have no labelExtent and don't.
+  property var labelExtent: labelText !== "" ? 40 : 0
+  implicitWidth: slotSize + (labelExtent || 0)
   readonly property bool vertical: bar ? bar.vertical : false
 
   signal pressed(int button)

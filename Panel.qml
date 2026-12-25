@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import Quickshell.Hyprland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
@@ -89,6 +90,7 @@ Ui.Panel {
     if (!kid.allowed) {
       if (kid.lockReason === "outside_allowed_hours") return strings.t("parent.statusDowntime")
       if (kid.lockReason === "manual_lock") return strings.t("parent.statusPaused")
+      if (kid.lockReason === "disabled") return strings.t("parent.statusDisabled")
       return strings.t("parent.statusTimeUp")
     }
     if (kid.focusActive) return strings.t("parent.statusFocus")
@@ -164,15 +166,22 @@ Ui.Panel {
       root.localFeedback = Model.sanitizePlainText(message, 200)
     }
     function onPanelCommand(action) {
-      if (action === "close") {
-        root.close()
-      } else if (action === "open") {
-        if (root.shouldShowButton) root.open()
-      } else if (action === "toggle") {
-        if (root.opened) root.close()
-        else if (root.shouldShowButton) root.open()
-      }
+      const target = root.panelCommandTarget()
+      if (!target) return
+      if (action === "close" || (action === "toggle" && target.opened)) target.close()
+      else if (target.shouldShowButton) target.open()
     }
+  }
+
+  // Every monitor's bar has its own Panel and all of them hear a command. The first one picks who acts:
+  // the open Panel, or else the one on the focused monitor.
+  property string screenName: Screen.name
+  function panelCommandTarget() {
+    const live = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
+    const panels = live.length > 0 ? live : [root]
+    if (panels[0] !== root) return null
+    const focused = Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""
+    return panels.find(p => p.opened) || panels.find(p => p.screenName === focused) || root
   }
 
   visible: shouldShowButton
@@ -251,7 +260,8 @@ Ui.Panel {
     bar: root.bar
     text: root.shieldGlyph
     labelText: root.showRemainingText && !vertical ? root.barLabel : ""
-    slotSize: Style.bar.iconSlot * (root.showRemainingText && !vertical && root.barLabel !== "" ? (root.remoteViewing && !root.isParentView ? 4.2 : (root.isParentView ? 2.0 : 2.8)) : 1)
+    // Shells without labelExtent (4.6.0-rc1 and older) don't add the label's width themselves.
+    slotSize: Style.bar.iconSlot * (button.labelExtent === undefined && labelText !== "" ? (root.remoteViewing && !root.isParentView ? 4.2 : (root.isParentView ? 2.0 : 2.8)) : 1)
     active: root.isParentView
       ? (Model.parentBarActive(
           root.famState,
@@ -301,7 +311,7 @@ Ui.Panel {
         }
         return Model.sanitizePlainText(strings.t("status.unmanaged"), 120)
       }
-      if (!root.famState.allowed) return Model.sanitizePlainText(strings.t("tooltip.locked"), 120)
+      if (!root.famState.allowed) return Model.sanitizePlainText(strings.t(root.famState.lockReason === "disabled" ? "lock.disabled" : "tooltip.locked"), 120)
       if (Model.isUnlimitedDaytime(root.famState)) {
         if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
           return Model.sanitizePlainText(strings.t("tooltip.openUntilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
@@ -417,6 +427,7 @@ Ui.Panel {
                 if (!root.famState.allowed) {
                   if (root.famState.lockReason === "outside_allowed_hours") return strings.t("lock.downtime")
                   if (root.famState.lockReason === "manual_lock") return strings.t("lock.manual")
+                  if (root.famState.lockReason === "disabled") return strings.t("lock.disabled")
                   return strings.t("lock.dailyLimit")
                 }
                 if (root.isKidView) {
@@ -457,7 +468,7 @@ Ui.Panel {
           implicitHeight: reloadCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
           color: Qt.alpha(root.panelAccent, 0.12)
-          border.width: Math.max(1, Style.normalBorderWidth)
+          border.width: Style.normalBorderWidth
           border.color: Qt.alpha(root.panelAccent, 0.45)
 
           Column {
@@ -497,7 +508,7 @@ Ui.Panel {
           implicitHeight: outdatedCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
           color: Qt.alpha(root.panelWarning, 0.12)
-          border.width: Math.max(1, Style.normalBorderWidth)
+          border.width: Style.normalBorderWidth
           border.color: Qt.alpha(root.panelWarning, 0.45)
 
           Column {
@@ -528,7 +539,7 @@ Ui.Panel {
           implicitHeight: upstreamUpdateCol.implicitHeight + Style.space(16)
           radius: Style.cornerRadius
           color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.12) : Qt.alpha(root.panelForeground, 0.06)
-          border.width: Math.max(1, Style.normalBorderWidth)
+          border.width: Style.normalBorderWidth
           border.color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.45) : Qt.alpha(root.panelForeground, 0.22)
 
           Column {
@@ -647,7 +658,7 @@ Ui.Panel {
               implicitHeight: reqCol.implicitHeight + Style.space(16)
               radius: Style.cornerRadius
               color: Qt.alpha(root.panelAccent, 0.10)
-              border.width: Math.max(1, Style.normalBorderWidth)
+              border.width: Style.normalBorderWidth
               border.color: Qt.alpha(root.panelAccent, 0.40)
 
               Column {
@@ -771,7 +782,12 @@ Ui.Panel {
               }
             }
           }
-          BodyLabel { visible: root.famState.childCount !== 1 && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
+          // One child's feedback shows under the grant buttons, unless they have no cap and so no buttons.
+          BodyLabel {
+            visible: root.localFeedback !== "" && (root.famState.childCount !== 1 || (root.famState.managed && !Model.canRequestGeneralTime(root.famState)))
+            opacity: 0.78
+            text: root.localFeedback
+          }
         }
 
         // Usage breakdown (kid view: simple 1-line summary)
@@ -901,7 +917,7 @@ Ui.Panel {
                     textFormat: Text.PlainText
                     text: localAiRow.modelData.name + (root.localAiState.host !== "" ? (" · " + root.localAiState.host) : "")
                     elide: Text.ElideRight
-                    width: Math.max(40, localAiMeta.width - Style.space(12))
+                    width: Math.max(Style.space(40), localAiMeta.width - Style.space(12))
                     color: root.panelForeground
                     opacity: localAiRow.modelData.active ? 0.9 : 0.55
                     font.family: root.uiFont
@@ -1076,7 +1092,7 @@ Ui.Panel {
             implicitHeight: Math.min(gamePickerCol.implicitHeight, Style.space(180)) + Style.space(8)
             radius: Style.cornerRadius
             color: Qt.alpha(root.panelForeground, 0.04)
-            border.width: Math.max(1, Style.normalBorderWidth)
+            border.width: Style.normalBorderWidth
             border.color: Qt.alpha(root.panelForeground, 0.12)
 
             Flickable {
@@ -1296,7 +1312,7 @@ Ui.Panel {
             implicitHeight: pairCodeCol.implicitHeight + Style.space(12)
             radius: Style.cornerRadius
             color: Qt.alpha(root.panelAccent, 0.12)
-            border.width: Math.max(1, Style.normalBorderWidth)
+            border.width: Style.normalBorderWidth
             border.color: Qt.alpha(root.panelAccent, 0.4)
 
             Column {
@@ -1502,7 +1518,7 @@ Ui.Panel {
     implicitHeight: bannerLbl.implicitHeight + Style.space(12)
     radius: Style.cornerRadius
     color: Qt.alpha(root.panelAccent, 0.16)
-    border.width: Math.max(1, Style.normalBorderWidth)
+    border.width: Style.normalBorderWidth
     border.color: Qt.alpha(root.panelAccent, 0.5)
 
     BodyLabel {
