@@ -42,12 +42,6 @@ class VesperApp : Application() {
             _status.update { it.copy(tailscalePinned = deviceOwner.isTailscaleAlwaysOnPinned()) }
         }
 
-    var prefsAutoUpdate: Boolean
-        get() = prefs.getBoolean("auto_update_apk", true)
-        set(value) {
-            prefs.edit().putBoolean("auto_update_apk", value).apply()
-        }
-
     override fun onCreate() {
         super.onCreate()
         catalog = AndroidAppCatalog(this)

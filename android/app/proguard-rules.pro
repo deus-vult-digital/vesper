@@ -1,5 +1,0 @@
--keep class com.sun.jna.** { *; }
--keep class * implements com.sun.jna.** { *; }
--keep class uniffi.vesper_core.** { *; }
--keep class dev.deusvult.vesper.dpc.VesperAdminReceiver { *; }
--keepattributes *Annotation*

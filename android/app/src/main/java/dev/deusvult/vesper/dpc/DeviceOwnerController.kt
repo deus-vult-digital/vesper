@@ -296,11 +296,6 @@ class DeviceOwnerController(
         false
     }
 
-    fun lockScreenNow() {
-        if (!isDeviceOwner()) return
-        runCatching { dpm.lockNow() }
-    }
-
     /**
      * Clean parent-initiated teardown: unsuspends all apps, clears anti-tamper restrictions,
      * reverts Private DNS, unpins Tailscale VPN, and releases Device Owner so the tablet can
@@ -332,10 +327,8 @@ class DeviceOwnerController(
         // Last, so that a slow earlier call has the least chance to set the old host again.
         privateDns.want(null)
         setPrivateDns(null)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            @Suppress("DEPRECATION")
-            runCatching { dpm.clearDeviceOwnerApp(context.packageName) }
-        }
+        @Suppress("DEPRECATION")
+        runCatching { dpm.clearDeviceOwnerApp(context.packageName) }
         return !isDeviceOwner()
     }
 }

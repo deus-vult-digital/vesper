@@ -30,10 +30,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.deusvult.vesper.VesperApp
-import dev.deusvult.vesper.sync.VesperSpokeService
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Full-screen Lock Task Mode screen enforced during bedtime, daily limit, or manual parent lock.
@@ -113,15 +109,12 @@ class LockScreenActivity : ComponentActivity() {
                             Button(
                                 colors = ButtonDefaults.buttonColors(containerColor = VesperColors.Ok, contentColor = VesperColors.Bg),
                                 onClick = {
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching { app.core.redeemTimeBank(15u) }
-                                        }
-                                        res.onSuccess {
-                                            app.refreshStatusSnapshot()
-                                            VesperSpokeService.requestImmediateSync(this@LockScreenActivity)
-                                        }.onFailure { notice = it.message }
-                                    }
+                                    scope.runAndSync(
+                                        app = app,
+                                        enforce = false,
+                                        onError = { notice = it },
+                                        call = { app.core.redeemTimeBank(15u) },
+                                    ) {}
                                 },
                             ) {
                                 Text("Use +15m Time Bank")
@@ -144,17 +137,12 @@ class LockScreenActivity : ComponentActivity() {
                         targetLabel = "Tablet Screen Time",
                         onDismiss = { showPinDialog = false },
                         onUnlock = { pin, mins ->
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    runCatching { app.core.verifyParentPinUnlock(pin, mins.toUInt(), null) }
-                                }
-                                res.onSuccess {
-                                    showPinDialog = false
-                                    val updated = app.refreshStatusSnapshot()
-                                    app.deviceOwner.enforceState(updated)
-                                    VesperSpokeService.requestImmediateSync(this@LockScreenActivity)
-                                }.onFailure { notice = it.message }
-                            }
+                            scope.runAndSync(
+                                app = app,
+                                enforce = true,
+                                onError = { notice = it },
+                                call = { app.core.verifyParentPinUnlock(pin, mins.toUInt(), null) },
+                            ) { showPinDialog = false }
                         },
                     )
                 }
@@ -166,18 +154,14 @@ class LockScreenActivity : ComponentActivity() {
                         eligibilityMessage = st.requestEligibility.takeIf { !it.allowed }?.message,
                         onDismiss = { showReqDialog = false },
                         onSubmit = { mins, note ->
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        app.core.submitRequest(reqKind, null, mins.toUInt(), note.takeIf { it.isNotBlank() })
-                                    }
-                                }
-                                res.onSuccess {
-                                    showReqDialog = false
-                                    app.refreshStatusSnapshot()
-                                    VesperSpokeService.requestImmediateSync(this@LockScreenActivity)
-                                    notice = "Sent +${mins}m request to parent."
-                                }.onFailure { notice = it.message }
+                            scope.runAndSync(
+                                app = app,
+                                enforce = false,
+                                onError = { notice = it },
+                                call = { app.core.submitRequest(reqKind, null, mins.toUInt(), note.takeIf { it.isNotBlank() }) },
+                            ) {
+                                showReqDialog = false
+                                notice = "Sent +${mins}m request to parent."
                             }
                         },
                     )

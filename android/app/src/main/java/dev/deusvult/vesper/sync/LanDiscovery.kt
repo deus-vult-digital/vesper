@@ -34,17 +34,8 @@ object LanDiscovery {
                 val payload = """{"vesper_discover":true}""".toByteArray(Charsets.UTF_8)
                 val broadcastTargets = mutableSetOf(InetAddress.getByName("255.255.255.255"))
                 runCatching {
-                    val ifaces = NetworkInterface.getNetworkInterfaces()
-                    while (ifaces != null && ifaces.hasMoreElements()) {
-                        val iface = ifaces.nextElement()
-                        if (!iface.isUp || iface.isLoopback) continue
-                        for (ia in iface.interfaceAddresses) {
-                            val bcast = ia.broadcast
-                            if (bcast is Inet4Address) {
-                                broadcastTargets.add(bcast)
-                            }
-                        }
-                    }
+                    activeInterfaces().flatMap { it.interfaceAddresses }
+                        .mapNotNullTo(broadcastTargets) { it.broadcast as? Inet4Address }
                 }
                 for (target in broadcastTargets) {
                     runCatching {
@@ -68,7 +59,6 @@ object LanDiscovery {
                             found[hubUrl] = DiscoveredHub(
                                 deviceName = devName,
                                 hubUrl = hubUrl,
-                                transport = "lan",
                             )
                         }
                     } catch (_: SocketTimeoutException) {
@@ -86,21 +76,11 @@ object LanDiscovery {
         return found.values.toList()
     }
 
-    fun localLanIpv4(): String? {
-        return runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && addr.isSiteLocalAddress) {
-                        return@runCatching addr.hostAddress
-                    }
-                }
-            }
-            null
-        }.getOrNull()
-    }
+    private fun activeInterfaces(): Sequence<NetworkInterface> =
+        NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty().filter { it.isUp && !it.isLoopback }
+
+    fun localLanIpv4(): String? = runCatching {
+        activeInterfaces().flatMap { it.inetAddresses.asSequence() }
+            .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
+    }.getOrNull()
 }

@@ -28,10 +28,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.deusvult.vesper.VesperApp
-import dev.deusvult.vesper.sync.VesperSpokeService
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Enabled automatically by `DeviceOwnerController` whenever `category:browsers` is blocked.
@@ -97,23 +93,19 @@ class BrowserBlockedActivity : ComponentActivity() {
                         OutlinedButton(
                             enabled = live.state.requestEligibility.allowed,
                             onClick = {
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            app.core.submitRequest(
-                                                "unlock_app",
-                                                "category:browsers",
-                                                30u,
-                                                "Requested link: $blockedHost",
-                                            )
-                                        }
-                                    }
-                                    res.onSuccess {
-                                        app.refreshStatusSnapshot()
-                                        VesperSpokeService.requestImmediateSync(this@BrowserBlockedActivity)
-                                        notice = "Asked parent for 30m of browser access."
-                                    }.onFailure { notice = it.message }
-                                }
+                                scope.runAndSync(
+                                    app = app,
+                                    enforce = false,
+                                    onError = { notice = it },
+                                    call = {
+                                        app.core.submitRequest(
+                                            "unlock_app",
+                                            "category:browsers",
+                                            30u,
+                                            "Requested link: $blockedHost",
+                                        )
+                                    },
+                                ) { notice = "Asked parent for 30m of browser access." }
                             },
                         ) {
                             Text("Ask Parent")
@@ -134,19 +126,14 @@ class BrowserBlockedActivity : ComponentActivity() {
                         targetLabel = "Web Browsers",
                         onDismiss = { showPinDialog = false },
                         onUnlock = { pin, mins ->
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        app.core.verifyParentPinUnlock(pin, mins.toUInt(), "category:browsers")
-                                    }
-                                }
-                                res.onSuccess {
-                                    showPinDialog = false
-                                    val updated = app.refreshStatusSnapshot()
-                                    app.deviceOwner.enforceState(updated)
-                                    VesperSpokeService.requestImmediateSync(this@BrowserBlockedActivity)
-                                    finish()
-                                }.onFailure { notice = it.message }
+                            scope.runAndSync(
+                                app = app,
+                                enforce = true,
+                                onError = { notice = it },
+                                call = { app.core.verifyParentPinUnlock(pin, mins.toUInt(), "category:browsers") },
+                            ) {
+                                showPinDialog = false
+                                finish()
                             }
                         },
                     )

@@ -76,11 +76,7 @@ class VesperSpokeService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context.applicationContext, VesperSpokeService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.applicationContext.startForegroundService(intent)
-            } else {
-                context.applicationContext.startService(intent)
-            }
+            context.applicationContext.startForegroundService(intent)
         }
 
         fun requestImmediateSync(context: Context) {
@@ -88,13 +84,7 @@ class VesperSpokeService : Service() {
             val intent = Intent(context.applicationContext, VesperSpokeService::class.java).apply {
                 action = ACTION_SYNC_NOW
             }
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.applicationContext.startForegroundService(intent)
-                } else {
-                    context.applicationContext.startService(intent)
-                }
-            }
+            runCatching { context.applicationContext.startForegroundService(intent) }
         }
     }
 
@@ -240,7 +230,7 @@ class VesperSpokeService : Service() {
             // Check GitHub Releases for silent Device Owner APK updates every 6 hours. The download has its own
             // job so that syncing continues meanwhile.
             val nowMs = SystemClock.elapsedRealtime()
-            if (updateJob?.isActive != true && vesperApp.prefsAutoUpdate && vesperApp.deviceOwner.isDeviceOwner() &&
+            if (updateJob?.isActive != true && vesperApp.deviceOwner.isDeviceOwner() &&
                 (lastUpdateCheckElapsedMs == 0L || nowMs - lastUpdateCheckElapsedMs > 6 * 3600_000L)
             ) {
                 lastUpdateCheckElapsedMs = nowMs
@@ -324,15 +314,13 @@ class VesperSpokeService : Service() {
     }
 
     private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_SERVICE, "Vesper Protection", NotificationManager.IMPORTANCE_LOW)
-            )
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ALERTS, "Screen Time Alerts", NotificationManager.IMPORTANCE_HIGH)
-            )
-        }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_SERVICE, "Vesper Protection", NotificationManager.IMPORTANCE_LOW)
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERTS, "Screen Time Alerts", NotificationManager.IMPORTANCE_HIGH)
+        )
     }
 
     private fun buildServiceNotification(text: String): Notification {

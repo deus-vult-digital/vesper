@@ -1,5 +1,3 @@
-import java.io.File
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -8,22 +6,13 @@ plugins {
 }
 
 // Keep Android versionName aligned with daemon/Cargo.toml.
-val cargoVersion: String = run {
-    val cargoFile = rootProject.file("../daemon/Cargo.toml")
-    if (cargoFile.exists()) {
-        val match = Regex("""^version\s*=\s*"([^"]+)"""", RegexOption.MULTILINE)
-            .find(cargoFile.readText())
-        match?.groupValues?.get(1) ?: "0.18.2"
-    } else {
-        "0.18.2"
-    }
-}
+val cargoVersion: String = Regex("""^version\s*=\s*"([^"]+)"""", RegexOption.MULTILINE)
+    .find(rootProject.file("../daemon/Cargo.toml").readText())
+    ?.groupValues?.get(1)
+    ?: error("No version found in daemon/Cargo.toml")
 
 val computedVersionCode: Int = run {
-    val parts = cargoVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
-    val major = parts.getOrElse(0) { 0 }
-    val minor = parts.getOrElse(1) { 17 }
-    val patch = parts.getOrElse(2) { 0 }
+    val (major, minor, patch) = cargoVersion.substringBefore("-").split(".").map { it.toInt() }
     major * 10000 + minor * 100 + patch
 }
 
@@ -41,8 +30,6 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     val keystorePath = System.getenv("VESPER_KEYSTORE_PATH")
@@ -64,14 +51,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-            val relConfig = signingConfigs.findByName("release")
-            if (relConfig != null) {
-                signingConfig = relConfig
-            }
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -96,16 +76,11 @@ android {
             it.systemProperty("jna.library.path", hostLibDir)
         }
     }
-
-    packaging {
-        jniLibs {
-            useLegacyPackaging = false
-        }
-    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    // Not used directly. Without it, Compose brings in the older lifecycle 2.8.3.
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 
@@ -113,7 +88,6 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -126,5 +100,4 @@ dependencies {
     // Unit tests (JVM + native host JNA for exercising real Rust vesper-core).
     testImplementation("junit:junit:4.13.2")
     testImplementation("net.java.dev.jna:jna:5.15.0")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

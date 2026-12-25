@@ -47,34 +47,18 @@ class SyncClient(
         }
     }
 
-    fun postJson(url: String, bodyJson: String, bearerToken: String? = null): String {
-        validateTransportSecurity(url)
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .post(bodyJson.toRequestBody(JSON_MEDIA))
-            .header("Accept", "application/json")
-        if (!bearerToken.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
-        }
-        http.newCall(reqBuilder.build()).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}: ${body.take(200)}")
-            }
-            return body
-        }
-    }
+    fun postJson(url: String, bodyJson: String, bearerToken: String? = null): String =
+        send(url, Request.Builder().post(bodyJson.toRequestBody(JSON_MEDIA)), bearerToken)
 
-    fun getJson(url: String, bearerToken: String? = null): String {
+    fun getJson(url: String): String = send(url, Request.Builder())
+
+    private fun send(url: String, builder: Request.Builder, bearerToken: String? = null): String {
         validateTransportSecurity(url)
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .get()
-            .header("Accept", "application/json")
+        builder.url(url).header("Accept", "application/json")
         if (!bearerToken.isNullOrBlank()) {
-            reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
+            builder.header("Authorization", "Bearer ${bearerToken.trim()}")
         }
-        http.newCall(reqBuilder.build()).execute().use { resp ->
+        http.newCall(builder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}: ${body.take(200)}")
