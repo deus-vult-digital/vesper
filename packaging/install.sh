@@ -10,8 +10,8 @@ set -euo pipefail
 #   cargo build --release --locked --manifest-path daemon/Cargo.toml
 #   sudo ./packaging/install.sh
 #
-# Custom prefix (defaults to PREFIX=/usr/local):
-#   PREFIX=/usr sudo ./packaging/install.sh
+# Custom prefix (defaults to /usr/local):
+#   sudo ./packaging/install.sh --prefix=/usr
 #
 # Uninstall:
 #   sudo ./packaging/install.sh --uninstall

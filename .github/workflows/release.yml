@@ -235,6 +235,7 @@ jobs:
             cp android/app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
             rm -f /tmp/vesper-release.jks
           else
+            echo "::warning::VESPER_KEYSTORE_* secrets are missing, so this APK gets a throwaway key. Tablets on any other version cannot update to it."
             ./android/gradlew -p android assembleDebug --no-daemon
             cp android/app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
           fi

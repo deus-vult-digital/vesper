@@ -50,7 +50,10 @@ cleanup() {
   fi
   vesperctl remote session-end "${SESSION_ARGS[@]}" </dev/null >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Discover the child's active Hyprland Wayland session if not already exported.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
