@@ -2,11 +2,11 @@
   "use strict";
 
   const SCHEDULE_PRESETS = [
-    { id: "open_daytime", label: "Open Daytime (Bedtime Only)", wd: null, we: null, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true, dns: null },
-    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", enforceHours: true, dns: null },
-    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true, dns: null },
-    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", enforceHours: true, dns: null },
-    { id: "unlimited", label: "No Limits (24/7)", wd: null, we: null, wdStart: "00:00", wdEnd: "23:59", weStart: "00:00", weEnd: "23:59", enforceHours: false, dns: null },
+    { id: "open_daytime", label: "Open Daytime (Bedtime Only)", wd: null, we: null, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true },
+    { id: "younger", label: "Younger (1h / 2h)", wd: 60, we: 120, wdStart: "07:00", wdEnd: "19:30", weStart: "07:30", weEnd: "20:00", enforceHours: true },
+    { id: "balanced", label: "Balanced (2h / 3h)", wd: 120, we: 180, wdStart: "07:00", wdEnd: "20:30", weStart: "07:30", weEnd: "21:30", enforceHours: true },
+    { id: "teen", label: "Teen (3h / 4h)", wd: 180, we: 240, wdStart: "07:00", wdEnd: "22:00", weStart: "08:00", weEnd: "23:00", enforceHours: true },
+    { id: "unlimited", label: "No Limits (24/7)", wd: null, we: null, wdStart: "00:00", wdEnd: "23:59", weStart: "00:00", weEnd: "23:59", enforceHours: false },
   ];
 
   const DNS_PROVIDERS = [
@@ -49,28 +49,21 @@
     { id: "system", label: "System" },
   ];
 
+  // Actions not listed are shown as their own words: app_blocked is "App Blocked".
   const AUDIT_ACTION_LABELS = {
     grant_added: "Extra Time Granted",
     request_created: "Time Requested",
     request_synced: "Time Requested",
-    request_approved: "Request Approved",
-    request_denied: "Request Denied",
     request_rate_limited: "Request Rate-Limited",
-    schedule_updated: "Schedule Updated",
     child_locked: "Account Locked",
     child_unlocked: "Account Unlocked",
     family_paused: "Household Paused",
     family_resumed: "Household Resumed",
-    focus_mode_updated: "Focus Mode Updated",
     focus_window_added: "Focus Schedule Added",
     focus_window_removed: "Focus Schedule Removed",
     holiday_override_updated: "No School Toggled",
     time_bank_adjusted: "Time Bank Updated",
-    time_bank_redeemed: "Time Bank Redeemed",
     login_denied: "Login Blocked",
-    app_blocked: "App Blocked",
-    app_rule_added: "App Rule Added",
-    app_rule_removed: "App Rule Removed",
     web_policy_updated: "Web Filter Updated",
     web_rule_updated: "Website Rule Updated",
     web_rule_removed: "Website Rule Removed",
@@ -102,7 +95,6 @@
     spoke_unpaired: "Computer Unpaired",
     sync_device_removed: "Computer Removed",
     child_added: "Child Enrolled",
-    child_removed: "Child Removed",
     config_exported: "Backup Exported",
     config_imported: "Backup Restored",
     guardian_token_created: "Parent Token Created",
@@ -200,7 +192,6 @@
     webActivitySearch: "",
     expandedWebDomain: "",
     pendingRoute: "",
-    flashTargetId: "",
     confirmRemoveKid: "",
     confirmRemoveDevice: "",
     confirmRotateToken: false,
@@ -265,6 +256,13 @@
   const enc = encodeURIComponent;
   const btn = (label, cls, onClick, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "button", onClick, ...extra }, label);
   const submitBtn = (label, cls, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "submit", ...extra }, label);
+  // A Setup button that asks first. state[key] holds the value being confirmed until it is cancelled or done.
+  const confirmBtn = (key, value, label, cls, confirmLabel, onConfirm, style = "gap:4px;") => state[key] === value
+    ? el("div", { class: "btn-row", style },
+        btn(confirmLabel, "danger sm", onConfirm),
+        btn("Cancel", "sm", () => { state[key] = ""; renderSettings(); })
+      )
+    : btn(label, cls, () => { state[key] = value; renderSettings(); });
   const field = (label, input) => el("label", { class: "field" }, label, input);
   const makePill = (kind, text) => el("span", { class: kind ? `pill ${kind}` : "pill" }, el("i"), text);
   const makeEyebrow = (lead, rest) => el("div", { class: "eyebrow caps" }, el("b", null, lead), rest ? ` · ${rest}` : "");
@@ -453,12 +451,6 @@
             { day_mask: 0b1100000, daily_limit_mins: preset.we, allowed_windows: toWin(preset.weStart, preset.weEnd) },
           ],
         });
-        if (preset.dns) {
-          await api("PUT", `/api/kids/${enc(cleanUser)}/web-filter`, {
-            enabled: true, dns_server: preset.dns, block_doh_dot: true, apply_browser_policies: false,
-            force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [],
-          });
-        }
       }
       state.selectedKid = cleanUser;
       showToast(`Enrolled ${displayName || cleanUser}${preset ? ` with ${preset.label}` : ""}`);
@@ -752,45 +744,41 @@
     ? el("div", { class: "btn-row mb-10" }, ...candidates.map((c) => btn(`+ 1-Click Enroll ${c.display_name} (@${c.username})`, "hot sm", () => enrollChildWithPreset(c.username, c.display_name, state.enrollPreset))))
     : null;
 
-  function renderSetupWizardCard(compact, hideEnrollStep = false) {
-    const setup = state.overview.setup || { tailscale: {}, candidate_accounts: [] };
+  // Shown only while the owner, the PIN or remote access is missing, and lists only the missing steps.
+  function renderSetupWizardCard() {
+    const setup = state.overview.setup || {};
     const ts = setup.tailscale || {};
-    const owner = setup.owner || null;
     const prog = setupProgress(setup);
     const pwaUrl = ts.serve_url || window.location.origin;
-    const ownerNameInput = el("input", { type: "text", placeholder: "Your name (e.g. Mom / Dad / Guardian)", value: owner ? owner.display_name : "" });
+    const ownerNameInput = el("input", { type: "text", placeholder: "Your name (e.g. Mom / Dad / Guardian)", value: "" });
     const pinInput = pinInputEl("Choose a 4–32 char Parent PIN");
-    const uInput = el("input", { type: "text", placeholder: "Linux username (e.g. alex)", required: "true" });
-    const dInput = el("input", { type: "text", placeholder: "Display name (e.g. Alex)" });
-    const candidates = setup.candidate_accounts || [];
 
-    const stepBox = (num, done, title, pill, sub, ...body) => el("div", { class: done ? "setup-step done" : "setup-step" },
-      el("div", { class: "step-head" }, el("div", { class: "step-title" }, el("span", { class: "step-num" }, done ? "✓" : num), title), pill),
+    const stepBox = (num, title, pill, sub, ...body) => el("div", { class: "setup-step" },
+      el("div", { class: "step-head" }, el("div", { class: "step-title" }, el("span", { class: "step-num" }, num), title), pill),
       el("div", { class: "kid-sub" }, sub), ...body
     );
 
-    return el("div", { class: prog.allDone ? "card" : "card hotp", style: "margin-bottom:16px;" },
+    return el("div", { class: "card hotp", style: "margin-bottom:16px;" },
       cardHead("Guardian Onboarding", `${prog.completed} of ${prog.total} ready`,
-        prog.allDone ? "Household Ready" : "Finish setting up Vesper",
-        prog.allDone ? "Primary guardian, Tailscale Serve, Parent PIN, and child accounts are configured."
-          : "Claim ownership on your machine and finish these steps right from your Guardian Console.",
-        makePill(prog.allDone ? "ok" : "warn", prog.allDone ? "Ready" : `${prog.completed}/${prog.total}`)),
-      el("div", { class: "progress-track" }, el("div", { class: prog.allDone ? "progress-fill ok" : "progress-fill", style: `width:${Math.round((prog.completed / prog.total) * 100)}%` })),
+        "Finish setting up Vesper",
+        "Claim ownership on your machine and finish these steps right from your Guardian Console.",
+        makePill("warn", `${prog.completed}/${prog.total}`)),
+      el("div", { class: "progress-track" }, el("div", { class: "progress-fill", style: `width:${Math.round((prog.completed / prog.total) * 100)}%` })),
       el("div", { class: "setup-steps" },
-        (!compact || !prog.ownerDone) ? stepBox("1", prog.ownerDone, "Primary Guardian (Owner)",
-          makePill(prog.ownerDone ? "ok" : "warn", prog.ownerDone ? "Owner Set" : "Unclaimed"),
-          owner ? `${owner.display_name} (@${owner.username})${owner.tailscale_login ? ` · locked to ${owner.tailscale_login}` : ""}`
-            : "Set yourself as the household owner. Locks this console to your Tailscale identity and prevents accidental self-lockout.",
-          !prog.ownerDone ? el("form", { class: "inline-form", onSubmit: (e) => { e.preventDefault(); claimOwner(ownerNameInput.value, !ts.serve_active && ts.installed); } },
+        !prog.ownerDone ? stepBox("1", "Primary Guardian (Owner)",
+          makePill("warn", "Unclaimed"),
+          "Set yourself as the household owner. Locks this console to your Tailscale identity and prevents accidental self-lockout.",
+          el("form", { class: "inline-form", onSubmit: (e) => { e.preventDefault(); claimOwner(ownerNameInput.value, !ts.serve_active && ts.installed); } },
             ownerNameInput, submitBtn(state.busyTailscale ? "Claiming..." : "Claim Ownership", "hot", { disabled: state.busyTailscale })
-          ) : null
+          )
         ) : null,
 
-        (!compact || !prog.tsDone) ? stepBox("2", prog.tsDone, "Tailscale Private HTTPS & Phone PWA",
-          makePill(prog.tsDone ? "ok" : ts.running ? "warn" : "danger", prog.tsDone ? `Active :${ts.serve_port || 8443}` : ts.running ? "Not Exposed" : "Tailscale Offline"),
-          ts.serve_active ? "Served strictly over root-only Unix socket on your Tailnet (zero open TCP ports)."
-            : ts.running ? `Tailscale is connected (${ts.dns_name || "host"}). Click once to enable private HTTPS on :8443.`
-              : "Install and sign into Tailscale on this machine, then click Enable.",
+        !prog.tsDone ? stepBox("2", "Tailscale Private HTTPS & Phone PWA",
+          makePill(ts.running ? "warn" : "danger", ts.running ? "Not Exposed" : "Tailscale Offline"),
+          ts.running ? `Tailscale is connected (${ts.dns_name || "host"}). Click once to enable private HTTPS on :8443.`
+            : "Install and sign into Tailscale on this machine, then click Enable.",
+          // Nothing reaches the "Install on Phone" tip: this step is hidden once Serve is active. Kept until
+          // it is decided whether the tip comes back.
           ts.serve_active
             ? urlBox(pwaUrl, "PWA URL copied", "Copy URL", el("div", { class: "btn-row" },
                 btn("Copy URL", "sm", () => copyText(pwaUrl, "PWA URL copied")),
@@ -800,27 +788,13 @@
           state.showPhoneGuide ? el("div", { class: "hint" }, "On iPhone/Android (connected to Tailscale): open ", el("span", { class: "mono", style: "color:var(--fg);" }, pwaUrl), " in Safari/Chrome → Share / Menu → Add to Home Screen.") : null
         ) : null,
 
-        (!compact || !prog.pinDone) ? stepBox("3", prog.pinDone, "Parent Unlock PIN",
-          makePill(prog.pinDone ? "ok" : "warn", prog.pinDone ? "Configured" : "Not Set"),
+        !prog.pinDone ? stepBox("3", "Parent Unlock PIN",
+          makePill("warn", "Not Set"),
           "Lets you type a quick PIN right on your child's screen for instant extra time (Argon2id hashed, 3-strikes protected).",
-          !prog.pinDone ? el("form", {
+          el("form", {
             class: "inline-form",
             onSubmit: (e) => { e.preventDefault(); const pin = pinInput.value; pinInput.value = ""; act("POST", "/api/settings/pin", { pin }, "Parent PIN configured"); },
-          }, pinInput, submitBtn("Save PIN", "hot")) : null
-        ) : null,
-
-        (!hideEnrollStep && (!compact || !prog.kidDone)) ? stepBox("4", prog.kidDone, "Enroll Child Linux Account",
-          makePill(prog.kidDone ? "ok" : "warn", prog.kidDone ? `${setup.child_count} Enrolled` : "Action Needed"),
-          "Pick a starter preset, then click a detected non-admin Linux account (or enter a username below).",
-          presetChips(renderCurrentTab),
-          candidateButtons(candidates) || el("div", { class: "mt-10" },
-            el("div", { class: "hint" }, "No unenrolled non-admin Linux accounts detected yet. Create one in terminal, then click Refresh:"),
-            codeLine("sudo useradd -m alex && sudo passwd alex", "Command copied")
-          ),
-          el("form", {
-            class: "inline-form mt-10",
-            onSubmit: async (e) => { e.preventDefault(); if (await enrollChildWithPreset(uInput.value, dInput.value, state.enrollPreset)) { uInput.value = ""; dInput.value = ""; } },
-          }, uInput, dInput, submitBtn("Enroll"))
+          }, pinInput, submitBtn("Save PIN", "hot"))
         ) : null
       )
     );
@@ -832,19 +806,20 @@
     return found?.status?.child?.display_name || username;
   }
 
+  const APP_KEY_PREFIXES = [
+    ["category", "category:"], ["steam_app_id", "steam:"], ["flatpak", "flatpak:"], ["desktop_id", "desktop:"],
+    ["android_package", "android:"], ["apple_bundle_id", "ios:"], ["binary", "bin:"],
+  ];
+  const CATEGORY_LABELS = new Map([["games", "All Games"], ["chat", "Chat & Social Apps"], ["browsers", "Web Browsers"], ["terminals", "Terminals"]]);
+
   function appRuleTargetKey(rule) {
-    if (!rule || typeof rule !== "object") return "";
-    const mt = String(rule.match_type || "").toLowerCase();
-    const mv = String(rule.match_value || "").trim();
-    if (!mv) return "";
-    if (mt === "category") return mv.toLowerCase().startsWith("category:") ? mv.toLowerCase() : `category:${mv.toLowerCase()}`;
-    if (mt === "steam_app_id") return mv.startsWith("steam:") ? mv : `steam:${mv}`;
-    if (mt === "flatpak") return mv.startsWith("flatpak:") ? mv : `flatpak:${mv}`;
-    if (mt === "desktop_id") return mv.startsWith("desktop:") ? mv : `desktop:${mv.replace(/\.desktop$/i, "")}`;
-    if (mt === "android_package") return mv.startsWith("android:") ? mv : `android:${mv}`;
-    if (mt === "apple_bundle_id") return mv.startsWith("ios:") ? mv : `ios:${mv}`;
-    if (mt === "binary") return mv.startsWith("bin:") ? mv.toLowerCase() : `bin:${mv.toLowerCase()}`;
-    return mv;
+    const mt = String(rule?.match_type || "").toLowerCase();
+    const mv = String(rule?.match_value || "").trim();
+    const prefix = APP_KEY_PREFIXES.find(([type]) => type === mt)?.[1];
+    if (!mv || !prefix) return mv;
+    const id = mt === "category" || mt === "binary" ? mv.toLowerCase() : mv;
+    if ((mt === "category" ? id : mv).startsWith(prefix)) return id;
+    return prefix + (mt === "desktop_id" ? id.replace(/\.desktop$/i, "") : id);
   }
 
   function titleCaseToken(str) {
@@ -873,37 +848,15 @@
     }
     const matchedInstalled = (state.installedApps || []).find((a) => appRuleTargetKey(a).toLowerCase() === low);
     if (matchedInstalled && matchedInstalled.label) return matchedInstalled.label;
-    if (low.startsWith("category:")) {
-      const cat = low.slice(9).trim();
-      if (cat === "games") return "All Games";
-      if (cat === "chat") return "Chat & Social Apps";
-      if (cat === "browsers") return "Web Browsers";
-      if (cat === "terminals") return "Terminals";
-      return cat ? titleCaseToken(cat) : "Apps";
-    }
-    if (low.startsWith("flatpak:")) {
-      const fp = raw.slice(8).trim();
-      const parts = fp.split(".");
-      return titleCaseToken(parts[parts.length - 1] || fp);
-    }
-    if (low.startsWith("bin:")) return titleCaseToken(raw.slice(4).trim());
-    if (low.startsWith("desktop:")) {
-      const dt = raw.slice(8).trim().replace(/\.desktop$/i, "");
-      const parts = dt.split(".");
-      return titleCaseToken(parts[parts.length - 1] || dt);
-    }
-    if (low.startsWith("android:")) {
-      const pkg = raw.slice(8).trim();
-      const parts = pkg.split(".");
-      return titleCaseToken(parts[parts.length - 1] || pkg);
-    }
-    if (low.startsWith("ios:")) {
-      const bid = raw.slice(4).trim();
-      const parts = bid.split(".");
-      return titleCaseToken(parts[parts.length - 1] || bid);
-    }
-    if (low.startsWith("steam:")) return `Steam Game #${raw.slice(6).trim()}`;
-    return raw;
+    const prefix = APP_KEY_PREFIXES.find(([, p]) => low.startsWith(p))?.[1];
+    if (!prefix) return raw;
+    const id = raw.slice(prefix.length).trim();
+    if (prefix === "category:") return CATEGORY_LABELS.get(id.toLowerCase()) || (id ? titleCaseToken(id.toLowerCase()) : "Apps");
+    if (prefix === "steam:") return `Steam Game #${id}`;
+    if (prefix === "bin:") return titleCaseToken(id);
+    // Reverse-DNS IDs are named by their last part.
+    const dotted = prefix === "desktop:" ? id.replace(/\.desktop$/i, "") : id;
+    return titleCaseToken(dotted.split(".").pop() || dotted);
   }
 
   function formatRequestKind(kind) {
@@ -913,44 +866,24 @@
 
   function requestCooldownInfo(username, elig) {
     if (!elig || elig.allowed !== false) return null;
-    const reason = elig.reason || "";
-    const isCooldown = reason === "approved_cooldown";
-    const isPending = reason === "pending_request";
-    const waitSecs = Number(elig.wait_secs) || 0;
-    const waitText = waitSecs > 0 ? fmtSecs(waitSecs) : "";
-    const retryTime = elig.retry_at ? fmtAuditTime(elig.retry_at) : "";
-    const expiresTime = elig.grant_expires_at ? fmtAuditTime(elig.grant_expires_at) : "";
-    const targetLabel = elig.active_target ? formatTargetLabel(username, elig.active_target) : "";
+    const isCooldown = elig.reason === "approved_cooldown";
+    const isPending = elig.reason === "pending_request";
+    const waitText = elig.wait_secs > 0 ? fmtSecs(elig.wait_secs) : "";
+    const retryTime = fmtAuditTime(elig.retry_at);
+    const expiresTime = fmtAuditTime(elig.grant_expires_at);
+    const targetLabel = formatTargetLabel(username, elig.active_target);
     const grantLabel = elig.active_kind === "unlock_app" && targetLabel
       ? `App unlock · ${targetLabel}`
       : (elig.active_kind ? formatRequestKind(elig.active_kind) : (isPending ? "Pending request" : "Approved request"));
     const pillText = isCooldown
       ? (waitText ? `Cooldown ${waitText}` : "Cooldown")
       : (isPending ? "Req Pending" : "Requests Paused");
-    let detail = "";
-    if (isPending) {
-      detail = "Request already pending — new requests paused until resolved";
-    } else if (isCooldown) {
-      if (retryTime && expiresTime) {
-        detail = `Can request again at ${retryTime} (10m before ${expiresTime} expiry)`;
-      } else if (retryTime) {
-        detail = `Can request again at ${retryTime}`;
-      } else if (waitText) {
-        detail = `Can request again after ${waitText} of active use (10m before grant ends)`;
-      } else {
-        detail = elig.message || "Waiting until 10m before approved time expires";
-      }
-    } else {
-      detail = elig.message || "Requests temporarily paused";
-    }
+    let detail = elig.message || (isCooldown ? "Waiting until 10m before approved time expires" : "Requests temporarily paused");
+    if (isPending) detail = "Request already pending — new requests paused until resolved";
+    else if (isCooldown && retryTime) detail = `Can request again at ${retryTime}${expiresTime ? ` (10m before ${expiresTime} expiry)` : ""}`;
+    else if (isCooldown && waitText) detail = `Can request again after ${waitText} of active use (10m before grant ends)`;
     return {
-      reason,
       isCooldown,
-      isPending,
-      waitSecs,
-      waitText,
-      retryTime,
-      expiresTime,
       grantLabel,
       pillText,
       detail,
@@ -958,7 +891,7 @@
     };
   }
 
-  function renderRequestCard(r, featured) {
+  function renderRequestCard(r) {
     const kidName = childDisplayName(r.username);
     const targetLabel = r.target ? formatTargetLabel(r.username, r.target) : "";
     const resolve = (approve, mins) => {
@@ -978,7 +911,7 @@
     const subtitle = r.target
       ? `@${r.username} · ${kindLabel}${targetLabel && targetLabel !== r.target ? ` · ${r.target}` : ""}`
       : `@${r.username} · ${kindLabel}`;
-    return el("div", { class: featured ? "card hotp" : "card" },
+    return el("div", { class: "card hotp" },
       el("div", { class: "card-head" },
         el("div", null, el("div", { class: "kid-name" }, headline), el("div", { class: "kid-sub mono" }, subtitle)),
         makePill("warn", "Pending")
@@ -1072,6 +1005,10 @@
       showToast("Scanned — waiting for an unclaimed kid's PC to announce");
     }
   }
+
+  const grantApp = (child, label, target, minutes) => act("POST", `/api/kids/${enc(child.username)}/grant`, {
+    kind: "app_unlock", target, minutes, reason: `Unlocked ${label}`,
+  }, `Unlocked ${label} (+${minutes}m) for ${child.display_name}`);
 
   function renderOverview() {
     const root = document.getElementById("tab-overview");
@@ -1181,7 +1118,7 @@
 
     if (reqs.length > 0) {
       out.push(makeEyebrow("Needs Attention", `${reqs.length} pending`));
-      for (const r of reqs) out.push(renderRequestCard(r, true));
+      for (const r of reqs) out.push(renderRequestCard(r));
       out.push(el("div", { style: "height:14px;" }));
     }
     const fmtChildMeta = (child, activeDevName) => {
@@ -1243,7 +1180,7 @@
       ));
     }
     const needsCoreSetup = !prog.ownerDone || !prog.pinDone || (!prog.tsDone && !setup.web_access?.lan_enabled);
-    if (needsCoreSetup) out.push(renderSetupWizardCard(true, kids.length === 0));
+    if (needsCoreSetup) out.push(renderSetupWizardCard());
     if (kids.length === 0) { mountKeepScroll(root, out); return; }
 
     const anyLocked = kids.some((k) => k.status?.access?.lock_reason === "manual_lock");
@@ -1298,13 +1235,8 @@
       const uEnc = enc(child.username);
 
       const shortRuleName = (al) => {
-        if (al.match_type === "category") {
-          const mv = String(al.match_value || "").toLowerCase();
-          if (mv === "games") return "Games";
-          if (mv === "chat") return "Chat";
-          if (mv === "browsers") return "Browsers";
-          if (mv === "terminals") return "Terminals";
-        }
+        const category = String(al.match_value || "").toLowerCase();
+        if (al.match_type === "category" && CATEGORY_LABELS.has(category)) return titleCaseToken(category);
         return al.label;
       };
       const unlimitedRuleParts = [];
@@ -1493,21 +1425,15 @@
                   ? (al.action === "block" ? "Blocked" : (al.daily_limit_secs > 0 && al.used_secs_today >= al.daily_limit_secs ? "Limit reached" : "Paused today"))
                   : (al.remaining_secs !== null && al.remaining_secs !== undefined ? `${fmtSecs(al.remaining_secs)} left` : "Allowed");
                 const statusColor = !al.allowed_now ? "var(--warn)" : "var(--ok)";
-                const grantApp = (mins) => act("POST", `/api/kids/${uEnc}/grant`, {
-                  kind: "app_unlock",
-                  target: targetKey,
-                  minutes: mins,
-                  reason: `Unlocked ${al.label}`,
-                }, `Unlocked ${al.label} (+${mins}m) for ${child.display_name}`);
                 return el("div", { class: "list-row app-grant-row" },
                   el("div", { style: "min-width:0;" },
                     el("div", { style: "font-size:13px;font-weight:500;" }, al.label),
                     el("div", { class: "kid-sub mono", style: `color:${statusColor};` }, statusText)
                   ),
                   el("div", { class: "btn-row gap-6" },
-                    btn("+15m", "ok sm", () => grantApp(15), { title: `Unlock ${al.label} for 15 minutes` }),
-                    btn("+30m", "ok sm", () => grantApp(30), { title: `Unlock ${al.label} for 30 minutes` }),
-                    btn("+1h", "sm", () => grantApp(60), { title: `Unlock ${al.label} for 1 hour` })
+                    btn("+15m", "ok sm", () => grantApp(child, al.label, targetKey, 15), { title: `Unlock ${al.label} for 15 minutes` }),
+                    btn("+30m", "ok sm", () => grantApp(child, al.label, targetKey, 30), { title: `Unlock ${al.label} for 30 minutes` }),
+                    btn("+1h", "sm", () => grantApp(child, al.label, targetKey, 60), { title: `Unlock ${al.label} for 1 hour` })
                   )
                 );
               }),
@@ -1519,12 +1445,7 @@
                         btn(
                           g.allowed_now && g.remaining_secs > 0 ? `${g.label} (${fmtSecs(g.remaining_secs)})` : `${g.label} +30m`,
                           g.allowed_now ? "ok sm" : "chip sm",
-                          () => act("POST", `/api/kids/${uEnc}/grant`, {
-                            kind: "app_unlock",
-                            target: g.app_key,
-                            minutes: 30,
-                            reason: `Unlocked ${g.label}`,
-                          }, `Unlocked ${g.label} (+30m) for ${child.display_name}`),
+                          () => grantApp(child, g.label, g.app_key, 30),
                           { title: `Grant +30m temporary access to ${g.label} only` }
                         )
                       )
@@ -1590,7 +1511,7 @@
         el("div", { class: "empty" }, "No pending screen-time or app unlock requests right now. New requests appear here instantly over SSE.")
       ));
     } else {
-      out.push(makeEyebrow("Pending Approvals", `${reqs.length} waiting`), ...reqs.map((r) => renderRequestCard(r, true)));
+      out.push(makeEyebrow("Pending Approvals", `${reqs.length} waiting`), ...reqs.map((r) => renderRequestCard(r)));
     }
 
     if (cooldownEntries.length > 0) {
@@ -2224,12 +2145,7 @@
                 ),
                 el("div", { class: "btn-row gap-6" },
                   (r.action !== "allow" || r.allowed_day_mask || r.allowed_window)
-                    ? btn("+30m", "ok sm", () => act("POST", `/api/kids/${kidEnc}/grant`, {
-                        kind: "app_unlock",
-                        target: appRuleTargetKey(r),
-                        minutes: 30,
-                        reason: `Unlocked ${r.label}`,
-                      }, `Unlocked ${r.label} (+30m) for ${current.status.child.display_name}`),
+                    ? btn("+30m", "ok sm", () => grantApp(current.status.child, r.label, appRuleTargetKey(r), 30),
                       { title: `Grant +30m temporary access to ${r.label}` })
                     : null,
                   btn("Edit", "sm", () => { state.editingAppRuleId = r.id; renderRules(); }),
@@ -2426,10 +2342,7 @@
           await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain: dom, action: "block" });
         }
         await api("PUT", `/api/kids/${kidEnc}/web-filter`, {
-          enabled: Boolean(wp.enabled), dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, block_doh_dot: wp.block_doh_dot !== false,
-          apply_browser_policies: wp.apply_browser_policies === true, force_safe_search: wp.force_safe_search !== false,
-          disable_incognito: wp.disable_incognito !== false, disable_devtools: false,
-          blocked_domains: [], allowed_domains: wp.allowed_domains || [],
+          ...wp, dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, disable_devtools: false, blocked_domains: [],
         });
         showToast(`Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Website Rules`);
         refreshOverview();
@@ -2716,18 +2629,12 @@
       const todayEntry = days.find((d) => d.date === todayIso) || days.at(-1);
       const todayTotalSecs = Number(todayEntry?.active_secs || 0);
 
-      if (isAllKids) {
-        chartCard.appendChild(el("div", { class: "stats-row" },
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Avg"), el("div", { class: "stat-value" }, fmtSecs(avgSecs))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Today"), el("div", { class: "stat-value" }, fmtSecs(todayTotalSecs)))
-        ));
-      } else {
-        chartCard.appendChild(el("div", { class: "stats-row two" },
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "7-Day Total"), el("div", { class: "stat-value grad" }, fmtSecs(totalSecs))),
-          el("div", { class: "stat" }, el("div", { class: "stat-label" }, "Daily Avg"), el("div", { class: "stat-value" }, fmtSecs(avgSecs)))
-        ));
-      }
+      const stat = (label, secs, cls = "stat-value") => el("div", { class: "stat" }, el("div", { class: "stat-label" }, label), el("div", { class: cls }, fmtSecs(secs)));
+      chartCard.appendChild(el("div", { class: isAllKids ? "stats-row" : "stats-row two" },
+        stat("7-Day Total", totalSecs, "stat-value grad"),
+        stat("Daily Avg", avgSecs),
+        isAllKids ? stat("Today", todayTotalSecs) : null
+      ));
 
       const maxSecs = Math.max(60, ...days.flatMap((d) => [d.active_secs, d.budgetSecs || 0]));
       const dayMeta = days.map((d) => {
@@ -2802,12 +2709,10 @@
       }
 
       // Build Apps & Games list
-      const prefixMap = [["android:", "android_package"], ["ios:", "apple_bundle_id"], ["steam:", "steam_app_id"], ["flatpak:", "flatpak"], ["desktop:", "desktop_id"], ["bin:", "binary"]];
       const matchAppRule = (kidOv, a) => {
         const kidAppRules = kidOv?.app_rules || [];
-        const hit = prefixMap.find(([p]) => a.app_key.startsWith(p));
-        const mType = hit ? hit[1] : "binary";
-        const mVal = hit ? a.app_key.slice(hit[0].length) : a.app_key;
+        const [mType, prefix] = APP_KEY_PREFIXES.find(([type, p]) => type !== "category" && a.app_key.startsWith(p)) || ["binary", ""];
+        const mVal = a.app_key.slice(prefix.length);
         const direct = kidAppRules.find((r) => r.match_type === mType && String(r.match_value || "").toLowerCase() === mVal.toLowerCase());
         if (direct) return { rule: direct, inherited: false, mType, mVal };
         const cat = a.category ? kidAppRules.find((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === String(a.category).toLowerCase()) : null;
@@ -3358,9 +3263,8 @@
     // 1. Kid's Computers (Multi-Machine Sync & 1-Click Claim — FIRST in Setup!)
     const sync = state.overview.sync || { role: "standalone", devices: [], unclaimed: [] };
     const devices = sync.devices || [], unclaimed = sync.unclaimed || [];
-    const defaultKid = kids[0]?.status?.child?.username || "alex";
     const pairName = el("input", { type: "text", placeholder: "e.g. alex-laptop", value: state.pairingMachineName || "kids-pc" });
-    const pairKid = el("input", { type: "text", placeholder: "e.g. alex (or alex, sam)", value: state.pairingKidName !== undefined ? state.pairingKidName : defaultKid });
+    const pairKid = el("input", { type: "text", placeholder: "e.g. alex (or alex, sam)", value: state.pairingKidName });
     const buildSpokeOneLiner = (p) => {
       const targetHub = p.hub_url || p.lan_hub_url || "https://<this-host>.<your-tailnet>.ts.net:8443";
       const safeName = (pairName.value || "kids-pc").trim().replace(/[^A-Za-z0-9._-]/g, "") || "kids-pc";
@@ -3399,12 +3303,8 @@
               d.platform && d.platform !== "linux" ? makePill("plan", d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)) : null,
               d.gliff_ready ? makePill("ok", "Gliff") : null,
               makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),
-              state.confirmRemoveDevice === d.device_id
-                ? el("div", { class: "btn-row", style: "gap:4px;" },
-                    btn("Confirm Remove", "danger sm", () => act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`, { onSuccess: () => { state.confirmRemoveDevice = ""; } })),
-                    btn("Cancel", "sm", () => { state.confirmRemoveDevice = ""; renderSettings(); })
-                  )
-                : btn("Remove", "danger sm", () => { state.confirmRemoveDevice = d.device_id; renderSettings(); })
+              confirmBtn("confirmRemoveDevice", d.device_id, "Remove", "danger sm", "Confirm Remove",
+                () => act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`, { onSuccess: () => { state.confirmRemoveDevice = ""; } }))
             )
           );
         }),
@@ -3431,15 +3331,10 @@
         el("div", { class: "btn-row mt-10" },
           btn(state.showManualPairing ? "Hide Manual 1-Line Command" : "Manual 1-Line Command (Advanced)", "sm", () => { state.showManualPairing = !state.showManualPairing; renderSettings(); }),
           sync.role === "hub"
-            ? (state.confirmRotateToken
-                ? el("div", { class: "btn-row", style: "gap:4px;" },
-                    btn("Confirm Rotate Token", "danger sm", () => {
-                      state.confirmRotateToken = false;
-                      act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
-                    }),
-                    btn("Cancel", "sm", () => { state.confirmRotateToken = false; renderSettings(); })
-                  )
-                : btn("Rotate Sync Token", "sm", () => { state.confirmRotateToken = true; renderSettings(); }))
+            ? confirmBtn("confirmRotateToken", true, "Rotate Sync Token", "sm", "Confirm Rotate Token", () => {
+                state.confirmRotateToken = false;
+                act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
+              })
             : null
         ),
         state.showManualPairing ? el("div", { class: "divider" },
@@ -3456,7 +3351,7 @@
           ),
           state.hubPairing ? el("div", { class: "mt-10" },
             el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"))),
-            el("div", { class: "kid-sub mt-10 mb-6" }, "Android Tablet Spoke (paste JSON in Vesper Android app, and run ADB once for Device Owner lock):"),
+            el("div", { class: "kid-sub mt-10" }, "Android Tablet Spoke (paste JSON in Vesper Android app, and run ADB once for Device Owner lock):"),
             (() => {
               const tabUrl = state.hubPairing.hub_url || state.hubPairing.lan_hub_url || "";
               const tabJson = JSON.stringify({
@@ -3492,14 +3387,11 @@
       ...(kids.length === 0 ? [el("div", { class: "empty" }, "No enrolled child accounts yet (kids on separate PCs are auto-enrolled when you Claim their PC above).")]
         : kids.map((k) => {
             const c = k.status.child;
-            const confirming = state.confirmRemoveKid === c.username;
             return el("div", { class: "list-row" },
               el("div", { class: "kid-id clickable", onClick: () => navigate(`rules/${enc(c.username)}`), title: `Open rules for ${c.display_name}` }, el("div", { class: "avatar sm" }, initials(c.display_name)),
                 el("div", null, el("div", { class: "kid-name", style: "font-size:14px;" }, c.display_name), el("div", { class: "kid-sub mono" }, c.uid >= 1000000 ? `@${c.username} · remote device` : `@${c.username} · uid ${c.uid}`))),
-              confirming ? el("div", { class: "btn-row" },
-                btn("Confirm Remove", "danger sm", () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined, `Unenrolled ${c.display_name}`, { onSuccess: () => { state.confirmRemoveKid = ""; } })),
-                btn("Cancel", "sm", () => { state.confirmRemoveKid = ""; renderSettings(); })
-              ) : btn("Remove", "danger sm", () => { state.confirmRemoveKid = c.username; renderSettings(); })
+              confirmBtn("confirmRemoveKid", c.username, "Remove", "danger sm", "Confirm Remove",
+                () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined, `Unenrolled ${c.display_name}`, { onSuccess: () => { state.confirmRemoveKid = ""; } }), null)
             );
           })),
       showAccountDrawer ? el("div", { class: kids.length > 0 ? "divider" : "mt-8" },
@@ -3723,12 +3615,8 @@
               : btn("Full System Update", fullFirst ? "hot sm" : "sm", () => triggerMaint({ device_id: d.device_id, action: "system_update" }, `Queued full system update on ${d.device_name}`), { title: "Updates every package on this machine" }),
             selfManaged
               ? null
-              : state.confirmRebootDevice === d.device_id
-                ? el("div", { class: "btn-row", style: "gap:4px;" },
-                    btn("Confirm Reboot", "danger sm", () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); }),
-                    btn("Cancel", "sm", () => { state.confirmRebootDevice = ""; renderSettings(); })
-                  )
-                : btn("Reboot", d.reboot_required ? "danger sm" : "sm", () => { state.confirmRebootDevice = d.device_id; renderSettings(); })
+              : confirmBtn("confirmRebootDevice", d.device_id, "Reboot", d.reboot_required ? "danger sm" : "sm", "Confirm Reboot",
+                  () => { state.confirmRebootDevice = ""; triggerMaint({ device_id: d.device_id, action: "reboot" }, `Reboot scheduled for ${d.device_name}`); })
           )
         );
       }),
@@ -4005,7 +3893,7 @@
               ? el("div", { class: "btn-row mt-8 gap-6" },
                   ...aiModels.map((m) => makePill(m.unit === "active" ? "ok" : "mute", `${m.name} (${m.unit})`))
                 )
-              : el("div", { class: "kid-sub mt-6" }, "No text models are currently shared on this host. Toggle the Tailscale share mark in Omarchy's Agents panel or run omarchy models share <recipe>."),
+              : el("div", { class: "kid-sub" }, "No text models are currently shared on this host. Toggle the Tailscale share mark in Omarchy's Agents panel or run omarchy models share <recipe>."),
             el("div", { class: "btn-row mt-10 gap-6" },
               btn("Copy Publish Command", "sm", () => copyText("vesperctl ai publish", "Copied: vesperctl ai publish")),
               btn("Stop Sharing with Family", "danger sm", () =>

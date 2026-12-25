@@ -244,7 +244,6 @@ button, input, select { font: inherit; color: inherit; }
 
 .progress-track { height: 7px; border-radius: 999px; background: rgba(var(--fg-rgb), 0.09); overflow: hidden; margin: 10px 0 14px; }
 .progress-fill { height: 100%; background: var(--grad); border-radius: 999px; transition: width 260ms var(--ease); }
-.progress-fill.ok { background: linear-gradient(90deg, var(--ok), var(--o1)); }
 .progress-fill.warn { background: linear-gradient(90deg, var(--warn), var(--o2)); }
 .progress-fill.danger { background: linear-gradient(90deg, var(--o2), var(--danger)); }
 .unlimited-strip {
@@ -347,14 +346,12 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
   background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
   min-width: 0; max-width: 100%; transition: border-color 180ms var(--ease), background-color 220ms var(--ease);
 }
-.setup-step.done { border-color: rgba(var(--ok-rgb), 0.32); }
 .step-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; margin-bottom: 8px; }
 .step-title { display: flex; align-items: center; gap: 9px; font-weight: 500; font-size: 14.5px; min-width: 0; }
 .step-num {
   width: 22px; height: 22px; flex-shrink: 0; border-radius: 6px; border: 1px solid var(--line2);
   font: 500 11px/1 var(--mono); display: grid; place-items: center; color: var(--o1); background: rgba(var(--fg-rgb), 0.05);
 }
-.setup-step.done .step-num { background: rgba(var(--ok-rgb), 0.16); border-color: rgba(var(--ok-rgb), 0.45); color: var(--ok); }
 
 .code-line {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;

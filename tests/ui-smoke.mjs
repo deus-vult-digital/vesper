@@ -61,6 +61,25 @@ function buildFixture() {
     ok: '#286983', warn: '#b87414', danger: '#b4637a', plan: '#907aa9',
   };
 
+  const bedtimes = (weekdayMins, weekendMins) => [
+    { day_mask: 0b0011111, daily_limit_mins: weekdayMins, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
+    { day_mask: 0b1100000, daily_limit_mins: weekendMins, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+  ];
+  // Fields a child does not set get these defaults.
+  const child = (number, username, { request_eligibility, app_usage_today = [], ...status }, { web_policy, ...rules }) => ({
+    status: {
+      child: { uid: 1000000 + number, username, display_name: username[0].toUpperCase() + username.slice(1), enabled: true },
+      online: true, session_locked: false, idle: false, active_device_name: `${username}-laptop`,
+      time_bank_mins: 0, holiday_today: false, remote_enabled: true, focus_mode: { active: false }, access: null,
+      ...(request_eligibility && { request_eligibility }), app_usage_today,
+      ...status,
+    },
+    schedules: [], focus_windows: [], app_rules: [],
+    web_policy: { enabled: true, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [], ...web_policy },
+    web_rules: [],
+    ...rules,
+  });
+
   const overview = {
     actor: 'jordan@example.com',
     auth_mode: 'tailscale',
@@ -130,127 +149,78 @@ function buildFixture() {
       { id: 'req-2', username: 'sam', kind: 'unlock_app', target: 'steam:413150', requested_mins: 30, note: 'Finished math homework — can I play Stardew?', status: 'pending', created_at: iso(2) },
     ],
     children: [
-      {
-        status: {
-          child: { uid: 1000001, username: 'alex', display_name: 'Alex', enabled: true },
-          online: true, session_locked: false, idle: false, active_device_name: 'alex-laptop',
-          time_bank_mins: 45, holiday_today: false, remote_enabled: true,
-          focus_mode: { active: true, reason: 'Homework', pause_budget: true, scheduled: false },
-          access: { allowed: true, active_secs_today: 4320, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 2880, warning_level: 'none', limited_by_window: false },
-          request_eligibility: {
-            allowed: false,
-            reason: 'approved_cooldown',
-            wait_secs: 1200,
-            retry_at: isoAhead(20),
-            grant_expires_at: isoAhead(30),
-            active_kind: 'unlock_app',
-            active_target: 'steam:413150',
-            message: 'Approved app unlock active; can request again 10m before expiry',
-          },
-          app_usage_today: [{ app_key: 'steam:413150', app_label: 'Stardew Valley', active_secs: 2520, blocked_attempts: 0 }],
+      child(1, 'alex', {
+        time_bank_mins: 45,
+        focus_mode: { active: true, reason: 'Homework', pause_budget: true, scheduled: false },
+        access: { allowed: true, active_secs_today: 4320, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 2880, warning_level: 'none', limited_by_window: false },
+        request_eligibility: {
+          allowed: false,
+          reason: 'approved_cooldown',
+          wait_secs: 1200,
+          retry_at: isoAhead(20),
+          grant_expires_at: isoAhead(30),
+          active_kind: 'unlock_app',
+          active_target: 'steam:413150',
+          message: 'Approved app unlock active; can request again 10m before expiry',
         },
-        schedules: [
-          { day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
-          { day_mask: 0b1100000, daily_limit_mins: 180, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
-        ],
+        app_usage_today: [{ app_key: 'steam:413150', app_label: 'Stardew Valley', active_secs: 2520, blocked_attempts: 0 }],
+      }, {
+        schedules: bedtimes(120, 180),
         focus_windows: [{ id: 'fw1', label: 'Homework', day_mask: 0b0011111, window: { start: '15:30:00', end: '17:00:00' }, pause_budget: true }],
         app_rules: [
           { id: 'ar1', label: 'All Games', match_type: 'category', match_value: 'games', action: 'limit', daily_limit_mins: 60 },
           { id: 'ar2', label: 'Discord', match_type: 'flatpak', match_value: 'com.discordapp.Discord', action: 'block' },
         ],
-        web_policy: { enabled: true, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
         web_rules: [{ id: 'wr1', domain: 'youtube.com', action: 'limit', daily_limit_mins: 30 }],
-      },
-      {
-        status: {
-          child: { uid: 1000002, username: 'maya', display_name: 'Maya', enabled: true },
-          online: true, session_locked: false, idle: false, active_device_name: 'maya-desktop',
-          time_bank_mins: 30, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
-          access: { allowed: true, active_secs_today: 3180, daily_limit_secs: 10800, bonus_secs_today: 0, remaining_secs: 4200, warning_level: 'none', limited_by_window: true, window_ends_at: '21:30' },
-          request_eligibility: {
-            allowed: false,
-            reason: 'pending_request',
-            wait_secs: 0,
-            active_kind: 'more_time',
-            message: 'A request is already pending for Maya',
-          },
-          app_usage_today: [],
+      }),
+      child(2, 'maya', {
+        active_device_name: 'maya-desktop',
+        time_bank_mins: 30,
+        access: { allowed: true, active_secs_today: 3180, daily_limit_secs: 10800, bonus_secs_today: 0, remaining_secs: 4200, warning_level: 'none', limited_by_window: true, window_ends_at: '21:30' },
+        request_eligibility: {
+          allowed: false,
+          reason: 'pending_request',
+          wait_secs: 0,
+          active_kind: 'more_time',
+          message: 'A request is already pending for Maya',
         },
-        schedules: [
-          { day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
-          { day_mask: 0b1100000, daily_limit_mins: 180, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+      }, { schedules: bedtimes(120, 180), web_policy: { dns_server: '1.1.1.3' } }),
+      child(3, 'leo', {
+        access: { allowed: false, lock_reason: 'daily_limit_reached', active_secs_today: 3600, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 0, warning_level: 'none', limited_by_window: false },
+      }, { schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }], web_policy: { enabled: false } }),
+      child(4, 'sam', {
+        time_bank_mins: 15,
+        access: { allowed: true, active_secs_today: 5400, daily_limit_secs: null, bonus_secs_today: 0, remaining_secs: 18000, warning_level: 'none', limited_by_window: true, window_ends_at: '20:30' },
+        active_app_limits: [
+          { label: 'All Games', match_type: 'category', match_value: 'games', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
+          { label: 'Chat & Social Apps', match_type: 'category', match_value: 'chat', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
         ],
-        focus_windows: [], app_rules: [],
-        web_policy: { enabled: true, dns_server: '1.1.1.3', block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
-        web_rules: [],
-      },
-      {
-        status: {
-          child: { uid: 1000003, username: 'leo', display_name: 'Leo', enabled: true },
-          online: true, session_locked: false, idle: false, active_device_name: 'leo-laptop',
-          time_bank_mins: 0, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
-          access: { allowed: false, lock_reason: 'daily_limit_reached', active_secs_today: 3600, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 0, warning_level: 'none', limited_by_window: false },
-          app_usage_today: [],
-        },
-        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }],
-        focus_windows: [], app_rules: [],
-        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
-        web_rules: [],
-      },
-      {
-        status: {
-          child: { uid: 1000004, username: 'sam', display_name: 'Sam', enabled: true },
-          online: true, session_locked: false, idle: false, active_device_name: 'sam-laptop',
-          time_bank_mins: 15, holiday_today: false, remote_enabled: true, focus_mode: { active: false },
-          access: { allowed: true, active_secs_today: 5400, daily_limit_secs: null, bonus_secs_today: 0, remaining_secs: 18000, warning_level: 'none', limited_by_window: true, window_ends_at: '20:30' },
-          app_usage_today: [],
-          active_app_limits: [
-            { label: 'All Games', match_type: 'category', match_value: 'games', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
-            { label: 'Chat & Social Apps', match_type: 'category', match_value: 'chat', action: 'block', used_secs_today: 0, daily_limit_secs: null, remaining_secs: 0, allowed_now: false },
-          ],
-          active_web_rules_count: 4,
-          requestable_games: [
-            { app_key: 'steam:413150', label: 'Stardew Valley', source: 'steam', allowed_now: false, remaining_secs: 0 },
-            { app_key: 'flatpak:org.vinegarhq.Sober', label: 'Sober', source: 'flatpak', allowed_now: false, remaining_secs: 0 },
-          ],
-        },
-        schedules: [
-          { day_mask: 0b0011111, daily_limit_mins: null, allowed_windows: [{ start: '07:00:00', end: '20:30:00' }] },
-          { day_mask: 0b1100000, daily_limit_mins: null, allowed_windows: [{ start: '07:30:00', end: '21:30:00' }] },
+        active_web_rules_count: 4,
+        requestable_games: [
+          { app_key: 'steam:413150', label: 'Stardew Valley', source: 'steam', allowed_now: false, remaining_secs: 0 },
+          { app_key: 'flatpak:org.vinegarhq.Sober', label: 'Sober', source: 'flatpak', allowed_now: false, remaining_secs: 0 },
         ],
-        focus_windows: [],
+      }, {
+        schedules: bedtimes(null, null),
         app_rules: [
           { id: 'ar-sam-1', label: 'All Games', match_type: 'category', match_value: 'games', action: 'block' },
           { id: 'ar-sam-2', label: 'Chat & Social Apps', match_type: 'category', match_value: 'chat', action: 'block' },
         ],
-        web_policy: { enabled: true, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
-        web_rules: [
-          { id: 'wr-sam-1', domain: 'instagram.com', action: 'block' },
-          { id: 'wr-sam-2', domain: 'tiktok.com', action: 'block' },
-          { id: 'wr-sam-3', domain: 'snapchat.com', action: 'block' },
-          { id: 'wr-sam-4', domain: 'reddit.com', action: 'block' },
-        ],
-      },
-      {
-        status: {
-          child: { uid: 1000005, username: 'zoe', display_name: 'Zoe', enabled: true },
-          online: false, session_locked: false, idle: false, active_device_name: 'sam-laptop',
-          time_bank_mins: 0, holiday_today: false, remote_enabled: false, focus_mode: { active: false },
-          access: { allowed: true, active_secs_today: 900, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 2700, warning_level: 'none', limited_by_window: false },
-          request_eligibility: {
-            allowed: false,
-            reason: 'approved_cooldown',
-            wait_secs: 900,
-            active_kind: 'more_time',
-            message: 'Approved extra time active; can request again 10m before expiry',
-          },
-          app_usage_today: [],
+        web_rules: ['instagram.com', 'tiktok.com', 'snapchat.com', 'reddit.com'].map((domain, i) => ({ id: `wr-sam-${i + 1}`, domain, action: 'block' })),
+      }),
+      child(5, 'zoe', {
+        online: false,
+        active_device_name: 'sam-laptop',
+        remote_enabled: false,
+        access: { allowed: true, active_secs_today: 900, daily_limit_secs: 3600, bonus_secs_today: 0, remaining_secs: 2700, warning_level: 'none', limited_by_window: false },
+        request_eligibility: {
+          allowed: false,
+          reason: 'approved_cooldown',
+          wait_secs: 900,
+          active_kind: 'more_time',
+          message: 'Approved extra time active; can request again 10m before expiry',
         },
-        schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }],
-        focus_windows: [], app_rules: [],
-        web_policy: { enabled: false, dns_server: null, block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, disable_devtools: false, blocked_domains: [], allowed_domains: [] },
-        web_rules: [],
-      },
+      }, { schedules: [{ day_mask: 0b0011111, daily_limit_mins: 60, allowed_windows: [] }], web_policy: { enabled: false } }),
     ],
     audit: [
       { timestamp: iso(4), severity: 'info', actor: 'maya', action: 'request_created', details: 'maya requested +20m' },
