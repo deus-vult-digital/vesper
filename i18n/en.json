@@ -3,7 +3,6 @@
   "status.offline": "Vesper daemon offline",
   "status.unmanaged": "Account not managed",
   "status.unlimited": "Unlimited",
-  "status.openDaytime": "Open daytime",
   "status.openUntilBedtime": "Open daytime · bedtime %1",
   "status.openNoCap": "Open daytime · no daily cap",
   "status.timeLeftToday": "Time left today",
@@ -86,7 +85,6 @@
   "tooltip.openUnlimited": "Vesper: Open daytime (no daily limit)",
   "tooltip.parentAllGood": "Vesper: all good · %1 active",
   "tooltip.parentIdle": "Vesper: all good",
-  "tooltip.updateAvailable": "Vesper: v%1 update available",
   "tooltip.reloadShell": "Vesper: v%1 installed — restart shell",
   "parent.household": "Household",
   "parent.requests": "Pending requests",
@@ -94,7 +92,6 @@
   "parent.deny": "Deny",
   "parent.requestMoreTime": "+%1m",
   "parent.requestDowntime": "Downtime +%1m",
-  "parent.requestUnlockApp": "Unlock %1",
   "parent.requestUnlockAppMins": "Unlock %1 (+%2m)",
   "parent.requestApproved": "Approved %1's request",
   "parent.requestDenied": "Denied %1's request",
@@ -139,7 +136,5 @@
   "bank.redeemed": "Added +%1m from your time bank",
   "localAi.section": "Local AI",
   "localAi.open": "Open",
-  "localAi.openIn": "Open in %1",
-  "localAi.offline": "Offline",
-  "localAi.launched": "Opened %1"
+  "localAi.offline": "Offline"
 }

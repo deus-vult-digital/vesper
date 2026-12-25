@@ -27,7 +27,9 @@ Item {
     function create(file, properties) {
       var component = Qt.createComponent("../" + file)
       compare(component.status, Component.Ready, file + " failed to load: " + component.errorString())
-      return component.createObject(harness, properties || {})
+      var object = component.createObject(harness, properties || {})
+      verify(object !== null, file + " instance should be created")
+      return object
     }
 
     // Every item under one, matching a test.
@@ -47,19 +49,13 @@ Item {
     }
 
     function test_service_and_panel_instantiate_with_cursor_surface_rows() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-      var svc = svcComp.createObject(harness)
-      verify(svc !== null, "Service.qml instance should be created")
+      var svc = create("Service.qml")
 
       fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
 
-      var panelComp = Qt.createComponent("../Panel.qml")
-      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
-      var panel = panelComp.createObject(harness, {
+      var panel = create("Panel.qml", {
         bar: fakeBar
       })
-      verify(panel !== null, "Panel.qml instance should be created")
       compare(panel.famService, svc)
 
       // Populate kid view with active app limits & requestable games so all
@@ -158,18 +154,12 @@ Item {
     }
 
     function test_panel_reflects_request_rate_limit_states() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-      var svc = svcComp.createObject(harness)
-      verify(svc !== null)
+      var svc = create("Service.qml")
 
       var fakeShell = ({ services: ({ "dev.deusvult.vesper": svc }) })
       fakeBar.shell = fakeShell
 
-      var panelComp = Qt.createComponent("../Panel.qml")
-      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
-      var panel = panelComp.createObject(harness, { bar: fakeBar })
-      verify(panel !== null)
+      var panel = create("Panel.qml", { bar: fakeBar })
 
       // 1. Eligible kid state
       svc.familyState = Object.assign({}, svc.familyState, {
@@ -245,18 +235,12 @@ Item {
     }
 
     function test_panel_surfaces_upstream_release_updates_for_parents_only() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-      var svc = svcComp.createObject(harness, {
+      var svc = create("Service.qml", {
         manifest: { id: "dev.deusvult.vesper", version: "0.14.0" }
       })
-      verify(svc !== null)
       fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
 
-      var panelComp = Qt.createComponent("../Panel.qml")
-      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
-      var panel = panelComp.createObject(harness, { bar: fakeBar })
-      verify(panel !== null)
+      var panel = create("Panel.qml", { bar: fakeBar })
 
       // 1. Parent with upstream update -> shows arrow badge & upstream banner
       svc.familyState = Object.assign({}, svc.familyState, {
@@ -319,9 +303,6 @@ Item {
     }
 
     function test_kid_toasts_are_quiet_and_deduplicated() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-
       var summoned = []
       var hiddenCount = 0
       var fakeShell = ({
@@ -333,11 +314,10 @@ Item {
         }
       })
 
-      var svc = svcComp.createObject(harness, {
+      var svc = create("Service.qml", {
         shell: fakeShell,
         manifest: ({ id: "dev.deusvult.vesper", version: "0.14.0" })
       })
-      verify(svc !== null)
 
       var notifyProc = findChild(svc, "notifyProc")
       verify(notifyProc !== null, "notifyProc should be discoverable")
@@ -675,24 +655,19 @@ Item {
     }
 
     function test_service_remote_hub_ctl_args_and_console_launch() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-
-      var svc = svcComp.createObject(harness, {
+      var svc = create("Service.qml", {
         manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" })
       })
-      verify(svc !== null)
 
       // Default socketPath omits --socket so vesperctl honors remote parent client.json.
       compare(svc.ctlArgs(["status"]), ["env", "vesperctl", "--json", "status"])
       compare(svc.ctlArgs(["watch"], false), ["env", "vesperctl", "watch"])
 
       // Custom socketPath explicitly passes --socket.
-      var customSvc = svcComp.createObject(harness, {
+      var customSvc = create("Service.qml", {
         manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" }),
         settings: ({ socketPath: "/tmp/custom-vesper.sock" })
       })
-      verify(customSvc !== null)
       compare(customSvc.ctlArgs(["status"]), ["env", "vesperctl", "--socket", "/tmp/custom-vesper.sock", "--json", "status"])
       customSvc.destroy()
 
@@ -726,18 +701,12 @@ Item {
     }
 
     function test_panel_truthful_parent_tray_states_for_remote_hub_and_local_pc() {
-      var svcComp = Qt.createComponent("../Service.qml")
-      compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
-      var svc = svcComp.createObject(harness, {
+      var svc = create("Service.qml", {
         manifest: { id: "dev.deusvult.vesper", version: "0.16.0" }
       })
-      verify(svc !== null)
       fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
 
-      var panelComp = Qt.createComponent("../Panel.qml")
-      compare(panelComp.status, Component.Ready, "Panel.qml failed to load: " + panelComp.errorString())
-      var panel = panelComp.createObject(harness, { bar: fakeBar })
-      verify(panel !== null)
+      var panel = create("Panel.qml", { bar: fakeBar })
 
       var updateCard = findChild(panel, "updateCard")
       var updateTitle = findChild(panel, "updateCardTitle")

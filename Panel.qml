@@ -32,6 +32,7 @@ Ui.Panel {
   }
 
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
+  readonly property bool actionBusy: Boolean(famService && famService.actionBusy)
   readonly property var setupState: famService && famService.setupState ? famService.setupState : Model.defaultSetupState()
   readonly property string pluginVersion: famService && famService.pluginVersion ? String(famService.pluginVersion) : ""
   readonly property string daemonVersion: famService && famService.daemonVersion ? String(famService.daemonVersion) : ""
@@ -67,12 +68,7 @@ Ui.Panel {
   readonly property bool isWarning: isParentView ? false : Model.isWarningState(famState)
   readonly property real progress: Model.progressFraction(famState.activeSecsToday, famState.dailyLimitSecs, famState.bonusSecsToday)
   readonly property bool requestBlocked: isKidView && Model.isRequestBlocked(famState)
-  readonly property string requestBlockedHint: {
-    if (!requestBlocked) return ""
-    const spec = Model.requestBlockHintSpec(famState)
-    if (spec.key === "") return spec.fallback
-    return spec.arg !== "" ? strings.t(spec.key).arg(spec.arg) : strings.t(spec.key)
-  }
+  readonly property string requestBlockedHint: requestBlocked ? Model.requestBlockHint(famState, strings) : ""
   readonly property var localAiState: famState && famState.localAi ? famState.localAi : Model.defaultLocalAi()
   readonly property bool showLocalAiSection: isKidView && famState.daemonReachable && famState.managed && famState.allowed && localAiState.enabled && localAiState.models.length > 0
   readonly property bool canSwitchAiHarness: famService !== null && famService.hasPiHarness === true && famService.hasOmpHarness === true
@@ -215,33 +211,16 @@ Ui.Panel {
     }
   }
 
-  function openAppRequest(lim) {
-    if (!lim || !famService || root.requestBlocked) return
-    var targetKey = Model.appLimitTargetKey(lim)
-    if (!targetKey) return
-    var label = lim.label || Model.formatAppTarget(targetKey, famState)
+  function openAppRequest(targetKey, givenLabel, reason) {
+    if (!targetKey || !famService || root.requestBlocked) return
+    var label = givenLabel || Model.formatAppTarget(targetKey, famState)
     root.close()
     famService.summonOverlay({
       mode: "request",
       appKey: targetKey,
       appLabel: label,
       targetUser: famState.username,
-      message: lim.reason !== "" ? lim.reason : strings.t("request.appMessage").arg(label),
-      enforced: false
-    })
-  }
-
-  function openSpecificGameRequest(game) {
-    if (!game || !famService || !game.appKey || root.requestBlocked) return
-    var label = game.label || Model.formatAppTarget(game.appKey, famState)
-    root.showGamePicker = false
-    root.close()
-    famService.summonOverlay({
-      mode: "request",
-      appKey: game.appKey,
-      appLabel: label,
-      targetUser: famState.username,
-      message: strings.t("request.appMessage").arg(label),
+      message: reason || strings.t("request.appMessage").arg(label),
       enforced: false
     })
   }
@@ -251,6 +230,32 @@ Ui.Panel {
     var harness = root.effectiveAiHarness
     famService.launchLocalAi(root.localAiState.host, modelItem.recipe, harness)
     root.close()
+  }
+
+  function pendingLabel() {
+    return strings.tn("status.pendingRequests", famState.pendingRequests).arg(Commons.I18n.formatNumber(famState.pendingRequests))
+  }
+
+  function tooltip() {
+    if (opened) return ""
+    if (!famState.daemonReachable) return strings.t("tooltip.offline")
+    if (isParentView) {
+      if (famState.pendingRequests > 0) return pendingLabel()
+      if (needsShellReload) return strings.t("tooltip.reloadShell").arg(famService.targetReloadVersion)
+      if (hasUpstreamUpdate) return updateSummary.tooltipText
+      if (famState.activeCount > 0) return strings.t("tooltip.parentAllGood").arg(Commons.I18n.formatNumber(famState.activeCount))
+      return strings.t("tooltip.parentIdle")
+    }
+    if (remoteViewing) return strings.t("remote.viewingTooltip").arg(remoteGuardianName)
+    if (focusActive) return strings.t("focus.tooltip").arg(famState.focusReason || strings.t("focus.defaultReason"))
+    if (!famState.managed) return famState.pendingRequests > 0 ? pendingLabel() : strings.t("status.unmanaged")
+    if (!famState.allowed) return strings.t(famState.lockReason === "disabled" ? "lock.disabled" : "tooltip.locked")
+    const unlimited = Model.isUnlimitedDaytime(famState)
+    if (famState.limitedByWindow && famState.windowEndsAt !== "" && remainingLabel !== "") {
+      return strings.t(unlimited ? "tooltip.openUntilBedtime" : "tooltip.untilBedtime").arg(remainingLabel).arg(famState.windowEndsAt)
+    }
+    if (unlimited) return strings.t("tooltip.openUnlimited")
+    return strings.t("tooltip.active").arg(remainingLabel || strings.t("status.unlimited"))
   }
 
   Ui.BarIconButton {
@@ -269,60 +274,7 @@ Ui.Panel {
           root.famService ? root.famService.diskPluginVersion : ""
         ) || root.needsShellReload)
       : (root.isUrgent || root.remoteViewing || root.focusActive || root.famState.pendingRequests > 0)
-    tooltipText: {
-      if (root.opened) return ""
-      if (!root.famState.daemonReachable) return Model.sanitizePlainText(strings.t("tooltip.offline"), 120)
-      if (root.isParentView) {
-        if (root.famState.pendingRequests > 0) {
-          return Model.sanitizePlainText(
-            strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests)),
-            120
-          )
-        }
-        if (root.needsShellReload) {
-          return Model.sanitizePlainText(
-            strings.t("tooltip.reloadShell").arg(root.famService ? (root.famService.targetReloadVersion || root.daemonVersion || root.pluginVersion) : root.pluginVersion),
-            120
-          )
-        }
-        if (root.hasUpstreamUpdate) {
-          return Model.sanitizePlainText(
-            (root.updateSummary && root.updateSummary.tooltipText !== "")
-              ? root.updateSummary.tooltipText
-              : strings.t("tooltip.updateAvailable").arg(root.famService ? root.famService.latestReleaseVersion : ""),
-            120
-          )
-        }
-        if (root.famState.activeCount > 0) {
-          return Model.sanitizePlainText(strings.t("tooltip.parentAllGood").arg(Commons.I18n.formatNumber(root.famState.activeCount)), 120)
-        }
-        return Model.sanitizePlainText(strings.t("tooltip.parentIdle"), 120)
-      }
-      if (root.remoteViewing) return Model.sanitizePlainText(strings.t("remote.viewingTooltip").arg(root.remoteGuardianName), 120)
-      if (root.focusActive) {
-        return Model.sanitizePlainText(strings.t("focus.tooltip").arg(root.famState.focusReason || strings.t("focus.defaultReason")), 120)
-      }
-      if (!root.famState.managed) {
-        if (root.famState.pendingRequests > 0) {
-          return Model.sanitizePlainText(
-            strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests)),
-            120
-          )
-        }
-        return Model.sanitizePlainText(strings.t("status.unmanaged"), 120)
-      }
-      if (!root.famState.allowed) return Model.sanitizePlainText(strings.t(root.famState.lockReason === "disabled" ? "lock.disabled" : "tooltip.locked"), 120)
-      if (Model.isUnlimitedDaytime(root.famState)) {
-        if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
-          return Model.sanitizePlainText(strings.t("tooltip.openUntilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
-        }
-        return Model.sanitizePlainText(strings.t("tooltip.openUnlimited"), 120)
-      }
-      if (root.famState.limitedByWindow && root.famState.windowEndsAt !== "" && root.remainingLabel !== "") {
-        return Model.sanitizePlainText(strings.t("tooltip.untilBedtime").arg(root.remainingLabel).arg(root.famState.windowEndsAt), 120)
-      }
-      return Model.sanitizePlainText(strings.t("tooltip.active").arg(root.remainingLabel || strings.t("status.unlimited")), 120)
-    }
+    tooltipText: Model.sanitizePlainText(root.tooltip(), 120)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.famService) {
@@ -414,9 +366,7 @@ Ui.Panel {
               text: {
                 if (!root.famState.daemonReachable) return strings.t("status.offline")
                 if (root.isParentView) {
-                  if (root.famState.pendingRequests > 0) {
-                    return strings.tn("status.pendingRequests", root.famState.pendingRequests).arg(Commons.I18n.formatNumber(root.famState.pendingRequests))
-                  }
+                  if (root.famState.pendingRequests > 0) return root.pendingLabel()
                   if (root.setupState.loaded && !root.setupState.ownerClaimed) return strings.t("admin.onboardingReady")
                   if (root.famState.activeCount > 0) return strings.t("parent.allGoodActive").arg(Commons.I18n.formatNumber(root.famState.activeCount))
                   if (root.famState.childCount > 0) return strings.t("parent.allGoodCount").arg(Commons.I18n.formatNumber(root.famState.childCount))
@@ -584,7 +534,7 @@ Ui.Panel {
                 visible: root.updateSummary && root.updateSummary.canUpdateNow === true
                 width: (parent.width - Style.space(6)) / 2
                 active: true
-                enabled: !root.famService || (!root.famService.actionBusy && !root.famService.selfUpdating)
+                enabled: !root.actionBusy && !(root.famService && root.famService.selfUpdating)
                 text: (root.famService && root.famService.selfUpdating)
                   ? strings.t("update.installing")
                   : (root.updateSummary && root.updateSummary.updateCount > 1)
@@ -713,7 +663,7 @@ Ui.Panel {
                     width: (parent.width - Style.space(6)) / 2
                     text: strings.t("parent.approve")
                     active: true
-                    enabled: !root.famService || !root.famService.actionBusy
+                    enabled: !root.actionBusy
                     onClicked: {
                       if (root.famService && root.famService.approveRequest(reqCard.modelData.id)) {
                         root.localFeedback = strings.t("parent.requestApproved").arg(reqCard.modelData.displayName)
@@ -724,7 +674,7 @@ Ui.Panel {
                   ActionBtn {
                     width: (parent.width - Style.space(6)) / 2
                     text: strings.t("parent.deny")
-                    enabled: !root.famService || !root.famService.actionBusy
+                    enabled: !root.actionBusy
                     onClicked: {
                       if (root.famService && root.famService.denyRequest(reqCard.modelData.id)) {
                         root.localFeedback = strings.t("parent.requestDenied").arg(reqCard.modelData.displayName)
@@ -880,7 +830,7 @@ Ui.Panel {
             delegate: Ui.CursorSurface {
               id: localAiRow
               required property var modelData
-              readonly property bool canLaunch: modelData.active === true && (!root.famService || !root.famService.actionBusy)
+              readonly property bool canLaunch: modelData.active === true && !root.actionBusy
               width: parent.width
               implicitHeight: localAiRowContent.implicitHeight + Style.space(8)
               foreground: root.panelForeground
@@ -1023,7 +973,8 @@ Ui.Panel {
                 hoverEnabled: appLimitRow.canAsk
                 cursorShape: appLimitRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
-                  if (appLimitRow.canAsk) root.openAppRequest(appLimitRow.modelData)
+                  const lim = appLimitRow.modelData
+                  if (appLimitRow.canAsk) root.openAppRequest(Model.appLimitTargetKey(lim), lim.label, lim.reason)
                 }
               }
             }
@@ -1169,7 +1120,7 @@ Ui.Panel {
                       hoverEnabled: gameRow.canAsk
                       cursorShape: gameRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
                       onClicked: {
-                        if (gameRow.canAsk) root.openSpecificGameRequest(gameRow.modelData)
+                        if (gameRow.canAsk) root.openAppRequest(gameRow.modelData.appKey, gameRow.modelData.label, "")
                       }
                     }
                   }
@@ -1219,7 +1170,7 @@ Ui.Panel {
                 required property int modelData
                 width: (parent.width - Style.space(6)) / 2
                 text: strings.t("bank.use").arg(modelData)
-                enabled: root.famState.timeBankMins >= modelData && (!root.famService || !root.famService.actionBusy)
+                enabled: root.famState.timeBankMins >= modelData && !root.actionBusy
                 onClicked: {
                   if (root.famService && root.famService.redeemTimeBank(modelData)) {
                     root.localFeedback = strings.t("bank.redeemed").arg(modelData)
@@ -1256,7 +1207,7 @@ Ui.Panel {
                 required property var modelData
                 width: (parent.width - Style.space(12)) / 3
                 text: modelData.label
-                enabled: (!root.isKidView || !root.requestBlocked) && (!root.famService || !root.famService.actionBusy)
+                enabled: (!root.isKidView || !root.requestBlocked) && !root.actionBusy
                 onClicked: root.triggerRequest(modelData.mins)
               }
             }
@@ -1302,7 +1253,7 @@ Ui.Panel {
             active: true
             text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp") : strings.t("admin.claimOwner")
             enabled: !root.famService || !root.famService.setupBusy
-            onClicked: { if (root.famService) root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning, 8443) }
+            onClicked: { if (root.famService) root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning) }
           }
 
           // Unclaimed Spoke Pair Code box
@@ -1343,7 +1294,7 @@ Ui.Panel {
                   width: (parent.width - Style.space(6)) / 2
                   text: strings.t("admin.pairAccept")
                   active: true
-                  enabled: !root.famService || !root.famService.actionBusy
+                  enabled: !root.actionBusy
                   onClicked: {
                     if (root.famService && root.famService.acceptPairChallenge()) {
                       root.localFeedback = strings.t("admin.pairAccepted")
@@ -1353,7 +1304,7 @@ Ui.Panel {
                 ActionBtn {
                   width: (parent.width - Style.space(6)) / 2
                   text: strings.t("admin.pairDecline")
-                  enabled: !root.famService || !root.famService.actionBusy
+                  enabled: !root.actionBusy
                   onClicked: { if (root.famService) root.famService.rejectPairChallenge() }
                 }
               }
@@ -1392,14 +1343,14 @@ Ui.Panel {
             ActionBtn {
               width: root.famState.anyLocked ? (parent.width - Style.space(8)) / 2 : parent.width
               text: strings.t("admin.pauseDinner")
-              enabled: !root.famService || !root.famService.actionBusy
+              enabled: !root.actionBusy
               onClicked: { if (root.famService) root.famService.pauseFamily(60, "Dinner") }
             }
             ActionBtn {
               visible: root.famState.anyLocked
               width: (parent.width - Style.space(8)) / 2
               text: strings.t("admin.resumeAll")
-              enabled: !root.famService || !root.famService.actionBusy
+              enabled: !root.actionBusy
               onClicked: { if (root.famService) root.famService.resumeFamily() }
             }
           }
@@ -1409,34 +1360,28 @@ Ui.Panel {
             width: parent.width
             text: (root.famService && root.famService.setupBusy) ? strings.t("admin.enablingTailscale") : strings.t("admin.enableTailscale")
             enabled: !root.famService || !root.famService.setupBusy
-            onClicked: { if (root.famService) root.famService.enableTailscaleServe(8443) }
+            onClicked: { if (root.famService) root.famService.enableTailscaleServe() }
           }
 
           BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
         }
 
         // Footer actions (kid view: Parent unlock button only when locked; parent view: clean Refresh button)
-        Row {
-          visible: !root.isKidView || (root.famState.daemonReachable && !root.famState.allowed)
+        ActionBtn {
+          visible: root.isKidView && root.famState.daemonReachable && !root.famState.allowed
           width: parent.width
-          spacing: Style.space(8)
-
-          ActionBtn {
-            visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && !root.famState.allowed
-            width: parent.width
-            active: true
-            text: strings.t("pin.open")
-            onClicked: root.openParentUnlock()
-          }
-          ActionBtn {
-            visible: !root.isKidView
-            width: parent.width
-            text: strings.t("action.refresh")
-            onClicked: {
-              if (root.famService) {
-                root.famService.refresh()
-                if (root.famState.isAdmin) root.famService.refreshSetup()
-              }
+          active: true
+          text: strings.t("pin.open")
+          onClicked: root.openParentUnlock()
+        }
+        ActionBtn {
+          visible: !root.isKidView
+          width: parent.width
+          text: strings.t("action.refresh")
+          onClicked: {
+            if (root.famService) {
+              root.famService.refresh()
+              if (root.famState.isAdmin) root.famService.refreshSetup()
             }
           }
         }

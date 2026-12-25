@@ -5,6 +5,17 @@ import "../lib/Model.js" as Model
 TestCase {
   name: "VesperModelTests"
 
+  function statusJson(payload) {
+    return JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } })
+  }
+
+  function status(payload) { return Model.parseStatusResponse(statusJson(payload)) }
+
+  // The hint as "key argument", so a test sees both.
+  function requestBlockHint(state) {
+    return Model.requestBlockHint(state, { t: key => key.startsWith("request.cooldown") ? key + " %1" : key })
+  }
+
   function test_sanitizePlainText_strips_markup_and_controls() {
     var dirty = "<b>Hi</b> <img src=\"https://example.invalid/t\">\n\tWorld"
     var clean = Model.sanitizePlainText(dirty, 120)
@@ -31,41 +42,35 @@ TestCase {
   }
 
   function test_parseStatusResponse_managed_child() {
-    var payload = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: true,
-          children: [
-            {
-              child: { username: "alex", display_name: "<b>Alex</b>" },
-              online: true,
-              session_locked: false,
-              idle: false,
-              pending_requests: 2,
-              remote_enabled: true,
-              active_remote_session: {
-                child_uid: 1001,
-                username: "alex",
-                guardian_name: "<b>Dad</b>",
-                peer: "100.64.0.2",
-                started_at: "2026-12-06T12:00:00Z"
-              },
-              access: {
-                allowed: true,
-                active_secs_today: 3600,
-                daily_limit_secs: 7200,
-                bonus_secs_today: 1800,
-                remaining_secs: 270,
-                warning_level: "five_min",
-                lock_reason: null,
-                next_allowed: null
-              }
-            }
-          ]
+    var payload = statusJson({
+      managed: true,
+      children: [
+        {
+          child: { username: "alex", display_name: "<b>Alex</b>" },
+          online: true,
+          session_locked: false,
+          idle: false,
+          pending_requests: 2,
+          remote_enabled: true,
+          active_remote_session: {
+            child_uid: 1001,
+            username: "alex",
+            guardian_name: "<b>Dad</b>",
+            peer: "100.64.0.2",
+            started_at: "2026-12-06T12:00:00Z"
+          },
+          access: {
+            allowed: true,
+            active_secs_today: 3600,
+            daily_limit_secs: 7200,
+            bonus_secs_today: 1800,
+            remaining_secs: 270,
+            warning_level: "five_min",
+            lock_reason: null,
+            next_allowed: null
+          }
         }
-      }
+      ]
     })
     var st = Model.parseStatusResponse(payload)
     verify(st.daemonReachable)
@@ -228,49 +233,43 @@ TestCase {
   }
 
   function test_focus_mode_and_family_lock_parsing() {
-    var raw = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: true,
-          is_admin: false,
-          caller_is_child: true,
-          children: [
-            {
-              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
-              online: true,
-              session_locked: false,
-              idle: false,
-              pending_requests: 0,
-              access: {
-                allowed: true,
-                active_secs_today: 1800,
-                daily_limit_secs: 7200,
-                bonus_secs_today: 0,
-                remaining_secs: 5400,
-                warning_level: "none",
-                lock_reason: null
-              },
-              focus_mode: {
-                active: true,
-                pause_budget: true,
-                reason: "<b>Homework</b>"
-              }
-            },
-            {
-              child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
-              online: false,
-              pending_requests: 0,
-              access: {
-                allowed: false,
-                active_secs_today: 0,
-                lock_reason: "manual_lock"
-              }
-            }
-          ]
+    var raw = statusJson({
+      managed: true,
+      is_admin: false,
+      caller_is_child: true,
+      children: [
+        {
+          child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+          online: true,
+          session_locked: false,
+          idle: false,
+          pending_requests: 0,
+          access: {
+            allowed: true,
+            active_secs_today: 1800,
+            daily_limit_secs: 7200,
+            bonus_secs_today: 0,
+            remaining_secs: 5400,
+            warning_level: "none",
+            lock_reason: null
+          },
+          focus_mode: {
+            active: true,
+            pause_budget: true,
+            reason: "<b>Homework</b>"
+          }
+        },
+        {
+          child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
+          online: false,
+          pending_requests: 0,
+          access: {
+            allowed: false,
+            active_secs_today: 0,
+            lock_reason: "manual_lock"
+          }
         }
-      }
+      ]
     })
     var parsed = Model.parseStatusResponse(raw)
     verify(parsed.focusActive)
@@ -280,53 +279,47 @@ TestCase {
   }
 
   function test_parent_bar_is_calm_when_kid_out_of_time() {
-    var rawOut = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          daemon_version: "0.10.7",
-          managed: true,
-          is_admin: true,
-          caller_is_child: false,
-          children: [
-            {
-              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
-              online: false,
-              session_locked: false,
-              idle: false,
-              pending_requests: 0,
-              access: {
-                allowed: false,
-                active_secs_today: 7200,
-                daily_limit_secs: 7200,
-                bonus_secs_today: 0,
-                remaining_secs: 0,
-                warning_level: "locked",
-                lock_reason: "daily_limit_reached"
-              }
-            },
-            {
-              child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
-              online: true,
-              session_locked: false,
-              idle: false,
-              pending_requests: 0,
-              access: {
-                allowed: true,
-                active_secs_today: 1800,
-                daily_limit_secs: 7200,
-                bonus_secs_today: 0,
-                remaining_secs: 5400,
-                warning_level: "none",
-                lock_reason: null,
-                limited_by_window: true,
-                window_ends_at: "20:30"
-              }
-            }
-          ]
+    var rawOut = statusJson({
+      daemon_version: "0.10.7",
+      managed: true,
+      is_admin: true,
+      caller_is_child: false,
+      children: [
+        {
+          child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+          online: false,
+          session_locked: false,
+          idle: false,
+          pending_requests: 0,
+          access: {
+            allowed: false,
+            active_secs_today: 7200,
+            daily_limit_secs: 7200,
+            bonus_secs_today: 0,
+            remaining_secs: 0,
+            warning_level: "locked",
+            lock_reason: "daily_limit_reached"
+          }
+        },
+        {
+          child: { username: "maya", display_name: "Maya", uid: 1002, enabled: true },
+          online: true,
+          session_locked: false,
+          idle: false,
+          pending_requests: 0,
+          access: {
+            allowed: true,
+            active_secs_today: 1800,
+            daily_limit_secs: 7200,
+            bonus_secs_today: 0,
+            remaining_secs: 5400,
+            warning_level: "none",
+            lock_reason: null,
+            limited_by_window: true,
+            window_ends_at: "20:30"
+          }
         }
-      }
+      ]
     })
     var st = Model.parseStatusResponse(rawOut)
     compare(st.daemonVersion, "0.10.7")
@@ -361,42 +354,36 @@ TestCase {
     verify(!Model.isValidRequestId(""))
     verify(!Model.isValidRequestId("../bad id"))
 
-    var rawStatus = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          daemon_version: "0.10.8",
-          managed: true,
-          is_admin: true,
-          caller_is_child: false,
-          children: [
-            {
-              child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
-              online: true,
-              pending_requests: 1,
-              access: { allowed: false, active_secs_today: 7200, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 0, warning_level: "locked", lock_reason: "daily_limit_reached" }
-            }
-          ],
-          pending_requests: [
-            {
-              id: "req-123",
-              username: "alex",
-              kind: "more_time",
-              requested_mins: 30,
-              note: "<b>Finishing level</b>",
-              status: "pending"
-            },
-            {
-              id: "bad id with spaces",
-              username: "alex",
-              kind: "more_time",
-              requested_mins: 15,
-              status: "pending"
-            }
-          ]
+    var rawStatus = statusJson({
+      daemon_version: "0.10.8",
+      managed: true,
+      is_admin: true,
+      caller_is_child: false,
+      children: [
+        {
+          child: { username: "alex", display_name: "Alex", uid: 1001, enabled: true },
+          online: true,
+          pending_requests: 1,
+          access: { allowed: false, active_secs_today: 7200, daily_limit_secs: 7200, bonus_secs_today: 0, remaining_secs: 0, warning_level: "locked", lock_reason: "daily_limit_reached" }
         }
-      }
+      ],
+      pending_requests: [
+        {
+          id: "req-123",
+          username: "alex",
+          kind: "more_time",
+          requested_mins: 30,
+          note: "<b>Finishing level</b>",
+          status: "pending"
+        },
+        {
+          id: "bad id with spaces",
+          username: "alex",
+          kind: "more_time",
+          requested_mins: 15,
+          status: "pending"
+        }
+      ]
     })
     var st = Model.parseStatusResponse(rawStatus)
     compare(st.pendingRequests, 1)
@@ -467,61 +454,55 @@ TestCase {
   }
 
   function test_unlimited_daytime_and_app_limits_parsing() {
-    var payload = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: true,
-          is_admin: false,
-          caller_is_child: true,
-          children: [
+    var payload = statusJson({
+      managed: true,
+      is_admin: false,
+      caller_is_child: true,
+      children: [
+        {
+          child: { username: "sam", display_name: "Sam", uid: 1004, enabled: true },
+          online: true,
+          session_locked: false,
+          idle: false,
+          pending_requests: 0,
+          access: {
+            allowed: true,
+            active_secs_today: 7200,
+            daily_limit_secs: null,
+            bonus_secs_today: 0,
+            remaining_secs: 28800,
+            warning_level: "none",
+            lock_reason: null,
+            next_allowed: null,
+            limited_by_window: true,
+            window_ends_at: "20:30"
+          },
+          active_app_limits: [
             {
-              child: { username: "sam", display_name: "Sam", uid: 1004, enabled: true },
-              online: true,
-              session_locked: false,
-              idle: false,
-              pending_requests: 0,
-              access: {
-                allowed: true,
-                active_secs_today: 7200,
-                daily_limit_secs: null,
-                bonus_secs_today: 0,
-                remaining_secs: 28800,
-                warning_level: "none",
-                lock_reason: null,
-                next_allowed: null,
-                limited_by_window: true,
-                window_ends_at: "20:30"
-              },
-              active_app_limits: [
-                {
-                  label: "All Games",
-                  match_type: "category",
-                  match_value: "games",
-                  action: "block",
-                  used_secs_today: 0,
-                  daily_limit_secs: null,
-                  remaining_secs: 0,
-                  allowed_now: false,
-                  reason: "All Games is blocked by parent policy."
-                },
-                {
-                  label: "Web Browsers",
-                  match_type: "category",
-                  match_value: "browsers",
-                  action: "limit",
-                  used_secs_today: 1200,
-                  daily_limit_secs: 3600,
-                  remaining_secs: 2400,
-                  allowed_now: true
-                }
-              ],
-              active_web_rules_count: 7
+              label: "All Games",
+              match_type: "category",
+              match_value: "games",
+              action: "block",
+              used_secs_today: 0,
+              daily_limit_secs: null,
+              remaining_secs: 0,
+              allowed_now: false,
+              reason: "All Games is blocked by parent policy."
+            },
+            {
+              label: "Web Browsers",
+              match_type: "category",
+              match_value: "browsers",
+              action: "limit",
+              used_secs_today: 1200,
+              daily_limit_secs: 3600,
+              remaining_secs: 2400,
+              allowed_now: true
             }
-          ]
+          ],
+          active_web_rules_count: 7
         }
-      }
+      ]
     })
     var st = Model.parseStatusResponse(payload)
     verify(Model.isUnlimitedDaytime(st))
@@ -576,25 +557,19 @@ TestCase {
     compare(Model.formatAppTarget("android:com.roblox.client"), "Client")
     compare(Model.formatAppTarget("ios:com.burbn.instagram"), "Instagram")
 
-    var gameStatus = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          is_admin: false,
-          caller_is_child: true,
-          children: [{
-            child: { uid: 1001, username: "sam", display_name: "Sam", enabled: true },
-            online: true,
-            access: { allowed: true, active_secs_today: 1800, daily_limit_secs: null, remaining_secs: 14400, limited_by_window: true, window_ends_at: "20:30" },
-            requestable_games: [
-              { app_key: "steam:413150", label: "Stardew Valley", source: "steam", allowed_now: true, remaining_secs: 1500 },
-              { app_key: "flatpak:org.vinegarhq.Sober", label: "Sober", source: "flatpak", allowed_now: false, remaining_secs: 0 }
-            ]
-          }]
-        }
-      }
-    }))
+    var gameStatus = status({
+      is_admin: false,
+      caller_is_child: true,
+      children: [{
+        child: { uid: 1001, username: "sam", display_name: "Sam", enabled: true },
+        online: true,
+        access: { allowed: true, active_secs_today: 1800, daily_limit_secs: null, remaining_secs: 14400, limited_by_window: true, window_ends_at: "20:30" },
+        requestable_games: [
+          { app_key: "steam:413150", label: "Stardew Valley", source: "steam", allowed_now: true, remaining_secs: 1500 },
+          { app_key: "flatpak:org.vinegarhq.Sober", label: "Sober", source: "flatpak", allowed_now: false, remaining_secs: 0 }
+        ]
+      }]
+    })
     compare(gameStatus.requestableGames.length, 2)
     compare(gameStatus.requestableGames[0].label, "Stardew Valley")
     verify(gameStatus.requestableGames[0].allowedNow)
@@ -638,18 +613,12 @@ TestCase {
     }
 
     function parseWith(childPatch, isAdmin, callerIsChild) {
-      return Model.parseStatusResponse(JSON.stringify({
-        type: "ok",
-        data: {
-          kind: "status",
-          payload: {
-            managed: true,
-            is_admin: isAdmin,
-            caller_is_child: callerIsChild,
-            children: [Object.assign({}, baseChild, childPatch)]
-          }
-        }
-      }))
+      return status({
+        managed: true,
+        is_admin: isAdmin,
+        caller_is_child: callerIsChild,
+        children: [Object.assign({}, baseChild, childPatch)]
+      })
     }
 
     // Eligible by default
@@ -658,7 +627,7 @@ TestCase {
     verify(!Model.isRequestBlocked(okSt))
     compare(okSt.requestBlockReason, "")
     compare(okSt.requestWaitSecs, 0)
-    compare(Model.requestBlockHintSpec(okSt).key, "")
+    compare(requestBlockHint(okSt), "")
 
     // Pending request blocks kid
     var pendSt = parseWith({
@@ -675,7 +644,7 @@ TestCase {
     verify(Model.isRequestBlocked(pendSt))
     compare(pendSt.requestBlockReason, "pending_request")
     compare(pendSt.requestActiveKind, "more_time")
-    compare(Model.requestBlockHintSpec(pendSt).key, "request.pendingNotice")
+    compare(requestBlockHint(pendSt), "request.pendingNotice")
 
     // Wall-clock approved cooldown (e.g. UnlockApp / DowntimeBypass)
     var wallSt = parseWith({
@@ -699,9 +668,7 @@ TestCase {
     compare(wallSt.requestGrantExpiresAt, "2026-12-19T20:30:00Z")
     compare(wallSt.requestActiveTarget, "steam:413150")
     compare(wallSt.requestBlockMessage, "bYou can request again in 20m/b")
-    var wallSpec = Model.requestBlockHintSpec(wallSt)
-    compare(wallSpec.key, "request.cooldownWait")
-    compare(wallSpec.arg, "20m")
+    compare(requestBlockHint(wallSt), "request.cooldownWait 20m")
 
     // Usage-based screen-time cooldown (retry_at null)
     var usageSt = parseWith({
@@ -718,9 +685,7 @@ TestCase {
     verify(Model.isRequestBlocked(usageSt))
     compare(usageSt.requestWaitSecs, 900)
     compare(usageSt.requestRetryAt, "")
-    var usageSpec = Model.requestBlockHintSpec(usageSt)
-    compare(usageSpec.key, "request.cooldownScreenTime")
-    compare(usageSpec.arg, "15m")
+    compare(requestBlockHint(usageSt), "request.cooldownScreenTime 15m")
 
     // Legacy daemon without request_eligibility falls back to pending_requests > 0
     var legacyPend = parseWith({ pending_requests: 1 }, false, true)
@@ -739,27 +704,21 @@ TestCase {
 
   function test_upstream_release_parsing_and_parent_bar_indicator() {
     // Admin receives upstream update -> hasUpstreamUpdate + parentBarActive true
-    var adminUpd = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.14.0",
-          children: [],
-          pending_requests: [],
-          release: {
-            current_version: "0.14.0",
-            latest_version: "0.15.0",
-            update_available: true,
-            source: "pkg.deusvult.dev",
-            release_url: "https://github.com/deus-vult-digital/vesper/releases/tag/v0.15.0"
-          }
-        }
+    var adminUpd = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.14.0",
+      children: [],
+      pending_requests: [],
+      release: {
+        current_version: "0.14.0",
+        latest_version: "0.15.0",
+        update_available: true,
+        source: "pkg.deusvult.dev",
+        release_url: "https://github.com/deus-vult-digital/vesper/releases/tag/v0.15.0"
       }
-    }))
+    })
     verify(Model.hasUpstreamUpdate(adminUpd))
     verify(Model.parentBarActive(adminUpd))
     compare(adminUpd.releaseLatestVersion, "0.15.0")
@@ -767,48 +726,36 @@ TestCase {
     compare(adminUpd.releaseUrl, "https://github.com/deus-vult-digital/vesper/releases/tag/v0.15.0")
 
     // Same or older version is rejected even if update_available flag is erroneously true
-    var sameVer = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.14.0",
-          children: [],
-          release: {
-            current_version: "0.14.0",
-            latest_version: "0.14.0",
-            update_available: true,
-            source: "pkg.deusvult.dev"
-          }
-        }
+    var sameVer = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.14.0",
+      children: [],
+      release: {
+        current_version: "0.14.0",
+        latest_version: "0.14.0",
+        update_available: true,
+        source: "pkg.deusvult.dev"
       }
-    }))
+    })
     verify(!Model.hasUpstreamUpdate(sameVer))
     verify(!Model.parentBarActive(sameVer))
 
     // Child caller never surfaces upstream release updates even if payload includes one
-    var kidPayload = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: true,
-          is_admin: true,
-          caller_is_child: true,
-          daemon_version: "0.14.0",
-          children: [],
-          release: {
-            current_version: "0.14.0",
-            latest_version: "0.15.0",
-            update_available: true,
-            source: "pkg.deusvult.dev"
-          }
-        }
+    var kidPayload = status({
+      managed: true,
+      is_admin: true,
+      caller_is_child: true,
+      daemon_version: "0.14.0",
+      children: [],
+      release: {
+        current_version: "0.14.0",
+        latest_version: "0.15.0",
+        update_available: true,
+        source: "pkg.deusvult.dev"
       }
-    }))
+    })
     verify(!Model.hasUpstreamUpdate(kidPayload))
     compare(kidPayload.releaseLatestVersion, "")
 
@@ -835,39 +782,33 @@ TestCase {
   }
 
   function test_local_ai_summary_and_event_parsing() {
-    var kidStatus = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: true,
-          is_admin: false,
-          caller_is_child: true,
-          local_ai_published: true,
-          children: [{
-            child: { uid: 1001, username: "alex", display_name: "Alex" },
-            online: true,
-            session_locked: false,
-            idle: false,
-            access: { allowed: true, active_secs_today: 600, daily_limit_secs: 7200, remaining_secs: 6600 },
-            active_grants: [],
-            pending_requests: 0,
-            local_ai: {
-              enabled: true,
-              host: "dad-spark",
-              dns: "dad-spark.tail1234.ts.net",
-              revision: 4,
-              preferred_harness: "omp",
-              omp_auto_approve: false,
-              models: [
-                { recipe: "qwen3.8-27b-gufo", name: "Qwen3.8 27B", vendor: "qwen", unit: "active", ctx: 131072 },
-                { recipe: "inkling-2-mini", name: "Inkling 2 Mini", vendor: "thinking-machines", unit: "inactive", ctx: 262144 }
-              ]
-            }
-          }]
+    var kidStatus = status({
+      managed: true,
+      is_admin: false,
+      caller_is_child: true,
+      local_ai_published: true,
+      children: [{
+        child: { uid: 1001, username: "alex", display_name: "Alex" },
+        online: true,
+        session_locked: false,
+        idle: false,
+        access: { allowed: true, active_secs_today: 600, daily_limit_secs: 7200, remaining_secs: 6600 },
+        active_grants: [],
+        pending_requests: 0,
+        local_ai: {
+          enabled: true,
+          host: "dad-spark",
+          dns: "dad-spark.tail1234.ts.net",
+          revision: 4,
+          preferred_harness: "omp",
+          omp_auto_approve: false,
+          models: [
+            { recipe: "qwen3.8-27b-gufo", name: "Qwen3.8 27B", vendor: "qwen", unit: "active", ctx: 131072 },
+            { recipe: "inkling-2-mini", name: "Inkling 2 Mini", vendor: "thinking-machines", unit: "inactive", ctx: 262144 }
+          ]
         }
-      }
-    }))
+      }]
+    })
     // Child status never exposes localAiPublished (parent-only Hub flag).
     compare(kidStatus.localAiPublished, false)
     compare(kidStatus.localAi.enabled, true)
@@ -915,43 +856,37 @@ TestCase {
   function test_remote_parent_tray_truthful_update_summary() {
     // 1. Remote parent PC up to date (0.16.0), remote NixOS Hub behind (0.15.2), Spoke already on 0.16.0:
     //    names Hub, confirms this PC is up to date, hides Update Now, and keeps bar calm.
-    var nixHubOnly = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.15.2",
-          client_version: "0.16.0",
-          remote_hub: true,
-          children: [],
-          release: {
+    var nixHubOnly = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.15.2",
+      client_version: "0.16.0",
+      remote_hub: true,
+      children: [],
+      release: {
+        current_version: "0.15.2",
+        latest_version: "0.16.0",
+        update_available: true,
+        source: "pkg.deusvult.dev",
+        hub_device_name: "Home Hub",
+        fleet_checked: true,
+        outdated_devices: [
+          {
+            device_id: "hub-nix",
+            device_name: "Home Hub",
             current_version: "0.15.2",
-            latest_version: "0.16.0",
-            update_available: true,
-            source: "pkg.deusvult.dev",
-            hub_device_name: "Home Hub",
-            fleet_checked: true,
-            outdated_devices: [
-              {
-                device_id: "hub-nix",
-                device_name: "Home Hub",
-                current_version: "0.15.2",
-                is_hub: true,
-                online: true,
-                platform: "linux",
-                pkg_manager: "nixos",
-                declarative: true,
-                can_remote_update: false,
-                updating: false
-              }
-            ]
+            is_hub: true,
+            online: true,
+            platform: "linux",
+            pkg_manager: "nixos",
+            declarative: true,
+            can_remote_update: false,
+            updating: false
           }
-        }
+        ]
       }
-    }))
+    })
     var nixSum = Model.buildUpdateSummary(nixHubOnly, "0.16.0", "0.16.0")
     verify(nixSum.visible)
     verify(!nixSum.localBehind)
@@ -967,30 +902,24 @@ TestCase {
     // 2. Remote parent PC itself behind (0.15.2) while remote Hub is already up to date (0.16.0):
     //    flags this PC as behind, offers Update Now (this PC updates itself, not through the Hub),
     //    and does NOT misclassify remote Hub version as a local plugin/daemon mismatch.
-    var selfBehind = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.16.0",
-          client_version: "0.15.2",
-          remote_hub: true,
-          children: [],
-          release: {
-            current_version: "0.16.0",
-            latest_version: "0.16.0",
-            update_available: false,
-            source: "pkg.deusvult.dev",
-            hub_device_name: "Home Hub",
-            fleet_checked: true,
-            outdated_devices: []
-          }
-        }
+    var selfBehind = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.16.0",
+      client_version: "0.15.2",
+      remote_hub: true,
+      children: [],
+      release: {
+        current_version: "0.16.0",
+        latest_version: "0.16.0",
+        update_available: false,
+        source: "pkg.deusvult.dev",
+        hub_device_name: "Home Hub",
+        fleet_checked: true,
+        outdated_devices: []
       }
-    }))
+    })
     compare(Model.pluginUpdateState("0.15.2", "0.15.2", "0.16.0", true, "0.15.2"), "none")
     compare(Model.pluginUpdateState("0.15.2", "", "0.16.0", true, "0.15.2"), "none")
     var selfSum = Model.buildUpdateSummary(selfBehind, "0.15.2", "0.15.2")
@@ -1008,55 +937,49 @@ TestCase {
 
     // 3. Remote parent PC up to date (0.16.0), NixOS Hub behind + updatable Kid Laptop behind:
     //    offers Update Now ONLY for Kid Laptop while naming both machines.
-    var mixedFleet = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.15.2",
-          client_version: "0.16.0",
-          remote_hub: true,
-          children: [],
-          release: {
+    var mixedFleet = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.15.2",
+      client_version: "0.16.0",
+      remote_hub: true,
+      children: [],
+      release: {
+        current_version: "0.15.2",
+        latest_version: "0.16.0",
+        update_available: true,
+        source: "pkg.deusvult.dev",
+        hub_device_name: "Home Hub",
+        fleet_checked: true,
+        outdated_devices: [
+          {
+            device_id: "hub-nix",
+            device_name: "Home Hub",
             current_version: "0.15.2",
-            latest_version: "0.16.0",
-            update_available: true,
-            source: "pkg.deusvult.dev",
-            hub_device_name: "Home Hub",
-            fleet_checked: true,
-            outdated_devices: [
-              {
-                device_id: "hub-nix",
-                device_name: "Home Hub",
-                current_version: "0.15.2",
-                is_hub: true,
-                online: true,
-                platform: "linux",
-                pkg_manager: "nixos",
-                declarative: true,
-                can_remote_update: false,
-                updating: false
-              },
-              {
-                device_id: "kid-1",
-                device_name: "Kid Laptop",
-                current_version: "0.15.2",
-                is_hub: false,
-                online: true,
-                platform: "linux",
-                pkg_manager: "pacman",
-                declarative: false,
-                can_remote_update: true,
-                updating: false
-              }
-            ]
+            is_hub: true,
+            online: true,
+            platform: "linux",
+            pkg_manager: "nixos",
+            declarative: true,
+            can_remote_update: false,
+            updating: false
+          },
+          {
+            device_id: "kid-1",
+            device_name: "Kid Laptop",
+            current_version: "0.15.2",
+            is_hub: false,
+            online: true,
+            platform: "linux",
+            pkg_manager: "pacman",
+            declarative: false,
+            can_remote_update: true,
+            updating: false
           }
-        }
+        ]
       }
-    }))
+    })
     var mixSum = Model.buildUpdateSummary(mixedFleet, "0.16.0", "0.16.0")
     verify(mixSum.visible)
     verify(!mixSum.localBehind)
@@ -1077,30 +1000,24 @@ TestCase {
     verify(bothSum.detailLine.indexOf("Update Now updates This PC, Kid Laptop.") !== -1)
 
     // 4. All machines on 0.16.0 -> completely hidden and calm
-    var allCurrent = Model.parseStatusResponse(JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "status",
-        payload: {
-          managed: false,
-          is_admin: true,
-          caller_is_child: false,
-          daemon_version: "0.16.0",
-          client_version: "0.16.0",
-          remote_hub: true,
-          children: [],
-          release: {
-            current_version: "0.16.0",
-            latest_version: "0.16.0",
-            update_available: false,
-            source: "pkg.deusvult.dev",
-            hub_device_name: "Home Hub",
-            fleet_checked: true,
-            outdated_devices: []
-          }
-        }
+    var allCurrent = status({
+      managed: false,
+      is_admin: true,
+      caller_is_child: false,
+      daemon_version: "0.16.0",
+      client_version: "0.16.0",
+      remote_hub: true,
+      children: [],
+      release: {
+        current_version: "0.16.0",
+        latest_version: "0.16.0",
+        update_available: false,
+        source: "pkg.deusvult.dev",
+        hub_device_name: "Home Hub",
+        fleet_checked: true,
+        outdated_devices: []
       }
-    }))
+    })
     var curSum = Model.buildUpdateSummary(allCurrent, "0.16.0", "0.16.0")
     verify(!curSum.visible)
     verify(!curSum.actionable)

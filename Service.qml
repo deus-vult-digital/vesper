@@ -53,18 +53,12 @@ Item {
   readonly property bool notificationsEnabled: configuredNotifications
     && (!barEntrySettings || barEntrySettings.showNotifications !== false)
     && (!settings || settings.showNotifications !== false)
-  readonly property int refreshSeconds: Model.refreshInterval(
-    configuredRefreshSeconds > 0 ? configuredRefreshSeconds
-      : (barEntrySettings && barEntrySettings.refreshSeconds !== undefined ? barEntrySettings.refreshSeconds
-        : (settings ? settings.refreshSeconds : 30))
-  )
 
   property var familyState: Model.defaultState()
   // Whether a status has ever said whose account this is. Failed polls keep the last answer.
   readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
   property var heldWatchLines: []
   property var setupState: Model.defaultSetupState()
-  property bool busy: false
   property bool actionBusy: false
   property bool setupBusy: false
   property bool shellRestarting: false
@@ -74,9 +68,7 @@ Item {
   property var lastToastAt: ({})
   property string actionStatus: ""
   property bool actionOk: false
-  property int refreshGeneration: 0
   property int reconnectBackoffMs: 2000
-  property int activeRefreshGeneration: 0
   property bool refreshAgain: false
   property var waitingToasts: []
   property bool hasPiHarness: false
@@ -143,9 +135,6 @@ Item {
       return
     }
     refreshAgain = false
-    refreshGeneration += 1
-    activeRefreshGeneration = refreshGeneration
-    busy = true
     statusProc.command = ctlArgs(["status"])
     statusTimeout.restart()
     statusProc.running = true
@@ -163,16 +152,12 @@ Item {
 
   function refreshSetup() { return runSetup("status", ["setup", "status"], false) }
 
-  function enableTailscaleServe(httpsPort) {
-    var port = Math.round(Number(httpsPort) || 8443)
-    if (port !== 443 && (port < 1024 || port > 65535)) port = 8443
-    return runSetup("tailscale", ["setup", "tailscale", "--https-port", String(port)], true)
+  function enableTailscaleServe() {
+    return runSetup("tailscale", ["setup", "tailscale", "--https-port", "8443"], true)
   }
 
-  function claimOwnerAndSetup(enableTailscale, httpsPort) {
-    var port = Math.round(Number(httpsPort) || 8443)
-    if (port !== 443 && (port < 1024 || port > 65535)) port = 8443
-    var args = ["setup", "claim-owner", "--https-port", String(port)]
+  function claimOwnerAndSetup(enableTailscale) {
+    var args = ["setup", "claim-owner", "--https-port", "8443"]
     if (enableTailscale) args.push("--enable-tailscale")
     return runSetup("claim", args, true)
   }
@@ -499,8 +484,6 @@ Item {
     stdout: StdioCollector {
       onStreamFinished: {
         statusTimeout.stop()
-        if (root.activeRefreshGeneration !== root.refreshGeneration) return
-        root.busy = false
         let next = Model.parseStatusResponse(this.text)
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
         if (root.pluginSourceDir !== "") diskManifestFile.reread()
@@ -549,8 +532,6 @@ Item {
     }
     onExited: function(exitCode) {
       statusTimeout.stop()
-      if (root.activeRefreshGeneration !== root.refreshGeneration) return
-      root.busy = false
       if (exitCode !== 0 && !root.familyState.daemonReachable) {
         let offline = Model.defaultState()
         offline.errorMessage = "vesperd unreachable"
@@ -564,7 +545,7 @@ Item {
   }
 
   // Longer than the 15s vesperctl gives a remote Hub.
-  Timer { id: statusTimeout; interval: 16000; onTriggered: { root.busy = false; if (statusProc.running) statusProc.signal(9) } }
+  Timer { id: statusTimeout; interval: 16000; onTriggered: { if (statusProc.running) statusProc.signal(9) } }
 
   Process {
     id: requestsProc
@@ -601,7 +582,7 @@ Item {
 
   Timer { id: reconfigureTimer; interval: 120; onTriggered: { root.startWatch(); root.refresh() } }
   Timer { id: reconnectTimer; interval: 2000; onTriggered: root.startWatch() }
-  Timer { id: fallbackPollTimer; interval: root.refreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
+  Timer { id: fallbackPollTimer; interval: root.configuredRefreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
 
   Process {
     id: actionProc

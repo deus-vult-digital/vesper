@@ -29,12 +29,7 @@ Item {
   }
   readonly property var famState: famService && famService.familyState ? famService.familyState : Model.defaultState()
   readonly property bool requestBlocked: Model.isRequestBlocked(famState)
-  readonly property string requestBlockedHint: {
-    if (!requestBlocked) return ""
-    const spec = Model.requestBlockHintSpec(famState)
-    if (spec.key === "") return spec.fallback
-    return spec.arg !== "" ? strings.t(spec.key).arg(spec.arg) : strings.t(spec.key)
-  }
+  readonly property string requestBlockedHint: Model.requestBlockHint(famState, strings)
 
   property string mode: "status"
   property string reason: ""
