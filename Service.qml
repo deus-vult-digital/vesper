@@ -60,6 +60,9 @@ Item {
   )
 
   property var familyState: Model.defaultState()
+  // Whether a status has ever said whose account this is. Failed polls keep the last answer.
+  readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
+  property string heldWatchLine: ""
   property var setupState: Model.defaultSetupState()
   property bool busy: false
   property bool actionBusy: false
@@ -379,6 +382,12 @@ Item {
   function handleWatchLine(line) {
     var evt = Model.parseEventLine(line)
     if (!evt) return
+    if (evt.username && !root.accountKnown) {
+      // Parents receive every child's events, so wait to learn whose screen this is.
+      root.heldWatchLine = line
+      refresh()
+      return
+    }
     const isParent = Model.isParentView(root.familyState)
     if (evt.event === "warning") {
       // Keep kid toasts calm: only a single 5-minute pre-lock heads-up (normal, auto-expiring).
@@ -448,6 +457,13 @@ Item {
     }
   }
 
+  function statusFailed(failed) {
+    root.familyState = root.accountKnown
+      ? Object.assign({}, root.familyState, { daemonReachable: false, errorMessage: failed.errorMessage })
+      : failed
+    root.statusUpdated(root.familyState)
+  }
+
   function startWatch() {
     if (watchProc.running) return
     watchProc.command = ctlArgs(["watch"], false)
@@ -463,6 +479,7 @@ Item {
 
   Process {
     id: statusProc
+    objectName: "statusProc"
     stdout: StdioCollector {
       onStreamFinished: {
         statusTimeout.stop()
@@ -471,6 +488,7 @@ Item {
         let next = Model.parseStatusResponse(this.text)
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
         if (root.pluginSourceDir !== "") diskManifestFile.reread()
+        if (next.errorMessage) { root.statusFailed(next); return }
         root.familyState = next
         root.statusUpdated(next)
         if (Model.isParentView(next)) {
@@ -511,6 +529,11 @@ Item {
             }
           }
         }
+        if (root.heldWatchLine !== "") {
+          const held = root.heldWatchLine
+          root.heldWatchLine = ""
+          root.handleWatchLine(held)
+        }
       }
     }
     onExited: function(exitCode) {
@@ -520,13 +543,13 @@ Item {
       if (exitCode !== 0 && !root.familyState.daemonReachable) {
         let offline = Model.defaultState()
         offline.errorMessage = "vesperd unreachable"
-        root.familyState = offline
-        root.statusUpdated(offline)
+        root.statusFailed(offline)
       }
     }
   }
 
-  Timer { id: statusTimeout; interval: 2500; onTriggered: { root.busy = false; if (statusProc.running) statusProc.signal(9) } }
+  // Longer than the 15s vesperctl gives a remote Hub.
+  Timer { id: statusTimeout; interval: 16000; onTriggered: { root.busy = false; if (statusProc.running) statusProc.signal(9) } }
 
   Process {
     id: requestsProc
@@ -612,7 +635,7 @@ Item {
   }
 
   Timer {
-    id: actionTimeout; interval: 3000
+    id: actionTimeout; interval: 16000 // Like statusTimeout: giving up early invites granting twice.
     onTriggered: {
       root.actionBusy = false
       if (actionProc.running) actionProc.signal(9)

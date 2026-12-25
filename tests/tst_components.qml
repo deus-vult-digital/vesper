@@ -399,6 +399,61 @@ Item {
       svc.destroy()
     }
 
+    function test_a_slow_hub_does_not_invite_granting_time_twice() {
+      var svc = Qt.createComponent("../Service.qml").createObject(harness)
+      verify(svc.submitAdminGrant("alex", 30, "screen-time"))
+      wait(3300) // A remote Hub may take up to 15s to answer.
+      compare(svc.actionBusy, true, "the grant must stay pending, or the parent grants it again")
+      compare(svc.actionStatus, "")
+      svc.destroy()
+    }
+
+    function test_failed_status_polls_do_not_change_whose_computer_this_is() {
+      var shown = []
+      var hidden = 0
+      var svc = Qt.createComponent("../Service.qml").createObject(harness, {
+        shell: ({ summon: function(id, json) { shown.push(JSON.parse(json).mode) }, hide: function(id) { hidden += 1 } })
+      })
+      var statusProc = findChild(svc, "statusProc")
+      verify(statusProc !== null)
+      var poll = function(payload) {
+        statusProc.stdout.text = payload ? JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } }) : ""
+        statusProc.stdout.streamFinished()
+        statusProc.running = false
+        statusProc.exited(payload ? 0 : 9, 0)
+      }
+      var lockAlex = JSON.stringify({ event: "lock_overlay", child_uid: 1001, username: "alex", reason: "daily_limit_reached", grace_secs: 60, message: "Time is up" })
+      var parent = { managed: false, is_admin: true, caller_is_child: false, children: [] }
+      var alex = function(allowed) {
+        return { managed: true, is_admin: false, caller_is_child: true, children: [{ child: { username: "alex", display_name: "Alex" }, access: { allowed: allowed } }] }
+      }
+
+      // A parent's PC, before the first status and after a failed one.
+      svc.handleWatchLine(lockAlex)
+      poll(null)
+      poll(parent)
+      compare(svc.familyState.isAdmin, true)
+      poll(null)
+      compare(svc.familyState.isAdmin, true)
+      compare(svc.familyState.daemonReachable, false)
+      svc.handleWatchLine(lockAlex)
+      compare(shown, [], "a child's lock screen must never cover a parent's PC")
+      svc.destroy()
+
+      // The child's own PC: a lock before the first status shows once it is known, and unlocking always clears it.
+      svc = Qt.createComponent("../Service.qml").createObject(harness, {
+        shell: ({ summon: function(id, json) { shown.push(JSON.parse(json).mode) }, hide: function(id) { hidden += 1 } })
+      })
+      statusProc = findChild(svc, "statusProc")
+      svc.handleWatchLine(lockAlex)
+      poll(alex(false))
+      compare(shown, ["lock"])
+      poll(null)
+      poll(alex(true))
+      compare(hidden, 1, "the lock screen must clear after a failed poll")
+      svc.destroy()
+    }
+
     function test_service_remote_hub_ctl_args_and_console_launch() {
       var svcComp = Qt.createComponent("../Service.qml")
       compare(svcComp.status, Component.Ready, "Service.qml failed to load: " + svcComp.errorString())
