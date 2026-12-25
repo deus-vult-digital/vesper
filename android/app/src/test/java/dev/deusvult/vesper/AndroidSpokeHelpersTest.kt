@@ -2,6 +2,7 @@ package dev.deusvult.vesper
 
 import android.content.pm.ApplicationInfo
 import dev.deusvult.vesper.apps.AndroidAppCatalog
+import dev.deusvult.vesper.apps.ForegroundTracker
 import dev.deusvult.vesper.sync.SelfUpdater
 import dev.deusvult.vesper.sync.SyncClient
 import org.junit.Assert.assertEquals
@@ -13,6 +14,30 @@ import org.junit.Test
 import java.io.File
 
 class AndroidSpokeHelpersTest {
+
+    @Test
+    fun anAppThatStaysOpenKeepsCounting() {
+        val hour = 3_600_000L
+        val opened = mutableListOf("game" to 2 * hour)
+        val events = { start: Long, end: Long -> opened.filter { it.second in start until end } }
+        val tracker = ForegroundTracker(events)
+        val counted = (2 * hour + 5_000L..3 * hour step 5_000L).count { tracker.packageAt(it) == "game" }
+        assertEquals("one hour in one app is 720 five-second ticks", 720, counted)
+
+        // Restarting Vesper mid-game must not lose the game.
+        val restarted = ForegroundTracker(events)
+        assertEquals("game", restarted.packageAt(3 * hour))
+
+        // A switch counts from the next tick, even when Android reports it late.
+        assertEquals("game", restarted.packageAt(3 * hour + 10_000L))
+        opened += "drawing" to 3 * hour + 8_000L
+        assertEquals("drawing", restarted.packageAt(3 * hour + 15_000L))
+
+        // The clock is set back an hour, then the child opens another app.
+        assertEquals("game", restarted.packageAt(2 * hour + 1_000L))
+        opened += "chat" to 2 * hour + 3_000L
+        assertEquals("chat", restarted.packageAt(2 * hour + 6_000L))
+    }
 
     @Test
     fun transportSecurityAllowsHttpsAndRfc1918LanHttpOnly() {

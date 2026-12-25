@@ -17,6 +17,23 @@ data class ForegroundAppSample(
     val category: String?,
 )
 
+/**
+ * Remembers which app is on screen. Android reports an app once, when it opens, so an app that stays
+ * open for an hour has no recent event. [resumedBetween] lists (package, time) pairs for a time range.
+ */
+class ForegroundTracker(private val resumedBetween: (startMs: Long, endMs: Long) -> List<Pair<String, Long>>) {
+    private var current: String? = null
+    private var checkedUntilMs: Long? = null
+
+    fun packageAt(nowMs: Long): String? {
+        // The first check after a restart looks back a day; later ones overlap because Android can report late.
+        val since = checkedUntilMs?.takeIf { it <= nowMs }?.minus(15_000L) ?: (nowMs - 86_400_000L)
+        resumedBetween(since, nowMs).maxByOrNull { it.second }?.let { current = it.first }
+        checkedUntilMs = nowMs
+        return current
+    }
+}
+
 class AndroidAppCatalog(private val context: Context) {
 
     companion object {
@@ -202,23 +219,20 @@ class AndroidAppCatalog(private val context: Context) {
         return apps
     }
 
-    fun detectForegroundApp(lookbackMs: Long = 15_000L): ForegroundAppSample? {
-        if (!hasUsageStatsPermission()) return null
-        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
-        val end = System.currentTimeMillis()
-        val start = end - lookbackMs
-        val events = usm.queryEvents(start, end)
+    private val foreground = ForegroundTracker { start, end ->
+        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+        val events = usm?.queryEvents(start, end)
         val event = UsageEvents.Event()
-        var lastPkg: String? = null
-        var lastTs = 0L
-        while (events.hasNextEvent()) {
-            events.getNextEvent(event)
-            if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED && event.timeStamp >= lastTs) {
-                lastPkg = event.packageName
-                lastTs = event.timeStamp
+        buildList {
+            while (events != null && events.getNextEvent(event)) {
+                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) add(event.packageName to event.timeStamp)
             }
         }
-        val pkg = lastPkg ?: return null
+    }
+
+    fun detectForegroundApp(): ForegroundAppSample? {
+        if (!hasUsageStatsPermission()) return null
+        val pkg = foreground.packageAt(System.currentTimeMillis()) ?: return null
         if (isProtectedPackage(pkg)) return null
         val info = try {
             pm.getApplicationInfo(pkg, 0)
