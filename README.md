@@ -89,7 +89,7 @@ sudo ./packaging/install.sh          # pass --headless for a server Hub (or: cd 
 
 - [Setup, Hardening & CLI Reference](docs/SETUP.md): Full installation, headless Hub & migration, remote parent desktops, Open Daytime, Website Rules, PAM gates, Gliff assist, remote maintenance, Omarchy Local AI sharing, and CLI reference.
 - [Android Tablet Spoke (Device Owner DPC)](docs/ANDROID_SPOKE.md): ADB and factory-reset QR provisioning, browser blocking, Private DNS, decommissioning, and building the APK from source.
-- [Changelog](CHANGELOG.md): Release history through `v0.18.1`.
+- [Changelog](CHANGELOG.md): Release history through `v0.18.2`.
 - [Contributing](CONTRIBUTING.md) and [Security Policy](SECURITY.md): Development workflow and private vulnerability reporting.
 
 ## License

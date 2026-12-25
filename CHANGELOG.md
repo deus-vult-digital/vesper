@@ -2,6 +2,35 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.18.2] — 2026-12-25
+
+Update the Hub, the children's laptops and their tablets. Each of them has fixes of its own, and they can be updated in any order.
+
+### Fixed
+- **Logins Refused by the Bedtime Login Gate (`vesperctl setup pam`, `packaging/install.sh`, `packaging/vesper.install`)**:
+  - On Debian and Ubuntu, turning on the optional bedtime login gate refused every login, including root. The gate is now placed where it works, and updating with the installer moves one that is in the wrong place.
+  - Removing Vesper now removes the login gate first. Before, removing Vesper with the gate on refused every login. Update to 0.18.2 before you remove an older version, or run `sudo vesperctl setup pam --disable` first.
+- **Limits That Stopped or Gave Extra Time (`vesperd`)**:
+  - Limits no longer stop on a laptop when a program has an accented name, when a child's home folder contains files made to stall Vesper, or when Tailscale is slow to answer.
+  - Time Bank minutes a child redeems offline are no longer granted a second time when the laptop reconnects.
+  - New laptops that share a hostname no longer share one identity on the Hub. Machines that are already set up keep the identity they have.
+  - A power cut while rules are being saved can no longer leave a child without limits.
+  - Laptops on versions older than 0.16.0 accept rule changes again when a child also has mobile app rules.
+  - A laptop paired with a code can no longer be turned into a Hub.
+  - Three wrong Parent PINs on a laptop now alert the parent.
+- **Tablets (Android app, `vesperd`)**:
+  - App limits now count the whole time an app stays open. Before, only about 30 seconds of an hour in one app were counted, so children may reach these limits sooner than they are used to.
+  - App use is counted once on the Hub, and Focus Mode also covers games that have their own limit.
+  - A tablet set up for a child the Hub does not know now shows the child picker.
+- **Guardian Console (`web/app.js`)**:
+  - Saving a schedule keeps extra allowed windows and rows for other days, and no longer adds hours to an unrestricted weekend.
+  - Unticking every Local AI model no longer allows all of them. The console asks you to tick a model or use Disable.
+  - Edits you have not saved survive live updates, and live updates resume after an error.
+- **Tray (`Service.qml`)**:
+  - A child's lock screen no longer appears on the parent's computer after a failed status check.
+  - Granting time over a slow connection is no longer reported as failed while it still goes through, which led to the time being given twice.
+- **`vesperctl schedule set`**: `--weekday` and `--weekend` no longer crash.
+
 ## [0.18.1] — 2026-12-25
 
 ### Fixed
