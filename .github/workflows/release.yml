@@ -10,8 +10,12 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    name: CI checks
+    uses: ./.github/workflows/ci.yml
+
   verify:
-    name: Verify manifest, version & metadata
+    name: Verify versions
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -37,15 +41,6 @@ jobs:
           sha = os.environ["GITHUB_SHA"][:7]
 
           manifest = json.load(open("manifest.json", encoding="utf-8"))
-          assert manifest["schemaVersion"] == 1
-          assert not manifest["id"].startswith("omarchy.")
-          for ep in manifest["entryPoints"].values():
-              assert not ep.startswith("/") and ".." not in ep
-              assert os.path.isfile(ep), f"missing entry point: {ep}"
-
-          json.load(open("i18n/en.json", encoding="utf-8"))
-          json.load(open("web/manifest.webmanifest", encoding="utf-8"))
-
           with open("daemon/Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)
           cargo_ver = cargo["workspace"]["package"]["version"]
@@ -79,21 +74,6 @@ jobs:
               out.write(f"is_prerelease={is_prerelease}\n")
           print(f"Release version: {version} (prerelease={is_prerelease})")
           PY
-
-      - name: Verify no symlinks in repository
-        run: |
-          LINKS=$(find . -name .git -prune -o -type l -print)
-          if [ -n "$LINKS" ]; then
-            echo "Symlinks are not allowed in Omarchy plugin repos:"
-            echo "$LINKS"
-            exit 1
-          fi
-
-      - name: Check shell scripts and PWA JS syntax
-        run: |
-          bash -n packaging/install.sh packaging/install-omarchy.sh packaging/install-linux.sh packaging/vesper-console packaging/vesper-remote-gliff packaging/vesper-maint-runner packaging/vesper-self-update
-          node --check web/app.js
-          node --check web/sw.js
 
   build:
     name: Build ${{ matrix.target }}
@@ -254,7 +234,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [verify, build, android-apk]
+    needs: [checks, verify, build, android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
