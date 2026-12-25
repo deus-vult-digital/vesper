@@ -350,6 +350,7 @@ async function startMockServer() {
   let nextId = 50;
   const recordedGrants = [];
   const recordedMaintJobs = [];
+  const live = { streams: new Set(), status: 200, overviewReads: 0 };
   const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
 
   const readBody = (req) => new Promise((resolve) => {
@@ -367,6 +368,7 @@ async function startMockServer() {
       return;
     }
     if (url.pathname === '/api/overview') {
+      live.overviewReads += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ...overview, theme: activeTheme }));
       return;
@@ -418,8 +420,10 @@ async function startMockServer() {
       return;
     }
     if (url.pathname === '/api/events') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-      res.write(': connected\n\n');
+      res.writeHead(live.status, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      if (live.status !== 200) { live.status = 200; res.end(); return; }
+      res.write('retry: 100\n\n');
+      live.streams.add(res);
       return;
     }
     if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
@@ -488,7 +492,7 @@ async function startMockServer() {
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, port: server.address().port, recordedGrants, recordedMaintJobs, overview };
+  return { server, port: server.address().port, recordedGrants, recordedMaintJobs, overview, live };
 }
 
 class CdpClient {
@@ -582,7 +586,7 @@ async function launchChrome(chromeBin) {
 
 async function main() {
   const chromeBin = findChrome();
-  const { server, port, recordedGrants, recordedMaintJobs, overview } = await startMockServer();
+  const { server, port, recordedGrants, recordedMaintJobs, overview, live } = await startMockServer();
   const { cdp, cleanup } = await launchChrome(chromeBin);
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -718,6 +722,51 @@ async function main() {
     assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'games' && r.action === 'block'), true, '1-click helper must block All Games');
     assert.equal(mayaSaved.app_rules.some((r) => r.match_value === 'chat' && r.action === 'block'), true, '1-click helper must block Chat & Social Apps');
     assert.equal(mayaSaved.web_rules.some((r) => r.domain === 'instagram.com' && r.action === 'block'), true, '1-click helper must ban social media domains');
+
+    // Saving the schedule form keeps the rows, windows and unlimited days it does not edit.
+    const redrawSchedule = async (trigger) => {
+      await cdp.eval(`document.getElementById('sec-rules-schedule').dataset.old = '1'; ${trigger}`);
+      await cdp.waitFor(() => document.getElementById('sec-rules-schedule') && !document.getElementById('sec-rules-schedule').dataset.old);
+    };
+    const saveScheduleOf = async (schedules) => {
+      mayaSaved.schedules = schedules;
+      await redrawSchedule(`document.getElementById('refreshBtn').click()`);
+      const shown = await cdp.eval(`document.getElementById('sec-rules-schedule').textContent`);
+      await redrawSchedule(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Schedule').click()`);
+      assert.notEqual(mayaSaved.schedules, schedules, 'Save Schedule must reach the Hub');
+      return { shown, saved: [...mayaSaved.schedules].sort((x, y) => x.day_mask - y.day_mask) };
+    };
+    const hours = (start, end) => ({ start: `${start}:00`, end: `${end}:00` });
+    const split = [
+      { day_mask: 0b0011111, daily_limit_mins: 120, allowed_windows: [hours('07:00', '08:00'), hours('15:00', '20:30')] },
+      { day_mask: 0b1100000, daily_limit_mins: 180, allowed_windows: [] },
+    ];
+    const splitSave = await saveScheduleOf(split);
+    assert.deepEqual(splitSave.saved, split, 'Saving must keep a second allowed window, and must not add hours to an unrestricted weekend');
+    assert.match(splitSave.shown, /15:00–20:30/, 'the second window must be visible');
+    const monWedFri = [
+      { day_mask: 0b0010101, daily_limit_mins: 60, allowed_windows: [hours('16:00', '19:00')] },
+      { day_mask: 0b1110000, daily_limit_mins: 240, allowed_windows: [] },
+    ];
+    const mwfSave = await saveScheduleOf(monWedFri);
+    assert.deepEqual(mwfSave.saved, monWedFri, 'Saving must not stretch a Mon/Wed/Fri rule over every weekday, or outrank a Fri–Sun rule');
+    assert.match(mwfSave.shown, /Mon, Wed, Fri/);
+    const everyDay = [{ day_mask: 0b1111111, daily_limit_mins: 90, allowed_windows: [hours('08:00', '20:00')] }];
+    assert.deepEqual((await saveScheduleOf(everyDay)).saved, [31, 96].map((day_mask) => ({ ...everyDay[0], day_mask })), 'an every-day rule fills both halves of the form');
+
+    // Unsaved edits survive a live update from the Hub and opening the day override form.
+    const weekdayMins = `document.querySelector('#sec-rules-schedule input[type=number]')`;
+    await cdp.eval(`(() => { const i = ${weekdayMins}; i.focus(); i.value = '77'; i.dispatchEvent(new Event('input', { bubbles: true })); i.blur(); })()`);
+    const readsBefore = live.overviewReads;
+    for (const stream of live.streams) stream.write(`event: vesper\ndata: ${JSON.stringify({ event: 'status_changed', username: 'maya' })}\n\n`);
+    for (let i = 0; i < 100 && live.overviewReads === readsBefore; i++) await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(await cdp.eval(`${weekdayMins}.value`), '77', 'a live update must not reset a rule being edited');
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === '+ Add Day Override').click()`);
+    assert.equal(await cdp.eval(`${weekdayMins}.value`), '77', 'opening the day override form must not reset the schedule');
+    await redrawSchedule(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Schedule').click()`);
+    assert.equal(mayaSaved.schedules[0].daily_limit_mins, 77);
+
     // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules AND Block All Browsers preset
     const hasQuickAppUnlock = await cdp.eval(`(() => {
       const row = Array.from(document.querySelectorAll('#sec-rules-apps .list-row')).find((r) => r.textContent.includes('All Games'));
@@ -896,6 +945,16 @@ async function main() {
     })()`);
     await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('2 Enabled'));
 
+    // An empty model list means "all models" to the Hub, so unticking every model must not be saved as one.
+    const alexEntry = overview.local_ai.children.find((c) => c.username === 'alex');
+    await cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('@alex'));
+      row.querySelectorAll('input[type=checkbox]').forEach((b) => { b.checked = false; });
+      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'Save Model & Harness Settings').click();
+    })()`);
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Tick at least one model'));
+    assert.deepEqual(alexEntry.policy, { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false });
+
     // Expand 03 Access & Security -> create & revoke Parent Desktop token
     await cdp.eval(`(() => {
       if (!document.getElementById('sec-parent-tokens')) {
@@ -959,6 +1018,14 @@ async function main() {
     await cdp.waitFor(() => document.querySelector('#tab-activity .bar-budget-line') !== null);
     const mobileKidActivityOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     assert.equal(mobileKidActivityOverflow, 0, '390px narrow single-kid Activity must have zero horizontal overflow');
+
+    // Live updates come back after the Hub restarts behind a proxy that answers with an error first.
+    live.status = 502;
+    for (const stream of live.streams) stream.end();
+    live.streams.clear();
+    await cdp.waitFor(() => document.getElementById('sseLabel').textContent === 'Reconnecting');
+    await cdp.waitFor(() => document.getElementById('sseLabel').textContent === 'Live', 12000);
+    cdp.errors = cdp.errors.filter((e) => !e.includes('502'));
 
     // 6. A console opened from a parent PC (?pc=) offers to update that PC only when it is behind.
     const pcCardText = async (pc) => {

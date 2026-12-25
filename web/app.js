@@ -177,7 +177,7 @@
     showAppPicker: false,
     showCustomAppRule: false,
     showAddFocusWin: false,
-    showAddDayOverride: false,
+    unsaved: false, // Rules or Setup fields changed since the page was last drawn.
     showCopyRules: false,
     editingFocusWinId: "",
     editingAppRuleId: "",
@@ -248,6 +248,7 @@
   function mountKeepScroll(root, nodes) {
     const sx = window.scrollX, sy = window.scrollY;
     root.replaceChildren(...nodes.filter(Boolean));
+    state.unsaved = false;
     if (sx !== 0 || sy !== 0) window.scrollTo(sx, sy);
   }
   const enc = encodeURIComponent;
@@ -356,7 +357,7 @@
 
   function isEditingForm() {
     const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
-    return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+    return state.unsaved || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
   }
 
   async function copyText(text, label) {
@@ -530,7 +531,7 @@
       if (!state.sseConnected) connectSse();
     } catch (err) {
       if (err && err.authRequired) { setAuthGate(true, ""); return; }
-      showToast(err.message);
+      if (!fromBackground) showToast(err.message);
     }
   }
 
@@ -1742,30 +1743,45 @@
       [1 << 0, "Monday"], [1 << 1, "Tuesday"], [1 << 2, "Wednesday"],
       [1 << 3, "Thursday"], [1 << 4, "Friday"], [1 << 5, "Saturday"], [1 << 6, "Sunday"],
     ];
-    const bitCount = (m) => { let n = m & 0x7f, c = 0; while (n) { c += n & 1; n >>= 1; } return c; };
-    const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || `mask ${m}`;
-    const wd = current.schedules.find((s) => s.day_mask === 0b0011111)
-      || current.schedules.find((s) => bitCount(s.day_mask) > 1 && (s.day_mask & 0b0011111) !== 0)
-      || { daily_limit_mins: 120, allowed_windows: [] };
-    const we = current.schedules.find((s) => s.day_mask === 0b1100000)
-      || current.schedules.find((s) => bitCount(s.day_mask) > 1 && (s.day_mask & 0b1100000) !== 0)
-      || { daily_limit_mins: 180, allowed_windows: [] };
-    const dayOverrides = (current.schedules || []).filter((s) => bitCount(s.day_mask) === 1).sort((a, b) => a.day_mask - b.day_mask);
+    const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || DAY_BITS.filter(([b]) => m & b).map(([, name]) => name.slice(0, 3)).join(", ");
+    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
+    const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
+    // The form edits the weekday and weekend rows. Rows for any other days are listed as overrides and saved
+    // unchanged. A day without a row has no limit.
+    const FORM_MASKS = [0b0011111, 0b1100000, 0b1111111];
+    const savedRow = (mask) => current.schedules.find((s) => s.day_mask === mask) || current.schedules.find((s) => s.day_mask === 0b1111111);
+    const noLimit = { daily_limit_mins: null, allowed_windows: [] };
+    const wd = savedRow(0b0011111) || noLimit;
+    const we = savedRow(0b1100000) || noLimit;
+    const dayOverrides = (current.schedules || []).filter((s) => !FORM_MASKS.includes(s.day_mask)).sort((a, b) => a.day_mask - b.day_mask);
 
     const wdMins = el("input", { type: "number", min: "0", max: "1440", value: wd.daily_limit_mins ?? "", placeholder: "Unlimited" });
     const weMins = el("input", { type: "number", min: "0", max: "1440", value: we.daily_limit_mins ?? "", placeholder: "Unlimited" });
-    const wdStart = el("input", { type: "time", value: wd.allowed_windows?.[0]?.start.slice(0, 5) || "07:00" });
-    const wdEnd = el("input", { type: "time", value: wd.allowed_windows?.[0]?.end.slice(0, 5) || "20:30" });
-    const weStart = el("input", { type: "time", value: we.allowed_windows?.[0]?.start.slice(0, 5) || "07:30" });
-    const weEnd = el("input", { type: "time", value: we.allowed_windows?.[0]?.end.slice(0, 5) || "21:30" });
+    const hoursSaved = Boolean(wd.allowed_windows?.length || we.allowed_windows?.length);
+    // When only one half has hours, the other stays blank (any time) instead of gaining hours on save.
+    const hourInputs = (row, start, end) => [["start", start], ["end", end]].map(([k, fallback]) =>
+      el("input", { type: "time", value: row.allowed_windows?.[0]?.[k].slice(0, 5) || (hoursSaved ? "" : fallback) }));
+    const [wdStart, wdEnd] = hourInputs(wd, "07:00", "20:30");
+    const [weStart, weEnd] = hourInputs(we, "07:30", "21:30");
+    // The form edits the first window of the day; later ones are shown and kept until removed.
+    const moreHours = (row) => {
+      const more = { windows: row.allowed_windows?.slice(1) || [], node: null };
+      more.clear = () => { more.windows = []; more.node?.remove(); };
+      if (more.windows.length) {
+        more.node = el("div", { class: "btn-row gap-6", style: "align-items:center;" },
+          el("span", { class: "kid-sub", style: "margin:0;" }, `Also ${more.windows.map(fmtWin).join(", ")}`), btn("Remove", "sm", () => { more.clear(); state.unsaved = true; }));
+      }
+      return more;
+    };
+    const wdMore = moreHours(wd), weMore = moreHours(we);
     const isSavedUnlimited = (wd.daily_limit_mins === null || wd.daily_limit_mins === undefined)
       && (we.daily_limit_mins === null || we.daily_limit_mins === undefined);
     const unlimitedDaytime = makeCheckbox(isSavedUnlimited, "Unlimited general daytime (no overall daily cap — bedtime, Focus, app & website rules still apply)");
-    const limitHours = makeCheckbox(Boolean(wd.allowed_windows?.length || we.allowed_windows?.length), "Enforce allowed hours / bedtime window");
+    const limitHours = makeCheckbox(hoursSaved, "Enforce allowed hours / bedtime window");
     const wdBudgetWrap = field("Weekday daily budget (minutes, blank = unlimited)", wdMins);
     const weBudgetWrap = field("Weekend daily budget (minutes, blank = unlimited)", weMins);
-    const wdHoursWrap = el("div", { class: "field" }, el("span", null, "Weekday allowed hours"), el("div", { class: "time-range" }, wdStart, el("span", { class: "time-sep" }, "to"), wdEnd));
-    const weHoursWrap = el("div", { class: "field" }, el("span", null, "Weekend allowed hours"), el("div", { class: "time-range" }, weStart, el("span", { class: "time-sep" }, "to"), weEnd));
+    const wdHoursWrap = el("div", { class: "field" }, el("span", null, "Weekday allowed hours (blank = any time)"), el("div", { class: "time-range" }, wdStart, el("span", { class: "time-sep" }, "to"), wdEnd), wdMore.node);
+    const weHoursWrap = el("div", { class: "field" }, el("span", null, "Weekend allowed hours (blank = any time)"), el("div", { class: "time-range" }, weStart, el("span", { class: "time-sep" }, "to"), weEnd), weMore.node);
     const syncScheduleUi = () => {
       const noCap = unlimitedDaytime.input.checked;
       wdBudgetWrap.classList.toggle("hidden", noCap);
@@ -1787,11 +1803,20 @@
     limitHours.input.addEventListener("change", syncScheduleUi);
     syncScheduleUi();
 
-    const buildWin = (s, e) => (!limitHours.input.checked || !s || !e || s === e) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
-    const baseSchedules = () => [
-      { day_mask: 0b0011111, daily_limit_mins: unlimitedDaytime.input.checked || wdMins.value.trim() === "" ? null : Number(wdMins.value), allowed_windows: buildWin(wdStart.value, wdEnd.value) },
-      { day_mask: 0b1100000, daily_limit_mins: unlimitedDaytime.input.checked || weMins.value.trim() === "" ? null : Number(weMins.value), allowed_windows: buildWin(weStart.value, weEnd.value) },
-    ];
+    const formRow = (day_mask, mins, start, end, more) => ({
+      day_mask,
+      daily_limit_mins: unlimitedDaytime.input.checked || mins.value.trim() === "" ? null : Number(mins.value),
+      allowed_windows: !limitHours.input.checked ? [] : [
+        ...(start.value && end.value && start.value !== end.value ? [{ start: `${start.value}:00`, end: `${end.value}:00` }] : []),
+        ...more.windows,
+      ],
+    });
+    const schedulesWith = (overrides) => {
+      const form = [formRow(0b0011111, wdMins, wdStart, wdEnd, wdMore), formRow(0b1100000, weMins, weStart, weEnd, weMore)];
+      // An unlimited row the parent never saved could outrank an override that covers more days.
+      const rows = [...form.filter((r) => savedRow(r.day_mask) || r.daily_limit_mins !== null || r.allowed_windows.length), ...overrides];
+      return { schedules: rows.length ? rows : form };
+    };
 
     const hasGamesRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "games");
     const hasChatRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "chat");
@@ -1837,25 +1862,43 @@
           : [],
       };
       const mergedOverrides = [...dayOverrides.filter((o) => o.day_mask !== mask), nextOv].sort((a, b) => a.day_mask - b.day_mask);
-      act("PUT", `/api/kids/${kidEnc}/schedule`, { schedules: [...baseSchedules(), ...mergedOverrides] },
-        `Saved ${dayNameForMask(mask)} override for ${current.status.child.display_name}`,
-        { onSuccess: () => { state.showAddDayOverride = false; } });
+      act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(mergedOverrides),
+        `Saved ${dayNameForMask(mask)} override for ${current.status.child.display_name}`);
     };
+
+    // Shown and hidden in place, so opening it keeps unsaved edits in the schedule above.
+    const toggleOverride = () => {
+      const closed = overrideForm.classList.toggle("hidden");
+      overrideBtn.textContent = closed ? "+ Add Day Override" : "Close Override";
+    };
+    const overrideBtn = btn("+ Add Day Override", "sm", toggleOverride);
+    const overrideForm = el("div", { class: "sub-box hidden" },
+      el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Add a single-day override (e.g. Friday late bedtime or mid-week sports):"),
+      el("div", { class: "form-grid two" },
+        field("Day of week", ovDaySel),
+        field("Daily budget (minutes, blank = unlimited)", ovMins),
+        el("div", { class: "field" }, el("span", null, "Allowed hours (blank = anytime)"), el("div", { class: "time-range" }, ovStart, el("span", { class: "time-sep" }, "to"), ovEnd))
+      ),
+      el("div", { class: "btn-row mt-10" },
+        btn("Save Day Override", "hot sm", saveDayOverride),
+        btn("Cancel", "sm", toggleOverride)
+      )
+    );
 
     const schedForm = el("form", {
       id: "sec-rules-schedule",
       class: "card",
       onSubmit: (e) => {
         e.preventDefault();
-        act("PUT", `/api/kids/${kidEnc}/schedule`, {
-          schedules: [...baseSchedules(), ...dayOverrides],
-        }, `Schedule saved for ${current.status.child.display_name}`);
+        act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(dayOverrides), `Schedule saved for ${current.status.child.display_name}`);
       },
     },
       makeEyebrow("01", "Daily Schedule & Bedtime"),
       el("div", { class: "btn-row mb-12" }, ...SCHEDULE_PRESETS.map((p) => btn(p.label, "chip", () => {
         wdMins.value = p.wd === null ? "" : String(p.wd); weMins.value = p.we === null ? "" : String(p.we);
         wdStart.value = p.wdStart; wdEnd.value = p.wdEnd; weStart.value = p.weStart; weEnd.value = p.weEnd;
+        wdMore.clear(); weMore.clear();
+        state.unsaved = true;
         unlimitedDaytime.input.checked = p.wd === null && p.we === null;
         limitHours.input.checked = p.enforceHours !== false;
         syncScheduleUi();
@@ -1869,7 +1912,7 @@
         weHoursWrap
       ),
       el("div", { class: "mt-12" }, limitHours.row),
-      (wd.daily_limit_mins === null || wd.daily_limit_mins === undefined || we.daily_limit_mins === null || we.daily_limit_mins === undefined)
+      [wd, we].some((row) => row !== noLimit && (row.daily_limit_mins === null || row.daily_limit_mins === undefined))
         ? el("div", { class: "sub-box" },
             el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
               el("div", { style: "min-width:0;flex:1;" },
@@ -1887,35 +1930,21 @@
         ...dayOverrides.map((ov) => el("div", { class: "list-row" },
           el("div", null,
             el("div", { class: "row-title" }, dayNameForMask(ov.day_mask)),
-            el("div", { class: "kid-sub mono" }, `${ov.daily_limit_mins !== null && ov.daily_limit_mins !== undefined ? fmtSecs(ov.daily_limit_mins * 60) : "Unlimited"}${ov.allowed_windows?.[0] ? ` · ${String(ov.allowed_windows[0].start).slice(0, 5)}–${String(ov.allowed_windows[0].end).slice(0, 5)}` : " · anytime"}`)
+            el("div", { class: "kid-sub mono" }, `${ov.daily_limit_mins !== null && ov.daily_limit_mins !== undefined ? fmtSecs(ov.daily_limit_mins * 60) : "Unlimited"}${ov.allowed_windows?.length ? ` · ${ov.allowed_windows.map(fmtWin).join(", ")}` : " · anytime"}`)
           ),
           btn("Remove", "danger sm", () => {
             const remaining = dayOverrides.filter((o) => o.day_mask !== ov.day_mask);
-            act("PUT", `/api/kids/${kidEnc}/schedule`, { schedules: [...baseSchedules(), ...remaining] },
+            act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(remaining),
               `Removed ${dayNameForMask(ov.day_mask)} override`);
           })
         ))
       ) : null,
-      state.showAddDayOverride ? el("div", { class: "sub-box" },
-        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Add a single-day override (e.g. Friday late bedtime or mid-week sports):"),
-        el("div", { class: "form-grid two" },
-          field("Day of week", ovDaySel),
-          field("Daily budget (minutes, blank = unlimited)", ovMins),
-          el("div", { class: "field" }, el("span", null, "Allowed hours (blank = anytime)"), el("div", { class: "time-range" }, ovStart, el("span", { class: "time-sep" }, "to"), ovEnd))
-        ),
-        el("div", { class: "btn-row mt-10" },
-          btn("Save Day Override", "hot sm", saveDayOverride),
-          btn("Cancel", "sm", () => { state.showAddDayOverride = false; renderRules(); })
-        )
-      ) : null,
+      overrideForm,
       el("div", { class: "btn-row mt-14" },
         submitBtn("Save Schedule", "hot"),
-        btn(state.showAddDayOverride ? "Close Override" : "+ Add Day Override", "sm", () => { state.showAddDayOverride = !state.showAddDayOverride; renderRules(); })
+        overrideBtn
       )
     );
-
-    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
-    const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
 
     // 2. Scheduled Focus Windows
     const fwLabel = el("input", { type: "text", placeholder: "e.g. Homework Focus", value: "Homework", required: "true" });
@@ -3959,7 +3988,9 @@
               let allowedRecipes = pol.allowed_recipes || [];
               if (recipeBoxes.length > 0) {
                 const picked = recipeBoxes.filter((rb) => rb.box.input.checked).map((rb) => rb.recipe);
-                allowedRecipes = picked.length === recipeBoxes.length ? [] : picked;
+                // The Hub reads an empty list as every model, so "none ticked" is never saved as one.
+                if (picked.length > 0) allowedRecipes = picked.length === recipeBoxes.length ? [] : picked;
+                else if (nextEnabled && pol.enabled) { showToast(`Tick at least one model, or use Disable to turn Local AI off for ${entry.display_name}`); return; }
               }
               act(
                 "POST",
@@ -4017,7 +4048,16 @@
       dot.classList.add("live"); label.textContent = "Live"; mPill.className = "pill ok mobile-live"; mLabel.textContent = "Live";
       if (state.sseDisconnectedOnce) { state.sseDisconnectedOnce = false; refreshOverview(true); }
     };
-    es.onerror = () => { state.sseDisconnectedOnce = true; dot.classList.remove("live"); label.textContent = "Reconnecting"; mPill.className = "pill warn mobile-live"; mLabel.textContent = "Syncing"; };
+    // The browser reconnects by itself, except after an HTTP error, which closes the stream for good.
+    const reopen = () => setTimeout(async () => {
+      await refreshOverview(true);
+      const signedOut = !document.getElementById("authGate").classList.contains("hidden");
+      if (!state.sseConnected && !signedOut) reopen();
+    }, 3000);
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) { state.sseConnected = false; reopen(); }
+      state.sseDisconnectedOnce = true; dot.classList.remove("live"); label.textContent = "Reconnecting"; mPill.className = "pill warn mobile-live"; mLabel.textContent = "Syncing";
+    };
     es.addEventListener("vesper", (ev) => {
       try {
         const p = JSON.parse(ev.data);
@@ -4033,6 +4073,9 @@
     });
   }
 
+  document.addEventListener("input", (e) => {
+    if (e.target.closest("#tab-rules, #tab-settings")) state.unsaved = true;
+  });
   document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.tab)));
   document.getElementById("refreshBtn").addEventListener("click", () => refreshOverview(false));
   window.addEventListener("hashchange", () => {
