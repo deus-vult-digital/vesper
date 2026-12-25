@@ -2,6 +2,28 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Tray (`Service.qml`, `Panel.qml`, `Overlay.qml`)**:
+  - A child's lock screen can no longer be replaced by a message they can close.
+  - Changes that arrive during a status check show up at once instead of at the next check.
+  - A slow Parent PIN unlock is no longer cut off early, and a request that times out is reported once.
+  - Request notes may start with a dash, and requests for tablet apps name the right app.
+  - The popout opens on the focused monitor only, and card borders follow a theme that has none.
+- **Guardian Console (`web/app.js`)**:
+  - Rules and focus windows for custom days keep those days when edited.
+  - **Copy Rules to Siblings** keeps a pause's remaining time.
+  - The Activity chart judges each day by its own limit, including weekends and day overrides.
+  - A computer that is behind the Hub is no longer shown as up to date.
+  - Links opened before signing in go to the right child, starting offline shows a **Try Again** button, and signing out closes live updates.
+- **Tablets (Android app)**:
+  - Apps blocked before a restart are released when their limit resets, and an unreachable Private DNS server no longer delays the lock screen.
+  - Factory-reset QR setup includes the steps Android 12 and later require.
+  - **Block all browsers** respects a rule that allows one browser.
+  - Parent settings lock again when the app is left.
+- **Screen assist (`packaging/vesper-remote-gliff`)**: a session that is cut off is recorded as ended once.
+
 ## [0.18.2] — 2026-12-25
 
 Update the Hub and the children's laptops, in any order. Each of them has fixes of its own.
