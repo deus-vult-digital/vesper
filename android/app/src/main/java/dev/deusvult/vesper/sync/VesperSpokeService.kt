@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -32,6 +34,23 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Whole seconds since the previous call. The leftover part of a second counts towards the next call. */
+class TickClock(private var lastMs: Long) {
+    fun elapsedSecs(nowMs: Long): Long {
+        val secs = (nowMs - lastMs).coerceAtLeast(0L) / 1000L
+        lastMs += secs * 1000L
+        return secs
+    }
+}
+
+/** Notification title and text for a request the Hub has settled. */
+fun requestResolutionNotice(status: String): Pair<String, String> = when (status) {
+    "approved" -> "Parent approved your request" to "Extra time or app access is now active."
+    "denied" -> "Parent denied your request" to "Your request was not approved."
+    // The Hub turned it away itself, so no parent has seen it.
+    else -> "Your request was not sent" to "It came too soon after another request. You can ask again later."
+}
+
 /**
  * Persistent foreground service owning:
  * 1. 5-second monotonic screen-time & per-app accounting ticks (`SystemClock.elapsedRealtime()`).
@@ -52,8 +71,6 @@ class VesperSpokeService : Service() {
         private const val NOTIF_REQUEST_ID = 1003
 
         const val ACTION_SYNC_NOW = "dev.deusvult.vesper.ACTION_SYNC_NOW"
-        const val ACTION_PACKAGE_ADDED = "dev.deusvult.vesper.ACTION_PACKAGE_ADDED"
-        const val EXTRA_PACKAGE_NAME = "package_name"
 
         private val syncWakeup = Channel<Unit>(Channel.CONFLATED)
 
@@ -79,56 +96,52 @@ class VesperSpokeService : Service() {
                 }
             }
         }
-
-        fun notifyPackageAdded(context: Context, packageName: String) {
-            val intent = Intent(context.applicationContext, VesperSpokeService::class.java).apply {
-                action = ACTION_PACKAGE_ADDED
-                putExtra(EXTRA_PACKAGE_NAME, packageName)
-            }
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.applicationContext.startForegroundService(intent)
-                } else {
-                    context.applicationContext.startService(intent)
-                }
-            }
-        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tickJob: Job? = null
     private var syncJob: Job? = null
-    private var lastTickElapsedMs: Long = 0L
+    private var updateJob: Job? = null
+    private val tickClock = TickClock(SystemClock.elapsedRealtime())
     private var lastWarningLevel: String = "none"
     private var lastUpdateCheckElapsedMs: Long = 0L
 
     private val vesperApp: VesperApp get() = application as VesperApp
+
+    /** Registered here because Android does not deliver this broadcast to receivers in the manifest. */
+    private val packageAddedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            if (pkg == packageName) return
+            val isNew = !intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            scope.launch {
+                runCatching { handlePackageAdded(pkg, isNew) }
+                    .onFailure { Log.w(TAG, "Checking $pkg failed: ${it.message}") }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
         startAsForeground("Vesper active")
         vesperApp.deviceOwner.applyAntiTamperBaseline(pinTailscaleVpn = vesperApp.prefsPinTailscale)
-        lastTickElapsedMs = SystemClock.elapsedRealtime()
+        registerReceiver(
+            packageAddedReceiver,
+            IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") },
+        )
         startLoops()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_SYNC_NOW -> syncWakeup.trySend(Unit)
-            ACTION_PACKAGE_ADDED -> {
-                val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)
-                if (!pkg.isNullOrBlank()) {
-                    scope.launch { handlePackageAdded(pkg) }
-                }
-            }
-        }
+        if (intent?.action == ACTION_SYNC_NOW) syncWakeup.trySend(Unit)
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        unregisterReceiver(packageAddedReceiver)
         scope.cancel()
         super.onDestroy()
     }
@@ -163,10 +176,7 @@ class VesperSpokeService : Service() {
     }
 
     private fun runEnforcementTick() {
-        val nowMs = SystemClock.elapsedRealtime()
-        val deltaSecs = ((nowMs - lastTickElapsedMs).coerceAtLeast(0L)) / 1000L
-        lastTickElapsedMs = nowMs
-
+        val deltaSecs = tickClock.elapsedSecs(SystemClock.elapsedRealtime())
         val active = isScreenActivelyUnlocked()
         val apps = vesperApp.catalog.discoverInstalledApps()
         val fg = if (active) vesperApp.catalog.detectForegroundApp() else null
@@ -211,12 +221,8 @@ class VesperSpokeService : Service() {
             applyEnforcement(result.state)
 
             for (res in result.resolvedRequests) {
-                val verb = if (res.status == "approved") "approved" else "denied"
-                postAlertNotification(
-                    NOTIF_REQUEST_ID,
-                    "Parent $verb your request",
-                    if (res.status == "approved") "Extra time or app access is now active." else "Your request was not approved.",
-                )
+                val (title, text) = requestResolutionNotice(res.status)
+                postAlertNotification(NOTIF_REQUEST_ID, title, text)
             }
 
             // Follow Hub migration redirect safely if advertised.
@@ -231,14 +237,16 @@ class VesperSpokeService : Service() {
                 }
             }
 
-            // Check GitHub Releases for silent Device Owner APK updates every 6 hours.
+            // Check GitHub Releases for silent Device Owner APK updates every 6 hours. The download has its own
+            // job so that syncing continues meanwhile.
             val nowMs = SystemClock.elapsedRealtime()
-            if (vesperApp.prefsAutoUpdate && vesperApp.deviceOwner.isDeviceOwner() &&
+            if (updateJob?.isActive != true && vesperApp.prefsAutoUpdate && vesperApp.deviceOwner.isDeviceOwner() &&
                 (lastUpdateCheckElapsedMs == 0L || nowMs - lastUpdateCheckElapsedMs > 6 * 3600_000L)
             ) {
                 lastUpdateCheckElapsedMs = nowMs
-                runCatching {
-                    SelfUpdater.checkAndInstallIfNewer(this, vesperApp.deviceOwner.isDeviceOwner())
+                updateJob = scope.launch {
+                    runCatching { SelfUpdater.checkAndInstallIfNewer(this@VesperSpokeService, isDeviceOwner = true) }
+                        .onFailure { Log.w(TAG, "Update check failed: ${it.message}") }
                 }
             }
         } catch (e: Exception) {
@@ -247,11 +255,11 @@ class VesperSpokeService : Service() {
         }
     }
 
-    private fun handlePackageAdded(packageName: String) {
+    private fun handlePackageAdded(packageName: String, isNew: Boolean) {
         val state = vesperApp.refreshStatusSnapshot()
         if (!state.paired) return
-        val blocked = vesperApp.deviceOwner.suspendNewPackageIfBlocked(packageName, state)
-        if (blocked) {
+        vesperApp.deviceOwner.enforceState(state)
+        if (isNew && packageName in state.blockedPackages && packageName in vesperApp.catalog.suspendedPackages()) {
             vesperApp.core.recordAuditEvent(
                 severity = "warn",
                 action = "app_blocked",
@@ -259,7 +267,6 @@ class VesperSpokeService : Service() {
             )
             syncWakeup.trySend(Unit)
         }
-        vesperApp.deviceOwner.enforceState(state)
     }
 
     private fun applyEnforcement(state: SpokeEnforcementStateDto) {
@@ -291,7 +298,8 @@ class VesperSpokeService : Service() {
             }
             lastWarningLevel = warn
 
-            if (!state.access.allowed && isScreenActivelyUnlocked()) {
+            // Locking the screen during Android's first-time setup would leave the tablet half set up.
+            if (!state.access.allowed && isScreenActivelyUnlocked() && vesperApp.isSetupFinished()) {
                 val lockIntent = Intent(this, LockScreenActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }

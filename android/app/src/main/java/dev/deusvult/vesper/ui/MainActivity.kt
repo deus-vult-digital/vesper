@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,6 +43,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,11 +73,19 @@ import kotlinx.coroutines.withContext
 import uniffi.vesper_core.FfiPairPollOutcome
 import java.net.URLEncoder
 
+private const val CLAIM_WAIT_MS = 2 * 60_000L
+
+/** How long the Hub accepts a pairing code (`CHALLENGE_TTL_SECS` in daemon/vesperd/src/pair.rs). */
+private const val PAIR_CODE_VALID_MS = 5 * 60_000L
+
 class MainActivity : ComponentActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* optional */ }
+
+    private val parentSettingsOpen = mutableStateOf(false)
+    private val parentPinGateOpen = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,7 +99,12 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             VesperTheme {
-                VesperMainScreen(app = app, initialSuspendedPackage = suspendedPkg)
+                VesperMainScreen(
+                    app = app,
+                    initialSuspendedPackage = suspendedPkg,
+                    parentSettingsOpen = parentSettingsOpen,
+                    parentPinGateOpen = parentPinGateOpen,
+                )
             }
         }
     }
@@ -98,6 +113,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         (application as VesperApp).refreshStatusSnapshot()
     }
+
+    /** Leaving the app locks the parent settings again, so a child who opens it next needs the PIN. */
+    override fun onStop() {
+        parentSettingsOpen.value = false
+        parentPinGateOpen.value = false
+        super.onStop()
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -105,14 +127,16 @@ class MainActivity : ComponentActivity() {
 private fun VesperMainScreen(
     app: VesperApp,
     initialSuspendedPackage: String?,
+    parentSettingsOpen: MutableState<Boolean>,
+    parentPinGateOpen: MutableState<Boolean>,
 ) {
     val live by app.status.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var showParentSettings by remember { mutableStateOf(false) }
-    var showParentPinGate by remember { mutableStateOf(false) }
+    var showParentSettings by parentSettingsOpen
+    var showParentPinGate by parentPinGateOpen
     var pinUnlockTarget by remember { mutableStateOf<String?>(initialSuspendedPackage?.let { "android:$it" }) }
     var showPinUnlockDialog by remember { mutableStateOf(false) }
     var showRequestDialog by remember { mutableStateOf(initialSuspendedPackage != null) }
@@ -186,10 +210,11 @@ private fun VesperMainScreen(
                         runCatching { app.core.verifyParentPinOnly(pin) }
                     }
                     ok.onSuccess { valid ->
-                        if (valid) {
+                        // If the app was left or the dialog closed during the check, stay locked.
+                        if (valid && showParentPinGate) {
                             showParentPinGate = false
                             showParentSettings = true
-                        } else {
+                        } else if (!valid) {
                             notify("Incorrect Parent PIN.")
                         }
                     }.onFailure { notify(it.message ?: "PIN check failed") }
@@ -297,6 +322,10 @@ private fun StatusChip(label: String, color: Color) {
     )
 }
 
+private fun clearPairingCode(app: VesperApp) = app.updateStatus {
+    it.copy(pendingPairCode = null, pendingPairHubName = null, pendingPairHubUrl = null)
+}
+
 @Composable
 private fun SetupPairingSection(
     app: VesperApp,
@@ -387,24 +416,33 @@ private fun SetupPairingSection(
                         val devId = live.state.deviceId
                         onNotify("Found ${targetHub.deviceName} — click Claim in Hub Console")
 
-                        // Announce and poll for up to 2 minutes until approved.
-                        var done = false
-                        for (attempt in 0 until 40) {
-                            val announceJson = app.core.buildPairAnnounceJson(
-                                "lan",
-                                lanIp,
-                                childInput.trim().takeIf { it.isNotEmpty() },
-                                null,
-                            )
-                            withContext(Dispatchers.IO) {
-                                runCatching {
-                                    app.syncClient.postJson("${targetHub.hubUrl}/api/pair/announce", announceJson)
+                        // Announce and poll until approved. Once the Hub asks for a code, keep going while it is valid.
+                        var deadlineMs = SystemClock.elapsedRealtime() + CLAIM_WAIT_MS
+                        try {
+                            while (SystemClock.elapsedRealtime() < deadlineMs) {
+                                val result = withContext(Dispatchers.IO) {
+                                    // Any device on the LAN can answer, so a bad reply only means trying again.
+                                    runCatching {
+                                        val announceJson = app.core.buildPairAnnounceJson(
+                                            "lan",
+                                            lanIp,
+                                            childInput.trim().takeIf { it.isNotEmpty() },
+                                            null,
+                                        )
+                                        runCatching {
+                                            app.syncClient.postJson("${targetHub.hubUrl}/api/pair/announce", announceJson)
+                                        }
+                                        val pollUrl = "${targetHub.hubUrl}/api/pair/poll?device_id=${URLEncoder.encode(devId, "UTF-8")}&nonce=$nonce"
+                                        app.core.handlePairPollJson(app.syncClient.getJson(pollUrl)).also {
+                                            if (it is FfiPairPollOutcome.Approved) {
+                                                app.deviceOwner.applyAntiTamperBaseline(app.prefsPinTailscale)
+                                            }
+                                        }
+                                    }
                                 }
-                                val pollUrl = "${targetHub.hubUrl}/api/pair/poll?device_id=${URLEncoder.encode(devId, "UTF-8")}&nonce=$nonce"
-                                runCatching { app.syncClient.getJson(pollUrl) }
-                            }.onSuccess { pollJson ->
-                                when (val out = app.core.handlePairPollJson(pollJson)) {
+                                when (val out = result.getOrNull()) {
                                     is FfiPairPollOutcome.Challenge -> {
+                                        deadlineMs = SystemClock.elapsedRealtime() + PAIR_CODE_VALID_MS
                                         app.updateStatus {
                                             it.copy(
                                                 pendingPairCode = out.codeDisplay,
@@ -414,21 +452,22 @@ private fun SetupPairingSection(
                                         }
                                     }
                                     is FfiPairPollOutcome.Approved -> {
-                                        app.updateStatus {
-                                            it.copy(pendingPairCode = null, pendingPairHubName = null, pendingPairHubUrl = null)
-                                        }
+                                        // No suspension in here: refreshing removes this screen, which cancels this coroutine.
                                         app.refreshStatusSnapshot()
                                         VesperSpokeService.requestImmediateSync(context)
                                         onNotify("Paired with ${out.hubUrl}!")
-                                        done = true
+                                        return@launch
                                     }
-                                    FfiPairPollOutcome.Pending -> {}
+                                    else -> {}
                                 }
+                                delay(3_000L)
                             }
-                            if (done) break
-                            delay(3_000L)
+                            onNotify("Pairing timed out. Scan again to get a new code.")
+                        } finally {
+                            // The code only works while this loop is polling.
+                            scanningLan = false
+                            clearPairingCode(app)
                         }
-                        scanningLan = false
                     }
                 },
             ) {
@@ -465,12 +504,13 @@ private fun SetupPairingSection(
                                         val body = app.core.buildLocalAcceptJson()
                                         val resp = app.syncClient.postJson("$hUrl/api/pair/local-accept", body)
                                         app.core.handlePairPollJson(resp)
+                                        app.deviceOwner.applyAntiTamperBaseline(app.prefsPinTailscale)
                                     }
                                 }
                                 res.onSuccess {
-                                    app.updateStatus { st -> st.copy(pendingPairCode = null, pendingPairHubName = null, pendingPairHubUrl = null) }
                                     app.refreshStatusSnapshot()
                                     VesperSpokeService.requestImmediateSync(context)
+                                    clearPairingCode(app)
                                     onNotify("Pairing accepted!")
                                 }.onFailure { onNotify(it.message ?: "Local accept failed") }
                             }
@@ -486,7 +526,7 @@ private fun SetupPairingSection(
                                         app.syncClient.postJson("$hUrl/api/pair/local-reject", body)
                                     }
                                 }
-                                app.updateStatus { st -> st.copy(pendingPairCode = null, pendingPairHubName = null, pendingPairHubUrl = null) }
+                                clearPairingCode(app)
                             }
                         }) {
                             Text("Decline")
@@ -872,9 +912,12 @@ private fun ParentSettingsCard(
                     colors = ButtonDefaults.buttonColors(containerColor = VesperColors.Danger),
                     onClick = {
                         confirmDecommission = false
-                        app.deviceOwner.decommissionDeviceOwner()
-                        app.refreshStatusSnapshot()
-                        onNotify("Device Owner released.")
+                        scope.launch {
+                            val released = withContext(Dispatchers.IO) {
+                                app.deviceOwner.decommissionDeviceOwner().also { app.refreshStatusSnapshot() }
+                            }
+                            onNotify(if (released) "Device Owner released." else "Android refused part of the release. Try again.")
+                        }
                     },
                 ) {
                     Text("Release")

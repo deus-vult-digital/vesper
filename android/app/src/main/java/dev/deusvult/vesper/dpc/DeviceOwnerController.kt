@@ -6,12 +6,27 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
 import dev.deusvult.vesper.apps.AndroidAppCatalog
 import dev.deusvult.vesper.model.SpokeEnforcementStateDto
 import dev.deusvult.vesper.model.WebFilterPolicyDto
 import dev.deusvult.vesper.ui.BrowserBlockedActivity
+import kotlin.concurrent.thread
+
+data class SuspensionChanges(val release: Set<String>, val suspend: Set<String>)
+
+/**
+ * What to change so that Vesper suspends exactly [blocked]. [suspended] comes from Android, so it includes
+ * apps left suspended before a restart. [released] apps stay suspended because another app wants them so.
+ */
+fun suspensionChanges(suspended: Set<String>, blocked: Set<String>, released: Set<String>) =
+    SuspensionChanges(release = suspended - blocked - released, suspend = blocked - suspended)
+
+/** True when browsers are blocked and no rule or unlock allows one, so web links have nowhere else to go. */
+fun showsBrowserBlockedNotice(state: SpokeEnforcementStateDto): Boolean =
+    state.paired && state.blockAllBrowsers && state.appDecisions.none { it.category == "browsers" && it.allowed }
 
 /**
  * Encapsulates every Android DevicePolicyManager (Device Owner / DPC) call:
@@ -56,7 +71,14 @@ class DeviceOwnerController(
     private val admin: ComponentName
         get() = VesperAdminReceiver.componentName(context)
 
-    private var lastSuspendedPackages: Set<String> = emptySet()
+    /** Apps Vesper released that Android still reports as suspended, because another app suspended them. */
+    private var released: Set<String> = emptySet()
+    private var lastBrowserPolicies: Any? = null
+    private val privateDns = PrivateDnsUpdater(
+        nowMs = SystemClock::elapsedRealtime,
+        launch = { call -> thread(name = "vesper-private-dns") { call() } },
+        set = ::setPrivateDns,
+    )
 
     fun isDeviceOwner(): Boolean = runCatching {
         dpm.isDeviceOwnerApp(context.packageName)
@@ -76,6 +98,7 @@ class DeviceOwnerController(
      *   and Private DNS tampering
      * - Enables automatic network time and grants Vesper Lock Task privileges
      */
+    @Synchronized
     fun applyAntiTamperBaseline(pinTailscaleVpn: Boolean) {
         if (!isDeviceOwner()) return
 
@@ -87,8 +110,13 @@ class DeviceOwnerController(
             runCatching { dpm.addUserRestriction(admin, restriction) }
                 .onFailure { Log.w(TAG, "Could not add restriction $restriction: ${it.message}") }
         }
-        runCatching { dpm.setAutoTimeEnabled(admin, true) }
-        runCatching { dpm.setAutoTimeZoneEnabled(admin, true) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { dpm.setAutoTimeEnabled(admin, true) }
+            runCatching { dpm.setAutoTimeZoneEnabled(admin, true) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { dpm.setAutoTimeRequired(admin, true) }
+        }
         runCatching { dpm.setLockTaskPackages(admin, arrayOf(context.packageName)) }
 
         if (pinTailscaleVpn && catalog.isTailscaleInstalled()) {
@@ -114,25 +142,20 @@ class DeviceOwnerController(
 
     /**
      * Enforces the latest `SpokeEnforcementStateDto` from `vesper-core` onto Android OS:
-     * 1. Suspends blocked apps/browsers (including any newly installed browsers when `blockAllBrowsers` is true).
+     * 1. Suspends blocked apps/browsers and releases the rest.
      * 2. Enables/disables `BrowserBlockedActivity` so links tapped in Mattermost show a clean Vesper notice.
      * 3. Pushes Managed Browser Policies (`URLBlocklist`, SafeSearch, No Incognito, No DoH).
      * 4. Locks Private DNS (DoT) hostname without colliding with Tailscale VPN.
      */
+    @Synchronized
     fun enforceState(state: SpokeEnforcementStateDto) {
-        toggleBrowserBlockedStub(state.paired && state.blockAllBrowsers)
+        toggleBrowserBlockedStub(showsBrowserBlockedNotice(state))
 
         if (!isDeviceOwner()) return
 
         val desiredBlocked = state.blockedPackages
             .filterNot { catalog.isProtectedPackage(it) }
-            .toMutableSet()
-
-        if (state.blockAllBrowsers) {
-            desiredBlocked.addAll(
-                catalog.discoverBrowserPackages().filterNot { catalog.isProtectedPackage(it) }
-            )
-        }
+            .toSet()
 
         val reasonsByPkg = state.appDecisions.associate { it.packageId to (it.reason ?: "Blocked by Vesper parent policy.") }
         applyPackageSuspensions(desiredBlocked, reasonsByPkg)
@@ -141,51 +164,21 @@ class DeviceOwnerController(
             blockedDomains = state.effectiveBlockedDomains,
             allowedDomains = state.effectiveAllowedDomains,
         )
-        applyPrivateDns(
-            hostname = if (state.webPolicy.enabled) state.webPolicy.dnsHostname else null
-        )
-    }
-
-    /**
-     * Called immediately from `PackageInstallReceiver` on `ACTION_PACKAGE_ADDED`.
-     * Closes the "download Opera/Firefox from Play Store" bypass within milliseconds.
-     */
-    fun suspendNewPackageIfBlocked(packageName: String, state: SpokeEnforcementStateDto): Boolean {
-        if (!isDeviceOwner() || catalog.isProtectedPackage(packageName)) return false
-        val shouldBlock = (state.blockAllBrowsers && catalog.isBrowserPackage(packageName)) ||
-            packageName in state.blockedPackages
-        if (!shouldBlock) return false
-        runCatching {
-            dpm.setPackagesSuspended(admin, arrayOf(packageName), true)
-            lastSuspendedPackages = lastSuspendedPackages + packageName
-        }.onFailure {
-            Log.w(TAG, "Failed instant suspend of $packageName: ${it.message}")
-            return false
-        }
-        return true
+        val dnsHost = if (state.webPolicy.enabled) state.webPolicy.dnsHostname else null
+        privateDns.want(dnsHost?.trim()?.takeIf { it.isNotEmpty() })
     }
 
     private fun applyPackageSuspensions(
         desiredBlocked: Set<String>,
         reasonsByPkg: Map<String, String>,
     ) {
-        val toUnsuspend = lastSuspendedPackages - desiredBlocked
-        if (toUnsuspend.isNotEmpty()) {
-            runCatching {
-                dpm.setPackagesSuspended(admin, toUnsuspend.toTypedArray(), false)
-            }.onFailure {
-                Log.w(TAG, "Unsuspend failed: ${it.message}")
-            }
-        }
-
-        val toSuspend = desiredBlocked - lastSuspendedPackages
-        if (toSuspend.isNotEmpty()) {
-            runCatching {
-                dpm.setPackagesSuspended(admin, toSuspend.toTypedArray(), true)
-            }.onFailure {
-                Log.w(TAG, "Suspend failed: ${it.message}")
-            }
-        }
+        val suspended = runCatching { catalog.suspendedPackages() }
+            .onFailure { Log.w(TAG, "Could not list suspended apps: ${it.message}") }
+            .getOrDefault(emptySet())
+        val changes = suspensionChanges(suspended, desiredBlocked, released)
+        val accepted = changes.release - setSuspended(changes.release, false)
+        released = released.intersect(suspended) + accepted - desiredBlocked
+        setSuspended(changes.suspend, true)
 
         // Update user-facing message shown when tapping a suspended app icon.
         if (desiredBlocked.isNotEmpty()) {
@@ -198,7 +191,17 @@ class DeviceOwnerController(
                 dpm.setShortSupportMessage(admin, message)
             }
         }
-        lastSuspendedPackages = desiredBlocked
+    }
+
+    /** Returns the apps Android did not change. They are tried again on the next tick. */
+    private fun setSuspended(packages: Set<String>, suspended: Boolean): Set<String> {
+        if (packages.isEmpty()) return emptySet()
+        return runCatching {
+            dpm.setPackagesSuspended(admin, packages.toTypedArray(), suspended).toSet()
+        }.getOrElse {
+            Log.w(TAG, "setPackagesSuspended($suspended) failed: ${it.message}")
+            packages
+        }
     }
 
     fun toggleBrowserBlockedStub(enabled: Boolean) {
@@ -227,7 +230,8 @@ class DeviceOwnerController(
         blockedDomains: List<String>,
         allowedDomains: List<String>,
     ) {
-        if (!isDeviceOwner()) return
+        val wanted = Triple(policy, blockedDomains, allowedDomains)
+        if (!isDeviceOwner() || wanted == lastBrowserPolicies) return
 
         val shouldApply = policy.applyBrowserPolicies || blockedDomains.isNotEmpty() || allowedDomains.isNotEmpty()
         val chromiumBundle = Bundle().apply {
@@ -251,11 +255,14 @@ class DeviceOwnerController(
             }
         }
 
-        for (pkg in CHROMIUM_MANAGED_BROWSERS) {
-            runCatching {
-                dpm.setApplicationRestrictions(admin, pkg, chromiumBundle)
+        var allApplied = true
+        fun restrict(pkg: String, restrictions: Bundle) {
+            runCatching { dpm.setApplicationRestrictions(admin, pkg, restrictions) }.onFailure {
+                Log.w(TAG, "Browser policy for $pkg failed: ${it.message}")
+                allApplied = false
             }
         }
+        for (pkg in CHROMIUM_MANAGED_BROWSERS) restrict(pkg, chromiumBundle)
 
         // Firefox on Android honors enterprise policy keys under setApplicationRestrictions.
         val firefoxBundle = Bundle().apply {
@@ -271,26 +278,22 @@ class DeviceOwnerController(
                 putString("DNSOverHTTPS", """{"Enabled":false,"Locked":true}""")
             }
         }
-        runCatching {
-            dpm.setApplicationRestrictions(admin, FIREFOX_PACKAGE, firefoxBundle)
-        }
+        restrict(FIREFOX_PACKAGE, firefoxBundle)
+        if (allApplied) lastBrowserPolicies = wanted
     }
 
-    fun applyPrivateDns(hostname: String?) {
-        if (!isDeviceOwner()) return
-        val clean = hostname?.trim()?.takeIf { it.isNotEmpty() }
-        runCatching {
-            if (clean != null) {
-                val rc = dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, clean)
-                if (rc != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR) {
-                    Log.w(TAG, "setGlobalPrivateDnsModeSpecifiedHost($clean) returned $rc")
-                }
-            } else {
-                dpm.setGlobalPrivateDnsModeOpportunistic(admin)
-            }
-        }.onFailure {
-            Log.w(TAG, "applyPrivateDns($clean) failed: ${it.message}")
+    /** Can take minutes when [host] is set, because Android connects to the server first. */
+    private fun setPrivateDns(host: String?): Boolean = runCatching {
+        val rc = if (host != null) {
+            dpm.setGlobalPrivateDnsModeSpecifiedHost(admin, host)
+        } else {
+            dpm.setGlobalPrivateDnsModeOpportunistic(admin)
         }
+        if (rc != DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR) Log.w(TAG, "Setting Private DNS to $host returned $rc")
+        rc == DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR
+    }.getOrElse {
+        Log.w(TAG, "Setting Private DNS to $host failed: ${it.message}")
+        false
     }
 
     fun lockScreenNow() {
@@ -301,33 +304,38 @@ class DeviceOwnerController(
     /**
      * Clean parent-initiated teardown: unsuspends all apps, clears anti-tamper restrictions,
      * reverts Private DNS, unpins Tailscale VPN, and releases Device Owner so the tablet can
-     * be handed off or uninstalled cleanly.
+     * be handed off or uninstalled cleanly. Returns false if Vesper is still Device Owner afterwards.
      */
-    fun decommissionDeviceOwner() {
+    @Synchronized
+    fun decommissionDeviceOwner(): Boolean {
         toggleBrowserBlockedStub(false)
-        if (!isDeviceOwner()) return
+        if (!isDeviceOwner()) return true
 
-        if (lastSuspendedPackages.isNotEmpty()) {
-            runCatching { dpm.setPackagesSuspended(admin, lastSuspendedPackages.toTypedArray(), false) }
-            lastSuspendedPackages = emptySet()
-        }
-        val browsers = catalog.discoverBrowserPackages()
-        if (browsers.isNotEmpty()) {
-            runCatching { dpm.setPackagesSuspended(admin, browsers.toTypedArray(), false) }
-        }
+        // Only the Device Owner can release these apps, so stay Device Owner unless every one is released.
+        val suspended = runCatching { catalog.suspendedPackages() }.getOrNull() ?: return false
+        if (setSuspended(suspended, false).isNotEmpty()) return false
+        released = emptySet()
+        lastBrowserPolicies = null
         for (pkg in CHROMIUM_MANAGED_BROWSERS + FIREFOX_PACKAGE) {
             runCatching { dpm.setApplicationRestrictions(admin, pkg, Bundle()) }
         }
-        runCatching { dpm.setGlobalPrivateDnsModeOpportunistic(admin) }
         runCatching { dpm.setAlwaysOnVpnPackage(admin, null, false) }
         runCatching { dpm.setUninstallBlocked(admin, context.packageName, false) }
         runCatching { dpm.setUninstallBlocked(admin, AndroidAppCatalog.TAILSCALE_PACKAGE, false) }
         for (restriction in ANTI_TAMPER_RESTRICTIONS) {
             runCatching { dpm.clearUserRestriction(admin, restriction) }
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            runCatching { dpm.setAutoTimeRequired(admin, false) }
+        }
+        // Last, so that a slow earlier call has the least chance to set the old host again.
+        privateDns.want(null)
+        setPrivateDns(null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             @Suppress("DEPRECATION")
             runCatching { dpm.clearDeviceOwnerApp(context.packageName) }
         }
+        return !isDeviceOwner()
     }
 }

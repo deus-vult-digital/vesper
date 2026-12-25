@@ -219,6 +219,13 @@ class AndroidAppCatalog(private val context: Context) {
         return apps
     }
 
+    /** Apps Android reports as suspended, by Vesper or another app, leaving out those Vesper never suspends. */
+    fun suspendedPackages(): Set<String> =
+        pm.getInstalledApplications(0)
+            .filter { it.flags and ApplicationInfo.FLAG_SUSPENDED != 0 }
+            .map { it.packageName }
+            .filterTo(mutableSetOf()) { it != context.packageName && it !in PROTECTED_SYSTEM_PACKAGES }
+
     private val foreground = ForegroundTracker { start, end ->
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
         val events = usm?.queryEvents(start, end)

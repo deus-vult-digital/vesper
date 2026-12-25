@@ -54,8 +54,12 @@ object SelfUpdater {
         return a3 > b3
     }
 
+    /** One at a time, because the service and the "Check APK Update" button download to the same file. */
+    @Synchronized
     fun checkAndInstallIfNewer(context: Context, isDeviceOwner: Boolean): UpdateCheckResult {
         val current = BuildConfig.VERSION_NAME
+        // An update restarts Vesper, which can leave the previous download behind.
+        context.cacheDir.listFiles { f -> f.name.startsWith("vesper-android-") }?.forEach { it.delete() }
         val req = Request.Builder()
             .url(RELEASES_API)
             .header("Accept", "application/vnd.github+json")
@@ -97,14 +101,17 @@ object SelfUpdater {
             ?: return UpdateCheckResult(current, latest, true, false, "Invalid .sha256 file")
 
         val apkFile = File(context.cacheDir, "vesper-android-$latest.apk")
-        downloadToFile(apkUrl, apkFile)
-        val actualSha = sha256Hex(apkFile)
-        if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+        try {
+            downloadToFile(apkUrl, apkFile)
+            val actualSha = sha256Hex(apkFile)
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                return UpdateCheckResult(current, latest, true, false, "SHA-256 mismatch; aborted update")
+            }
+            installApkViaSession(context, apkFile)
+        } finally {
+            // Android's install session has its own copy by now.
             apkFile.delete()
-            return UpdateCheckResult(current, latest, true, false, "SHA-256 mismatch; aborted update")
         }
-
-        installApkViaSession(context, apkFile)
         val mode = if (isDeviceOwner) "Installing v$latest silently (Device Owner)" else "Downloaded v$latest (tap to confirm)"
         return UpdateCheckResult(current, latest, true, true, mode)
     }

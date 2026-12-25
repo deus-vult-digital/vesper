@@ -1,5 +1,6 @@
 package dev.deusvult.vesper
 
+import dev.deusvult.vesper.dpc.showsBrowserBlockedNotice
 import dev.deusvult.vesper.model.HeartbeatApplyResultDto
 import dev.deusvult.vesper.model.SpokeEnforcementStateDto
 import dev.deusvult.vesper.model.VesperJson
@@ -139,6 +140,23 @@ class VesperSpokeCoreJniTest {
             assertTrue("Firefox must be blocked", "org.mozilla.firefox" in snap.blockedPackages)
             assertFalse("Mattermost must stay allowed", "com.mattermost.rn" in snap.blockedPackages)
             assertFalse("Duolingo must stay allowed", "com.duolingo" in snap.blockedPackages)
+
+            assertTrue(showsBrowserBlockedNotice(snap))
+
+            // A rule allowing Chrome wins over "block all browsers", so links can open there.
+            val allowChrome = """{"id": "rule-chrome", "child_uid": 1001, "label": "Chrome", "match_type": "android_package",
+                "match_value": "com.android.chrome", "action": "allow", "daily_limit_mins": null,
+                "allowed_day_mask": null, "allowed_window": null},"""
+            val withChrome = VesperJson.decodeFromString(
+                HeartbeatApplyResultDto.serializer(),
+                core.applyHeartbeatResponseJson(
+                    hubResponseJson.replace("\"app_rules\": [", "\"app_rules\": [$allowChrome"),
+                    sampleInstalledApps,
+                ),
+            ).state
+            assertTrue(withChrome.blockAllBrowsers)
+            assertEquals(listOf("org.mozilla.firefox"), withChrome.blockedPackages)
+            assertFalse(showsBrowserBlockedNotice(withChrome))
 
             // Record 60s of Mattermost usage and verify per-app + pooled tracking increments.
             val tickedJson = core.recordTickJson(

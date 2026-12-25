@@ -89,6 +89,10 @@ class VesperApp : Application() {
         return parsed
     }
 
+    /** False while Android's first-time setup screens are still open. */
+    fun isSetupFinished(): Boolean =
+        Settings.Global.getInt(contentResolver, Settings.Global.DEVICE_PROVISIONED, 1) != 0
+
     fun updateStatus(transform: (LiveAppStatus) -> LiveAppStatus) {
         _status.update(transform)
     }

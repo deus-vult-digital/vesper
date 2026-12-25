@@ -3,8 +3,12 @@ package dev.deusvult.vesper
 import android.content.pm.ApplicationInfo
 import dev.deusvult.vesper.apps.AndroidAppCatalog
 import dev.deusvult.vesper.apps.ForegroundTracker
+import dev.deusvult.vesper.dpc.PrivateDnsUpdater
+import dev.deusvult.vesper.dpc.SuspensionChanges
+import dev.deusvult.vesper.dpc.suspensionChanges
 import dev.deusvult.vesper.sync.SelfUpdater
 import dev.deusvult.vesper.sync.SyncClient
+import dev.deusvult.vesper.sync.TickClock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -37,6 +41,71 @@ class AndroidSpokeHelpersTest {
         assertEquals("game", restarted.packageAt(2 * hour + 1_000L))
         opened += "chat" to 2 * hour + 3_000L
         assertEquals("chat", restarted.packageAt(2 * hour + 6_000L))
+
+        // Going to the home screen ends the game.
+        opened += "launcher" to 2 * hour + 7_000L
+        assertEquals("launcher", restarted.packageAt(2 * hour + 11_000L))
+        assertEquals("launcher", restarted.packageAt(2 * hour + 60_000L))
+    }
+
+    @Test
+    fun slowTicksLoseNoTime() {
+        val clock = TickClock(0L)
+        // 100 ticks of 5.4 seconds are 540 seconds, not 500.
+        assertEquals(540L, (1..100L).sumOf { clock.elapsedSecs(it * 5_400L) })
+    }
+
+    @Test
+    fun privateDnsIsSetOnlyOnChangeOrAfterAFailure() {
+        var now = 0L
+        var works = false
+        val calls = mutableListOf<String?>()
+        val dns = PrivateDnsUpdater(nowMs = { now }, launch = { it() }, set = { calls += it; works })
+
+        dns.want("family.example")
+        now = PrivateDnsUpdater.RETRY_MS - 1
+        dns.want("family.example")
+        assertEquals("a failure is not retried early", listOf<String?>("family.example"), calls)
+
+        works = true
+        now = PrivateDnsUpdater.RETRY_MS
+        dns.want("family.example")
+        now *= 10
+        dns.want("family.example")
+        assertEquals("one retry, then nothing", listOf<String?>("family.example", "family.example"), calls)
+
+        dns.want(null)
+        dns.want(null)
+        assertEquals("clearing is one call", listOf("family.example", "family.example", null), calls)
+    }
+
+    @Test
+    fun aSlowOldPrivateDnsCallDoesNotReplaceANewerSetting() {
+        val running = mutableListOf<() -> Unit>()
+        var setting: String? = "unset"
+        val dns = PrivateDnsUpdater(nowMs = { 0L }, launch = { running += it }, set = { setting = it; true })
+
+        dns.want("old.example")
+        dns.want(null)
+        assertEquals("want does not wait for Android", "unset", setting)
+        running[1]()
+        running[0]()
+        assertEquals("old.example", setting)
+        running[2]()
+        assertNull(setting)
+        assertEquals(3, running.size)
+    }
+
+    @Test
+    fun appsLeftSuspendedBeforeARestartAreReleased() {
+        assertEquals(
+            SuspensionChanges(release = setOf("left.over"), suspend = setOf("new.game")),
+            suspensionChanges(
+                suspended = setOf("left.over", "chrome", "other.owner"),
+                blocked = setOf("chrome", "new.game"),
+                released = setOf("other.owner"),
+            ),
+        )
     }
 
     @Test

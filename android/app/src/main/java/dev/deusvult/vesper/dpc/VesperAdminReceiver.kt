@@ -33,30 +33,18 @@ class VesperAdminReceiver : DeviceAdminReceiver() {
 
         fun componentName(context: Context): ComponentName =
             ComponentName(context.applicationContext, VesperAdminReceiver::class.java)
-    }
 
-    override fun onEnabled(context: Context, intent: Intent) {
-        super.onEnabled(context, intent)
-        Log.i(TAG, "Vesper Device Admin enabled")
-        val app = context.applicationContext as? VesperApp ?: return
-        app.deviceOwner.applyAntiTamperBaseline(pinTailscaleVpn = app.prefsPinTailscale)
-        VesperSpokeService.start(context)
-    }
-
-    override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
-        super.onProfileProvisioningComplete(context, intent)
-        Log.i(TAG, "Device Owner QR provisioning complete")
-        val app = context.applicationContext as? VesperApp ?: return
-        val extras = intent.getParcelableExtra<PersistableBundle>(
-            DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE
-        )
-        if (extras != null) {
+        /** Pairs from the QR code's extras. Does nothing once paired, because Android may deliver them twice. */
+        fun applyProvisioningExtras(app: VesperApp, intent: Intent) {
+            val extras = intent.getParcelableExtra<PersistableBundle>(
+                DevicePolicyManager.EXTRA_PROVISIONING_ADMIN_EXTRAS_BUNDLE
+            )
+            if (extras == null || app.refreshStatusSnapshot().paired) return
             val hubUrl = extras.getString(EXTRA_HUB_URL)?.trim().orEmpty()
             val syncToken = extras.getString(EXTRA_SYNC_TOKEN)?.trim().orEmpty()
             val devName = extras.getString(EXTRA_DEVICE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
             val childUser = extras.getString(EXTRA_CHILD_USERNAME)?.trim()?.takeIf { it.isNotEmpty() }
-            val pinTailscale = extras.getBoolean(EXTRA_TAILSCALE_ALWAYS_ON, false)
-            app.prefsPinTailscale = pinTailscale
+            app.prefsPinTailscale = extras.getBoolean(EXTRA_TAILSCALE_ALWAYS_ON, false)
             if (hubUrl.isNotEmpty() && syncToken.isNotEmpty()) {
                 runCatching {
                     app.core.configureManualPairing(hubUrl, syncToken, devName, childUser)
@@ -65,6 +53,33 @@ class VesperAdminReceiver : DeviceAdminReceiver() {
                 }
             }
         }
+    }
+
+    override fun onEnabled(context: Context, intent: Intent) {
+        super.onEnabled(context, intent)
+        Log.i(TAG, "Vesper Device Admin enabled")
+        protectTablet(context)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        // `dpm set-device-owner` calls onEnabled first, while Vesper is not Device Owner yet.
+        if (intent.action == DevicePolicyManager.ACTION_DEVICE_OWNER_CHANGED) protectTablet(context)
+    }
+
+    private fun protectTablet(context: Context) {
+        val app = context.applicationContext as? VesperApp ?: return
+        // During factory-reset setup this waits for PolicyComplianceActivity: starting services earlier can break setup.
+        if (!app.deviceOwner.isDeviceOwner() || !app.isSetupFinished()) return
+        app.deviceOwner.applyAntiTamperBaseline(pinTailscaleVpn = app.prefsPinTailscale)
+        runCatching { VesperSpokeService.start(context) }
+    }
+
+    override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
+        super.onProfileProvisioningComplete(context, intent)
+        Log.i(TAG, "Device Owner QR provisioning complete")
+        val app = context.applicationContext as? VesperApp ?: return
+        applyProvisioningExtras(app, intent)
         app.deviceOwner.applyAntiTamperBaseline(pinTailscaleVpn = app.prefsPinTailscale)
         VesperSpokeService.start(context)
 
