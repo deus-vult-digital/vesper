@@ -1,0 +1,731 @@
+// End-to-end household test: runs a real Hub and a real kid's laptop as two isolated "machines"
+// (own hostname, accounts, /etc, /run and /var/lib, on a private network) and drives every feature
+// through what families use: `vesperctl`, the Guardian Console HTTP API, pairing, sync and the login gate.
+//
+//   cargo build --manifest-path daemon/Cargo.toml && node tests/e2e.mjs
+//
+// Needs Linux, `sudo` and Node 22+. Nothing outside a temporary directory is changed.
+// Mix versions to check upgrades: VESPER_HUB_BIN=<dir> and VESPER_KID_BIN=<dir> pick each machine's
+// binaries, and VESPER_UPGRADE_BIN=<dir> restarts both machines on newer binaries at the end.
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const self = fileURLToPath(import.meta.url);
+const root = path.resolve(path.dirname(self), '..');
+const defaultBin = path.join(root, 'daemon/target/debug');
+const LAN_IP = '192.168.77.1';
+const HUB_URL = `http://${LAN_IP}:8480`;
+const PIN = '482915';
+const OWNER = 'pat@example.com';
+
+if (!process.env.VESPER_E2E_INNER) {
+  const keep = ['VESPER_HUB_BIN', 'VESPER_KID_BIN', 'VESPER_UPGRADE_BIN'].filter((k) => process.env[k]).map((k) => `${k}=${path.resolve(process.env[k])}`);
+  const net = `ip link set lo up && ip link add home0 type dummy && ip addr add ${LAN_IP}/24 dev home0 && ip link set home0 up && exec "$@"`;
+  const r = spawnSync('sudo', ['-n', 'env', 'VESPER_E2E_INNER=1', ...keep, 'unshare', '--net', 'bash', '-c', net, 'e2e', process.execPath, '--test-reporter=spec', self], { stdio: 'inherit' });
+  process.exit(r.status ?? 1);
+}
+
+const PAM_PROBE = `
+import ctypes, sys
+pam = ctypes.CDLL("libpam.so.0")
+conv, handle = (ctypes.c_void_p * 2)(), ctypes.c_void_p()
+pam.pam_start(b"vesper-e2e", sys.argv[1].encode(), ctypes.byref(conv), ctypes.byref(handle))
+print(pam.pam_acct_mgmt(handle, 0))
+`;
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vesper-e2e-'));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function until(what, fn, timeoutMs = 25000) {
+  const end = Date.now() + timeoutMs;
+  let last;
+  while (Date.now() < end) {
+    try { last = await fn(); if (last) return last; } catch (e) { last = e; }
+    await sleep(150);
+  }
+  assert.fail(`Timed out waiting for ${what}; last: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+}
+
+class Machine {
+  constructor(name, users, binDir, daemonArgs) {
+    Object.assign(this, { name, daemonArgs, dir: path.join(tmp, name) });
+    for (const d of ['bin', 'home', 'lib']) fs.mkdirSync(path.join(this.dir, d), { recursive: true });
+    execFileSync('cp', ['-a', '/etc', path.join(this.dir, 'etc')]);
+    const accounts = users.map(([u, uid]) => `${u}:x:${uid}:${uid}::/home/${u}:/bin/bash\n`).join('');
+    const admins = users.filter(([, , admin]) => admin).map(([u]) => u).join(',');
+    fs.writeFileSync(path.join(this.dir, 'etc/hostname'), `${name}\n`);
+    fs.writeFileSync(path.join(this.dir, 'etc/passwd'), `root:x:0:0:root:/root:/bin/bash\n${accounts}`);
+    fs.writeFileSync(path.join(this.dir, 'etc/shadow'), ['root', ...users.map(([u]) => u)].map((u) => `${u}:*:20000:0:99999:7:::\n`).join(''));
+    fs.writeFileSync(path.join(this.dir, 'etc/group'), `root:x:0:\nsudo:x:27:${admins}\n${users.map(([u, uid]) => `${u}:x:${uid}:\n`).join('')}`);
+    for (const [u, uid] of users) { fs.mkdirSync(path.join(this.dir, 'home', u)); fs.chownSync(path.join(this.dir, 'home', u), uid, uid); }
+    this.install(binDir);
+    fs.writeFileSync(path.join(this.dir, 'bin/systemctl'), '#!/bin/sh\n', { mode: 0o755 });
+    fs.cpSync(path.join(root, 'packaging'), path.join(this.dir, 'lib/src/packaging'), { recursive: true });
+    const setup = `mount --bind ${this.dir}/bin /usr/local/bin && mount --bind ${this.dir}/etc /etc && mount --bind ${this.dir}/lib /var/lib && mount --bind ${this.dir}/home /home && mount -t tmpfs run /run && hostname ${name} && echo $$ > ${this.dir}/pid && exec sleep infinity`;
+    this.keeper = spawn('unshare', ['--mount', '--uts', 'bash', '-c', setup], { stdio: 'inherit' });
+  }
+  install(binDir) {
+    for (const b of ['vesperd', 'vesperctl', 'vesper-pam-check']) {
+      const dest = path.join(this.dir, 'bin', b);
+      fs.rmSync(dest, { force: true });
+      fs.copyFileSync(path.join(binDir, b), dest);
+      fs.chmodSync(dest, 0o755);
+    }
+  }
+  wrap(user, cmd) {
+    const as = user === 'root' ? ['env', 'HOME=/root'] : ['setpriv', `--reuid=${user}`, `--regid=${user}`, '--init-groups', '--reset-env'];
+    return ['nsenter', ['-t', this.pid, '-m', '-u', '--', ...as, ...cmd]];
+  }
+  async start() {
+    this.pid ??= await until(`${this.name} to boot`, () => fs.existsSync(`${this.dir}/pid`) && fs.readFileSync(`${this.dir}/pid`, 'utf8').trim());
+    const log = fs.openSync(path.join(this.dir, 'vesperd.log'), 'a');
+    this.daemon = spawn(...this.wrap('root', ['vesperd', '--dry-run', '--tick-secs', '1', ...this.daemonArgs]), { stdio: ['ignore', log, log] });
+    await until(`${this.name} vesperd`, () => this.run('root', ['vesperctl', '--local', 'ping']).code === 0);
+  }
+  async stop() {
+    const exited = new Promise((r) => this.daemon.once('exit', r));
+    this.daemon.kill('SIGTERM');
+    await exited;
+  }
+  run(user, cmd, { input = '', env = {} } = {}) {
+    const [bin, args] = this.wrap(user, ['env', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...cmd]);
+    const r = spawnSync(bin, args, { input, encoding: 'utf8', timeout: 30000 });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  }
+  /** Runs vesperctl as `user`; returns its human output and fails the test when the command fails. */
+  ctl(user, args, opts) {
+    const r = this.run(user, ['vesperctl', ...args], opts);
+    assert.equal(r.code, 0, `${this.name}/${user}: vesperctl ${args.join(' ')} failed: ${r.err}`);
+    return r.out;
+  }
+  /** Same command with --json; returns the response payload. */
+  json(user, args, opts) {
+    const { data } = JSON.parse(this.ctl(user, ['--json', ...args], opts));
+    return data.payload;
+  }
+  refused(user, args, pattern, opts) {
+    const r = this.run(user, ['vesperctl', ...args], opts);
+    assert.notEqual(r.code, 0, `${this.name}/${user}: vesperctl ${args.join(' ')} should have been refused`);
+    assert.match(r.err, pattern);
+  }
+  login(user) { return this.run('root', ['vesper-pam-check', '--user', user]); }
+  /** Asks the system's own PAM library whether `user` may log in; 0 means yes. */
+  pamLogin(user) {
+    fs.writeFileSync(path.join(this.dir, 'etc/pam.d/vesper-e2e'), 'account include common-account\n');
+    return Number(this.run('root', ['python3', '-c', PAM_PROBE, user]).out);
+  }
+}
+
+/** One HTTP request, over TCP or the Hub's Tailscale Serve socket. */
+function request(method, url, { body, headers = {}, socketPath } = {}) {
+  return new Promise((resolve, reject) => {
+    const raw = body === undefined ? undefined : Buffer.isBuffer(body) ? body : JSON.stringify(body);
+    const h = { ...(method === 'GET' ? {} : { 'X-Vesper-Requested-With': 'fetch', 'Content-Type': 'application/json', 'Content-Length': raw ? Buffer.byteLength(raw) : 0 }), ...headers };
+    const req = http.request(url, { method, headers: h, socketPath }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString();
+        let json;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(raw);
+  });
+}
+
+let hub, kid, cookie;
+/** Guardian Console call with the signed-in parent's session; fails the test unless it succeeds. */
+async function web(method, route, body) {
+  const r = await request(method, `http://127.0.0.1:8480${route}`, { body, headers: { Cookie: cookie } });
+  assert.equal(r.status, 200, `${method} ${route} -> ${r.status} ${r.text.slice(0, 300)}`);
+  return r.json?.data?.payload ?? r.json ?? r.text;
+}
+async function signIn() {
+  const r = await until('console sign-in', async () => { const res = await request('POST', 'http://127.0.0.1:8480/api/auth/login', { body: { pin: PIN } }); return res.status === 200 && res; });
+  cookie = r.headers['set-cookie'][0].split(';')[0];
+}
+const overviewKid = async (u) => (await web('GET', '/api/overview')).children.find((c) => c.status.child.username === u);
+const kidStatus = (u = 'alex') => kid.json(u, ['--local', 'status']).children[0];
+
+before(async () => {
+  hub = new Machine('hub', [['pat', 3000, true]], process.env.VESPER_HUB_BIN || defaultBin, ['--headless']);
+  kid = new Machine('kid-pc', [['sam', 3000, true], ['alex', 3001], ['leo', 3002]], process.env.VESPER_KID_BIN || defaultBin, ['--no-local-web', '--sync-interval-secs', '1']);
+  await hub.start();
+  await kid.start();
+});
+
+after(() => {
+  for (const m of [hub, kid]) { m?.daemon?.kill('SIGKILL'); m?.keeper?.kill('SIGKILL'); }
+  if (process.exitCode && process.env.CI) for (const m of [hub, kid]) console.error(`--- ${m.name}\n${fs.readFileSync(`${m.dir}/vesperd.log`, 'utf8').slice(-4000)}`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+// --- Setting up the Hub -------------------------------------------------------------------------
+
+test('parent claims the Hub, sets a PIN and turns on Home Wi-Fi access', async () => {
+  hub.refused('pat', ['setup', 'lan', '--enable'], /PIN/i);
+  hub.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat', '--tailscale-login', OWNER]);
+  hub.refused('pat', ['pin', 'set'], /PIN/i, { input: '12\n' });
+  hub.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
+  hub.ctl('pat', ['setup', 'lan', '--enable']);
+  const s = hub.json('pat', ['setup', 'status']);
+  assert.equal(s.owner.display_name, 'Pat');
+  assert.equal(s.pin_configured, true);
+  assert.equal(s.web_access.lan_enabled, true);
+  assert.deepEqual(s.web_access.lan_urls, [HUB_URL]);
+  await until('LAN console', async () => (await request('GET', `${HUB_URL}/api/pair/hub`)).status === 200);
+});
+
+test('parent signs in to the console with a PIN, or from the desktop with a one-time ticket', async () => {
+  const base = 'http://127.0.0.1:8480';
+  assert.equal((await request('GET', `${base}/api/overview`)).status, 401);
+  assert.equal((await request('POST', `${base}/api/auth/login`, { body: { pin: '000000' } })).status, 401);
+  const ok = await request('POST', `${base}/api/auth/login`, { body: { pin: PIN } });
+  assert.equal(ok.status, 200);
+  const pinCookie = ok.headers['set-cookie'][0];
+  assert.match(pinCookie, /HttpOnly/);
+  assert.match(pinCookie, /SameSite=Strict/);
+
+  const { ticket } = hub.json('pat', ['setup', 'web-ticket']);
+  const viaTicket = await request('POST', `${base}/api/auth/ticket`, { body: { ticket } });
+  assert.equal(viaTicket.status, 200);
+  assert.equal((await request('POST', `${base}/api/auth/ticket`, { body: { ticket } })).status, 401, 'a ticket works once');
+  cookie = viaTicket.headers['set-cookie'][0].split(';')[0];
+  assert.equal((await request('GET', `${base}/api/auth/status`, { headers: { Cookie: cookie } })).json.authenticated, true);
+
+  const signedOut = pinCookie.split(';')[0];
+  await request('POST', `${base}/api/auth/logout`, { headers: { Cookie: signedOut } });
+  assert.equal((await request('GET', `${base}/api/overview`, { headers: { Cookie: signedOut } })).status, 401, 'sign out ends the session');
+  assert.match(hub.ctl('pat', ['console-url', '--route', 'rules']), /^http:\/\/127\.0\.0\.1:8480\/.*ticket=.*rules/s);
+});
+
+test('console is served with its app files, and refuses cross-site calls', async () => {
+  for (const [file, type] of [['/', 'text/html'], ['/app.js', 'javascript'], ['/app.css', 'text/css'], ['/sw.js', 'javascript'], ['/manifest.webmanifest', 'manifest'], ['/icon.svg', 'svg']]) {
+    const r = await request('GET', `http://127.0.0.1:8480${file}`);
+    assert.equal(r.status, 200, file);
+    assert.ok(r.headers['content-type'].includes(type), `${file}: ${r.headers['content-type']}`);
+  }
+  const evil = await request('POST', 'http://127.0.0.1:8480/api/family/pause', { headers: { Cookie: cookie, Origin: 'https://evil.example' } });
+  assert.equal(evil.status, 403);
+});
+
+test('Tailscale access lets in the owner and co-guardians only', async () => {
+  const as = (login) => request('GET', 'http://hub/api/overview', { socketPath: `/proc/${hub.pid}/root/run/vesper/web.sock`, headers: login ? { 'Tailscale-User-Login': login } : {} });
+  assert.equal((await as(OWNER)).status, 200);
+  assert.equal((await as('robin@example.com')).status, 403);
+  assert.equal((await as()).status, 403);
+  hub.ctl('pat', ['setup', 'guardian', 'add', 'robin@example.com']);
+  assert.equal((await as('robin@example.com')).status, 200);
+  hub.ctl('pat', ['setup', 'guardian', 'remove', 'robin@example.com']);
+  assert.equal((await as('robin@example.com')).status, 403);
+  await web('POST', '/api/setup/guardians', { login: 'robin@example.com' });
+  assert.equal((await as('robin@example.com')).status, 200);
+  await web('DELETE', '/api/setup/guardians/robin%40example.com');
+  assert.equal((await as('robin@example.com')).status, 403);
+});
+
+// --- Pairing the kid's laptop -------------------------------------------------------------------
+
+const waiting = async () => (await web('GET', '/api/pair/unclaimed')).devices.find((d) => d.hostname === 'kid-pc');
+
+test("a kid's new laptop shows up on the Hub, and can decline a claim", async () => {
+  kid.ctl('sam', ['setup', 'join', HUB_URL]);
+  const dev = await until('kid-pc to appear', waiting);
+  assert.deepEqual(dev.candidate_users.map((c) => c.username).sort(), ['alex', 'leo']);
+  assert.match(hub.ctl('pat', ['sync', 'unclaimed']), /kid-pc/);
+
+  await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: ['alex'], prefer_lan: true });
+  const first = await until('claim prompt', () => { const c = kid.json('sam', ['setup', 'pair-code']); return c.code && c.challenge_hub_name && c; });
+  assert.match(first.code.replace(/\D/g, ''), /^\d{6}$/);
+  kid.ctl('sam', ['setup', 'pair-reject']);
+  await sleep(1500);
+  assert.equal(kid.json('sam', ['sync', 'status']).role, 'standalone');
+  assert.equal(hub.json('pat', ['kid', 'list']).children.length, 0);
+});
+
+test('parent claims the laptop and approves on it; the kid is enrolled on both machines', async () => {
+  const dev = await until('kid-pc to appear', waiting);
+  await web('POST', '/api/pair/challenge', { device_id: dev.device_id, device_name: "Alex's Laptop", kids: ['alex'], prefer_lan: true });
+  await until('laptop to accept', () => kid.run('sam', ['vesperctl', 'setup', 'pair-accept']).code === 0);
+  await until('laptop to become a Spoke', () => kid.json('sam', ['sync', 'status']).role === 'spoke');
+  const [d] = await until('first sync', () => { const { devices } = hub.json('pat', ['sync', 'status']); return devices.length && devices; });
+  assert.equal(d.device_name, "Alex's Laptop");
+  // Laptops set up before v0.18.2 are known by their hostname.
+  if (!process.env.VESPER_KID_BIN) assert.match(d.device_id, /^kid-pc-[0-9a-f]{6}$/, 'laptops that share a hostname must not share an id');
+  assert.deepEqual(hub.json('pat', ['kid', 'list']).children.map((c) => c.username), ['alex']);
+  assert.deepEqual(kid.json('sam', ['kid', 'list']).children.map((c) => c.username), ['alex']);
+});
+
+test('the laptop can be unpaired and paired again with the 6-digit code', async () => {
+  kid.ctl('sam', ['setup', 'unpair']);
+  assert.equal(kid.json('sam', ['sync', 'status']).role, 'standalone');
+  kid.ctl('sam', ['setup', 'join', HUB_URL]);
+  const dev = await until('kid-pc to reappear', waiting);
+  await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: ['alex', 'leo'], prefer_lan: true });
+  const { code } = await until('claim prompt', () => { const c = kid.json('sam', ['setup', 'pair-code']); return c.code && c.challenge_hub_name && c; });
+  const digits = code.replace(/\D/g, '');
+  const wrong = digits === '111111' ? '222222' : '111111';
+  hub.refused('pat', ['sync', 'approve', dev.device_id, wrong, '--kid', 'alex', '--lan'], /code/i);
+  await until('approval', () => hub.run('pat', ['vesperctl', 'sync', 'approve', dev.device_id, digits, '--kid', 'alex', '--kid', 'leo', '--lan']).code === 0);
+  await until('laptop to become a Spoke', () => kid.json('sam', ['sync', 'status']).role === 'spoke');
+  await until('both kids on the laptop', () => kid.json('sam', ['kid', 'list']).children.length === 2);
+});
+
+// --- Screen time --------------------------------------------------------------------------------
+
+test('schedules set by command or console reach the laptop', async () => {
+  hub.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', '00:00-23:59']);
+  assert.equal(hub.json('pat', ['schedule', 'show', 'alex']).schedules[0].daily_limit_mins, 120);
+  assert.match(hub.ctl('pat', ['schedule', 'show', 'alex']), /120/);
+  hub.refused('pat', ['schedule', 'set', 'alex', '--weekday', '1441'], /1440/);
+  await web('PUT', '/api/kids/leo/schedule', { schedules: [{ day_mask: 127, daily_limit_mins: null, allowed_windows: [] }] });
+  assert.equal(hub.json('pat', ['schedule', 'show', 'leo']).schedules[0].daily_limit_mins, null);
+  // New children start with a bedtime, so what the laptop allows at this hour depends on the new schedules.
+  await until('new schedules on laptop', () => kidStatus('alex').access.allowed && kidStatus('alex').access.daily_limit_secs === 7200 && kidStatus('leo').access.allowed && kidStatus('leo').access.daily_limit_secs == null);
+});
+
+test('lock and unlock stop and restore access and login on the laptop', async () => {
+  assert.equal(kid.login('alex').code, 0);
+  hub.ctl('pat', ['lock', 'alex', '--minutes', '60']);
+  await until('lock on laptop', () => !kidStatus().access.allowed);
+  const denied = kid.login('alex');
+  assert.equal(denied.code, 1, 'login gate must refuse a locked child');
+  assert.ok(denied.err.trim(), 'and say why');
+  assert.equal(kid.login('leo').code, 0, 'other children are unaffected');
+  assert.equal(kid.login('sam').code, 0, 'parents are never blocked');
+  assert.equal(kid.login('root').code, 0);
+  hub.ctl('pat', ['unlock', 'alex']);
+  await until('unlock on laptop', () => kidStatus().access.allowed);
+  assert.equal(kid.login('alex').code, 0);
+
+  await web('POST', '/api/kids/alex/lock', { minutes: 5 });
+  assert.equal((await overviewKid('alex')).status.access.allowed, false);
+  await web('POST', '/api/kids/alex/unlock');
+  assert.equal((await overviewKid('alex')).status.access.allowed, true);
+});
+
+test('Pause All and Resume cover every child', async () => {
+  hub.ctl('pat', ['pause', '--minutes', '30', '--reason', 'Dinner']);
+  await until('both paused', () => !kidStatus('alex').access.allowed && !kidStatus('leo').access.allowed);
+  hub.ctl('pat', ['resume']);
+  await until('both resumed', () => kidStatus('alex').access.allowed && kidStatus('leo').access.allowed);
+  await web('POST', '/api/family/pause', { minutes: 5 });
+  assert.equal((await overviewKid('leo')).status.access.allowed, false);
+  await web('POST', '/api/family/resume');
+  assert.equal((await overviewKid('leo')).status.access.allowed, true);
+});
+
+test('extra time, Time Bank and No School Today', async () => {
+  const before = kidStatus().access.remaining_secs;
+  hub.ctl('pat', ['grant', 'alex', '30', '--reason', 'Chores']);
+  await until('+30m on laptop', () => kidStatus().access.remaining_secs > before + 1700);
+  await web('POST', '/api/kids/alex/grant', { minutes: 10 });
+  await until('+10m more', () => kidStatus().access.remaining_secs > before + 2300);
+
+  hub.ctl('pat', ['bank', 'add', 'alex', '25', '--reason', 'Dishes']);
+  await web('POST', '/api/kids/alex/bank/adjust', { delta_mins: 5 });
+  await until('30m banked', () => kidStatus().time_bank_mins === 30);
+  kid.ctl('alex', ['bank', 'redeem', '10']);
+  await until('redemption on Hub', async () => (await overviewKid('alex')).status.time_bank_mins === 20);
+  kid.refused('alex', ['bank', 'redeem', '100'], /bank|balance|minutes/i);
+  await web('POST', '/api/kids/alex/bank/redeem', { minutes: 5 });
+  assert.equal((await overviewKid('alex')).status.time_bank_mins, 15);
+
+  hub.ctl('pat', ['holiday', 'alex']);
+  assert.equal((await overviewKid('alex')).status.holiday_today, true);
+  await until('holiday on laptop', () => kidStatus().holiday_today === true);
+  hub.ctl('pat', ['holiday', 'alex', '--off']);
+  await web('POST', '/api/family/holiday', { enabled: true });
+  assert.equal((await overviewKid('leo')).status.holiday_today, true);
+  await web('POST', '/api/kids/leo/holiday', { enabled: false });
+  assert.equal((await overviewKid('leo')).status.holiday_today, false);
+  await web('POST', '/api/family/holiday', { enabled: false });
+});
+
+test('Focus Mode now and on a schedule', async () => {
+  hub.ctl('pat', ['focus', 'alex', '45', '--pause-budget', '--reason', 'Homework']);
+  await until('focus on laptop', () => kidStatus().focus_mode?.active);
+  hub.ctl('pat', ['focus', 'alex', '--off']);
+  await until('focus off', () => !kidStatus().focus_mode?.active);
+  await web('POST', '/api/kids/alex/focus', { minutes: 10 });
+  assert.equal((await overviewKid('alex')).status.focus_mode.active, true);
+  await web('POST', '/api/kids/alex/focus', {});
+
+  hub.ctl('pat', ['focus-window', 'add', 'alex', 'Homework', '15:30-17:00', '--days', 'weekdays']);
+  await web('POST', '/api/kids/alex/focus-windows', { label: 'Reading', window: '19:00-19:30', day_mask: 127 });
+  const { windows } = hub.json('pat', ['focus-window', 'list', 'alex']);
+  assert.deepEqual(windows.map((w) => [w.label, w.day_mask]).sort(), [['Homework', 31], ['Reading', 127]]);
+  hub.ctl('pat', ['focus-window', 'remove', windows[0].id]);
+  await web('DELETE', `/api/focus-windows/${windows[1].id}`);
+  assert.equal(hub.json('pat', ['focus-window', 'list', 'alex']).windows.length, 0);
+});
+
+// --- Requests and the Parent PIN ----------------------------------------------------------------
+
+test('a kid asks for time; the parent approves or declines from the Hub', async () => {
+  kid.ctl('alex', ['requests', 'submit', '15', '--note', 'Almost done']);
+  kid.refused('alex', ['requests', 'submit', '15'], /pending|already/i);
+  const req = await until('request on Hub', () => hub.json('pat', ['requests', 'list']).requests[0]);
+  assert.equal(req.note, 'Almost done');
+  const before = kidStatus().access.remaining_secs;
+  hub.ctl('pat', ['requests', 'approve', req.id, '--minutes', '20']);
+  await until('20m granted on laptop', () => kidStatus().access.remaining_secs > before + 1100);
+  kid.refused('alex', ['requests', 'submit', '15'], /minutes|again|wait|expire/i);
+
+  kid.ctl('leo', ['requests', 'submit', '30', '--kind', 'unlock-app', '--target', 'steam:413150']);
+  const second = await until('second request', () => hub.json('pat', ['requests', 'list']).requests[0]);
+  assert.equal(second.target, 'steam:413150');
+  await web('POST', `/api/requests/${second.id}/resolve`, { approve: false });
+  assert.equal(hub.json('pat', ['requests', 'list']).requests.length, 0);
+  assert.equal(hub.json('pat', ['requests', 'list', '--all']).requests.find((r) => r.id === second.id).status, 'denied');
+  await until('decline on laptop', () => !kidStatus('leo').pending_requests && kid.run('leo', ['vesperctl', 'requests', 'submit', '5']).code === 0);
+  const third = await until('third request', () => hub.json('pat', ['requests', 'list']).requests[0]);
+  hub.ctl('pat', ['requests', 'deny', third.id]);
+});
+
+test("the Parent PIN works on the kid's laptop, and wrong PINs lock out", async () => {
+  hub.ctl('pat', ['lock', 'alex']);
+  await until('lock on laptop', () => !kidStatus().access.allowed);
+  kid.refused('alex', ['pin', 'unlock', '--minutes', '15'], /PIN/i, { input: '000000\n' });
+  kid.ctl('alex', ['pin', 'unlock', '--minutes', '15'], { input: `${PIN}\n` });
+  await until('unlocked by PIN', () => kidStatus().access.allowed);
+  await until('PIN unlock known to Hub', async () => (await overviewKid('alex')).status.access.allowed);
+  for (let i = 0; i < 3; i++) kid.run('leo', ['vesperctl', 'pin', 'unlock', '--minutes', '15'], { input: '000000\n' });
+  kid.refused('leo', ['pin', 'unlock', '--minutes', '15'], /too many|try again/i, { input: `${PIN}\n` });
+  hub.ctl('pat', ['unlock', 'alex']);
+});
+
+test('a child cannot use any parent command, on either machine', () => {
+  for (const args of [['grant', 'alex', '30'], ['unlock', 'alex'], ['kid', 'remove', 'alex'], ['schedule', 'set', 'alex', '--weekday', 'unlimited'], ['setup', 'unpair'], ['setup', 'web-ticket'], ['token', 'create', 'x'], ['audit'], ['requests', 'list'], ['app', 'remove', 'x'], ['maint', 'reboot'], ['backup', 'export'], ['status', '--user', 'leo']]) {
+    kid.refused('alex', args, /forbidden|admin|cannot|another/i);
+  }
+  kid.refused('alex', ['pin', 'set'], /forbidden|admin/i, { input: '111111\n' });
+});
+
+// --- Apps, websites and activity ----------------------------------------------------------------
+
+test('app rules by command and console reach the laptop', async () => {
+  hub.ctl('pat', ['app', 'block', 'alex', 'flatpak:com.discordapp.Discord', '--label', 'Discord']);
+  hub.ctl('pat', ['app', 'limit', 'alex', 'category:games', '60', '--days', 'weekends', '--window', '14:00-20:00']);
+  hub.ctl('pat', ['app', 'allow', 'alex', 'steam:413150', '--label', 'Stardew Valley']);
+  await web('POST', '/api/kids/alex/apps', { label: 'Tablet Game', match_type: 'android_package', match_value: 'com.example.game', action: 'block' });
+  const shape = (rs) => rs.map((r) => [r.label, r.match_type, r.match_value, r.action, r.daily_limit_mins ?? null, r.allowed_day_mask ?? null]).sort();
+  const rules = hub.json('pat', ['app', 'list', 'alex']).rules;
+  assert.deepEqual(shape(rules), [
+    ['Category: games', 'category', 'games', 'limit', 60, 96],
+    ['Discord', 'flatpak', 'com.discordapp.Discord', 'block', null, null],
+    ['Stardew Valley', 'steam_app_id', '413150', 'allow', null, null],
+    ['Tablet Game', 'android_package', 'com.example.game', 'block', null, null],
+  ]);
+  await until('rules on laptop', () => { assert.deepEqual(shape(kid.json('alex', ['app', 'list', 'alex']).rules), shape(rules)); return true; });
+  hub.ctl('pat', ['app', 'remove', rules.find((r) => r.label === 'Discord').id]);
+  await web('DELETE', `/api/apps/${rules.find((r) => r.label === 'Tablet Game').id}`);
+  await until('removal on laptop', () => kid.json('alex', ['app', 'list', 'alex']).rules.length === 2);
+  hub.ctl('pat', ['grant', 'alex', '30', '--kind', 'app-unlock', '--target', 'steam:413150']);
+  assert.ok(Array.isArray((await web('GET', '/api/apps/installed')).apps));
+  hub.ctl('pat', ['app', 'discover']);
+  hub.ctl('pat', ['app', 'usage', 'alex']);
+});
+
+test('web filters and website rules reach the laptop', async () => {
+  hub.ctl('pat', ['web', 'set', 'alex', '--dns', '1.1.1.3', '--dns-hostname', 'family.cloudflare-dns.com', '--block', 'tiktok.com']);
+  hub.refused('pat', ['web', 'set', 'alex', '--dns', '1.1.1.3; reboot'], /dns/i);
+  await until('filter on laptop', () => kid.json('alex', ['web', 'show', 'alex']).policy.dns_server === '1.1.1.3');
+  const { policy } = await web('GET', '/api/kids/alex/web-filter');
+  assert.deepEqual([policy.dns_hostname, policy.blocked_domains], ['family.cloudflare-dns.com', ['tiktok.com']]);
+  await web('PUT', '/api/kids/alex/web-filter', { ...policy, blocked_domains: ['tiktok.com', 'reddit.com'] });
+  assert.equal(hub.json('pat', ['web', 'show', 'alex']).policy.blocked_domains.length, 2);
+
+  await web('POST', '/api/kids/alex/web-rules', { domain: 'https://www.youtube.com/', action: 'limit', daily_limit_mins: 30 });
+  await web('POST', '/api/kids/alex/web-rules', { domain: 'roblox.com', action: 'pause', pause_mins: 60 });
+  const rules = (await web('GET', '/api/kids/alex/web-rules')).rules;
+  assert.deepEqual(rules.map((r) => [r.domain, r.action, r.daily_limit_mins ?? null]).sort(), [['roblox.com', 'pause', null], ['youtube.com', 'limit', 30]]);
+  await web('DELETE', `/api/web-rules/${rules[0].id}`);
+  assert.equal((await web('GET', '/api/kids/alex/web-rules')).rules.length, 1);
+});
+
+test('activity reports, CSV export and the audit log', async () => {
+  assert.equal(hub.json('pat', ['report', 'alex', '--days', '7']).days.length > 0, true);
+  const all = await web('GET', '/api/activity/report?days=7');
+  assert.deepEqual(Object.keys(all.children).sort(), ['alex', 'leo']);
+  assert.ok((await web('GET', '/api/kids/alex/report?days=7')).report);
+  assert.ok((await web('GET', '/api/kids/alex/web-activity?days=7')).domains);
+  assert.match(await web('GET', '/api/activity/report.csv?days=7'), /^child,username,date,/);
+  assert.match(await web('GET', '/api/kids/alex/report.csv?days=7'), /^date,active_minutes,/);
+  const actions = hub.json('pat', ['audit', '--limit', '200']).entries.map((e) => e.action);
+  for (const a of ['owner_claimed', 'web_policy_updated', 'app_rule_removed', 'focus_window_removed']) assert.ok(actions.includes(a), `audit log is missing ${a}: ${[...new Set(actions)]}`);
+});
+
+test('live updates stream to the console and to vesperctl watch', async () => {
+  const got = { sse: '', watch: '' };
+  const req = http.get('http://127.0.0.1:8480/api/events', { headers: { Cookie: cookie } }, (res) => res.on('data', (c) => { got.sse += c; }));
+  const watch = spawn(...hub.wrap('pat', ['vesperctl', 'watch']));
+  watch.stdout.on('data', (c) => { got.watch += c; });
+  const childWatch = spawn(...kid.wrap('leo', ['vesperctl', 'watch']));
+  let leoSaw = '';
+  childWatch.stdout.on('data', (c) => { leoSaw += c; });
+  await sleep(700);
+  kid.run('leo', ['vesperctl', 'requests', 'submit', '5']);
+  hub.ctl('pat', ['lock', 'alex', '--minutes', '1']);
+  await until('both streams', () => got.sse.includes('"username":"alex"') && got.watch.includes('"username":"alex"'));
+  await until('lock on laptop', () => !kidStatus().access.allowed);
+  hub.ctl('pat', ['unlock', 'alex']);
+  await until('unlock on laptop', () => kidStatus().access.allowed);
+  req.destroy(); watch.kill(); childWatch.kill();
+  assert.ok(!leoSaw.includes('"username":"alex"'), "a child must not see a sibling's events");
+});
+
+// --- Alerts, updates, screen assist, Local AI ---------------------------------------------------
+
+test('alert settings save, and test alerts and the weekly summary are delivered', async () => {
+  const seen = [];
+  const sink = http.createServer((q, s) => { let b = ''; q.on('data', (c) => { b += c; }); q.on('end', () => { seen.push(b); s.end('ok'); }); });
+  await new Promise((r) => sink.listen(9099, LAN_IP, r));
+  const cfg = await web('GET', '/api/settings/notifications');
+  await web('PUT', '/api/settings/notifications', { ...cfg, webhook_url: `http://${LAN_IP}:9099/family` });
+  await web('POST', '/api/settings/notifications/test');
+  await web('POST', '/api/settings/notifications/digest');
+  await until('two alerts', () => seen.length >= 2);
+  assert.match(seen.join('\n'), /alex/i, 'the weekly summary names each child');
+  await web('PUT', '/api/settings/notifications', cfg);
+  sink.close();
+});
+
+test('updates, installs and restarts run on the Hub and on the laptop', async () => {
+  const device = hub.json('pat', ['sync', 'status']).devices[0].device_id;
+  hub.refused('pat', ['maint', 'install', 'blender; reboot'], /package/i);
+  const jobs = [
+    hub.json('pat', ['maint', 'check', '--device', device]),
+    hub.json('pat', ['maint', 'update', '--device', device]),
+    hub.json('pat', ['maint', 'install', 'blender', '--device', device]),
+    hub.json('pat', ['maint', 'remove', 'blender', '--device', device]),
+    await web('POST', '/api/maint/jobs', { device_id: device, action: 'install_package', source: 'flatpak', package_name: 'org.gimp.GIMP' }),
+    hub.json('pat', ['maint', 'reboot', '--device', device]),
+  ];
+  for (const job of jobs) {
+    let seen;
+    await until(`${job.action} on laptop`, () => { seen = hub.json('pat', ['maint', 'log', job.id]); return seen.status === 'succeeded'; }, 60000).catch((e) => assert.fail(`${e.message} ${JSON.stringify(seen)}`));
+  }
+  assert.equal((await web('GET', `/api/maint/jobs/${jobs[0].id}`)).status, 'succeeded');
+  assert.match(hub.ctl('pat', ['maint', 'status']), /Laptop|kid-pc/);
+  hub.ctl('pat', ['maint', 'check-release']);
+  await web('POST', '/api/maint/check-release');
+  hub.ctl('pat', ['maint', 'update-all', '--all']);
+  await web('POST', '/api/maint/update-all', { only_outdated: true });
+  hub.ctl('pat', ['maint', 'auto-update', '--enable']);
+  assert.equal((await web('GET', '/api/maint')).release.auto_update.enabled, true);
+  await web('POST', '/api/maint/auto-update', { enabled: false });
+  assert.equal(hub.json('pat', ['maint', 'status']).release.auto_update.enabled, false);
+});
+
+test('screen assist keys reach only the chosen child on the laptop', async () => {
+  const key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx7hzWkYl5lH0QO4n2m3cYqgkzV0p7oJ9c1v8w2x3y4 pat';
+  hub.ctl('pat', ['remote', 'key', 'add', 'Pat', key]);
+  hub.ctl('pat', ['remote', 'enable', 'alex']);
+  await until('assist enabled on laptop', () => kid.json('sam', ['remote', 'status']).children.find((c) => c.username === 'alex')?.enabled);
+  const remote = await web('GET', '/api/remote');
+  assert.equal(remote.children.find((c) => c.username === 'leo').enabled, false);
+  assert.equal(remote.keys.length, 1);
+  kid.ctl('alex', ['remote', 'session-start', '--guardian', 'Pat']);
+  assert.equal(kidStatus().active_remote_session?.guardian_name, 'Pat');
+  kid.ctl('alex', ['remote', 'session-end', '--guardian', 'Pat']);
+  hub.ctl('pat', ['remote', 'disable', 'alex']);
+  await web('POST', '/api/kids/leo/remote', { enabled: true });
+  await web('POST', '/api/kids/leo/remote', { enabled: false });
+  await web('DELETE', `/api/remote/keys/${remote.keys[0].id}`);
+  const added = await web('POST', '/api/remote/keys', { label: 'Pat', public_key: key });
+  hub.ctl('pat', ['remote', 'key', 'remove', added.id]);
+  assert.equal(hub.json('pat', ['remote', 'status']).keys.length, 0);
+});
+
+test('Local AI access is granted per child and revoked on the laptop', async () => {
+  const publish = { cmd: 'publish_local_ai_host', host: 'gpu-box', dns: 'gpu-box.example.ts.net', key: 'k'.repeat(40), models: [{ recipe: 'qwen-coder', name: 'Qwen Coder', model: 'qwen-coder', port: 8000 }] };
+  const { token } = hub.json('pat', ['token', 'create', 'GPU host']);
+  const bearer = { Authorization: `Bearer ${token}` };
+  const pub = await request('POST', `${HUB_URL}/api/rpc`, { headers: bearer, body: publish });
+  assert.equal(pub.json?.type, 'ok', pub.text);
+  assert.ok(!(await request('GET', 'http://127.0.0.1:8480/api/overview', { headers: { Cookie: cookie } })).text.includes(publish.key), 'the console never receives the model key');
+  hub.ctl('pat', ['ai', 'enable', 'alex', '--harness', 'pi']);
+  const grant = (u) => JSON.parse(kid.run(u, ['bash', '-c', `exec 3<>/dev/null; python3 -c 'import socket;s=socket.socket(socket.AF_UNIX);s.connect("/run/vesper/ctl.sock");s.sendall(b"{\\"cmd\\":\\"get_my_local_ai_grant\\"}\\n");print(s.makefile().readline())'`]).out).data.payload;
+  await until('grant on laptop', () => grant('alex')?.host === 'gpu-box');
+  assert.equal(grant('leo'), null, 'a child without access gets nothing');
+  assert.equal(hub.json('pat', ['ai', 'status']).children.find((c) => c.username === 'alex').policy.enabled, true);
+  hub.ctl('pat', ['ai', 'disable', 'alex']);
+  await until('grant withdrawn', () => !grant('alex')?.host);
+  await web('POST', '/api/kids/leo/local-ai', { enabled: true });
+  await web('POST', '/api/kids/leo/local-ai', { enabled: false });
+  hub.ctl('pat', ['ai', 'clear']);
+  assert.equal((await web('GET', '/api/local-ai')).host, null);
+  await web('POST', '/api/local-ai/clear');
+});
+
+// --- Other parent computers, backups and moving house -------------------------------------------
+
+test("a parent's own computer signs in to the Hub, runs commands there and signs out", async () => {
+  const { token, record } = hub.json('pat', ['token', 'create', 'Parent Laptop']);
+  assert.ok(!hub.ctl('pat', ['token', 'list']).includes(token), 'listing tokens never shows the secret');
+  kid.refused('sam', ['login', HUB_URL], /.+/, { input: 'not-a-token\n' });
+  kid.ctl('sam', ['login', HUB_URL], { input: `${token}\n` });
+  const saved = path.join(kid.dir, 'home/sam/.config/vesper/client.json');
+  assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
+  assert.equal(kid.json('sam', ['sync', 'status']).role, 'hub', 'commands now go to the Hub');
+  assert.equal(kid.json('sam', ['--local', 'sync', 'status']).role, 'spoke');
+  kid.ctl('sam', ['doctor']);
+  assert.ok(kid.ctl('sam', ['console-url']).startsWith(HUB_URL));
+  hub.ctl('pat', ['token', 'revoke', record.id]);
+  kid.refused('sam', ['status'], /token|revoked|sign/i);
+  kid.ctl('sam', ['logout']);
+  assert.equal(kid.json('sam', ['sync', 'status']).role, 'spoke');
+  const made = await web('POST', '/api/tokens', { label: 'Phone' });
+  await web('DELETE', `/api/tokens/${made.record.id}`);
+  assert.ok(!(await web('GET', '/api/tokens')).tokens.some((t) => t.id === made.record.id));
+});
+
+test('settings back up to a file without secrets and restore', async () => {
+  hub.ctl('pat', ['backup', 'export', '--output', '/home/pat/backup.json']);
+  const raw = fs.readFileSync(path.join(hub.dir, 'home/pat/backup.json'), 'utf8');
+  assert.doesNotMatch(raw, /argon2|sync_token/);
+  assert.deepEqual(JSON.parse(raw).children.map((c) => c.username).sort(), ['alex', 'leo']);
+  hub.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '5']);
+  hub.ctl('pat', ['backup', 'import', '/home/pat/backup.json']);
+  assert.equal(hub.json('pat', ['schedule', 'show', 'alex']).schedules[0].daily_limit_mins, 120);
+  await web('POST', '/api/backup/import', JSON.parse(await web('GET', '/api/backup/export').then((b) => (typeof b === 'string' ? b : JSON.stringify(b)))));
+  await web('PUT', '/api/settings/rewards', { presets: [{ label: 'Reading', minutes: 20 }] });
+  assert.equal(hub.json('pat', ['setup', 'status']).reward_presets[0].label, 'Reading');
+});
+
+test('the whole Hub exports to an encrypted file that needs its passphrase', async () => {
+  const env = { VESPER_HUB_PASSPHRASE: 'correct horse battery' };
+  fs.writeFileSync(path.join(hub.dir, 'home/pat/pass'), 'correct horse battery\n');
+  fs.writeFileSync(path.join(hub.dir, 'home/pat/wrong'), 'wrong passphrase here\n');
+  hub.ctl('pat', ['hub', 'export', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass'], { env });
+  assert.ok(!fs.readFileSync(path.join(hub.dir, 'home/pat/hub.vesper')).includes('SQLite format'), 'the archive is encrypted');
+  hub.ctl('pat', ['pause', '--minutes', '5']);
+  hub.refused('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/wrong'], /passphrase|decrypt|corrupt/i);
+  hub.ctl('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass']);
+  assert.equal(hub.json('pat', ['status']).children.every((c) => c.access.allowed), true, 'import restored the state from before the pause');
+  assert.equal((await request('GET', 'http://127.0.0.1:8480/api/overview', { headers: { Cookie: cookie } })).status, 401, 'importing a Hub signs every browser out');
+  await signIn();
+});
+
+test('the bedtime login gate blocks only a locked child, and removing it or Vesper locks nobody out', async () => {
+  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
+  const original = fs.readFileSync(pam, 'utf8');
+  const everyone = () => Object.fromEntries(['root', 'sam', 'alex', 'leo'].map((u) => [u, kid.pamLogin(u) === 0]));
+  const open = { root: true, sam: true, alex: true, leo: true };
+  assert.deepEqual(everyone(), open, 'before the gate');
+  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
+  assert.equal(kid.json('sam', ['--local', 'setup', 'status']).pam.installed, true);
+  assert.deepEqual(everyone(), open, 'the gate lets everyone in while nobody is locked');
+  hub.ctl('pat', ['lock', 'alex', '--minutes', '30']);
+  await until('lock on laptop', () => !kidStatus().access.allowed);
+  assert.deepEqual(everyone(), { ...open, alex: false });
+  hub.ctl('pat', ['unlock', 'alex']);
+  await until('unlock on laptop', () => kidStatus().access.allowed);
+  kid.ctl('root', ['--local', 'setup', 'pam', '--disable']);
+  assert.equal(fs.readFileSync(pam, 'utf8'), original);
+
+  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
+  const removed = kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']);
+  assert.equal(removed.code, 0, removed.err);
+  assert.equal(fs.readFileSync(pam, 'utf8'), original, 'the Arch package removes its gate');
+});
+
+test('laptops can be pointed at a new Hub address, and tokens rotated', async () => {
+  hub.ctl('pat', ['sync', 'migrate-spokes', 'https://new-hub.example.ts.net:8443']);
+  await web('POST', '/api/sync/redirect', { new_hub_url: null });
+  assert.equal(hub.json('pat', ['sync', 'status']).redirect_hub_url ?? null, null);
+  kid.ctl('sam', ['setup', 'set-hub', 'http://127.0.0.1:8480']);
+  hub.ctl('pat', ['lock', 'alex', '--minutes', '2']);
+  await until('sync at the new address', () => !kidStatus().access.allowed);
+  hub.ctl('pat', ['unlock', 'alex']);
+  await until('unlock on laptop', () => kidStatus().access.allowed);
+  assert.match(hub.ctl('pat', ['setup', 'pair-spoke', '--name', 'den-pc', '--kid', 'leo', '--lan']), new RegExp(`--spoke --hub '${HUB_URL}' .*--kid 'leo'`));
+  assert.ok((await web('POST', '/api/sync/pairing')).sync_token);
+});
+
+// --- Restarts and upgrades ----------------------------------------------------------------------
+
+test('the laptop keeps enforcing with the Hub off, and everything survives a restart or upgrade', async () => {
+  const facts = async () => ({
+    schedule: hub.json('pat', ['schedule', 'show', 'alex']).schedules,
+    apps: hub.json('pat', ['app', 'list', 'alex']).rules,
+    web: hub.json('pat', ['web', 'show', 'alex']).policy,
+    sites: (await web('GET', '/api/kids/alex/web-rules')).rules,
+    bank: (await overviewKid('alex')).status.time_bank_mins,
+    owner: hub.json('pat', ['setup', 'status']).owner,
+    devices: hub.json('pat', ['sync', 'status']).devices.map((d) => d.device_id),
+  });
+  const before = await facts();
+  const { entries: [lastAudit] } = hub.json('pat', ['audit', '--limit', '1']);
+  hub.ctl('pat', ['lock', 'leo', '--minutes', '60']);
+  await until('lock on laptop', () => !kidStatus('leo').access.allowed);
+  await hub.stop();
+  await kid.stop();
+  if (process.env.VESPER_UPGRADE_BIN) for (const m of [hub, kid]) m.install(process.env.VESPER_UPGRADE_BIN);
+  await kid.start();
+  assert.equal(kidStatus('leo').access.allowed, false, 'still locked while the Hub is off');
+  assert.equal(kid.login('leo').code, 1);
+  kid.ctl('leo', ['pin', 'unlock', '--minutes', '15'], { input: `${PIN}\n` });
+  await hub.start();
+  await signIn();
+  assert.deepEqual(await facts(), before);
+  assert.ok(hub.json('pat', ['audit', '--limit', '500']).entries.some((e) => e.id === lastAudit.id && e.action === lastAudit.action), 'the audit log is kept');
+  await until('offline PIN unlock reaches the Hub', async () => (await overviewKid('leo')).status.access.allowed);
+});
+
+test('removing a child or a laptop takes effect', async () => {
+  hub.ctl('pat', ['kid', 'add', 'mia', '--display-name', 'Mia', '--uid', '3009']);
+  assert.match(hub.ctl('pat', ['status']), /Mia/);
+  await web('DELETE', '/api/kids/mia');
+  hub.ctl('pat', ['kid', 'remove', 'leo']);
+  await until('child gone from laptop', () => kid.json('sam', ['kid', 'list']).children.length === 1);
+  assert.equal(kid.login('leo').code, 0, 'an unmanaged account is never blocked');
+  const { devices } = hub.json('pat', ['sync', 'status']);
+  hub.ctl('pat', ['sync', 'rotate-token']);
+  hub.ctl('pat', ['sync', 'remove', devices[0].device_id]);
+  await sleep(2500);
+  assert.equal(hub.json('pat', ['sync', 'status']).devices.length, 0, 'a laptop with the old token cannot come back');
+  hub.ctl('pat', ['setup', 'lan', '--disable']);
+  assert.equal(hub.json('pat', ['setup', 'status']).web_access.lan_enabled, false);
+});
+
+test('the console adds children, changes the PIN and Wi-Fi access, and makes a new sync token', async () => {
+  await web('POST', '/api/kids', { username: 'noa', uid: 3010, display_name: 'Noa' });
+  assert.match(hub.ctl('pat', ['kid', 'list']), /Noa/);
+  await web('POST', '/api/setup/lan', { enabled: true });
+  assert.equal((await web('GET', '/api/setup/status')).web_access.lan_enabled, true);
+  await web('POST', '/api/setup/lan', { enabled: false });
+  const [one, two] = [await web('POST', '/api/sync/rotate-token'), await web('POST', '/api/sync/rotate-token')];
+  assert.notEqual(one.sync_token, two.sync_token);
+  await web('POST', '/api/settings/pin', { pin: '135790' });
+  const login = (pin) => request('POST', 'http://127.0.0.1:8480/api/auth/login', { body: { pin } });
+  assert.equal((await login(PIN)).status, 401, 'the old PIN stops working');
+  assert.equal((await login('135790')).status, 200);
+});
+
+test('uninstalling Vesper removes the login gate first', () => {
+  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
+  const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
+  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
+  const vesperctl = path.join(kid.dir, 'bin/vesperctl');
+  fs.renameSync(vesperctl, `${vesperctl}.off`);
+  assert.notEqual(uninstall().code, 0, 'stops when the gate cannot be removed');
+  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes nothing');
+  fs.renameSync(`${vesperctl}.off`, vesperctl);
+  const r = uninstall();
+  assert.equal(r.code, 0, r.err);
+  assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
+  assert.doesNotMatch(fs.readFileSync(pam, 'utf8'), /vesper-pam-check/);
+  for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+});
