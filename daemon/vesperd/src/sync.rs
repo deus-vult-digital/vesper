@@ -1,9 +1,9 @@
 use chrono::{DateTime, Local, Utc};
 use vesper_common::protocol::{
-    AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
+    AppMatchType, AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
     ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
-    SyncedRequestResolution,
+    SyncedRequestResolution, is_newer_semver,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -212,6 +212,100 @@ pub fn handle_hub_heartbeat(
             }
         }
 
+        // Idempotently apply earned time-bank redemptions made on the spoke, capping each
+        // redemption to the Hub's available balance so concurrent Spokes cannot double-spend.
+        // This runs before the usage below is recorded, and as of the moment of redemption: minutes
+        // the child already played on this redemption must not be granted again.
+        let mut acked_bank_redemption_ids = Vec::new();
+        let mut status_changed_uids: HashSet<u32> = HashSet::new();
+        for red in req.bank_redemptions.iter().take(50) {
+            let red_id = red.id.trim();
+            if red_id.is_empty() || red_id.len() > 64 {
+                continue;
+            }
+            if red.minutes == 0 || red.minutes > MAX_GRANT_MINUTES {
+                acked_bank_redemption_ids.push(red_id.to_string());
+                continue;
+            }
+            let Ok(Some(child)) = store.get_child_by_username(red.username.trim()) else {
+                continue;
+            };
+            match store.record_bank_redemption(red, true) {
+                Ok(true) => {
+                    let Ok((granted_mins, remaining_mins)) =
+                        store.redeem_up_to_time_bank_mins(child.uid, red.minutes)
+                    else {
+                        continue;
+                    };
+                    if granted_mins > 0 {
+                        let redeemed_at = red.created_at.min(now).with_timezone(&Local);
+                        let reason = format!("Redeemed {granted_mins}m on {}", req.device_name);
+                        let _ = state.maybe_extend_downtime_for_grant(
+                            &store,
+                            &child,
+                            granted_mins,
+                            redeemed_at,
+                            "time_bank",
+                            Some(reason.clone()),
+                        );
+                        let effective_mins = state.effective_screen_time_grant_mins(
+                            &store,
+                            &child,
+                            granted_mins,
+                            redeemed_at,
+                        );
+                        let expires_at = end_of_local_day_utc(redeemed_at)
+                            .max(redeemed_at.to_utc() + chrono::Duration::minutes(i64::from(granted_mins)));
+                        let grant = Grant {
+                            id: red_id.to_string(),
+                            child_uid: child.uid,
+                            kind: GrantKind::ScreenTime,
+                            target: None,
+                            delta_mins: effective_mins,
+                            expires_at,
+                            granted_by: "time_bank".to_string(),
+                            reason: Some(reason),
+                            created_at: red.created_at,
+                        };
+                        let _ = store.insert_synced_grant(child.uid, &grant);
+                        let detail = if granted_mins < red.minutes {
+                            format!(
+                                "synced {}m bank redemption from {} (capped from {}m; {}m left in bank)",
+                                granted_mins, req.device_name, red.minutes, remaining_mins
+                            )
+                        } else {
+                            format!(
+                                "synced {}m bank redemption from {} ({}m left in bank)",
+                                granted_mins, req.device_name, remaining_mins
+                            )
+                        };
+                        let _ = store.append_audit(
+                            AuditSeverity::Info,
+                            &child.username,
+                            "time_bank_synced",
+                            &detail,
+                        );
+                        status_changed_uids.insert(child.uid);
+                    } else {
+                        let _ = store.append_audit(
+                            AuditSeverity::Warn,
+                            &child.username,
+                            "time_bank_redemption_rejected",
+                            &format!(
+                                "rejected {}m bank redemption from {} (0m available in time bank)",
+                                red.minutes, req.device_name
+                            ),
+                        );
+                    }
+                    acked_bank_redemption_ids.push(red_id.to_string());
+                }
+                Ok(false) => {
+                    acked_bank_redemption_ids.push(red_id.to_string());
+                }
+                Err(_) => {}
+            }
+        }
+
         // Record remote device's reported usage for today.
         for u in &req.usage_today {
             if u.date == today_s {
@@ -242,8 +336,18 @@ pub fn handle_hub_heartbeat(
         }
 
         // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks).
+        let mut status_events = Vec::new();
         for ev in req.recent_events.iter().take(25) {
-            let _ = store.import_synced_audit_event(ev, &req.device_name);
+            let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
+            // A Hub restored from a backup sees old events again, so only the last day can alert.
+            if is_new && ev.action == "pin_unlock_failed" && ev.severity == AuditSeverity::Severe && now - ev.timestamp < chrono::Duration::days(1) {
+                status_events.push(Event::SecurityAlert {
+                    child_uid: store.get_child_by_username(&ev.actor).ok().flatten().map(|c| c.uid),
+                    severity: ev.severity,
+                    action: ev.action.clone(),
+                    message: format!("{} (on {})", ev.details, req.device_name),
+                });
+            }
         }
 
         // Record remote device's per-domain web usage and recent visited URLs.
@@ -336,98 +440,6 @@ pub fn handle_hub_heartbeat(
             }
         }
 
-        // Idempotently apply earned time-bank redemptions made on the spoke, capping each
-        // redemption to the Hub's available balance so concurrent Spokes cannot double-spend.
-        let mut acked_bank_redemption_ids = Vec::new();
-        let mut status_changed_uids: HashSet<u32> = HashSet::new();
-        for red in req.bank_redemptions.iter().take(50) {
-            let red_id = red.id.trim();
-            if red_id.is_empty() || red_id.len() > 64 {
-                continue;
-            }
-            if red.minutes == 0 || red.minutes > MAX_GRANT_MINUTES {
-                acked_bank_redemption_ids.push(red_id.to_string());
-                continue;
-            }
-            let Ok(Some(child)) = store.get_child_by_username(red.username.trim()) else {
-                continue;
-            };
-            match store.record_bank_redemption(red, true) {
-                Ok(true) => {
-                    let Ok((granted_mins, remaining_mins)) =
-                        store.redeem_up_to_time_bank_mins(child.uid, red.minutes)
-                    else {
-                        continue;
-                    };
-                    if granted_mins > 0 {
-                        let now_local = Local::now();
-                        let reason = format!("Redeemed {granted_mins}m on {}", req.device_name);
-                        let _ = state.maybe_extend_downtime_for_grant(
-                            &store,
-                            &child,
-                            granted_mins,
-                            now_local,
-                            "time_bank",
-                            Some(reason.clone()),
-                        );
-                        let effective_mins = state.effective_screen_time_grant_mins(
-                            &store,
-                            &child,
-                            granted_mins,
-                            now_local,
-                        );
-                        let expires_at = end_of_local_day_utc(now_local)
-                            .max(now + chrono::Duration::minutes(i64::from(granted_mins)));
-                        let grant = Grant {
-                            id: red_id.to_string(),
-                            child_uid: child.uid,
-                            kind: GrantKind::ScreenTime,
-                            target: None,
-                            delta_mins: effective_mins,
-                            expires_at,
-                            granted_by: "time_bank".to_string(),
-                            reason: Some(reason),
-                            created_at: red.created_at,
-                        };
-                        let _ = store.insert_synced_grant(child.uid, &grant);
-                        let detail = if granted_mins < red.minutes {
-                            format!(
-                                "synced {}m bank redemption from {} (capped from {}m; {}m left in bank)",
-                                granted_mins, req.device_name, red.minutes, remaining_mins
-                            )
-                        } else {
-                            format!(
-                                "synced {}m bank redemption from {} ({}m left in bank)",
-                                granted_mins, req.device_name, remaining_mins
-                            )
-                        };
-                        let _ = store.append_audit(
-                            AuditSeverity::Info,
-                            &child.username,
-                            "time_bank_synced",
-                            &detail,
-                        );
-                        status_changed_uids.insert(child.uid);
-                    } else {
-                        let _ = store.append_audit(
-                            AuditSeverity::Warn,
-                            &child.username,
-                            "time_bank_redemption_rejected",
-                            &format!(
-                                "rejected {}m bank redemption from {} (0m available in time bank)",
-                                red.minutes, req.device_name
-                            ),
-                        );
-                    }
-                    acked_bank_redemption_ids.push(red_id.to_string());
-                }
-                Ok(false) => {
-                    acked_bank_redemption_ids.push(red_id.to_string());
-                }
-                Err(_) => {}
-            }
-        }
-
         // Idempotently apply local Parent PIN unlocks made on the spoke so the Hub persists
         // their grants (and clears matching manual locks) instead of overwriting them on sync.
         let mut acked_pin_unlock_ids = Vec::new();
@@ -504,8 +516,9 @@ pub fn handle_hub_heartbeat(
             }
         }
 
+        // Spokes before 0.16.0 do not know these rule types, and reject the whole response over one of them.
+        let lacks_mobile_app_rules = is_newer_semver("0.16.0", &req.version);
         let children = store.list_children().map_err(|e| e.to_string())?;
-        let mut status_events = Vec::new();
         let mut bundles = Vec::with_capacity(children.len());
         for child in children {
             if status_changed_uids.contains(&child.uid)
@@ -514,7 +527,10 @@ pub fn handle_hub_heartbeat(
                 status_events.push(ev);
             }
             let schedules = store.get_schedules(child.uid).unwrap_or_default();
-            let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
+            let mut app_rules = store.list_app_rules(child.uid).unwrap_or_default();
+            if lacks_mobile_app_rules {
+                app_rules.retain(|r| !matches!(r.match_type, AppMatchType::AndroidPackage | AppMatchType::AppleBundleId));
+            }
             let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
             let active_grants = store.active_grants(child.uid, now).unwrap_or_default();
 
@@ -1115,8 +1131,8 @@ async fn post_heartbeat(
 mod tests {
     use super::*;
     use vesper_common::auth::PeerIdentity;
-    use vesper_common::db::Store;
-    use vesper_common::protocol::{ALL_DAYS_MASK, DaySchedule, Request, Response, ResponseData};
+    use vesper_common::db::{NewAppRule, Store};
+    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, Request, Response, ResponseData};
 
     #[test]
     fn hub_and_spoke_pool_screen_time_without_double_counting() {
@@ -1661,6 +1677,92 @@ mod tests {
         assert_eq!(hub.lock_store().active_grants(1001, Utc::now()).unwrap().len(), 2);
         assert_eq!(spoke_c.lock_store().active_grants(2001, Utc::now()).unwrap().len(), 2);
         assert!(build_spoke_heartbeat(&spoke_c).bank_redemptions.is_empty());
+    }
+
+    #[test]
+    fn wrong_pins_on_a_laptop_alert_the_parent_once() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        spoke.sync = SyncConfig { role: SyncRole::Spoke, device_id: "laptop".into(), device_name: "Den PC".into(), ..spoke.sync };
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
+        let parent = PeerIdentity::synthetic(1000, "pat", true);
+        assert!(matches!(spoke.handle_request(&parent, Request::SetParentPin { pin: "246810".into() }), Response::Ok { .. }));
+        let mut events = hub.subscribe();
+        let mut alerts = || {
+            handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|e| match e { Event::SecurityAlert { message, .. } => Some(message), _ => None })
+                .collect::<Vec<_>>()
+        };
+        let kid = PeerIdentity::synthetic(2001, "alex", false);
+        let guess = || spoke.handle_request(&kid, Request::VerifyPinUnlock { pin: "000000".into(), grant_mins: 30, username: None, target: None });
+        guess();
+        guess();
+        assert!(alerts().is_empty(), "two typos are not an alert");
+        guess();
+        let sent = alerts();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("alex") && sent[0].contains("Den PC"), "{}", sent[0]);
+        assert!(alerts().is_empty(), "the next sync must not repeat it");
+    }
+
+    #[test]
+    fn laptops_older_than_mobile_app_rules_are_not_sent_them() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "laptop".into();
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        for (match_type, match_value) in [(AppMatchType::Binary, "steam"), (AppMatchType::AndroidPackage, "com.example.game"), (AppMatchType::AppleBundleId, "com.example.Game")] {
+            hub.lock_store().add_app_rule(NewAppRule {
+                child_uid: 1001, label: match_value, match_type, match_value,
+                action: AppAction::Block, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
+            }).unwrap();
+        }
+        // Up to 0.15.2, one rule type a laptop does not know makes it reject the whole update.
+        for (version, rules) in [("0.15.2", 1), ("0.16.0", 3), (env!("CARGO_PKG_VERSION"), 3)] {
+            let mut beat = build_spoke_heartbeat(&spoke);
+            beat.version = version.into();
+            assert_eq!(handle_hub_heartbeat(&hub, beat).unwrap().children[0].app_rules.len(), rules, "{version}");
+        }
+    }
+
+    #[test]
+    fn time_bank_minutes_redeemed_and_played_offline_count_once() {
+        let config = |role, id: &str| SyncConfig {
+            role, device_id: id.into(), device_name: id.into(), hub_url: Some("http://127.0.0.1:1".into()),
+            sync_token: Some("tok-offline-1234567890".into()), interval_secs: 15,
+        };
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync = config(SyncRole::Hub, "hub");
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        spoke.sync = config(SyncRole::Spoke, "laptop");
+        spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
+        let sched = vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: Some(60), allowed_windows: vec![] }];
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().set_schedules(1001, &sched).unwrap();
+        hub.lock_store().set_time_bank_mins(1001, 30).unwrap();
+        let sync = || apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        sync();
+
+        // Offline: use the 60 minute limit, redeem 30 minutes and play 25 of them.
+        let today = Local::now().date_naive();
+        spoke.lock_store().record_usage(2001, today, 60 * 60, 0).unwrap();
+        let kid = PeerIdentity::synthetic(2001, "alex", false);
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::RedeemTimeBank { username: None, minutes: 30 }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 0, .. } }
+        ));
+        spoke.lock_store().record_usage(2001, today, 25 * 60, 0).unwrap();
+        sync();
+
+        for (state, uid) in [(&hub, 1001), (&spoke, 2001)] {
+            let grants = state.lock_store().active_grants(uid, Utc::now()).unwrap();
+            assert_eq!(grants.iter().map(|g| g.delta_mins).collect::<Vec<_>>(), [30], "5 of the 30 minutes are left, not 30");
+        }
     }
 
     #[test]

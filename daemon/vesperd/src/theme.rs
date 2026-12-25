@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::apps::read_bounded_utf8;
+
 /// Resolves the active Omarchy theme for the household owner (or active desktop user).
 pub fn load_active_omarchy_theme(owner_username: Option<&str>) -> OmarchyTheme {
     if let Some(base) = find_omarchy_state_dir(owner_username)
@@ -69,9 +71,8 @@ fn home_dir_for_user(username: &str) -> Option<PathBuf> {
 
 pub fn load_theme_from_dir(current_dir: &Path) -> Option<OmarchyTheme> {
     let theme_dir = current_dir.join("theme");
-    let raw = fs::read_to_string(theme_dir.join("colors.toml")).ok()?;
-    let name = fs::read_to_string(current_dir.join("theme.name"))
-        .ok()
+    let raw = read_bounded_utf8(&theme_dir.join("colors.toml"))?;
+    let name = read_bounded_utf8(&current_dir.join("theme.name"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "omarchy".to_string());
@@ -444,6 +445,19 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_pipe_as_theme_name_does_not_stall_vesperd() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("theme")).unwrap();
+        fs::write(dir.path().join("theme/colors.toml"), "background = \"#101010\"\n").unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.path().join("theme.name")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.path().to_path_buf();
+        std::thread::spawn(move || tx.send(load_theme_from_dir(&path).map(|t| t.name)));
+        let theme = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("must not wait on the pipe");
+        assert_eq!(theme.as_deref(), Some("omarchy"));
+    }
 
     #[test]
     fn parses_dark_ristretto_theme_and_derives_gradient() {

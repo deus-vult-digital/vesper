@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use vesper_common::auth::{
     PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, verify_pin,
 };
-use vesper_common::db::{DbError, NewAppRule, NewGrant, Store};
+use vesper_common::db::{DbError, NewAppRule, NewGrant, SETTING_DEVICE_ID, Store};
 use vesper_common::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
     evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
@@ -169,6 +169,7 @@ pub struct DaemonState {
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
+    local_ssh_host: Mutex<Option<String>>,
     hub_pairing: Mutex<HubPairingRegistry>,
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
@@ -225,6 +226,7 @@ impl DaemonState {
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
+            local_ssh_host: Mutex::new(None),
             hub_pairing: Mutex::new(HubPairingRegistry::default()),
             local_pair: Mutex::new(LocalPairSession::fresh()),
             pair_wakeup,
@@ -447,6 +449,7 @@ impl DaemonState {
                 .map_err(|e| format!("failed to restore Hub snapshot: {e}"));
             if r.is_ok() {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
+                let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
                 let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
                 let _ = store.append_audit(
@@ -854,10 +857,13 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Runs `tailscale` and `ip`, which can take seconds, so never call it while holding the store.
     pub fn local_ssh_host_and_lan_ip(&self) -> (Option<String>, Option<String>) {
         let ts = probe_tailscale(&self.web_socket_path);
         let lan_ip = probe_lan_ipv4_addrs().into_iter().next();
-        (ts.dns_name.or_else(|| lan_ip.clone()), lan_ip)
+        let host = ts.dns_name.or_else(|| lan_ip.clone());
+        self.local_ssh_host.lock().expect("ssh host lock").clone_from(&host);
+        (host, lan_ip)
     }
 
     pub fn local_active_child_usernames(&self) -> Vec<String> {
@@ -1490,7 +1496,7 @@ impl DaemonState {
         let (mut online, mut active_device_name, mut active_ssh_host) = (snap.online, None, None);
         if snap.online && !snap.locked {
             active_device_name = Some(self.sync.device_name.clone());
-            active_ssh_host = self.local_ssh_host_and_lan_ip().0;
+            active_ssh_host = self.local_ssh_host.lock().expect("ssh host lock").clone();
         } else if let Ok(devices) = store.list_sync_devices(now_utc)
             && let Some(dev) = devices.into_iter().find(|d| d.online && d.active_users.iter().any(|u| u == &child.username))
         {
@@ -2852,11 +2858,14 @@ impl DaemonState {
             None => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux, env!("CARGO_PKG_VERSION").to_string()),
             Some(id) if id == self.sync.device_id || id == "local" => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux, env!("CARGO_PKG_VERSION").to_string()),
             Some(id) => {
-                let store = self.lock_store();
-                if let Some(d) = store.list_sync_devices(Utc::now()).unwrap_or_default().into_iter().find(|d| d.device_id == id || d.device_name == id) {
-                    (d.device_id, d.device_name, false, d.platform, d.version)
-                } else {
-                    return Response::err(ErrorCode::NotFound, format!("unknown target device '{id}'"));
+                let devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+                let named = devices.iter().filter(|d| d.device_name == id).count() + usize::from(self.sync.device_name == id);
+                let found = devices.iter().find(|d| d.device_id == id).or_else(|| devices.iter().find(|d| named == 1 && d.device_name == id));
+                match (found, named) {
+                    (Some(d), _) => (d.device_id.clone(), d.device_name.clone(), false, d.platform, d.version.clone()),
+                    (None, 0) => return Response::err(ErrorCode::NotFound, format!("unknown target device '{id}'")),
+                    (None, 1) => (self.sync.device_id.clone(), self.sync.device_name.clone(), true, vesper_common::protocol::DevicePlatform::Linux, env!("CARGO_PKG_VERSION").to_string()),
+                    (None, _) => return Response::err(ErrorCode::BadRequest, format!("more than one device is named '{id}'; use its ID from `vesperctl sync status`")),
                 }
             }
         };
@@ -3521,7 +3530,7 @@ impl DaemonState {
     }
 
     fn handle_prepare_hub_pairing(&self, peer: &PeerIdentity) -> Response {
-        if self.sync.role == SyncRole::Spoke {
+        if self.effective_sync_role() == SyncRole::Spoke {
             return Response::err(ErrorCode::BadRequest, "This machine is configured as a Spoke. Generate pairing commands on your Hub machine.");
         }
         let sync_token = match self.ensure_hub_token_and_enable() { Ok(t) => t, Err(r) => return r };
@@ -3547,7 +3556,7 @@ impl DaemonState {
     }
 
     fn handle_rotate_sync_token(&self, peer: &PeerIdentity) -> Response {
-        if self.sync.role == SyncRole::Spoke {
+        if self.effective_sync_role() == SyncRole::Spoke {
             return Response::err(ErrorCode::BadRequest, "Cannot rotate Hub sync token on a Spoke machine.");
         }
         if self.sync.sync_token.is_some() {

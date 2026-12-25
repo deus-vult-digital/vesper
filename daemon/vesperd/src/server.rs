@@ -1,12 +1,15 @@
 use vesper_common::MAX_WIRE_LINE_BYTES;
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{ErrorCode, Event, Request, Response};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
@@ -29,17 +32,31 @@ pub async fn bind_ctl_socket(path: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Enough for a tray, a terminal and scripts. Without a limit, a child could use up vesperd's file
+/// descriptors, and it could then no longer see the sessions and programs it has to stop.
+const MAX_CONNECTIONS_PER_USER: usize = 32;
+const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn serve_ctl(listener: UnixListener, state: Arc<DaemonState>) {
+    let mut users: HashMap<u32, Arc<Semaphore>> = HashMap::new();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let Ok(uid) = stream.peer_cred().map(|c| c.uid()) else { continue };
+                let slots = users.entry(uid).or_insert_with(|| Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_USER)));
+                let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+                    debug!(uid, "too many control connections");
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     handle_connection(stream, state).await;
+                    drop(slot);
                 });
             }
             Err(e) => {
                 warn!("ctl socket accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
@@ -65,7 +82,8 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let mut reader = BufReader::new(read_half);
     let mut buf = Vec::new();
 
-    match read_bounded_line(&mut reader, &mut buf, MAX_WIRE_LINE_BYTES).await {
+    let first_line = tokio::time::timeout(FIRST_LINE_TIMEOUT, read_bounded_line(&mut reader, &mut buf, MAX_WIRE_LINE_BYTES));
+    match first_line.await.unwrap_or(Ok(0)) {
         Ok(0) => return,
         Ok(_) => {}
         Err(msg) => {

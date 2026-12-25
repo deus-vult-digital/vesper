@@ -56,6 +56,9 @@ pub struct NewGrant<'a> {
     pub expires_at: DateTime<Utc>,
 }
 
+/// This machine's own id. A Hub snapshot restore must not replace it with the old Hub's.
+pub const SETTING_DEVICE_ID: &str = "device_id";
+
 #[derive(Debug, Clone)]
 pub struct NewAppRule<'a> {
     pub child_uid: u32,
@@ -100,6 +103,28 @@ impl Store {
         let store = Self { conn: Connection::open_in_memory()? };
         store.init()?;
         Ok(store)
+    }
+
+    /// This machine's id on the Hub. A new machine stores a unique one, because laptops often share a
+    /// hostname. Machines set up before ids were stored keep using their hostname, which the Hub knows.
+    pub fn device_id(&self, hostname: &str) -> DbResult<String> {
+        if let Some(id) = self.get_setting(SETTING_DEVICE_ID)? {
+            return Ok(id);
+        }
+        let in_use: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM children)", [], |r| r.get(0))?;
+        if in_use {
+            return Ok(hostname.to_string());
+        }
+        let id = format!("{hostname}-{}", crate::crypto::generate_random_hex(3));
+        self.set_setting(SETTING_DEVICE_ID, &id)?;
+        Ok(id)
+    }
+
+    /// Applies every write in `f` or none, so a power cut cannot leave a child without rules. Does not nest.
+    fn atomically(&self, f: impl FnOnce() -> DbResult<()>) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        f()?;
+        Ok(tx.commit()?)
     }
 
     fn init(&self) -> DbResult<()> {
@@ -437,14 +462,16 @@ impl Store {
 
     pub fn set_schedules(&self, child_uid: u32, schedules: &[DaySchedule]) -> DbResult<()> {
         validate_schedules(schedules).map_err(DbError::Invalid)?;
-        self.conn.execute("DELETE FROM schedules WHERE child_uid = ?1", params![child_uid])?;
-        for s in schedules {
-            self.conn.execute(
-                "INSERT INTO schedules (child_uid, day_mask, daily_limit_mins, allowed_windows) VALUES (?1, ?2, ?3, ?4)",
-                params![child_uid, i64::from(s.day_mask), s.daily_limit_mins.map(i64::from), serde_json::to_string(&s.allowed_windows)?],
-            )?;
-        }
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM schedules WHERE child_uid = ?1", params![child_uid])?;
+            for s in schedules {
+                self.conn.execute(
+                    "INSERT INTO schedules (child_uid, day_mask, daily_limit_mins, allowed_windows) VALUES (?1, ?2, ?3, ?4)",
+                    params![child_uid, i64::from(s.day_mask), s.daily_limit_mins.map(i64::from), serde_json::to_string(&s.allowed_windows)?],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn get_schedules(&self, child_uid: u32) -> DbResult<Vec<DaySchedule>> {
@@ -766,14 +793,16 @@ impl Store {
     }
 
     pub fn replace_focus_windows(&self, child_uid: u32, windows: &[FocusWindow]) -> DbResult<()> {
-        self.conn.execute("DELETE FROM focus_windows WHERE child_uid = ?1", params![child_uid])?;
-        for fw in windows {
-            self.conn.execute(
-                "INSERT INTO focus_windows (id, child_uid, label, day_mask, start_time, end_time, pause_budget) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![fw.id, child_uid, fw.label, i64::from(fw.day_mask), fw.window.start.format("%H:%M").to_string(), fw.window.end.format("%H:%M").to_string(), i64::from(fw.pause_budget)],
-            )?;
-        }
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM focus_windows WHERE child_uid = ?1", params![child_uid])?;
+            for fw in windows {
+                self.conn.execute(
+                    "INSERT INTO focus_windows (id, child_uid, label, day_mask, start_time, end_time, pause_budget) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![fw.id, child_uid, fw.label, i64::from(fw.day_mask), fw.window.start.format("%H:%M").to_string(), fw.window.end.format("%H:%M").to_string(), i64::from(fw.pause_budget)],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     // --- Earned Time Bank ---
@@ -1028,23 +1057,25 @@ impl Store {
     }
 
     pub fn replace_synced_web_rules(&self, child_uid: u32, rules: &[WebRule]) -> DbResult<()> {
-        self.conn.execute("DELETE FROM web_rules WHERE child_uid = ?1", params![child_uid])?;
-        for r in rules {
-            self.conn.execute(
-                "INSERT INTO web_rules (id, child_uid, domain, action, daily_limit_mins, paused_until, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    r.id,
-                    child_uid,
-                    r.domain,
-                    serde_json::to_string(&r.action)?,
-                    r.daily_limit_mins.map(i64::from),
-                    r.paused_until.map(|d| d.to_rfc3339()),
-                    r.created_at.to_rfc3339()
-                ],
-            )?;
-        }
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM web_rules WHERE child_uid = ?1", params![child_uid])?;
+            for r in rules {
+                self.conn.execute(
+                    "INSERT INTO web_rules (id, child_uid, domain, action, daily_limit_mins, paused_until, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        r.id,
+                        child_uid,
+                        r.domain,
+                        serde_json::to_string(&r.action)?,
+                        r.daily_limit_mins.map(i64::from),
+                        r.paused_until.map(|d| d.to_rfc3339()),
+                        r.created_at.to_rfc3339()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_web_domain_usage(&self, child_uid: u32, u: &WebDomainUsageDay) -> DbResult<()> {
@@ -1445,16 +1476,18 @@ impl Store {
         date: &str,
         entries: &[AppUsageDay],
     ) -> DbResult<()> {
-        self.conn.execute(
-            "DELETE FROM sync_remote_app_usage WHERE username = ?1 AND device_id = ?2 AND date = ?3",
-            params![username, device_id, date],
-        )?;
-        for u in entries {
-            if u.date == date && !u.app_key.trim().is_empty() {
-                self.upsert_remote_app_usage(username, device_id, u)?;
+        self.atomically(|| {
+            self.conn.execute(
+                "DELETE FROM sync_remote_app_usage WHERE username = ?1 AND device_id = ?2 AND date = ?3",
+                params![username, device_id, date],
+            )?;
+            for u in entries {
+                if u.date == date && !u.app_key.trim().is_empty() {
+                    self.upsert_remote_app_usage(username, device_id, u)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn pooled_app_active_secs_on_date(
@@ -1530,23 +1563,25 @@ impl Store {
     }
 
     pub fn apply_synced_child_fields(&self, child_uid: u32, display_name: &str, enabled: bool, manual_lock_until: Option<DateTime<Utc>>, app_rules: &[AppRule], active_grants: &[Grant]) -> DbResult<()> {
-        self.conn.execute("UPDATE children SET display_name = ?1, enabled = ?2, manual_lock_until = ?3 WHERE uid = ?4", params![display_name, i64::from(enabled), manual_lock_until.map(|d| d.to_rfc3339()), child_uid])?;
-        self.conn.execute("DELETE FROM app_rules WHERE child_uid = ?1", params![child_uid])?;
-        for r in app_rules {
-            let win_s = r.allowed_window.as_ref().map(TimeWindow::format_range);
-            self.conn.execute(
-                "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![r.id, child_uid, r.label, serde_json::to_string(&r.match_type)?, r.match_value, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from), r.allowed_day_mask.map(i64::from), win_s],
-            )?;
-        }
-        self.conn.execute("DELETE FROM grants WHERE child_uid = ?1", params![child_uid])?;
-        for g in active_grants {
-            self.conn.execute(
-                "INSERT INTO grants (id, child_uid, kind, target, delta_mins, expires_at, granted_by, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![g.id, child_uid, serde_json::to_string(&g.kind)?, g.target, i64::from(g.delta_mins), g.expires_at.to_rfc3339(), g.granted_by, g.reason, g.created_at.to_rfc3339()],
-            )?;
-        }
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("UPDATE children SET display_name = ?1, enabled = ?2, manual_lock_until = ?3 WHERE uid = ?4", params![display_name, i64::from(enabled), manual_lock_until.map(|d| d.to_rfc3339()), child_uid])?;
+            self.conn.execute("DELETE FROM app_rules WHERE child_uid = ?1", params![child_uid])?;
+            for r in app_rules {
+                let win_s = r.allowed_window.as_ref().map(TimeWindow::format_range);
+                self.conn.execute(
+                    "INSERT INTO app_rules (id, child_uid, label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![r.id, child_uid, r.label, serde_json::to_string(&r.match_type)?, r.match_value, serde_json::to_string(&r.action)?, r.daily_limit_mins.map(i64::from), r.allowed_day_mask.map(i64::from), win_s],
+                )?;
+            }
+            self.conn.execute("DELETE FROM grants WHERE child_uid = ?1", params![child_uid])?;
+            for g in active_grants {
+                self.conn.execute(
+                    "INSERT INTO grants (id, child_uid, kind, target, delta_mins, expires_at, granted_by, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![g.id, child_uid, serde_json::to_string(&g.kind)?, g.target, i64::from(g.delta_mins), g.expires_at.to_rfc3339(), g.granted_by, g.reason, g.created_at.to_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     // --- Usage Tracking & Reports ---
@@ -1730,11 +1765,13 @@ impl Store {
     }
 
     pub fn replace_remote_keys(&self, keys: &[RemoteKey]) -> DbResult<()> {
-        self.conn.execute("DELETE FROM remote_keys", [])?;
-        for k in keys {
-            self.conn.execute("INSERT OR REPLACE INTO remote_keys (id, label, public_key, created_at) VALUES (?1, ?2, ?3, ?4)", params![k.id, k.label, k.public_key, k.created_at.to_rfc3339()])?;
-        }
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM remote_keys", [])?;
+            for k in keys {
+                self.conn.execute("INSERT OR REPLACE INTO remote_keys (id, label, public_key, created_at) VALUES (?1, ?2, ?3, ?4)", params![k.id, k.label, k.public_key, k.created_at.to_rfc3339()])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_child_remote_enabled(&self, child_uid: u32, enabled: bool) -> DbResult<()> {
@@ -2479,5 +2516,51 @@ mod tests {
         drop(bad);
         assert!(dst.restore_sqlite_snapshot(&bad_path).is_err());
         assert_eq!(dst.list_children().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_policy_writes_keep_the_old_limits() {
+        let store = Store::open_in_memory().unwrap();
+        store.add_child(1001, "alex", "Alex").unwrap();
+        let window = TimeWindow::parse("15:00-17:00").unwrap();
+        store.add_app_rule(NewAppRule {
+            child_uid: 1001, label: "Steam", match_type: AppMatchType::Binary, match_value: "steam",
+            action: AppAction::Block, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
+        }).unwrap();
+        store.add_focus_window(1001, "Homework", 31, &window, true).unwrap();
+        store.upsert_web_rule(1001, "example.com", WebRuleAction::Block, None, None).unwrap();
+        let (schedules, apps) = (store.get_schedules(1001).unwrap(), store.list_app_rules(1001).unwrap());
+        let (focus, web) = (store.list_focus_windows(1001).unwrap(), store.list_web_rules(1001).unwrap());
+
+        // The new rows cannot be written, as when the power goes between the delete and the insert.
+        for table in ["schedules", "app_rules", "focus_windows", "web_rules"] {
+            store.conn.execute_batch(&format!("CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'power cut'); END;")).unwrap();
+        }
+        assert!(store.set_schedules(1001, &schedules).is_err());
+        assert!(store.apply_synced_child_fields(1001, "Alex", true, None, &apps, &[]).is_err());
+        assert!(store.replace_focus_windows(1001, &focus).is_err());
+        assert!(store.replace_synced_web_rules(1001, &web).is_err());
+        assert_eq!(store.get_schedules(1001).unwrap().len(), schedules.len());
+        assert_eq!(store.list_app_rules(1001).unwrap().len(), 1);
+        assert_eq!(store.list_focus_windows(1001).unwrap().len(), 1);
+        assert_eq!(store.list_web_rules(1001).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_machines_get_unique_ids_and_existing_ones_keep_their_hostname() {
+        let (a, b) = (Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap());
+        let (id_a, id_b) = (a.device_id("omarchy").unwrap(), b.device_id("omarchy").unwrap());
+        assert_ne!(id_a, id_b, "two new machines with one hostname must not share an id");
+        assert!(id_a.starts_with("omarchy-"));
+        assert_eq!(a.device_id("renamed").unwrap(), id_a);
+
+        // Databases from before ids were stored are known to the Hub by hostname.
+        let (with_setting, with_child) = (Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap());
+        with_setting.set_setting("owner_record", "{}").unwrap();
+        with_child.add_child(1001, "alex", "Alex").unwrap();
+        for old in [with_setting, with_child] {
+            assert_eq!(old.device_id("omarchy").unwrap(), "omarchy");
+            assert_eq!(old.device_id("renamed").unwrap(), "renamed");
+        }
     }
 }

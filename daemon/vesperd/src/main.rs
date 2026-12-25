@@ -76,16 +76,21 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let host = hostname();
+    let device_id = store.device_id(&host).unwrap_or_else(|e| {
+        error!("failed to read this machine's id: {e}");
+        std::process::exit(1);
+    });
+
     let mut daemon_state = DaemonState::new(store, args.grace_secs, args.tick_secs.saturating_mul(3).max(15));
     daemon_state.dry_run = args.dry_run;
     daemon_state.web_socket_path = args.web_socket.clone();
     let sync_token = args.sync_token_file.as_ref().map(|p| {
         load_sync_token(p).unwrap_or_else(|e| { error!("{e}"); std::process::exit(1); })
     });
-    let host = hostname();
     daemon_state.sync = SyncConfig {
         role: args.sync_role.into(),
-        device_id: host.clone(),
+        device_id,
         device_name: args.device_name.unwrap_or(host),
         hub_url: args.sync_hub_url,
         sync_token,
@@ -113,6 +118,12 @@ async fn main() {
             last_tick = now;
             tracker_state.tick(&provider, &proc_provider, elapsed, Local::now());
         }
+    });
+
+    let host_state = Arc::clone(&state);
+    std::thread::spawn(move || loop {
+        host_state.local_ssh_host_and_lan_ip();
+        std::thread::sleep(Duration::from_secs(60));
     });
 
     spawn_notification_dispatcher(Arc::clone(&state));
@@ -504,6 +515,16 @@ mod tests {
         let resp3 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
         assert!(resp3.pending_maint_jobs.is_empty());
         assert!(matches!(hub.handle_request(&admin, Request::GetMaintJobLog { job_id: spoke_job_id }), Response::Ok { data: ResponseData::MaintJob(j) } if j.status == MaintJobStatus::Succeeded && j.exit_code == Some(0)));
+
+        // A second laptop with the same name makes the name ambiguous, so only the ID may pick a target.
+        let reboot = |target: &str| hub.handle_request(&admin, Request::RunMaintJob { device_id: Some(target.into()), action: MaintAction::Reboot, source: None, package_name: None });
+        assert!(matches!(reboot("Kids Laptop"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "kids-laptop"));
+        assert!(matches!(reboot("Parent Desktop"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "hub-host"));
+        let mut twin = make_state(15);
+        twin.sync.role = SyncRole::Spoke; twin.sync.device_id = "kids-laptop-2".into(); twin.sync.device_name = "Kids Laptop".into();
+        handle_hub_heartbeat(&hub, build_spoke_heartbeat(&twin)).unwrap();
+        assert!(matches!(reboot("Kids Laptop"), Response::Error { code: ErrorCode::BadRequest, .. }));
+        assert!(matches!(reboot("kids-laptop-2"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "kids-laptop-2"));
     }
 
     #[tokio::test]
@@ -2350,6 +2371,65 @@ mod tests {
         state.tick(&sess, &procs2, Duration::from_secs(10), now_local);
         let sig2: Vec<u32> = procs2.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
         assert!(!sig2.contains(&9502), "valid steam:<id> unlock must allow Steam alongside UTF-8 grants");
+    }
+
+    #[tokio::test]
+    async fn idle_connections_from_one_account_are_capped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let listener = bind_ctl_socket(&path).await.unwrap();
+        tokio::spawn(serve_ctl(listener, Arc::new(make_state(0))));
+        let mut idle = Vec::new();
+        for _ in 0..200 { idle.push(UnixStream::connect(&path).await.unwrap()); }
+        // The newest one is turned away at once instead of holding a file descriptor.
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), idle.last_mut().unwrap().read(&mut byte)).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "200 idle connections were all kept open");
+        drop(idle);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        stream.write_all(b"{\"cmd\":\"ping\"}\n").await.unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        assert!(line.contains("ok"), "{line}");
+    }
+
+    #[test]
+    fn a_laptop_paired_by_code_stays_a_spoke() {
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        state.lock_store().set_setting("sync_spoke_enabled", "true").unwrap();
+        assert_eq!(state.effective_sync_role(), SyncRole::Spoke);
+        for request in [Request::RotateSyncToken, Request::PrepareHubPairing] {
+            assert!(matches!(state.handle_request(&admin, request), Response::Error { code: ErrorCode::BadRequest, .. }));
+            assert_eq!(state.effective_sync_role(), SyncRole::Spoke);
+        }
+    }
+
+    #[test]
+    fn program_names_with_accents_do_not_stop_enforcement() {
+        // Byte 4 from the end of each name falls inside a multi-byte character.
+        for name in ["Pokémon", "日本語", "a🎮bc"] {
+            let state = make_state(15);
+            let admin = PeerIdentity::synthetic(1000, "parent", true);
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            assert!(matches!(
+                state.handle_request(&admin, Request::AddAppRule {
+                    username: "alex".into(), label: "Steam".into(), match_type: AppMatchType::Binary, match_value: "steam".into(),
+                    action: AppAction::Block, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
+                }),
+                Response::Ok { .. }
+            ));
+            let native = crate::apps::parse_proc_process(9601, 1001, name.into(), name.into(), format!("/games/{name}\0").as_bytes(), b"").unwrap();
+            let wine = crate::apps::parse_proc_process(9603, 1001, name.into(), "wine".into(), format!("wine\0{name}\0C:\\Games\\{name}.exe\0").as_bytes(), b"");
+            if name == "Pokémon" {
+                assert_eq!(wine.as_ref().and_then(|w| w.category.as_deref()), Some("games"));
+            }
+            let steam = RunningApp::from_metadata(9602, 1001, "steam".into(), "steam".into(), None, None, None);
+            let procs = FakeProcessProvider::new([Some(native), wine, Some(steam)].into_iter().flatten().collect());
+            state.tick(&FakeProvider::new(vec![active_session("s1", 1001, "alex")]), &procs, Duration::from_secs(10), Local::now());
+            assert!(procs.signals.lock().unwrap().iter().any(|(pid, _)| *pid == 9602), "{name}: rules must still be enforced");
+        }
     }
 
     #[tokio::test]

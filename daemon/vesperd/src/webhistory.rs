@@ -1,12 +1,16 @@
 use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tracing::debug;
 use vesper_common::protocol::{WebDomainUsageDay, WebVisitRecord};
+
+use crate::apps::open_regular;
 
 /// Chrome/Brave/Chromium epoch offset: seconds between 1601-01-01 and 1970-01-01.
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
@@ -272,30 +276,38 @@ fn find_profile_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     found
 }
 
-fn copy_sqlite_snapshot(src: &Path, uid: u32, idx: usize) -> Result<PathBuf, String> {
-    let meta = fs::metadata(src).map_err(|e| format!("stat failed: {e}"))?;
+pub(crate) fn copy_sqlite_snapshot(src: &Path, tag: &str) -> Result<PathBuf, String> {
+    let copy = |src: File, dst: &Path| {
+        let mut dst = File::options().write(true).create_new(true).mode(0o600).open(dst)?;
+        std::io::copy(&mut src.take(MAX_DB_COPY_BYTES), &mut dst)
+    };
+    let file = open_regular(src).map_err(|e| format!("open failed: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_DB_COPY_BYTES {
         return Err("history db empty or too large".to_string());
     }
-    let tmp = std::env::temp_dir().join(format!("vesper-hist-{uid}-{idx}.sqlite"));
+    let tmp = std::env::temp_dir().join(format!("vesper-hist-{tag}.sqlite"));
     cleanup_snapshot(&tmp);
-    fs::copy(src, &tmp).map_err(|e| format!("copy failed: {e}"))?;
+    copy(file, &tmp).map_err(|e| format!("copy failed: {e}"))?;
     // Copy WAL if present so uncommitted browser visits are included cleanly;
     // skip copying the live browser's -shm so SQLite rebuilds a consistent index on our temp copy.
     let wal_src = PathBuf::from(format!("{}-wal", src.display()));
-    if wal_src.is_file() {
-        let wal_dst = PathBuf::from(format!("{}-wal", tmp.display()));
-        let _ = fs::copy(&wal_src, &wal_dst);
+    if let Ok(wal) = open_regular(&wal_src) {
+        let _ = copy(wal, &PathBuf::from(format!("{}-wal", tmp.display())));
     }
     Ok(tmp)
 }
 
-fn open_snapshot_connection(tmp: &Path) -> Result<Connection, rusqlite::Error> {
-    Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .or_else(|_| Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_ONLY))
+pub(crate) fn open_snapshot_connection(tmp: &Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    // The file is the child's, so its tables can be views that never finish.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
+    Ok(conn)
 }
 
-fn cleanup_snapshot(tmp: &Path) {
+pub(crate) fn cleanup_snapshot(tmp: &Path) {
     let _ = fs::remove_file(tmp);
     for ext in ["-wal", "-shm"] {
         let _ = fs::remove_file(format!("{}{ext}", tmp.display()));
@@ -348,7 +360,7 @@ fn read_chromium_history(
     {
         return Ok(rows.clone());
     }
-    let tmp = copy_sqlite_snapshot(src, uid, idx)?;
+    let tmp = copy_sqlite_snapshot(src, &format!("{uid}-{idx}"))?;
     let res = (|| -> Result<Vec<ChromiumVisitRow>, String> {
         let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open chromium db: {e}"))?;
@@ -415,7 +427,7 @@ fn read_firefox_history(
     {
         return Ok(rows.iter().map(|(u, t, dt, _)| (u.clone(), t.clone(), *dt)).collect());
     }
-    let tmp = copy_sqlite_snapshot(src, uid, idx)?;
+    let tmp = copy_sqlite_snapshot(src, &format!("{uid}-{idx}"))?;
     let res = (|| -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
         let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open firefox db: {e}"))?;
@@ -542,6 +554,29 @@ fn sanitize_title(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_endless_browser_database_does_not_stall_vesperd() {
+        let dir = tempfile::tempdir().unwrap();
+        let endless = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)";
+        let (chromium, firefox) = (dir.path().join("History"), dir.path().join("places.sqlite"));
+        Connection::open(&chromium).unwrap().execute_batch(&format!(
+            "CREATE TABLE urls (id, url, title); INSERT INTO urls VALUES (1, 'https://example.com', '');
+             CREATE VIEW visits AS {endless} SELECT 1 AS url, n AS visit_time, 0 AS visit_duration FROM r;"
+        )).unwrap();
+        Connection::open(&firefox).unwrap().execute_batch(&format!(
+            "CREATE TABLE moz_places (id, url, title); INSERT INTO moz_places VALUES (1, 'https://example.com', '');
+             CREATE VIEW moz_historyvisits AS {endless} SELECT 1 AS place_id, n AS visit_date FROM r;"
+        )).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_chromium_history(&chromium, 4242, 0, Utc::now(), "day").map_or(0, |rows| rows.len()));
+            let _ = tx.send(read_firefox_history(&firefox, 4242, 1, Utc::now(), "day").map_or(0, |rows| rows.len()));
+        });
+        for browser in ["chromium", "firefox"] {
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(6)).expect(browser), 0, "{browser}");
+        }
+    }
 
     #[test]
     fn normalizes_urls_and_strips_sensitive_tokens() {

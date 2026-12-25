@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,10 +14,10 @@ use crate::db::{NewGrant, Store};
 use crate::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
     evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
-    window_end_utc,
+    grant_target_matches_app, window_end_utc,
 };
 use crate::protocol::{
-    AccessDecision, AppAction, AppMatchType, AppRule, AppUsageDay, AuditSeverity, BankRedemption,
+    AccessDecision, AppAction, AppMatchType, AppRule, AuditSeverity, BankRedemption,
     CandidateAccount, ChildAppSyncUsage, ChildRecord, ChildSyncUsage, DeviceMaintStatus,
     DevicePlatform, Grant, GrantKind, InstalledApp, PairAnnounceBody, PairLocalDecisionBody,
     PairPollResponse, RequestBlockReason, RequestEligibility, RequestKind, SpokePinUnlock,
@@ -972,7 +972,9 @@ impl SpokeEngine {
                 platform,
                 hub_url,
                 last_sync_at,
-                bound_username: store.get_setting(SETTING_BOUND_USERNAME).ok().flatten(),
+                // Once the Hub has listed its children, a name that is not among them was mistyped, renamed
+                // or removed. Reporting it as unbound makes the tablet offer its child picker.
+                bound_username: store.get_setting(SETTING_BOUND_USERNAME).ok().flatten().filter(|_| available_children.is_empty()),
                 display_name: None,
                 available_children,
                 has_parent_pin,
@@ -1052,7 +1054,8 @@ impl SpokeEngine {
         );
 
         let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
-        let pooled_app_usage = pooled_child_app_usage(&store, &child, today);
+        // This tablet's own usage plus what the Hub reports for the child's other devices.
+        let category_secs = |cat: &str| store.pooled_category_active_secs_on_date(&child, today, cat, "").unwrap_or(0);
 
         let mut app_decisions = Vec::with_capacity(installed_apps.len());
         let mut blocked_packages = Vec::new();
@@ -1068,18 +1071,34 @@ impl SpokeEngine {
                 app.category.as_deref()
             };
             let matched = best_matching_rule(&app_rules, pkg, eff_cat, platform);
-            let used_secs_today = if let Some(r) = matched {
-                if r.match_type == AppMatchType::Category {
-                    category_used_secs(&pooled_app_usage, &r.match_value)
-                } else {
-                    app_key_used_secs(&pooled_app_usage, &app_key, pkg)
-                }
-            } else {
-                app_key_used_secs(&pooled_app_usage, &app_key, pkg)
+            let used_secs_today = match matched {
+                Some(r) if r.match_type == AppMatchType::Category => category_secs(&r.match_value),
+                _ => store.pooled_app_active_secs_on_date(&child, today, &app_key, "").unwrap_or(0),
             };
+            let focus_blocks = focus_active
+                && eff_cat.is_some_and(|c| c.eq_ignore_ascii_case("games") || c.eq_ignore_ascii_case("chat"))
+                && matched.is_none_or(|r| r.action != AppAction::Allow)
+                && !grants.iter().any(|g| {
+                    g.kind == GrantKind::AppUnlock
+                        && g.expires_at > now_utc
+                        && g.target.as_deref().is_some_and(|t| grant_target_matches_app(t, &app_key, matched, eff_cat))
+                });
 
             let (allowed, remaining_secs, warning_level, reason, matched_rule_label, request_target) =
-                if let Some(rule) = matched {
+                if focus_blocks {
+                    let msg = match focus_reason.as_deref() {
+                        Some(r) => format!("Paused during Focus Mode ({r})."),
+                        None => "Paused during Focus Mode.".to_string(),
+                    };
+                    (
+                        false,
+                        Some(0),
+                        WarningLevel::None,
+                        Some(msg),
+                        Some("Focus Mode".to_string()),
+                        app_key.clone(),
+                    )
+                } else if let Some(rule) = matched {
                     let dec = evaluate_app_rule_at(
                         rule,
                         &app_key,
@@ -1100,19 +1119,6 @@ impl SpokeEngine {
                         dec.reason,
                         Some(rule.label.clone()),
                         req_target,
-                    )
-                } else if focus_active && eff_cat.is_some_and(|c| c.eq_ignore_ascii_case("games") || c.eq_ignore_ascii_case("chat")) {
-                    let msg = match focus_reason.as_deref() {
-                        Some(r) => format!("Paused during Focus Mode ({r})."),
-                        None => "Paused during Focus Mode.".to_string(),
-                    };
-                    (
-                        false,
-                        Some(0),
-                        WarningLevel::None,
-                        Some(msg),
-                        Some("Focus Mode".to_string()),
-                        app_key.clone(),
                     )
                 } else {
                     (true, None, WarningLevel::None, None, None, app_key.clone())
@@ -1144,7 +1150,7 @@ impl SpokeEngine {
                     && r.match_value.eq_ignore_ascii_case("browsers")
             })
             .is_some_and(|rule| {
-                let used = category_used_secs(&pooled_app_usage, "browsers");
+                let used = category_secs("browsers");
                 !evaluate_app_rule_at(
                     rule,
                     "category:browsers",
@@ -1566,52 +1572,6 @@ fn total_active_secs(store: &Store, child: &ChildRecord, today: NaiveDate) -> u6
         .other_devices_active_secs(&child.username, "", today)
         .unwrap_or(0);
     local.saturating_add(remote)
-}
-
-fn pooled_child_app_usage(store: &Store, child: &ChildRecord, today: NaiveDate) -> Vec<AppUsageDay> {
-    let mut by_key: HashMap<String, AppUsageDay> = HashMap::new();
-    for u in store.app_usage_on_date(child.uid, today).unwrap_or_default() {
-        by_key.insert(u.app_key.to_ascii_lowercase(), u);
-    }
-    for u in store
-        .pooled_app_usage_on_date(child, today, "")
-        .unwrap_or_default()
-    {
-        let k = u.app_key.to_ascii_lowercase();
-        by_key
-            .entry(k)
-            .and_modify(|e| {
-                e.active_secs = e.active_secs.saturating_add(u.active_secs);
-                e.blocked_attempts = e.blocked_attempts.saturating_add(u.blocked_attempts);
-                if e.category.is_none() {
-                    e.category = u.category.clone();
-                }
-            })
-            .or_insert(u);
-    }
-    by_key.into_values().collect()
-}
-
-fn app_key_used_secs(usage: &[AppUsageDay], app_key: &str, raw_pkg: &str) -> u64 {
-    usage
-        .iter()
-        .filter(|u| {
-            u.app_key.eq_ignore_ascii_case(app_key) || u.app_key.eq_ignore_ascii_case(raw_pkg)
-        })
-        .map(|u| u.active_secs)
-        .sum()
-}
-
-fn category_used_secs(usage: &[AppUsageDay], category: &str) -> u64 {
-    usage
-        .iter()
-        .filter(|u| {
-            u.category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(category))
-        })
-        .map(|u| u.active_secs)
-        .sum()
 }
 
 fn best_matching_rule<'a>(
@@ -2061,6 +2021,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tablet_set_up_for_an_unknown_child_offers_the_picker() {
+        let engine = SpokeEngine::open_in_memory("tablet-4", "Tablet", DevicePlatform::Android, "0.18.1").unwrap();
+        engine.configure_manual_pairing("https://hub.example.ts.net:8443", "super-secret-sync-token-1234", None, Some("alxe")).unwrap();
+        assert_eq!(engine.evaluate_state(&[]).bound_username.as_deref(), Some("alxe"), "shown until the first sync");
+        let child = |username: &str| serde_json::json!({
+            "username": username, "display_name": username, "enabled": true, "manual_lock_until": null, "app_rules": [], "active_grants": [],
+            "schedules": [{ "day_mask": 127, "daily_limit_mins": 45, "allowed_windows": [] }], "web_policy": WebFilterPolicy::default(), "other_devices_active_secs": 0,
+        });
+        let sync = |children: Vec<serde_json::Value>| {
+            let reply = serde_json::json!({ "hub_time": Utc::now(), "parent_pin_hash": null, "children": children });
+            engine.apply_heartbeat_response_json(&reply.to_string(), &[]).unwrap().state
+        };
+        let state = sync(vec![child("alex"), child("leo")]);
+        assert_eq!((state.bound_username, state.available_children.len()), (None, 2));
+
+        engine.set_bound_child("alex").unwrap();
+        assert_eq!(engine.evaluate_state(&[]).access.remaining_secs, Some(45 * 60));
+        // The Hub removes or renames that child later.
+        assert_eq!(sync(vec![child("leo"), child("mia")]).bound_username, None);
+    }
+
+    #[test]
     fn enforces_offline_lock_and_time_bank_redemption() {
         let engine = SpokeEngine::open_in_memory(
             "tablet-3",
@@ -2130,5 +2112,57 @@ mod tests {
         let after = engine.evaluate_state(&[]);
         assert!(after.access.allowed);
         assert_eq!(after.access.remaining_secs, Some(15 * 60));
+    }
+
+    #[test]
+    fn app_limits_and_focus_mode_match_the_laptop_rules() {
+        let games = |action, daily_limit_mins| AppRule {
+            id: "r-games".into(), child_uid: 1001, label: "All Games".into(), match_type: AppMatchType::Category, match_value: "games".into(),
+            action, daily_limit_mins, allowed_day_mask: None, allowed_window: None,
+        };
+        // Evaluates a tablet with 10 minutes of Minecraft already played on a laptop and 40 on the tablet.
+        let check = |app_rules: Vec<AppRule>, focus: bool, unlock: Option<&str>| {
+            let engine = SpokeEngine::open_in_memory("tablet-4", "Kids Tablet 4", DevicePlatform::Android, "0.18.1").unwrap();
+            engine.configure_manual_pairing("http://192.168.1.10:8480", "super-secret-sync-token-1234", None, Some("sam")).unwrap();
+            let now = Utc::now();
+            let resp = serde_json::json!({
+                "hub_time": now, "parent_pin_hash": null, "pending_maint_jobs": [],
+                "children": [{
+                    "username": "sam", "display_name": "Sam", "enabled": true, "manual_lock_until": null,
+                    "schedules": [{ "day_mask": ALL_DAYS_MASK, "daily_limit_mins": null, "allowed_windows": [] }],
+                    "app_rules": app_rules, "web_policy": WebFilterPolicy::default(), "other_devices_active_secs": 600,
+                    "focus_until": focus.then(|| now + ChronoDuration::hours(2)),
+                    "active_grants": unlock.iter().map(|t| serde_json::json!({
+                        "id": "g1", "child_uid": 1001, "kind": "app_unlock", "target": t, "delta_mins": 30,
+                        "expires_at": now + ChronoDuration::minutes(30), "granted_by": "parent", "reason": null, "created_at": now,
+                    })).collect::<Vec<_>>(),
+                    "other_devices_app_usage": [{
+                        "date": Local::now().date_naive().format("%Y-%m-%d").to_string(), "app_key": "android:com.mojang.minecraftpe",
+                        "app_label": "Minecraft", "category": "games", "active_secs": 600, "blocked_attempts": 0,
+                    }],
+                }],
+            });
+            let apps = sample_apps();
+            engine.apply_heartbeat_response_json(&resp.to_string(), &apps).unwrap();
+            {
+                let store = engine.store.lock().unwrap();
+                let uid = resolve_bound_child(&store).unwrap().uid;
+                store.record_app_usage(uid, Local::now().date_naive(), "android:com.mojang.minecraftpe", "Minecraft", Some("games"), 40 * 60).unwrap();
+            }
+            engine.evaluate_state(&apps).app_decisions.into_iter().find(|d| d.label == "Minecraft").unwrap()
+        };
+
+        // Time on this tablet counts once, plus time on other devices: 60 - (40 + 10) = 10 minutes left.
+        let limited = check(vec![games(AppAction::Limit, Some(60))], false, None);
+        assert_eq!((limited.allowed, limited.used_secs_today, limited.remaining_secs), (true, 50 * 60, Some(10 * 60)));
+        assert_eq!(check(vec![], false, None).used_secs_today, 50 * 60);
+
+        // Focus Mode pauses games with or without a limit, unless a parent allowed or unlocked them.
+        assert!(!check(vec![], true, None).allowed);
+        assert!(!check(vec![games(AppAction::Limit, Some(60))], true, None).allowed);
+        assert!(check(vec![games(AppAction::Allow, None)], true, None).allowed);
+        assert!(check(vec![], true, Some("android:com.mojang.minecraftpe")).allowed);
+        assert!(check(vec![games(AppAction::Limit, Some(60))], true, Some("category:games")).allowed);
+        assert!(!check(vec![], true, Some("android:com.example.other")).allowed);
     }
 }

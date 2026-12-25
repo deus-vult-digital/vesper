@@ -2,8 +2,11 @@ use vesper_common::protocol::{AppMatchType, AppRule, InstalledApp};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
+
+use crate::webhistory::{cleanup_snapshot, copy_sqlite_snapshot, open_snapshot_connection};
 
 const MAX_ENVIRON_BYTES: usize = 64 * 1024;
 const MAX_CMDLINE_BYTES: usize = 16 * 1024;
@@ -881,18 +884,24 @@ fn is_wine_loader_bin(lower_bin: &str) -> bool {
     )
 }
 
+/// Strips a trailing `.exe`. Names come from the child's processes, so they can hold any Unicode text.
+fn strip_exe_suffix(name: &str) -> Option<&str> {
+    let (stem, ext) = name.split_at_checked(name.len().checked_sub(4)?)?;
+    (!stem.is_empty() && ext.eq_ignore_ascii_case(".exe")).then_some(stem)
+}
+
 fn extract_wine_game_identity(args: &[String], comm: &str) -> Option<(String, String)> {
     let mut candidate_exe: Option<String> = None;
     for arg in args {
         let base = path_basename(arg);
-        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        if strip_exe_suffix(base).is_some() {
             candidate_exe = Some(base.to_string());
             break;
         }
     }
     if candidate_exe.is_none() {
         let base = path_basename(comm);
-        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        if strip_exe_suffix(base).is_some() {
             candidate_exe = Some(base.to_string());
         }
     }
@@ -925,10 +934,7 @@ fn extract_wine_game_identity(args: &[String], comm: &str) -> Option<(String, St
 }
 
 fn clean_game_exe_stem(exe: &str) -> String {
-    let mut stem = exe.trim();
-    if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(".exe") {
-        stem = &stem[..stem.len() - 4];
-    }
+    let mut stem = strip_exe_suffix(exe.trim()).unwrap_or(exe.trim());
     let suffixes = [
         "-win64-shipping",
         "-win32-shipping",
@@ -2396,8 +2402,17 @@ fn scan_desktop_dir<F>(
     }
 }
 
-fn read_bounded_utf8(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+/// Opens a file a child may own. Opening a named pipe would otherwise wait for ever.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
+    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_bounded_utf8(path: &Path) -> Option<String> {
+    let file = open_regular(path).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_DISCOVERY_FILE_BYTES as u64)
         .read_to_end(&mut buf)
@@ -2562,11 +2577,13 @@ fn scan_heroic_dir(cfg_dir: &Path) -> Vec<(InstalledApp, Vec<String>)> {
 }
 
 fn scan_lutris_db(db_path: &Path, cfg_dir: &Path) -> Vec<(InstalledApp, Vec<String>)> {
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+    let tag = format!("lutris-{}", vesper_common::crypto::generate_random_hex(4));
+    let Ok(tmp) = copy_sqlite_snapshot(db_path, &tag) else {
         return Vec::new();
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let conn = open_snapshot_connection(&tmp);
+    cleanup_snapshot(&tmp); // The open connection keeps the files.
+    let Ok(conn) = conn else { return Vec::new() };
     let Ok(mut stmt) = conn.prepare(
         "SELECT slug, name, COALESCE(configpath, '') FROM games WHERE installed = 1 AND name IS NOT NULL",
     ) else {
@@ -2990,6 +3007,30 @@ fn extract_desktop_exec_bin(exec_line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use vesper_common::protocol::AppAction;
+
+    /// Fails, rather than hangs, when `f` never returns.
+    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a child's file must not stall vesperd")
+    }
+
+    #[test]
+    fn named_pipes_and_endless_databases_do_not_stall_app_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("game.desktop");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let path = pipe.clone();
+        assert_eq!(within_5s(move || read_bounded_utf8(&path)), None);
+        let cfg = dir.path().to_path_buf();
+        assert!(within_5s(move || scan_lutris_db(&pipe, &cfg)).is_empty());
+
+        let (db, cfg) = (dir.path().join("pga.db"), dir.path().to_path_buf());
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE VIEW games AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT '' AS slug, NULL AS name, '' AS configpath, 1 AS installed FROM r;",
+        ).unwrap();
+        assert!(within_5s(move || scan_lutris_db(&db, &cfg)).is_empty());
+    }
 
     #[test]
     fn parses_steam_flatpak_and_desktop_from_environ() {
