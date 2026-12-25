@@ -6,7 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 Update the Hub and the children's laptops, in any order. Each of them has fixes of its own.
 
-**Tablets cannot update to this version by themselves.** Each Android release so far was signed with a different key, and Android refuses an update signed with a new key. To get the tablet fixes, open **Parent Tablet Controls** in Vesper on the tablet, tap **Unpair Hub** and **Release Device Owner**, uninstall Vesper, then install the new APK and pair again as described in `docs/ANDROID_SPOKE.md`. Limits do not apply on the tablet until it is paired again. A tablet left on its current version keeps working with an updated Hub.
+**Tablets cannot update to this version by themselves.** Each Android release so far was signed with a different key, and Android refuses an update signed with a new key. To get the tablet fixes, open **Parent Tablet Controls** in Vesper on the tablet, tap **Release Device Owner**, uninstall Vesper, then install the new APK and pair again as described in `docs/ANDROID_SPOKE.md`. Limits do not apply on the tablet until it is paired again. A tablet left on its current version keeps working with an updated Hub.
 
 ### Fixed
 - **Logins Refused by the Bedtime Login Gate (`vesperctl setup pam`, `packaging/install.sh`, `packaging/vesper.install`)**:
