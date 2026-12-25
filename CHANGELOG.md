@@ -2,6 +2,14 @@
 
 All notable changes to **Vesper** are documented in this file.
 
+## [0.18.1] — 2026-12-25
+
+### Fixed
+- **Opening Shared Models from the Tray (`vesperctl ai launch`, `Service.qml`)**:
+  - Clicking a shared model in the tray now opens it without scanning the network first. If another computer on the Tailnet silently ignored that scan, it took longer than the tray's 3-second limit, so nothing opened.
+  - If a model cannot be opened, a notification now says why, for example when `pi` or `omp` is not installed.
+  - Update the child's computer to get this fix. Updating only the Hub is not enough.
+
 ## [0.18.0] — 2026-12-24
 
 ### Changed
