@@ -17,7 +17,9 @@ All notable changes to **Vesper** are documented in this file.
   - The Activity chart judges each day by its own limit, including weekends and day overrides.
   - A computer that is behind the Hub is no longer shown as up to date.
   - Links opened before signing in go to the right child, starting offline shows a **Try Again** button, and signing out closes live updates.
+  - The **Install on Phone** tip is back, in **Setup → 03 · Access & Security** once Tailscale Serve is on.
 - **Tablets (Android app)**:
+  - Factory reset is blocked in Android's Settings, as the documentation already said, until **Release Device Owner** is used. A reset from the tablet's recovery menu is not blocked.
   - Apps blocked before a restart are released when their limit resets, and an unreachable Private DNS server no longer delays the lock screen.
   - Factory-reset QR setup includes the steps Android 12 and later require.
   - **Block all browsers** respects a rule that allows one browser.
@@ -27,6 +29,9 @@ All notable changes to **Vesper** are documented in this file.
   - A session that is cut off is recorded as ended once.
   - Computers set up with the Linux installer now find the screen assist helper, which it puts in `/usr/local/bin`.
 - **Hub (`vesperd`)**: signing out or revoking a parent token ends live updates that are already open.
+
+### Removed
+- **Tray (`Service.qml`, `lib/Model.js`)**: support for Hubs older than 0.10.8. With an older Hub, the tray still counts pending requests but no longer lists them with **Approve** and **Deny**.
 
 ## [0.18.2] — 2026-12-25
 
