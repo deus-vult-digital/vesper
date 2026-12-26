@@ -71,15 +71,19 @@ fi
 log "Installing Vesper via pacman..."
 $SUDO pacman -Sy --noconfirm --needed vesper
 
+# Write root-owned secret/config files with 0600 permissions from creation (no 0644 race).
+write_root_secret() {
+  local dest="$1"
+  $SUDO bash -c 'umask 077 && install -m 600 /dev/null "$1" && cat > "$1"' _ "$dest"
+}
+
 # 3. Optional manual Spoke config
 if (( SPOKE_MODE == 1 )); then
   log "Configuring Spoke sync to Hub ($HUB_URL) as '$DEVICE_NAME'..."
   $SUDO install -d -m 755 /etc/vesper
-  printf '%s\n' "$SYNC_TOKEN" | $SUDO tee /etc/vesper/sync.token >/dev/null
-  $SUDO chmod 600 /etc/vesper/sync.token
+  printf '%s\n' "$SYNC_TOKEN" | write_root_secret /etc/vesper/sync.token
   printf 'VESPERD_EXTRA_ARGS="--sync-role spoke --sync-hub-url %s --sync-token-file /etc/vesper/sync.token --device-name %s"\n' \
-    "$HUB_URL" "$DEVICE_NAME" | $SUDO tee /etc/vesper/vesperd.env >/dev/null
-  $SUDO chmod 600 /etc/vesper/vesperd.env
+    "$HUB_URL" "$DEVICE_NAME" | write_root_secret /etc/vesper/vesperd.env
 fi
 
 # 4. Enable & start vesperd (or keep local daemon stopped on pure parent desktop clients)
@@ -107,20 +111,43 @@ if (( SPOKE_MODE == 1 && ${#KIDS[@]} > 0 )); then
   done
 fi
 
-# 5. Link pacman-managed Omarchy plugin for Omarchy users
+# 5. Link pacman-managed Omarchy plugin for Omarchy users.
+# Run all operations inside each user's home directory as that user (never as root),
+# so symlinks planted inside a user's home cannot modify or chown root-owned files.
+run_as_user() {
+  local user="$1"; shift
+  if [[ "$(id -un 2>/dev/null || true)" == "$user" ]]; then
+    "$@"
+  elif [[ -n "$SUDO" ]]; then
+    $SUDO -u "$user" -- "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    runuser -u "$user" -- "$@"
+  else
+    su -s /bin/bash "$user" -c '"$0" "$@"' -- "$@"
+  fi
+}
+
 link_omarchy_user() {
   local user="$1" home_dir="$2" cfg="$2/.config/omarchy"
-  local plugins_dir="$cfg/plugins" target="$cfg/plugins/$PLUGIN_ID" shell_json="$cfg/shell.json"
-  $SUDO test -d "$cfg" && [[ -d "$PLUGIN_SRC" ]] || return 0
-  $SUDO install -d -m 755 -o "$user" -g "$user" "$plugins_dir"
-  if $SUDO test -e "$target" && ! $SUDO test -L "$target"; then
-    $SUDO mv "$target" "$plugins_dir/.${PLUGIN_ID}.bak.$(date +%Y%m%d%H%M%S)"
-  fi
-  $SUDO ln -sfn "$PLUGIN_SRC" "$target"
-  $SUDO chown -h "$user:$user" "$target"
+  [[ -d "$PLUGIN_SRC" ]] || return 0
+  run_as_user "$user" bash -s -- "$cfg" "$PLUGIN_ID" "$PLUGIN_SRC" <<'USER_EOF' || return 0
+set -euo pipefail
+cfg="$1"
+pid="$2"
+plugin_src="$3"
+[[ -d "$cfg" ]] || exit 1
+plugins_dir="$cfg/plugins"
+target="$plugins_dir/$pid"
+shell_json="$cfg/shell.json"
 
-  if $SUDO test -f "$shell_json" && command -v python3 >/dev/null 2>&1; then
-    $SUDO python3 - "$shell_json" "$PLUGIN_ID" <<'PY'
+mkdir -p "$plugins_dir"
+if [[ -e "$target" && ! -L "$target" ]]; then
+  mv "$target" "$plugins_dir/.${pid}.bak.$(date +%Y%m%d%H%M%S)"
+fi
+ln -sfn "$plugin_src" "$target"
+
+if [[ -f "$shell_json" ]] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$shell_json" "$pid" <<'PY'
 import json, sys
 path, pid = sys.argv[1], sys.argv[2]
 try:
@@ -132,8 +159,8 @@ if not any(isinstance(e, dict) and e.get("id") == pid for s in ("left","centerBe
     right.insert(1 if (right and isinstance(right[0], dict) and right[0].get("id") == "omarchy.tray") else 0, {"id": pid})
     with open(path, "w", encoding="utf-8") as f: json.dump(data, f, indent=2); f.write("\n")
 PY
-    $SUDO chown "$user:$user" "$shell_json"
-  fi
+fi
+USER_EOF
   log "Linked pacman-managed Omarchy plugin for '$user'."
 }
 

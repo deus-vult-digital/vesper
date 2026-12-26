@@ -93,6 +93,11 @@ $SUDO "${EXTRACT_DIR}/packaging/install.sh" "${INSTALL_ARGS[@]}"
 
 wait_daemon() { for _ in 1 2 3 4 5 6; do vesperctl ping >/dev/null 2>&1 && return 0; sleep 0.4; done; }
 
+write_root_secret() {
+  local dest="$1"
+  $SUDO bash -c 'umask 077 && install -m 600 /dev/null "$1" && cat > "$1"' _ "$dest"
+}
+
 if (( HUB_MODE == 1 )); then
   log "Configuring headless Vesper Hub ('${DEVICE_NAME}')..."
   $SUDO install -d -m 755 /etc/vesper
@@ -100,8 +105,7 @@ if (( HUB_MODE == 1 )); then
   if [[ -n "$OWNER_LOGIN" ]]; then
     EXTRA_ARGS="${EXTRA_ARGS} --allowed-parents ${OWNER_LOGIN}"
   fi
-  printf 'VESPERD_EXTRA_ARGS="%s"\n' "$EXTRA_ARGS" | $SUDO tee /etc/vesper/vesperd.env >/dev/null
-  $SUDO chmod 600 /etc/vesper/vesperd.env
+  printf 'VESPERD_EXTRA_ARGS="%s"\n' "$EXTRA_ARGS" | write_root_secret /etc/vesper/vesperd.env
   $SUDO systemctl restart vesperd.service
   wait_daemon || true
   if [[ -n "$OWNER_LOGIN" || "$ENABLE_TS" -eq 1 ]]; then
@@ -113,11 +117,9 @@ if (( HUB_MODE == 1 )); then
 elif (( SPOKE_MODE == 1 )); then
   log "Configuring Spoke sync to Hub (${HUB_URL}) as '${DEVICE_NAME}'..."
   $SUDO install -d -m 755 /etc/vesper
-  printf '%s\n' "$SYNC_TOKEN" | $SUDO tee /etc/vesper/sync.token >/dev/null
-  $SUDO chmod 600 /etc/vesper/sync.token
+  printf '%s\n' "$SYNC_TOKEN" | write_root_secret /etc/vesper/sync.token
   printf 'VESPERD_EXTRA_ARGS="--sync-role spoke --sync-hub-url %s --sync-token-file /etc/vesper/sync.token --device-name %s"\n' \
-    "$HUB_URL" "$DEVICE_NAME" | $SUDO tee /etc/vesper/vesperd.env >/dev/null
-  $SUDO chmod 600 /etc/vesper/vesperd.env
+    "$HUB_URL" "$DEVICE_NAME" | write_root_secret /etc/vesper/vesperd.env
   $SUDO systemctl restart vesperd.service
   if (( ${#KIDS[@]} > 0 )); then
     wait_daemon || true
