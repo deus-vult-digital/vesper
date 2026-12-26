@@ -1,6 +1,6 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Utc};
 use vesper_common::protocol::{
-    AppMatchType, AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
+    AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
     ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
     SyncedRequestResolution, is_newer_semver,
@@ -541,9 +541,18 @@ pub fn handle_hub_heartbeat(
                 .other_devices_active_secs(&child.username, req.device_id.trim(), today)
                 .unwrap_or(0);
             let other_devices_active_secs = hub_local.saturating_add(other_spokes);
-            let other_devices_app_usage = store
+            let mut other_devices_app_usage = store
                 .pooled_app_usage_on_date(&child, today, req.device_id.trim())
                 .unwrap_or_default();
+            // One Fun time total for the other devices, with their websites, which are not sent on their own.
+            other_devices_app_usage.retain(|u| u.app_key != FUN_TIME_KEY);
+            let fun_secs = store.fun_time_used_secs(&child, today, req.device_id.trim());
+            if fun_secs > 0 {
+                other_devices_app_usage.push(AppUsageDay {
+                    date: today.format("%Y-%m-%d").to_string(), app_key: FUN_TIME_KEY.to_string(), app_label: "Fun time".to_string(),
+                    category: Some(FUN_TIME.to_string()), active_secs: fun_secs, blocked_attempts: 0,
+                });
+            }
 
             let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
             let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
@@ -551,7 +560,9 @@ pub fn handle_hub_heartbeat(
             let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
             let has_pending_request = store.pending_request_count(child.uid).unwrap_or(0) > 0;
             let request_cooldown = state.active_request_cooldown_for_sync(&store, &child, now_local);
-            bundles.push(ChildPolicyBundle {
+            let holiday_date = store.get_child_holiday_date(child.uid).ok().flatten();
+            let day = if holiday_date.as_deref() == Some(today.format("%Y-%m-%d").to_string().as_str()) { chrono::Weekday::Sat } else { today.weekday() };
+            let mut bundle = ChildPolicyBundle {
                 username: child.username,
                 display_name: child.display_name,
                 enabled: child.enabled,
@@ -565,7 +576,7 @@ pub fn handle_hub_heartbeat(
                 focus_until: if focus.active { focus.until } else { None },
                 focus_pause_budget: focus.active && focus.pause_budget,
                 focus_reason: if focus.active { focus.reason } else { None },
-                holiday_date: store.get_child_holiday_date(child.uid).ok().flatten(),
+                holiday_date,
                 focus_windows,
                 time_bank_mins,
                 web_rules,
@@ -573,7 +584,11 @@ pub fn handle_hub_heartbeat(
                 has_pending_request,
                 request_cooldown,
                 local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
-            });
+                fun_time: store.get_fun_time(child.uid),
+                fun_time_rule_ids: Vec::new(),
+            };
+            bundle.pack_fun_time(day);
+            bundles.push(bundle);
         }
 
         let pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
@@ -645,7 +660,8 @@ pub fn handle_hub_heartbeat(
 }
 
 /// Applies the Hub's authoritative policy bundle locally on a Spoke node.
-pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> Result<(), String> {
+pub fn apply_spoke_bundle(state: &DaemonState, mut resp: SyncHeartbeatResponse) -> Result<(), String> {
+    resp.children.iter_mut().for_each(ChildPolicyBundle::unpack_fun_time);
     let now = Utc::now();
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
@@ -785,6 +801,7 @@ pub fn apply_spoke_bundle(state: &DaemonState, resp: SyncHeartbeatResponse) -> R
             }
             let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
             let _ = store.replace_synced_web_rules(local_child.uid, &bundle.web_rules);
+            let _ = store.set_fun_time(local_child.uid, bundle.fun_time);
             let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
             if store
                 .set_child_local_ai(local_child.uid, &bundle.local_ai)
@@ -1164,7 +1181,7 @@ mod tests {
     use super::*;
     use vesper_common::auth::PeerIdentity;
     use vesper_common::db::{NewAppRule, Store};
-    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, Request, Response, ResponseData};
+    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, FunTime, Request, Response, ResponseData, WebRuleAction};
 
     /// A Hub on a real port, behind a relay that records every byte a laptop sends to it.
     async fn hub_on_recorded_wifi(token: &str) -> (Arc<DaemonState>, String, Arc<std::sync::Mutex<Vec<u8>>>) {
@@ -1809,6 +1826,63 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("alex") && sent[0].contains("Den PC"), "{}", sent[0]);
         assert!(alerts().is_empty(), "the next sync must not repeat it");
+    }
+
+    #[test]
+    fn fun_time_is_pooled_across_laptops_and_older_versions_still_limit_each_app() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub".into();
+        let laptop = |id: &str| {
+            let mut s = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+            s.sync = SyncConfig { role: SyncRole::Spoke, device_id: id.into(), ..s.sync };
+            s.lock_store().add_child(2001, "alex", "Alex").unwrap();
+            s
+        };
+        let (a, b, old) = (laptop("a"), laptop("b"), laptop("old"));
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().set_fun_time(1001, FunTime { weekday_mins: 45, weekend_mins: 45 }).unwrap();
+        hub.lock_store().add_app_rule(NewAppRule {
+            child_uid: 1001, label: "All Games", match_type: AppMatchType::Category, match_value: "games",
+            action: AppAction::Limit, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
+        }).unwrap();
+        for (domain, mins) in [("youtube.com", None), ("chess.com", Some(10))] {
+            hub.lock_store().upsert_web_rule(1001, domain, WebRuleAction::Limit, mins, None).unwrap();
+        }
+        let sync = |spoke: &DaemonState| {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke)).unwrap();
+            apply_spoke_bundle(spoke, resp).unwrap();
+        };
+        let today = Local::now().date_naive();
+        let used = |s: &DaemonState| {
+            let store = s.lock_store();
+            store.fun_time_used_secs(&store.list_children().unwrap()[0], today, &s.sync.device_id)
+        };
+        [&a, &b].into_iter().for_each(&sync);
+        a.lock_store().record_app_usage(2001, today, FUN_TIME_KEY, "Fun time", Some(FUN_TIME), 600).unwrap();
+        for domain in ["youtube.com", "chess.com"] {
+            let visit = serde_json::json!({ "date": today.to_string(), "domain": domain, "visits": 1, "active_secs": 120 });
+            a.lock_store().upsert_web_domain_usage(2001, &serde_json::from_value(visit).unwrap()).unwrap();
+        }
+        b.lock_store().record_app_usage(2001, today, FUN_TIME_KEY, "Fun time", Some(FUN_TIME), 300).unwrap();
+        for _ in 0..2 {
+            [&a, &b].into_iter().for_each(&sync);
+        }
+        assert_eq!([&a, &b, &hub].map(used), [1020; 3], "10m of games and 2m of YouTube on one laptop, 5m of games on the other");
+        let store = b.lock_store();
+        assert_eq!(store.get_fun_time(2001).weekday_mins, 45);
+        assert!(store.list_app_rules(2001).unwrap()[0].in_fun_time());
+        assert_eq!(store.list_web_rules(2001).unwrap().iter().map(|r| r.daily_limit_mins).collect::<Vec<_>>(), [Some(10), None]);
+        drop(store);
+
+        // An older laptop does not know the Fun time fields, and an older Hub does not send them.
+        let mut reply = serde_json::to_value(handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old)).unwrap()).unwrap();
+        let child = reply["children"][0].as_object_mut().unwrap();
+        assert!(child.remove("fun_time").is_some() && child.remove("fun_time_rule_ids").is_some());
+        apply_spoke_bundle(&old, serde_json::from_value(reply).unwrap()).unwrap();
+        let store = old.lock_store();
+        assert_eq!(store.list_app_rules(2001).unwrap()[0].daily_limit_mins, Some(45));
+        assert_eq!(store.list_web_rules(2001).unwrap().iter().map(|r| r.daily_limit_mins).collect::<Vec<_>>(), [Some(10), Some(45)]);
     }
 
     #[test]

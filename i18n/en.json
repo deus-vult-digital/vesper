@@ -107,6 +107,7 @@
   "rules.section": "App & site rules",
   "rules.blocked": "Blocked",
   "rules.limitReached": "Limit reached",
+  "rules.usedUp": "Used up",
   "rules.notNow": "Paused today",
   "rules.allowed": "Allowed",
   "rules.askAction": "%1 · Ask",

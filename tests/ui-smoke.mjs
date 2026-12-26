@@ -70,7 +70,7 @@ function buildFixture() {
     status: {
       child: { uid: 1000000 + number, username, display_name: username[0].toUpperCase() + username.slice(1), enabled: true },
       online: true, session_locked: false, idle: false, active_device_name: `${username}-laptop`,
-      time_bank_mins: 0, holiday_today: false, remote_enabled: true, focus_mode: { active: false }, access: null,
+      time_bank_mins: 0, holiday_today: false, remote_enabled: true, focus_mode: { active: false }, access: null, fun_time: { weekday_mins: 60, weekend_mins: 120 },
       ...(request_eligibility && { request_eligibility }), app_usage_today,
       ...status,
     },
@@ -421,6 +421,8 @@ async function startMockServer() {
       if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'fun-time' && req.method === 'PUT') {
+        overview.children.find((k) => k.status.child.username === segs[2]).status.fun_time = body;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'apps' && req.method === 'POST') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid) {
@@ -726,6 +728,27 @@ async function main() {
     await cdp.eval(`document.querySelector('#toast button').click()`);
     await cdp.waitFor(() => document.getElementById('toast').textContent === 'Undone');
     assert.deepEqual(gamesOf(), gamesBefore);
+
+    // Fun time: one click adds a game or website, and weekdays and weekends have their own amounts.
+    const funTime = () => cdp.eval(`document.getElementById('funTime')?.innerText || ''`);
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Alex')).click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule') !== null);
+    assert.equal(await funTime(), '');
+    for (const name of ['All Games', 'youtube.com']) {
+      await searchLimits(name);
+      await limit(`Fun time: ${name === 'youtube.com' ? 'YouTube' : name}`);
+      await cdp.waitFor(new Function(`return document.getElementById('funTime')?.textContent.includes('${name} ×')`));
+    }
+    assert.deepEqual([...alexRules().apps, ...alexRules().web].filter((r) => r.action === 'limit').map((r) => [r.label || r.domain, r.daily_limit_mins]), [['All Games', null], ['youtube.com', null]]);
+    await cdp.eval(`document.querySelector('[aria-label="Weekends: 1h 30m"]').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Fun time on weekends: 1h 30m for Alex'));
+    assert.deepEqual(overview.children[0].status.fun_time, { weekday_mins: 60, weekend_mins: 90 });
+    await cdp.eval(`document.querySelector('#toast button').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent === 'Undone');
+    assert.deepEqual(overview.children[0].status.fun_time, { weekday_mins: 60, weekend_mins: 120 });
+    await cdp.eval(`document.querySelector('[aria-label="Remove youtube.com from Fun time"]').click()`);
+    await cdp.waitFor(() => !document.getElementById('funTime').textContent.includes('youtube.com'));
+    Object.assign(overview.children[0], { app_rules: alexBefore.apps, web_rules: alexBefore.web });
 
     // Switch to Maya and apply Open Daytime (Bedtime Only) + 1-click Block Games & Social Media
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya'))?.click()`);

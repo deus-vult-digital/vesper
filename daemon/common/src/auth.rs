@@ -308,6 +308,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetWebPolicy { .. }
         | Request::UpsertWebRule { .. }
         | Request::RemoveWebRule { .. }
+        | Request::SetFunTime { .. }
         | Request::GetWebActivity { .. }
         | Request::SyncStatus
         | Request::GetSetupStatus

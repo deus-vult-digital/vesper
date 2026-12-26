@@ -71,6 +71,7 @@
     login_denied: "Login Blocked",
     web_policy_updated: "Web Filter Updated",
     web_rule_updated: "Website Rule Updated",
+    fun_time_updated: "Fun Time Updated",
     web_rule_removed: "Website Rule Removed",
     pin_unlock_granted: "Parent PIN Unlock",
     pin_unlock_failed: "Failed Parent PIN",
@@ -802,6 +803,7 @@
     ["category", "category:"], ["steam_app_id", "steam:"], ["flatpak", "flatpak:"], ["desktop_id", "desktop:"],
     ["android_package", "android:"], ["apple_bundle_id", "ios:"], ["binary", "bin:"],
   ];
+  const FUN_TIME_KEY = "category:fun-time";
   const CATEGORY_LABELS = new Map([["games", "All Games"], ["chat", "Chat & Social Apps"], ["browsers", "Web Browsers"], ["terminals", "Terminals"]]);
 
   function appRuleTargetKey(rule) {
@@ -826,6 +828,7 @@
     const raw = String(target || "").trim();
     if (!raw) return "";
     const low = raw.toLowerCase();
+    if (low === FUN_TIME_KEY) return "Fun time";
     const kidItem = (state.overview?.children || []).find((c) => c.status?.child?.username === username);
     if (kidItem) {
       const matchedRule = (kidItem.app_rules || []).find((r) => {
@@ -1244,7 +1247,8 @@
           }));
       const blockedNames = [];
       for (const al of appLimits) {
-        if (!al.allowed_now) blockedNames.push(shortRuleName(al));
+        if (!al.allowed_now && al.members) unlimitedRuleParts.push("Fun time used up");
+        else if (!al.allowed_now) blockedNames.push(shortRuleName(al));
         else if (al.remaining_secs !== null && al.remaining_secs !== undefined && unlimitedRuleParts.length < 2) {
           unlimitedRuleParts.push(`${shortRuleName(al)} ${fmtSecs(al.remaining_secs)} left`);
         }
@@ -1550,22 +1554,28 @@
   const limitKeyOf = (r) => r.domain ? siteKey(r.domain) : appRuleTargetKey(r).toLowerCase();
   const limitRules = (kid, key) => [...(kid.app_rules || []), ...(kid.web_rules || [])].filter((r) => limitKeyOf(r) === key);
 
+  // A limit without minutes of its own shares the child's Fun time.
+  const inFunTime = (r) => r?.action === "limit" && !r.daily_limit_mins;
+  const funRules = (kid) => [...(kid.app_rules || []), ...(kid.web_rules || [])].filter(inFunTime);
+  const fmtLimit = (mins) => mins && mins % 60 === 0 ? `${mins / 60}h` : fmtSecs(mins * 60);
+
   /** What the Hub needs to save a rule like `r` again. */
   function ruleBody(r) {
     if (r.domain) {
       // Without paused_until a pause has no end, and is saved again without one.
       const pause_mins = r.paused_until ? Math.max(1, Math.ceil((new Date(r.paused_until).getTime() - Date.now()) / 60000)) : undefined;
-      return { domain: r.domain, action: r.action, daily_limit_mins: r.action === "limit" ? r.daily_limit_mins || 30 : undefined, pause_mins };
+      return { domain: r.domain, action: r.action, daily_limit_mins: r.action === "limit" && r.daily_limit_mins || undefined, pause_mins };
     }
     const { label, match_type, match_value, action, daily_limit_mins = null, allowed_day_mask = null, allowed_window: w } = r;
     return { label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window: w ? `${String(w.start).slice(0, 5)}-${String(w.end).slice(0, 5)}` : null };
   }
 
   function limitText(r) {
+    if (inFunTime(r)) return "In Fun time";
     const when = [r.allowed_day_mask ? fmtDayMask(r.allowed_day_mask) : "", fmtWin(r.allowed_window)].filter(Boolean).join(", ");
     let what = when ? "Allowed" : "Always allowed";
     if (r.action === "block") what = "Blocked";
-    else if (r.action === "limit") what = `${r.daily_limit_mins % 60 ? fmtSecs(r.daily_limit_mins * 60) : `${r.daily_limit_mins / 60}h`} a day`;
+    else if (r.action === "limit") what = `${fmtLimit(r.daily_limit_mins)} a day`;
     else if (r.action === "pause") what = !r.paused_until ? "Paused" : new Date(r.paused_until).getTime() > Date.now() ? `Paused until ${fmtAuditTime(r.paused_until)}` : "Pause ended";
     return when ? `${what}, ${when}` : what;
   }
@@ -1593,7 +1603,7 @@
           const username = kid.status.child.username, key = limitKeyOf(target), old = limitRules(kid, key);
           undo.push([username, key, old.map(ruleBody)]);
           // Allowed days and hours stay as they were unless `rule` sets them.
-          const when = rule?.action !== "block" && old[0] ? { allowed_day_mask: old[0].allowed_day_mask, allowed_window: old[0].allowed_window } : {};
+          const when = rule?.action !== "block" && !inFunTime(rule) && old[0] ? { allowed_day_mask: old[0].allowed_day_mask, allowed_window: old[0].allowed_window } : {};
           await replaceLimits(username, key, rule ? [ruleBody({ label: old[0]?.label || thing.label, ...target, ...when, ...rule })] : []);
         }
       }
@@ -1602,13 +1612,68 @@
     await refreshOverview();
     state.savingLimit = false;
     const who = kids.length > 1 ? "all kids" : kids[0].status.child.display_name;
-    showToast(failed || (rule ? `${thing.label}: ${limitText(rule)} for ${who}` : `Removed the limit on ${thing.label} for ${who}`), async () => {
+    showToast(failed || (inFunTime(rule) ? `${thing.label} is in Fun time for ${who}` : rule ? `${thing.label}: ${limitText(rule)} for ${who}` : `Removed the limit on ${thing.label} for ${who}`), async () => {
       try { for (const u of undo) await replaceLimits(...u); showToast("Undone"); } catch (err) { showToast(err.message); }
       refreshOverview();
     });
   }
 
+  /** Sets the weekday or weekend Fun time of every given child. */
+  async function setFunTime(kids, day, mins) {
+    const save = (kid, fun) => api("PUT", `/api/kids/${enc(kid.status.child.username)}/fun-time`, fun);
+    const old = kids.map((kid) => kid.status.fun_time);
+    state.editingLimit = "";
+    try {
+      for (const [i, kid] of kids.entries()) await save(kid, { ...old[i], [day]: mins });
+    } catch (err) { showToast(err.message); return refreshOverview(); }
+    await refreshOverview();
+    showToast(`Fun time on ${day === "weekday_mins" ? "weekdays" : "weekends"}: ${fmtLimit(mins)} for ${kids.length > 1 ? "all kids" : kids[0].status.child.display_name}`, async () => {
+      try { for (const [i, kid] of kids.entries()) await save(kid, old[i]); showToast("Undone"); } catch (err) { showToast(err.message); }
+      refreshOverview();
+    });
+  }
+
+  function renderFunTime(allKids) {
+    const kids = allKids.filter((kid) => funRules(kid).length), solo = allKids.length === 1;
+    if (!kids.length) return null;
+    const things = new Map(kids.flatMap((kid) => funRules(kid).map((r) => [limitKeyOf(r), { label: r.label || r.domain, targets: [r.domain ? { domain: r.domain } : { match_type: r.match_type, match_value: r.match_value }] }])));
+    const names = (list) => list.map((kid) => kid.status.child.display_name).join(", ");
+    const now = solo ? (kids[0].status.active_app_limits || []).find((l) => l.members) : null;
+    const amounts = (title, day) => {
+      const mins = kids.map((kid) => kid.status.fun_time[day]), same = mins.every((m) => m === mins[0]);
+      const choice = (label, on, onClick, extra) => btn(label, `chip${on ? " selected" : ""}`, onClick, { "aria-pressed": on, "aria-label": `${title}: ${label}`, ...extra });
+      const other = same && ![30, 60, 90, 120].includes(mins[0]), editing = state.editingLimit === day;
+      const input = el("input", { type: "number", min: "0", max: "1440", required: "true", value: same ? mins[0] : "", "aria-label": `${title}: minutes a day` });
+      return el("div", { class: "fun-day" },
+        el("div", { class: "row-title" }, title),
+        el("div", { class: "btn-row gap-6" },
+          ...[30, 60, 90, 120].map((m) => choice(fmtLimit(m), same && mins[0] === m, () => setFunTime(kids, day, m))),
+          choice(other ? fmtLimit(mins[0]) : "Other…", other, () => { state.editingLimit = editing ? "" : day; renderRules(); }, { "aria-expanded": editing })),
+        editing ? el("form", { class: "btn-row gap-6 fun-other", onSubmit: (e) => { e.preventDefault(); setFunTime(kids, day, Number(input.value)); } },
+          input, el("span", { class: "kid-sub" }, "minutes a day"), submitBtn("Save", "hot sm")) : null,
+        same ? null : el("div", { class: "kid-sub fun-other" }, kids.map((kid, i) => `${kid.status.child.display_name}: ${fmtLimit(mins[i])}`).join(" · ")));
+    };
+    const old = (state.overview.sync?.devices || []).filter((d) => semverNewer(state.overview.version, d.version)
+      && kids.some((kid) => (d.local_users || []).some((u) => u.username === kid.status.child.username)));
+    return el("div", { id: "funTime", class: "sub-box" },
+      el("div", { class: "card-head" },
+        el("div", null, el("div", { class: "kid-name" }, "Fun time"),
+          el("div", { class: "kid-sub" }, solo ? "One daily limit shared by everything here" : `Each child gets their own time${kids.length < allKids.length ? `. Not used yet for ${names(allKids.filter((k) => !kids.includes(k)))}` : ""}`)),
+        solo ? btn("+30m", "ok sm", () => grantApp(kids[0].status.child, "Fun time", FUN_TIME_KEY, 30), { title: "Allow everything in Fun time for 30 more minutes" }) : null),
+      now ? el("div", { class: "progress-track" }, el("div", { class: `progress-fill${now.allowed_now ? "" : " danger"}`, style: `width:${now.daily_limit_secs ? Math.min(100, now.used_secs_today / now.daily_limit_secs * 100) : 100}%` })) : null,
+      now ? el("div", { class: "kid-sub mb-12" }, now.allowed_now ? `${fmtSecs(now.used_secs_today - now.used_secs_today % 60)} used today, ${fmtSecs(now.remaining_secs)} left` : "Used up for today") : null,
+      amounts("Weekdays", "weekday_mins"), amounts("Weekends", "weekend_mins"),
+      el("div", { class: "btn-row gap-6 mt-12" }, ...[...things].map(([key, thing]) => {
+        const who = kids.filter((kid) => funRules(kid).some((r) => limitKeyOf(r) === key));
+        return btn(`${thing.label}${who.length < allKids.length ? ` (${names(who)})` : ""} ×`, "chip", () => setLimit(who, thing, null), { "aria-label": `Remove ${thing.label} from Fun time` });
+      })),
+      old.length ? el("div", { class: "hint" }, `${old.map((d) => d.device_name).join(", ")} ${old.length > 1 ? "run" : "runs"} an older Vesper. Until the update, each thing here may get the full time to itself there. `,
+        el("button", { class: "inline-link", type: "button", onClick: () => setTab("settings") }, "Go to updates")) : null
+    );
+  }
+
   const LIMIT_CHOICES = [
+    ["Fun time", "sm", { action: "limit", daily_limit_mins: null }],
     ["30m", "sm", { action: "limit", daily_limit_mins: 30 }], ["1h", "sm", { action: "limit", daily_limit_mins: 60 }],
     ["Block", "danger sm", { action: "block" }], ["Allow", "ok sm", { action: "allow" }],
   ];
@@ -1759,10 +1824,13 @@
   function renderLimitsCard(kids) {
     const search = el("input", { id: "limitSearch", type: "text", value: state.limitSearch, spellcheck: "false", placeholder: "Type a name, like Minecraft or youtube.com", "aria-label": "Search games, apps and websites" });
     // The site groups appear in the search only; each of their sites has its own row here.
-    const limited = limitThings(kids).filter((t) => t.targets.length === 1 && kids.some((k) => limitRules(k, t.key).length))
+    const limited = limitThings(kids).filter((t) => t.targets.length === 1 && kids.some((k) => limitRules(k, t.key).some((r) => !inFunTime(r))))
       .map((t) => ({ ...t, label: kids.map((k) => limitRules(k, t.key)[0]).find(Boolean).label || t.targets[0].domain }));
+    const fun = renderFunTime(kids);
     const list = el("div", { class: `mt-10${state.limitSearch.trim() ? " hidden" : ""}` },
-      ...(limited.length ? limited.map((t) => renderLimitRow(kids, t)) : [el("div", { class: "hint" }, "No limits yet.")]),
+      fun, fun && limited.length ? el("div", { class: "row-title mt-12" }, "Own limits") : null,
+      ...limited.map((t) => renderLimitRow(kids, t)),
+      fun || limited.length ? null : el("div", { class: "hint" }, "No limits yet. Choose Fun time on a few things and they share one daily limit."),
       state.showExactApp ? renderExactAppForm() : null,
       el("div", { class: "hint" }, "Firefox applies website limits after it restarts. On a shared computer they apply to everyone. ",
         el("button", { class: "inline-link", type: "button", onClick: () => { state.showExactApp = !state.showExactApp; renderRules(); } }, state.showExactApp ? "Cancel" : "Use an exact app ID"))
@@ -1873,6 +1941,9 @@
                   if (!same) await replaceLimits(t.status.child.username, key, [body]);
                 }
               };
+              if ([...(cpApps.input.checked ? current.app_rules || [] : []), ...(cpWeb.input.checked ? current.web_rules || [] : [])].some(inFunTime)) {
+                await api("PUT", `/api/kids/${tEnc}/fun-time`, current.status.fun_time);
+              }
               if (cpApps.input.checked) await copyLimits(current.app_rules || []);
               if (cpWeb.input.checked) {
                 await copyLimits(current.web_rules || []);
@@ -3924,4 +3995,6 @@
     }
     await refreshOverview(false);
   })();
+  // Time used on the kids' devices sends no live update of its own.
+  setInterval(() => { if (state.sseConnected && !document.hidden) refreshOverview(true); }, 60000);
 })();

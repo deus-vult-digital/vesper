@@ -1037,6 +1037,10 @@ async fn route_api(
                 pause_mins: opt!(v, "pause_mins"),
             })
         }
+        ("PUT", ["api", "kids", u, "fun-time"]) => match parse_json(&req.body) {
+            Ok(fun_time) => run(Request::SetFunTime { username: (*u).to_string(), fun_time }),
+            Err(e) => bad(e),
+        },
         ("DELETE", ["api", "web-rules", id]) => run(Request::RemoveWebRule { rule_id: (*id).to_string() }),
         ("GET", ["api", "kids", u, "web-activity"]) => {
             let days = req.query.get("days").and_then(|v| v.parse::<u32>().ok()).unwrap_or(7);

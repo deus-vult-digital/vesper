@@ -422,6 +422,10 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
 .limit-row { flex-wrap: wrap; }
 .limit-row > div:first-child { flex: 1 1 200px; min-width: 0; }
 .limit-row > .sub-box { flex-basis: 100%; margin-top: 0; }
+.fun-day { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.fun-day > .row-title { flex: 0 0 90px; }
+.fun-day > .fun-other { flex-basis: 100%; }
+.fun-other input { width: 90px; }
 
 .bar-chart-wrap { margin-top: 8px; }
 .bar-vals, .bar-labels { display: flex; gap: 10px; }

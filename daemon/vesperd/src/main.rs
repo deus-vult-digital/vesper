@@ -206,7 +206,7 @@ mod tests {
     use crate::sessions::{SessionInfo, SessionProvider};
     use crate::sync::{apply_spoke_bundle, build_spoke_heartbeat, handle_hub_heartbeat};
     use crate::web::serve_tcp_listener;
-    use chrono::{FixedOffset, TimeZone};
+    use chrono::{DateTime, FixedOffset, TimeZone};
     use std::net::SocketAddr;
     use std::path::Path;
     use std::sync::Mutex;
@@ -214,7 +214,8 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream, UnixStream};
     use vesper_common::auth::PeerIdentity;
-    use vesper_common::protocol::{
+    use vesper_common::db::NewGrant;
+    use vesper_common::protocol::{ FunTime, WebRuleAction,
         ALL_DAYS_MASK, AppAction, AppMatchType, CandidateAccount, DaySchedule, ErrorCode, Event,
         GrantKind, InstalledApp, MaintAction, MaintJobStatus, PackageSource, Request, RequestKind,
         Response, ResponseData, RewardPreset, SyncHeartbeatRequest, WEEKDAY_MASK, WEEKEND_MASK,
@@ -2769,6 +2770,87 @@ mod tests {
             after_restart.iter().any(|u| u.app_key == "bin:foot" && u.app_label == "Foot"),
             "subsequent legitimate interactive Foot usage must persist across daemon restarts"
         );
+    }
+
+    #[test]
+    fn fun_time_is_shared_counted_once_and_longer_on_weekends() {
+        let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 600);
+        let limit = |label: &str, match_type, match_value: &str, daily_limit_mins| {
+            assert!(matches!(state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(), label: label.into(), match_type, match_value: match_value.into(), action: AppAction::Limit,
+                daily_limit_mins, allowed_day_mask: None, allowed_window: None,
+            }), Response::Ok { .. }));
+        };
+        limit("All Games", AppMatchType::Category, "games", None);
+        limit("Krita", AppMatchType::Flatpak, "org.kde.krita", None);
+        limit("Terraria", AppMatchType::SteamAppId, "105600", Some(5));
+        let site = Request::UpsertWebRule { username: "alex".into(), domain: "youtube.com".into(), action: WebRuleAction::Limit, daily_limit_mins: None, pause_mins: None };
+        assert!(matches!(state.handle_request(&admin, site), Response::Ok { .. }));
+        let fun_time = FunTime { weekday_mins: 2, weekend_mins: 4 };
+        assert!(matches!(state.handle_request(&admin, Request::SetFunTime { username: "alex".into(), fun_time }), Response::Ok { .. }));
+
+        let (stardew, krita, terraria) = (1, 2, 3);
+        let runs = std::cell::Cell::new(6000);
+        let app = |pid, name: &str, flatpak: Option<&str>, steam: Option<&str>| {
+            RunningApp::from_metadata(runs.get() + pid, 1001, name.into(), name.into(), flatpak.map(Into::into), steam.map(Into::into), None)
+        };
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        // Starts all three, runs them for `secs` and returns the ones Vesper closed.
+        let play = |now: DateTime<Local>, secs| {
+            runs.set(runs.get() + 10);
+            let procs = FakeProcessProvider::new(vec![
+                app(stardew, "StardewValley", None, Some("413150")), app(krita, "krita", Some("org.kde.krita"), None), app(terraria, "Terraria", None, Some("105600")),
+            ]);
+            state.tick(&sess, &procs, Duration::from_secs(secs), now);
+            let mut closed: Vec<u32> = procs.signals.lock().unwrap().iter().map(|(pid, _)| pid - runs.get()).collect();
+            closed.sort();
+            closed
+        };
+        let used = |now: DateTime<Local>| {
+            let store = state.lock_store();
+            store.fun_time_used_secs(&store.get_child_by_uid(1001).unwrap().unwrap(), now.date_naive(), "")
+        };
+
+        // Wednesday: a game and Krita open together use Fun time once, and Terraria keeps its own limit.
+        let wed = Local.with_ymd_and_hms(2026, 12, 23, 15, 0, 0).unwrap();
+        assert!(play(wed, 50).is_empty());
+        assert_eq!(used(wed), 50);
+        state.lock_store().upsert_web_domain_usage(1001, &serde_json::from_value(serde_json::json!({ "date": "2026-12-23", "domain": "youtube.com", "visits": 1, "active_secs": 40 })).unwrap()).unwrap();
+        assert_eq!(used(wed), 90);
+        assert!(play(wed, 20).is_empty());
+        assert_eq!(play(wed, 20), [stardew, krita]);
+
+        // The weekend amount applies on Saturday, and on a weekday with no school.
+        let sat = Local.with_ymd_and_hms(2026, 12, 26, 15, 0, 0).unwrap();
+        for secs in [60, 60, 60] {
+            assert!(play(sat, secs).is_empty());
+        }
+        assert_eq!(play(sat, 60), [stardew, krita]);
+        state.lock_store().set_child_holiday_date(1001, Some("2026-12-23")).unwrap();
+        assert!(play(wed, 0).is_empty());
+        state.lock_store().set_child_holiday_date(1001, None).unwrap();
+        assert_eq!(play(wed, 0), [stardew, krita]);
+
+        // Approved Fun time opens everything in it again. An approved game opens only that game.
+        let grant = |target: &str| state.lock_store().add_grant(NewGrant {
+            child_uid: 1001, kind: GrantKind::AppUnlock, target: Some(target.into()), delta_mins: 30,
+            expires_at: wed.to_utc() + chrono::Duration::minutes(30), granted_by: "parent", reason: None,
+        }).unwrap();
+        grant("steam:413150");
+        assert_eq!(play(wed, 0), [krita]);
+        grant("category:fun-time");
+        assert!(play(wed, 0).is_empty());
+
+        // The child sees one entry for all of it, and activity shows only real apps.
+        let Response::Ok { data: ResponseData::Status { children, .. } } = state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) else { panic!() };
+        let fun: Vec<_> = children[0].active_app_limits.iter().filter(|l| !l.members.is_empty()).collect();
+        assert_eq!(fun.len(), 1);
+        assert_eq!((fun[0].label.as_str(), &fun[0].members[..]), ("Fun time", &["All Games".to_string(), "Krita".into(), "youtube.com".into()][..]));
+        assert_eq!(children[0].active_app_limits.len(), 2);
+        assert!(children[0].app_usage_today.iter().all(|u| u.app_label != "Fun time"));
     }
 
     #[test]

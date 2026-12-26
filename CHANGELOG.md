@@ -4,6 +4,13 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Fun time (`vesperd`, `web/app.js`, `Panel.qml`, tablets)**: click **Fun time** on games, apps and websites in the search, and they share one daily limit across the child's devices.
+  - Weekdays and weekends have their own amounts, 1 hour and 2 hours to start with. **No School Today** uses the weekend amount.
+  - Two games open at once count once. Anything with its own limit does not use Fun time.
+  - The child's menu shows one **Fun time** row with the time left, and they can ask for more there. It gives one warning and one message when it runs out, however many things are open.
+  - Update children's laptops and tablets too. On an older version, each thing gets the full amount to itself.
+
 ### Security
 - **Home Wi-Fi sync**: laptops and tablets now encrypt their connection to the Hub at a home address, on the same port.
   - Devices that are already paired switch by themselves at their next sync after both sides are updated. Older ones keep syncing as before.
@@ -15,6 +22,7 @@ All notable changes to **Vesper** are documented in this file.
 - **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
 
 ### Changed
+- **Guardian Console (`web/app.js`)**: an open page now updates the time used and left every minute.
 - **Local AI (`vesperctl ai host`, `vesperd`, `Service.qml`, `web/app.js`)**: one switch per child in **Setup → 08 · Local AI** now does the whole setup.
   - The parent's computer shares its model, publishes it, and starts it after each sign-in. `vesperctl ai publish` is no longer needed.
   - Each laptop checks that it can reach the model. The console shows **Ready**, or what is missing, with the exact Tailscale rule when one blocks the laptop.

@@ -480,6 +480,17 @@ TestCase {
               daily_limit_secs: 3600,
               remaining_secs: 2400,
               allowed_now: true
+            },
+            {
+              label: "Fun time",
+              match_type: "category",
+              match_value: "fun-time",
+              action: "limit",
+              used_secs_today: 3600,
+              daily_limit_secs: 3600,
+              remaining_secs: 0,
+              allowed_now: false,
+              members: ["Discord", "youtube.com"]
             }
           ],
           active_web_rules_count: 7
@@ -496,13 +507,15 @@ TestCase {
     compare(Model.kidBarRemainingLabel(st), "")
     verify(Model.canRequestGeneralTime(st))
     compare(Model.generalRequestKind(st), "downtime-bypass")
-    compare(st.activeAppLimits.length, 2)
+    compare(st.activeAppLimits.length, 3)
+    compare(st.activeAppLimits[2].members, "Discord, youtube.com")
+    compare(Model.appLimitTargetKey(st.activeAppLimits[2]), "category:fun-time")
     compare(st.activeAppLimits[0].label, "All Games")
     compare(st.activeAppLimits[0].allowedNow, false)
     compare(st.activeAppLimits[1].remainingSecs, 2400)
     compare(st.activeWebRulesCount, 7)
     compare(st.children[0].dailyLimitSecs, -1)
-    compare(st.children[0].activeAppLimitsCount, 2)
+    compare(st.children[0].activeAppLimitsCount, 3)
     compare(st.children[0].activeWebRulesCount, 7)
 
     // Within 2 hours of bedtime -> bar shows countdown
@@ -532,6 +545,7 @@ TestCase {
     compare(Model.appLimitTargetKey({ matchType: "apple_bundle_id", matchValue: "com.burbn.instagram" }), "ios:com.burbn.instagram")
 
     compare(Model.formatAppTarget("category:games"), "All Games")
+    compare(Model.formatAppTarget("category:fun-time"), "Fun time")
     compare(Model.formatAppTarget("category:chat"), "Chat & Social Apps")
     compare(Model.formatAppTarget("flatpak:org.vinegarhq.Sober"), "Sober")
     compare(Model.formatAppTarget("bin:steam"), "Steam")

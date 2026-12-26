@@ -12,8 +12,8 @@ use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildRecord,
-    DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FocusModeState, FocusWindow,
-    Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
+    DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
+    FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
     LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
     RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
     UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
@@ -345,6 +345,8 @@ impl Store {
             ("children", "time_bank_mins", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "synced_has_pending_request", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "request_cooldown_json", "TEXT"),
+            ("children", "fun_time_weekday_mins", "INTEGER NOT NULL DEFAULT 60"),
+            ("children", "fun_time_weekend_mins", "INTEGER NOT NULL DEFAULT 120"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -694,8 +696,8 @@ impl Store {
         if val.is_empty() || label.is_empty() {
             return Err(DbError::Invalid("app rule label and match_value are required".to_string()));
         }
-        if r.action == AppAction::Limit && r.daily_limit_mins.unwrap_or(0) == 0 {
-            return Err(DbError::Invalid("limit rules require daily_limit_mins > 0".to_string()));
+        if r.action == AppAction::Limit && r.daily_limit_mins == Some(0) {
+            return Err(DbError::Invalid("daily_limit_mins must be more than 0, or left out to use Fun time".to_string()));
         }
         if let Some(m) = r.allowed_day_mask
             && (m == 0 || (m & !ALL_DAYS_MASK) != 0)
@@ -969,8 +971,8 @@ impl Store {
 
     pub fn app_usage_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<Vec<AppUsageDay>> {
         self.query_vec(
-            "SELECT date, app_key, app_label, category, active_secs, blocked_attempts FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 ORDER BY active_secs DESC, blocked_attempts DESC LIMIT 32",
-            params![child_uid, date.format("%Y-%m-%d").to_string()],
+            "SELECT date, app_key, app_label, category, active_secs, blocked_attempts FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 ORDER BY app_key = ?3 DESC, active_secs DESC, blocked_attempts DESC LIMIT 32",
+            params![child_uid, date.format("%Y-%m-%d").to_string(), FUN_TIME_KEY],
             row_to_app_usage,
         )
     }
@@ -1524,6 +1526,47 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(local.saturating_add(remote.max(0) as u64))
+    }
+
+    /// Seconds of Fun time used: its games and apps, counted once however many are open, plus its websites.
+    pub fn fun_time_used_secs(&self, child: &ChildRecord, date: NaiveDate, exclude_device_id: &str) -> u64 {
+        let sites: u64 = self
+            .list_web_rules(child.uid)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.in_fun_time())
+            .map(|r| self.pooled_web_usage_today_for_domain(child, date, &r.domain, exclude_device_id))
+            .sum();
+        self.pooled_category_active_secs_on_date(child, date, FUN_TIME, exclude_device_id).unwrap_or(0).saturating_add(sites)
+    }
+
+    /// Seconds that count toward `rule` when it matches `app_key`.
+    pub fn app_rule_used_secs(&self, child: &ChildRecord, date: NaiveDate, rule: Option<&AppRule>, app_key: &str, exclude_device_id: &str) -> u64 {
+        match rule {
+            Some(r) if r.in_fun_time() => self.fun_time_used_secs(child, date, exclude_device_id),
+            Some(r) if r.match_type == AppMatchType::Category => {
+                self.pooled_category_active_secs_on_date(child, date, &r.match_value, exclude_device_id).unwrap_or(0)
+            }
+            _ => self.pooled_app_active_secs_on_date(child, date, app_key, exclude_device_id).unwrap_or(0),
+        }
+    }
+
+    pub fn get_fun_time(&self, child_uid: u32) -> FunTime {
+        self.conn
+            .query_row(
+                "SELECT fun_time_weekday_mins, fun_time_weekend_mins FROM children WHERE uid = ?1",
+                params![child_uid],
+                |r| Ok(FunTime { weekday_mins: r.get(0)?, weekend_mins: r.get(1)? }),
+            )
+            .unwrap_or_default()
+    }
+
+    pub fn set_fun_time(&self, child_uid: u32, f: FunTime) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE children SET fun_time_weekday_mins = ?1, fun_time_weekend_mins = ?2 WHERE uid = ?3",
+            params![f.weekday_mins, f.weekend_mins, child_uid],
+        )?;
+        Ok(())
     }
 
     pub fn pooled_app_usage_on_date(&self, child: &ChildRecord, date: NaiveDate, exclude_device_id: &str) -> DbResult<Vec<AppUsageDay>> {

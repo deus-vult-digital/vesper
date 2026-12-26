@@ -12,14 +12,15 @@ use crate::crypto::{
 };
 use crate::db::{NewGrant, Store};
 use crate::policy::{
+    fun_time_rule,
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
     evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
     grant_target_matches_app, window_end_utc,
 };
 use crate::protocol::{
     AccessDecision, AppAction, AppMatchType, AppRule, AuditSeverity, BankRedemption,
-    CandidateAccount, ChildAppSyncUsage, ChildRecord, ChildSyncUsage, DeviceMaintStatus,
-    DevicePlatform, Grant, GrantKind, InstalledApp, PairAnnounceBody, PairLocalDecisionBody,
+    CandidateAccount, ChildAppSyncUsage, ChildPolicyBundle, ChildRecord, ChildSyncUsage, DeviceMaintStatus,
+    DevicePlatform, FUN_TIME, FUN_TIME_KEY, Grant, GrantKind, InstalledApp, PairAnnounceBody, PairLocalDecisionBody,
     PairPollResponse, RequestBlockReason, RequestEligibility, RequestKind, SpokePinUnlock,
     SyncHeartbeatRequest, SyncHeartbeatResponse, SyncedRequestResolution, TimeRequest, TrustedHub,
     WarningLevel, WebFilterPolicy, WebRuleAction,
@@ -697,8 +698,9 @@ impl SpokeEngine {
         resp_json: &str,
         installed_apps: &[MobileInstalledApp],
     ) -> Result<HeartbeatApplyResult, String> {
-        let resp: SyncHeartbeatResponse = serde_json::from_str(resp_json)
+        let mut resp: SyncHeartbeatResponse = serde_json::from_str(resp_json)
             .map_err(|e| format!("invalid heartbeat response JSON: {e}"))?;
+        resp.children.iter_mut().for_each(ChildPolicyBundle::unpack_fun_time);
         let now = Utc::now();
         let now_local = Local::now();
         let today = now_local.date_naive();
@@ -810,6 +812,7 @@ impl SpokeEngine {
                 }
                 let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
                 let _ = store.replace_synced_web_rules(local_child.uid, &bundle.web_rules);
+                let _ = store.set_fun_time(local_child.uid, bundle.fun_time);
                 let _ = store.set_child_focus(
                     local_child.uid,
                     bundle.focus_until,
@@ -949,6 +952,11 @@ impl SpokeEngine {
                         foreground_category,
                         act,
                     );
+                    let category = if installed_apps.iter().any(|a| a.is_browser && a.package_id == pkg) { Some("browsers") } else { foreground_category };
+                    let rules = store.list_app_rules(child.uid).unwrap_or_default();
+                    if best_matching_rule(&rules, pkg, category, platform).is_some_and(AppRule::in_fun_time) {
+                        let _ = store.record_app_usage(child.uid, today, FUN_TIME_KEY, "Fun time", Some(FUN_TIME), act);
+                    }
                 }
             }
         }
@@ -1086,8 +1094,9 @@ impl SpokeEngine {
         );
 
         let app_rules = store.list_app_rules(child.uid).unwrap_or_default();
+        let fun_time = store.get_fun_time(child.uid);
         // This tablet's own usage plus what the Hub reports for the child's other devices.
-        let category_secs = |cat: &str| store.pooled_category_active_secs_on_date(&child, today, cat, "").unwrap_or(0);
+        let used_secs = |rule: Option<&AppRule>, app_key: &str| store.app_rule_used_secs(&child, today, rule, app_key, "");
 
         let mut app_decisions = Vec::with_capacity(installed_apps.len());
         let mut blocked_packages = Vec::new();
@@ -1103,10 +1112,7 @@ impl SpokeEngine {
                 app.category.as_deref()
             };
             let matched = best_matching_rule(&app_rules, pkg, eff_cat, platform);
-            let used_secs_today = match matched {
-                Some(r) if r.match_type == AppMatchType::Category => category_secs(&r.match_value),
-                _ => store.pooled_app_active_secs_on_date(&child, today, &app_key, "").unwrap_or(0),
-            };
+            let used_secs_today = used_secs(matched, &app_key);
             let focus_blocks = focus_active
                 && eff_cat.is_some_and(|c| c.eq_ignore_ascii_case("games") || c.eq_ignore_ascii_case("chat"))
                 && matched.is_none_or(|r| r.action != AppAction::Allow)
@@ -1138,8 +1144,11 @@ impl SpokeEngine {
                         &grants,
                         now_local.clone(),
                         holiday_today,
+                        fun_time,
                     );
-                    let req_target = if rule.match_type == AppMatchType::Category {
+                    let req_target = if rule.in_fun_time() {
+                        FUN_TIME_KEY.to_string()
+                    } else if rule.match_type == AppMatchType::Category {
                         format!("category:{}", rule.match_value.to_ascii_lowercase())
                     } else {
                         app_key.clone()
@@ -1149,7 +1158,7 @@ impl SpokeEngine {
                         dec.remaining_secs,
                         dec.warning_level,
                         dec.reason,
-                        Some(rule.label.clone()),
+                        Some(if rule.in_fun_time() { "Fun time".to_string() } else { rule.label.clone() }),
                         req_target,
                     )
                 } else {
@@ -1182,14 +1191,14 @@ impl SpokeEngine {
                     && r.match_value.eq_ignore_ascii_case("browsers")
             })
             .is_some_and(|rule| {
-                let used = category_secs("browsers");
                 !evaluate_app_rule_at(
                     rule,
                     "category:browsers",
-                    used,
+                    used_secs(Some(rule), "category:browsers"),
                     &grants,
                     now_local.clone(),
                     holiday_today,
+                    fun_time,
                 )
                 .allowed
             });
@@ -1201,11 +1210,14 @@ impl SpokeEngine {
             .iter()
             .map(|d| d.to_ascii_lowercase())
             .collect();
+        let fun = fun_time_rule();
+        let fun_time_left = evaluate_app_rule_at(&fun, FUN_TIME_KEY, used_secs(Some(&fun), FUN_TIME_KEY), &grants, now_local.clone(), holiday_today, fun_time).allowed;
         for wr in &web_rules {
             let blocked_now = match wr.action {
                 WebRuleAction::Block => true,
                 WebRuleAction::Pause => wr.paused_until.is_none_or(|u| u > now_utc),
-                WebRuleAction::Limit => false,
+                // A tablet cannot time websites, so only Fun time running out blocks them here.
+                WebRuleAction::Limit => wr.in_fun_time() && !fun_time_left,
             };
             if blocked_now && seen_blocked.insert(wr.domain.to_ascii_lowercase()) {
                 effective_blocked.push(wr.domain.clone());
@@ -1930,6 +1942,8 @@ mod tests {
                 })
                 .collect(),
                 other_devices_app_usage: vec![],
+                fun_time: Default::default(),
+                fun_time_rule_ids: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
                 local_ai: Default::default(),
@@ -2141,6 +2155,8 @@ mod tests {
                 time_bank_mins: 45,
                 web_rules: vec![],
                 other_devices_app_usage: vec![],
+                fun_time: Default::default(),
+                fun_time_rule_ids: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
                 local_ai: Default::default(),
@@ -2221,5 +2237,39 @@ mod tests {
         assert!(check(vec![], true, Some("android:com.mojang.minecraftpe")).allowed);
         assert!(check(vec![games(AppAction::Limit, Some(60))], true, Some("category:games")).allowed);
         assert!(!check(vec![], true, Some("android:com.example.other")).allowed);
+    }
+
+    #[test]
+    fn tablet_games_use_fun_time_and_its_websites_close_with_it() {
+        let engine = SpokeEngine::open_in_memory("tablet-5", "Kids Tablet 5", DevicePlatform::Android, "0.18.1").unwrap();
+        engine.configure_manual_pairing("http://192.168.1.10:8480", "super-secret-sync-token-1234", None, Some("sam")).unwrap();
+        let now = Utc::now();
+        let resp = serde_json::json!({
+            "hub_time": now, "parent_pin_hash": null, "pending_maint_jobs": [],
+            "children": [{
+                "username": "sam", "display_name": "Sam", "enabled": true, "manual_lock_until": null, "active_grants": [],
+                "schedules": [{ "day_mask": ALL_DAYS_MASK, "daily_limit_mins": null, "allowed_windows": [] }],
+                "app_rules": [{ "id": "a1", "child_uid": 1, "label": "All Games", "match_type": "category", "match_value": "games", "action": "limit", "daily_limit_mins": 10 }],
+                "web_rules": [
+                    { "id": "w1", "child_uid": 1, "domain": "youtube.com", "action": "limit", "daily_limit_mins": 10, "created_at": now },
+                    { "id": "w2", "child_uid": 1, "domain": "chess.com", "action": "limit", "daily_limit_mins": 10, "created_at": now },
+                ],
+                "fun_time": { "weekday_mins": 10, "weekend_mins": 10 }, "fun_time_rule_ids": ["a1", "w1"],
+                "web_policy": WebFilterPolicy::default(), "other_devices_active_secs": 0,
+                "other_devices_app_usage": [{
+                    "date": Local::now().date_naive().to_string(), "app_key": FUN_TIME_KEY, "app_label": "Fun time",
+                    "category": FUN_TIME, "active_secs": 540, "blocked_attempts": 0,
+                }],
+            }],
+        });
+        let apps = sample_apps();
+        engine.apply_heartbeat_response_json(&resp.to_string(), &apps).unwrap();
+        let play = |secs| {
+            let state = engine.record_tick_at(secs, true, Some("com.mojang.minecraftpe"), Some("Minecraft"), Some("games"), &apps, Local::now());
+            let game = state.app_decisions.into_iter().find(|d| d.label == "Minecraft").unwrap();
+            (game.allowed, game.remaining_secs, game.request_target, state.effective_blocked_domains)
+        };
+        assert_eq!(play(30), (true, Some(30), FUN_TIME_KEY.into(), vec![]));
+        assert_eq!(play(30), (false, Some(0), FUN_TIME_KEY.into(), vec!["youtube.com".into()]));
     }
 }

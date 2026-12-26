@@ -114,7 +114,7 @@ Ui.Panel {
     if (!lim.allowedNow) {
       if (lim.action === "block") return strings.t("rules.blocked")
       if (lim.action === "limit" && lim.dailyLimitSecs > 0 && lim.usedSecsToday >= lim.dailyLimitSecs) {
-        return strings.t("rules.limitReached")
+        return strings.t(lim.members ? "rules.usedUp" : "rules.limitReached")
       }
       return strings.t("rules.notNow")
     }
@@ -952,7 +952,7 @@ Ui.Panel {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(4)
                 anchors.rightMargin: Style.space(4)
-                implicitHeight: Math.max(appLimitLabel.implicitHeight, appLimitVal.implicitHeight)
+                implicitHeight: Math.max(appLimitLabel.implicitHeight, appLimitVal.implicitHeight) + (appLimitMembers.visible ? appLimitMembers.implicitHeight : 0)
 
                 Text {
                   id: appLimitLabel
@@ -966,7 +966,22 @@ Ui.Panel {
                   anchors.left: parent.left
                   anchors.right: appLimitVal.left
                   anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.top: parent.top
+                }
+
+                Text {
+                  id: appLimitMembers
+                  textFormat: Text.PlainText
+                  visible: text !== ""
+                  text: appLimitRow.modelData.members || ""
+                  elide: Text.ElideRight
+                  color: root.panelForeground
+                  opacity: 0.55
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.bodySmall
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: appLimitLabel.bottom
                 }
 
                 Text {
@@ -982,7 +997,7 @@ Ui.Panel {
                   font.pixelSize: Style.font.bodySmall
                   font.bold: true
                   anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.top: parent.top
                 }
               }
 

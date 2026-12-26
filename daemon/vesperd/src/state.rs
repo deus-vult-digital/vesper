@@ -16,19 +16,19 @@ use vesper_common::db::{DbError, NewAppRule, NewGrant, SETTING_DEVICE_ID, Store}
 use vesper_common::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
     evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
-    grant_target_matches_app, schedule_for_weekday, window_end_utc,
+    fun_time_rule, grant_target_matches_app, schedule_for_weekday, window_end_utc,
 };
 use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
-    DeviceMaintStatus, DeviceRecord, ErrorCode, Event, FocusModeState, Grant, GrantKind,
+    DeviceMaintStatus, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
     InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
-    TimeRequest, TrustedHub, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
-    WebRuleAction, build_outdated_devices, is_device_version_behind,
+    TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
+    WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
@@ -1044,52 +1044,63 @@ impl DaemonState {
         }
     }
 
-    pub fn sync_web_policies(&self) {
+    /// The website policy of each child on this computer, and a fingerprint that changes when one does.
+    fn current_web_policies(&self) -> (Vec<(u32, WebFilterPolicy)>, String) {
         let now_local = Local::now();
         let now_utc = now_local.to_utc();
         let today = now_local.date_naive();
-        let (policies, fingerprint) = {
-            let store = self.lock_store();
-            let children = store.list_children().unwrap_or_default();
-            let mut out = Vec::new();
-            let mut fp_parts = Vec::new();
-            for child in &children {
-                if child.uid >= REMOTE_UID_BASE {
-                    continue;
-                }
-                let mut pol = store.get_web_policy(child.uid).unwrap_or_default();
-                let rules = store.list_web_rules(child.uid).unwrap_or_default();
-                for r in &rules {
-                    let should_block = match r.action {
-                        WebRuleAction::Block => true,
-                        WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
-                        WebRuleAction::Limit => r.daily_limit_mins.is_some_and(|m| {
-                            let used = store.pooled_web_usage_today_for_domain(child, today, &r.domain, &self.sync.device_id);
-                            used >= u64::from(m) * 60
-                        }),
-                    };
-                    if should_block && !pol.blocked_domains.iter().any(|d| d.eq_ignore_ascii_case(&r.domain)) {
-                        pol.blocked_domains.push(r.domain.clone());
-                    }
-                }
-                pol.blocked_domains.sort();
-                if pol.enabled || pol.apply_browser_policies || !pol.blocked_domains.is_empty() {
-                    fp_parts.push(format!(
-                        "{}:{}:{}:{}:{}:{}:{}:{}",
-                        child.uid,
-                        pol.enabled,
-                        pol.apply_browser_policies,
-                        pol.block_doh_dot,
-                        pol.force_safe_search,
-                        pol.disable_incognito,
-                        pol.disable_devtools,
-                        pol.blocked_domains.join(",")
-                    ));
-                    out.push((child.uid, pol));
+        let today_s = today.format("%Y-%m-%d").to_string();
+        let store = self.lock_store();
+        let children = store.list_children().unwrap_or_default();
+        let mut out = Vec::new();
+        let mut fp_parts = Vec::new();
+        for child in &children {
+            if child.uid >= REMOTE_UID_BASE {
+                continue;
+            }
+            let mut pol = store.get_web_policy(child.uid).unwrap_or_default();
+            let rules = store.list_web_rules(child.uid).unwrap_or_default();
+            let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
+            let fun_time_left = {
+                let (rule, grants) = (fun_time_rule(), store.active_grants(child.uid, now_utc).unwrap_or_default());
+                let used = store.fun_time_used_secs(child, today, &self.sync.device_id);
+                evaluate_app_rule_at(&rule, FUN_TIME_KEY, used, &grants, now_local, holiday, store.get_fun_time(child.uid)).allowed
+            };
+            for r in &rules {
+                let should_block = match r.action {
+                    WebRuleAction::Block => true,
+                    WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
+                    WebRuleAction::Limit if r.in_fun_time() => !fun_time_left,
+                    WebRuleAction::Limit => r.daily_limit_mins.is_some_and(|m| {
+                        let used = store.pooled_web_usage_today_for_domain(child, today, &r.domain, &self.sync.device_id);
+                        used >= u64::from(m) * 60
+                    }),
+                };
+                if should_block && !pol.blocked_domains.iter().any(|d| d.eq_ignore_ascii_case(&r.domain)) {
+                    pol.blocked_domains.push(r.domain.clone());
                 }
             }
-            (out, fp_parts.join("|"))
-        };
+            pol.blocked_domains.sort();
+            if pol.enabled || pol.apply_browser_policies || !pol.blocked_domains.is_empty() {
+                fp_parts.push(format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{}",
+                    child.uid,
+                    pol.enabled,
+                    pol.apply_browser_policies,
+                    pol.block_doh_dot,
+                    pol.force_safe_search,
+                    pol.disable_incognito,
+                    pol.disable_devtools,
+                    pol.blocked_domains.join(",")
+                ));
+                out.push((child.uid, pol));
+            }
+        }
+        (out, fp_parts.join("|"))
+    }
+
+    pub fn sync_web_policies(&self) {
+        let (policies, fingerprint) = self.current_web_policies();
         *self.last_web_blocked_fingerprint.lock().expect("web fp lock") = fingerprint;
         apply_web_policies(&policies, self.dry_run);
     }
@@ -1235,7 +1246,10 @@ impl DaemonState {
                 store.list_app_rules(c.uid).map(|rules| ResponseData::AppRules { username: c.username, rules })
             }),
             Request::GetAppUsage { username, days } => self.with_child(&username, |store, c| {
-                store.pooled_app_usage_since(&c, days, &self.sync.device_id).map(|usage| ResponseData::AppUsage { username: c.username, days: usage })
+                store.pooled_app_usage_since(&c, days, &self.sync.device_id).map(|mut usage| {
+                    usage.retain(|u| u.app_key != FUN_TIME_KEY);
+                    ResponseData::AppUsage { username: c.username, days: usage }
+                })
             }),
             Request::DiscoverApps => self.handle_discover_apps(),
             Request::GetWebPolicy { username } => self.with_child(&username, |store, c| {
@@ -1248,6 +1262,7 @@ impl DaemonState {
             Request::UpsertWebRule { username, domain, action, daily_limit_mins, pause_mins } => {
                 self.handle_upsert_web_rule(peer, &username, &domain, action, daily_limit_mins, pause_mins)
             }
+            Request::SetFunTime { username, fun_time } => self.handle_set_fun_time(peer, username, fun_time),
             Request::RemoveWebRule { rule_id } => {
                 let removed = match self.lock_store().remove_web_rule(&rule_id) {
                     Ok(ok) => ok,
@@ -1473,8 +1488,8 @@ impl DaemonState {
             Ok(d) => d,
             Err(e) => return Response::err(ErrorCode::BadRequest, e),
         };
-        if action == WebRuleAction::Limit && daily_limit_mins.is_none_or(|m| m == 0 || m > 1440) {
-            return Response::err(ErrorCode::BadRequest, "daily_limit_mins must be between 1 and 1440 for limit rules");
+        if action == WebRuleAction::Limit && daily_limit_mins.is_some_and(|m| m == 0 || m > 1440) {
+            return Response::err(ErrorCode::BadRequest, "daily_limit_mins must be between 1 and 1440, or left out to use Fun time");
         }
         let paused_until = match action {
             WebRuleAction::Pause => pause_mins
@@ -1496,13 +1511,33 @@ impl DaemonState {
                     Some(m) => format!("paused {clean_domain} for {m}m for {}", child.username),
                     None => format!("paused {clean_domain} for {}", child.username),
                 },
-                WebRuleAction::Limit => format!("limited {clean_domain} to {}m/day for {}", limit_mins.unwrap_or(30), child.username),
+                WebRuleAction::Limit => match limit_mins {
+                    Some(m) => format!("limited {clean_domain} to {m}m/day for {}", child.username),
+                    None => format!("put {clean_domain} in Fun time for {}", child.username),
+                },
             };
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "web_rule_updated", &detail);
             r
         };
         self.sync_web_policies();
         Response::ok(ResponseData::WebRule(rule))
+    }
+
+    fn handle_set_fun_time(&self, peer: &PeerIdentity, username: String, fun_time: FunTime) -> Response {
+        if fun_time.weekday_mins > 1440 || fun_time.weekend_mins > 1440 {
+            return Response::err(ErrorCode::BadRequest, "Fun time must be between 0 and 1440 minutes a day");
+        }
+        {
+            let store = self.lock_store();
+            let child = match require_child(&store, &username) { Ok(c) => c, Err(r) => return *r };
+            if let Err(e) = store.set_fun_time(child.uid, fun_time) {
+                return db_err(e);
+            }
+            let detail = format!("set Fun time to {}m on weekdays and {}m on weekends for {username}", fun_time.weekday_mins, fun_time.weekend_mins);
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "fun_time_updated", &detail);
+        }
+        self.sync_web_policies();
+        self.handle_get_status(peer, Some(username))
     }
 
     fn build_child_status(&self, store: &Store, child: &ChildRecord, now_local: DateTime<Local>) -> Result<ChildStatus, DbError> {
@@ -1518,7 +1553,8 @@ impl DaemonState {
         let synced_has_pending = store.get_child_synced_has_pending_request(child.uid).unwrap_or(false);
         let pending_requests = local_pending.max(usize::from(synced_has_pending));
         let cooldown = store.get_child_request_cooldown(child.uid).ok().flatten();
-        let app_usage_today = store.pooled_app_usage_on_date(child, today, &self.sync.device_id)?;
+        let mut app_usage_today = store.pooled_app_usage_on_date(child, today, &self.sync.device_id)?;
+        app_usage_today.retain(|u| u.app_key != FUN_TIME_KEY);
         let today_s = today.format("%Y-%m-%d").to_string();
         let holiday_today = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
         let access = evaluate_access_with_holiday(child, &schedules, active_secs, &active_grants, now_local, holiday_today);
@@ -1547,7 +1583,8 @@ impl DaemonState {
             .unwrap_or_default()
             .iter()
             .filter(|r| match r.action {
-                WebRuleAction::Block | WebRuleAction::Limit => true,
+                WebRuleAction::Block => true,
+                WebRuleAction::Limit => !r.in_fun_time(),
                 WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
             })
             .count();
@@ -1588,6 +1625,7 @@ impl DaemonState {
             requestable_games,
             request_eligibility,
             local_ai,
+            fun_time: store.get_fun_time(child.uid),
         })
     }
 
@@ -1625,6 +1663,7 @@ impl DaemonState {
             candidates.extend(store.list_synced_installed_apps().unwrap_or_default());
         }
 
+        let fun_time = store.get_fun_time(child.uid);
         let now_utc: DateTime<Utc> = now_local.into();
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<RequestableGame> = Vec::new();
@@ -1662,16 +1701,8 @@ impl DaemonState {
             {
                 (false, Some(0))
             } else if let Some(rule) = matched_rule {
-                let used_secs = if rule.match_type == AppMatchType::Category {
-                    store
-                        .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
-                        .unwrap_or(0)
-                } else {
-                    store
-                        .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
-                        .unwrap_or(0)
-                };
-                let dec = evaluate_app_rule_at(rule, &app_key, used_secs, active_grants, now_local, holiday_today);
+                let used_secs = store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id);
+                let dec = evaluate_app_rule_at(rule, &app_key, used_secs, active_grants, now_local, holiday_today, fun_time);
                 (dec.allowed, dec.remaining_secs)
             } else if let Some(until) = app_unlocked_until {
                 (true, Some((until - now_utc).num_seconds().max(0) as u64))
@@ -1710,7 +1741,14 @@ impl DaemonState {
         now_local: DateTime<Local>,
         holiday_today: bool,
     ) -> Vec<AppLimitStatus> {
-        let rules = store.list_app_rules(child.uid).unwrap_or_default();
+        let fun_time = store.get_fun_time(child.uid);
+        let day = if holiday_today { chrono::Weekday::Sat } else { today.weekday() };
+        let (shared, mut rules): (Vec<_>, Vec<_>) = store.list_app_rules(child.uid).unwrap_or_default().into_iter().partition(AppRule::in_fun_time);
+        let mut members: Vec<String> = shared.into_iter().map(|r| r.label).collect();
+        members.extend(store.list_web_rules(child.uid).unwrap_or_default().into_iter().filter(WebRule::in_fun_time).map(|r| r.domain));
+        if !members.is_empty() {
+            rules.push(fun_time_rule());
+        }
         let mut out = Vec::new();
         for rule in &rules {
             if rule.action == AppAction::Allow
@@ -1720,40 +1758,28 @@ impl DaemonState {
                 continue;
             }
             let app_key = canonical_rule_app_key(rule);
-            let used_secs_today = if rule.match_type == AppMatchType::Category {
-                store
-                    .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
-                    .unwrap_or(0)
-            } else {
-                let direct = store
-                    .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
-                    .unwrap_or(0);
-                if rule.match_type == AppMatchType::Binary
-                    && let Some(desk_key) = self
-                        .cached_local_installed_catalog()
-                        .index
-                        .desktop_key_for_binary(&rule.match_value)
-                    && !desk_key.eq_ignore_ascii_case(&app_key)
-                {
-                    let alt = store
-                        .pooled_app_active_secs_on_date(child, today, &desk_key, &self.sync.device_id)
-                        .unwrap_or(0);
-                    direct.saturating_add(alt)
-                } else {
-                    direct
-                }
-            };
-            let decision = evaluate_app_rule_at(rule, &app_key, used_secs_today, active_grants, now_local, holiday_today);
+            let mut used_secs_today = store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id);
+            if rule.match_type == AppMatchType::Binary
+                && let Some(desk_key) = self
+                    .cached_local_installed_catalog()
+                    .index
+                    .desktop_key_for_binary(&rule.match_value)
+                && !desk_key.eq_ignore_ascii_case(&app_key)
+            {
+                used_secs_today = used_secs_today.saturating_add(store.app_rule_used_secs(child, today, Some(rule), &desk_key, &self.sync.device_id));
+            }
+            let decision = evaluate_app_rule_at(rule, &app_key, used_secs_today, active_grants, now_local, holiday_today, fun_time);
             out.push(AppLimitStatus {
                 label: rule.label.clone(),
                 match_type: rule.match_type,
                 match_value: rule.match_value.clone(),
                 action: rule.action,
                 used_secs_today,
-                daily_limit_secs: rule.daily_limit_mins.map(|m| u64::from(m) * 60),
+                daily_limit_secs: rule.daily_limit_mins.or_else(|| rule.in_fun_time().then(|| fun_time.mins_on(day))).map(|m| u64::from(m) * 60),
                 remaining_secs: decision.remaining_secs,
                 allowed_now: decision.allowed,
                 reason: decision.reason,
+                members: if rule.in_fun_time() { std::mem::take(&mut members) } else { Vec::new() },
             });
         }
         out.sort_by(|a, b| {
@@ -3910,6 +3936,7 @@ impl DaemonState {
                     remote_enabled: store.is_child_remote_enabled(kid.uid).unwrap_or(false),
                     focus_windows: store.list_focus_windows(kid.uid).unwrap_or_default(),
                     time_bank_mins: store.get_time_bank_mins(kid.uid).unwrap_or(0),
+                    fun_time: store.get_fun_time(kid.uid),
                 })
                 .collect();
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "config_exported", &format!("exported household config backup ({} children)", out.len()));
@@ -3936,7 +3963,7 @@ impl DaemonState {
                     Ok(d) => d,
                     Err(msg) => return Response::err(ErrorCode::BadRequest, format!("invalid web rule for '{}': {msg}", c.username)),
                 };
-                if rule.action == WebRuleAction::Limit && rule.daily_limit_mins.is_none_or(|m| m == 0 || m > 1440) {
+                if rule.action == WebRuleAction::Limit && rule.daily_limit_mins.is_some_and(|m| m == 0 || m > 1440) {
                     return Response::err(ErrorCode::BadRequest, format!("invalid web rule daily_limit_mins for '{}' ({clean_domain})", c.username));
                 }
                 let mut r = rule.clone();
@@ -3992,6 +4019,7 @@ impl DaemonState {
                 let _ = store.set_child_remote_enabled(child.uid, entry.remote_enabled);
                 let _ = store.replace_focus_windows(child.uid, &entry.focus_windows);
                 let _ = store.set_time_bank_mins(child.uid, entry.time_bank_mins);
+                let _ = store.set_fun_time(child.uid, entry.fun_time);
                 children_updated += 1;
             }
             if imported_remote && self.sync.role == SyncRole::Standalone {
@@ -4390,8 +4418,6 @@ impl DaemonState {
             *last = Some(now_mono);
         }
         let now_local = Local::now();
-        let now_utc = now_local.to_utc();
-        let today = now_local.date_naive();
         for child in children {
             if child.uid >= REMOTE_UID_BASE {
                 continue;
@@ -4419,45 +4445,7 @@ impl DaemonState {
             }
         }
         // Check if any website Pause expired or daily Limit was crossed and refresh managed browser policies if changed.
-        let next_fp = {
-            let store = self.lock_store();
-            let mut parts = Vec::new();
-            for child in children {
-                if child.uid >= REMOTE_UID_BASE {
-                    continue;
-                }
-                let mut pol = store.get_web_policy(child.uid).unwrap_or_default();
-                let rules = store.list_web_rules(child.uid).unwrap_or_default();
-                for r in &rules {
-                    let should_block = match r.action {
-                        WebRuleAction::Block => true,
-                        WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
-                        WebRuleAction::Limit => r.daily_limit_mins.is_some_and(|m| {
-                            let used = store.pooled_web_usage_today_for_domain(child, today, &r.domain, &self.sync.device_id);
-                            used >= u64::from(m) * 60
-                        }),
-                    };
-                    if should_block && !pol.blocked_domains.iter().any(|d| d.eq_ignore_ascii_case(&r.domain)) {
-                        pol.blocked_domains.push(r.domain.clone());
-                    }
-                }
-                pol.blocked_domains.sort();
-                if pol.enabled || pol.apply_browser_policies || !pol.blocked_domains.is_empty() {
-                    parts.push(format!(
-                        "{}:{}:{}:{}:{}:{}:{}:{}",
-                        child.uid,
-                        pol.enabled,
-                        pol.apply_browser_policies,
-                        pol.block_doh_dot,
-                        pol.force_safe_search,
-                        pol.disable_incognito,
-                        pol.disable_devtools,
-                        pol.blocked_domains.join(",")
-                    ));
-                }
-            }
-            parts.join("|")
-        };
+        let next_fp = self.current_web_policies().1;
         let changed = *self.last_web_blocked_fingerprint.lock().expect("web fp lock") != next_fp;
         if changed {
             self.sync_web_policies();
@@ -4500,6 +4488,8 @@ impl DaemonState {
             grouped.entry((app.uid, app.app_key.clone())).or_default().push(app);
         }
 
+        // Fun time runs once per child however many of its apps are open.
+        let mut fun_time_counted: HashSet<u32> = HashSet::new();
         for ((uid, app_key), instances) in grouped {
             let Some(child) = child_by_uid.get(&uid) else { continue };
             let rep = instances
@@ -4509,7 +4499,7 @@ impl DaemonState {
             let session_active = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked && !s.idle);
             let can_accrue = session_active && allowed_active_uids.contains(&uid);
 
-            let (rules, grants, holiday_today, focus) = {
+            let (rules, grants, holiday_today, focus, fun_time) = {
                 let store = self.lock_store();
                 let holiday = store.get_child_holiday_date(uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 (
@@ -4517,6 +4507,7 @@ impl DaemonState {
                     store.active_grants(uid, now_utc).unwrap_or_default(),
                     holiday,
                     effective_focus(&store, uid, &now_local, holiday),
+                    store.get_fun_time(uid),
                 )
             };
 
@@ -4524,20 +4515,8 @@ impl DaemonState {
             if !is_trackable_user_app_with_index(rep, matched_rule.is_some(), &catalog.index) {
                 continue;
             }
-            let used_before = {
-                let store = self.lock_store();
-                if let Some(rule) = matched_rule
-                    && rule.match_type == AppMatchType::Category
-                {
-                    store
-                        .pooled_category_active_secs_on_date(child, today, &rule.match_value, &self.sync.device_id)
-                        .unwrap_or(0)
-                } else {
-                    store
-                        .pooled_app_active_secs_on_date(child, today, &app_key, &self.sync.device_id)
-                        .unwrap_or(0)
-                }
-            };
+            let in_fun_time = matched_rule.is_some_and(AppRule::in_fun_time);
+            let used_before = self.lock_store().app_rule_used_secs(child, today, matched_rule, &app_key, &self.sync.device_id);
             let resolved_label = catalog.index.friendly_label(rep);
             // Category rules (e.g. "All Games", "Web Browsers") must still record and display each
             // individual game/app's resolved name rather than collapsing every game into "All Games".
@@ -4596,14 +4575,24 @@ impl DaemonState {
                     reason: None,
                 })
             } else {
-                matched_rule.map(|r| evaluate_app_rule_at(r, &app_key, used_before, &grants, now_local.clone(), holiday_today))
+                matched_rule.map(|r| evaluate_app_rule_at(r, &app_key, used_before, &grants, now_local.clone(), holiday_today, fun_time))
             };
 
             let used_after = if delta_secs > 0 && can_accrue && decision_before.as_ref().is_none_or(|d| d.allowed) {
                 if let Err(e) = self.lock_store().record_app_usage(uid, today, &app_key, display_label, rep.category.as_deref(), delta_secs) {
                     warn!("failed to record app usage for {app_key}: {e}");
                 }
-                used_before.saturating_add(delta_secs)
+                if !in_fun_time {
+                    used_before.saturating_add(delta_secs)
+                } else if !is_steam_client(rep) && fun_time_counted.insert(uid) {
+                    // Steam often starts with the computer, so only its games use up Fun time.
+                    if let Err(e) = self.lock_store().record_app_usage(uid, today, FUN_TIME_KEY, "Fun time", Some(FUN_TIME), delta_secs) {
+                        warn!("failed to record Fun time: {e}");
+                    }
+                    used_before.saturating_add(delta_secs)
+                } else {
+                    used_before
+                }
             } else {
                 used_before
             };
@@ -4611,7 +4600,7 @@ impl DaemonState {
             let decision = if focus_blocks || steam_game_unlock_until.is_some() {
                 decision_before.expect("focus or steam host decision")
             } else if let Some(rule) = matched_rule {
-                evaluate_app_rule_at(rule, &app_key, used_after, &grants, now_local.clone(), holiday_today)
+                evaluate_app_rule_at(rule, &app_key, used_after, &grants, now_local.clone(), holiday_today, fun_time)
             } else {
                 continue;
             };
@@ -4619,7 +4608,9 @@ impl DaemonState {
             let session_visible = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked);
             if decision.allowed {
                 if matches!(decision.warning_level, WarningLevel::FiveMin | WarningLevel::OneMin) {
-                    let warn_target = matched_rule.map(|r| r.id.clone()).unwrap_or_else(|| app_key.clone());
+                    // One warning for Fun time, not one for each thing in it.
+                    let warn_target = if in_fun_time { FUN_TIME_KEY.to_string() } else { matched_rule.map(|r| r.id.clone()).unwrap_or_else(|| app_key.clone()) };
+                    let warn_label = if in_fun_time { "Fun time" } else { display_label };
                     let key = (uid, warn_target);
                     let mut warn_map = self.last_app_warnings.lock().expect("app warn lock");
                     if decision.warning_level != warn_map.get(&key).copied().unwrap_or(WarningLevel::None) {
@@ -4628,8 +4619,8 @@ impl DaemonState {
                             let rem = decision.remaining_secs.unwrap_or(0);
                             self.emit(Event::AppWarning {
                                 child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
-                                app_label: display_label.to_string(), level: decision.warning_level,
-                                remaining_secs: rem, message: format!("{} minute(s) left for {display_label}.", rem.div_ceil(60)),
+                                app_label: warn_label.to_string(), level: decision.warning_level,
+                                remaining_secs: rem, message: format!("{} minute(s) left for {warn_label}.", rem.div_ceil(60)),
                             });
                         }
                     }
@@ -4668,6 +4659,8 @@ impl DaemonState {
                     } else {
                         (app_key.clone(), resolved_label.clone())
                     }
+                } else if in_fun_time {
+                    (FUN_TIME_KEY.to_string(), "Fun time".to_string())
                 } else if let Some(rule) = matched_rule {
                     if rule.match_type == AppMatchType::Category {
                         if is_game_launcher(rep) {

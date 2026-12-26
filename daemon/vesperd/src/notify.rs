@@ -302,6 +302,7 @@ pub fn format_request_target(raw: &str) -> String {
     if let Some(cat) = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:")) {
         return match cat.trim().to_ascii_lowercase().as_str() {
             "games" => "All Games".to_string(),
+            vesper_common::protocol::FUN_TIME => "Fun time".to_string(),
             "chat" => "Chat & Social Apps".to_string(),
             "browsers" => "Web Browsers".to_string(),
             "terminals" => "Terminals".to_string(),

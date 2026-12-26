@@ -1842,11 +1842,11 @@ fn print_human(data: &ResponseData) {
         }
         ResponseData::Login(d) => println!("managed={} allowed={} message={}", d.managed, d.allowed, d.message.as_deref().unwrap_or("ok")),
         ResponseData::Subscribed => println!("Subscribed."),
-        ResponseData::AppRule(r) => println!("Rule {} | {} | {:?} {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" ({m}m/day)")).unwrap_or_default()),
+        ResponseData::AppRule(r) => println!("Rule {} | {} | {:?} {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" ({m}m/day)")).unwrap_or_else(|| if r.in_fun_time() { " (Fun time)".into() } else { String::new() })),
         ResponseData::AppRules { username, rules } => {
             println!("App rules for {username}:");
             if rules.is_empty() { println!("  (none)"); }
-            for r in rules { println!("  {} | {} | {:?} | {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" | limit {m}m/day")).unwrap_or_default()); }
+            for r in rules { println!("  {} | {} | {:?} | {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" | limit {m}m/day")).unwrap_or_else(|| if r.in_fun_time() { " | Fun time".into() } else { String::new() })); }
         }
         ResponseData::AppRuleRemoved { rule_id } => println!("Removed app rule '{rule_id}'."),
         ResponseData::AppUsage { username, days } => {
@@ -1877,7 +1877,8 @@ fn print_human(data: &ResponseData) {
                 println!("No website rules for {username}.");
             } else {
                 for r in rules {
-                    println!("  [{}] {} | {:?} | limit={:?}m | paused_until={:?}", r.id, r.domain, r.action, r.daily_limit_mins, r.paused_until);
+                    let limit = if r.in_fun_time() { "Fun time".to_string() } else { format!("{:?}m", r.daily_limit_mins) };
+                    println!("  [{}] {} | {:?} | limit={limit} | paused_until={:?}", r.id, r.domain, r.action, r.paused_until);
                 }
             }
         }

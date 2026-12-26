@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
@@ -557,6 +557,30 @@ pub enum WebRuleAction {
     Limit,
 }
 
+/// Category name that Fun time's usage and unlocks are kept under, next to `games` and `chat`.
+pub const FUN_TIME: &str = "fun-time";
+pub const FUN_TIME_KEY: &str = "category:fun-time";
+
+/// The daily minutes a child's games, apps and websites in Fun time share.
+/// A limit rule with no minutes of its own is in Fun time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunTime {
+    pub weekday_mins: u32,
+    pub weekend_mins: u32,
+}
+
+impl Default for FunTime {
+    fn default() -> Self {
+        Self { weekday_mins: 60, weekend_mins: 120 }
+    }
+}
+
+impl FunTime {
+    pub fn mins_on(self, day: Weekday) -> u32 {
+        if matches!(day, Weekday::Sat | Weekday::Sun) { self.weekend_mins } else { self.weekday_mins }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebRule {
     pub id: String,
@@ -568,6 +592,12 @@ pub struct WebRule {
     #[serde(default)]
     pub paused_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+impl WebRule {
+    pub fn in_fun_time(&self) -> bool {
+        self.action == WebRuleAction::Limit && self.daily_limit_mins.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +686,32 @@ pub struct ChildPolicyBundle {
     /// Per-child Omarchy Local AI sharing access synced from Hub to Spokes.
     #[serde(default)]
     pub local_ai: ChildLocalAiPolicy,
+    #[serde(default)]
+    pub fun_time: FunTime,
+    /// The app and website rules in Fun time. They are sent with today's Fun time as their own limit,
+    /// so a device that does not know Fun time still limits each of them.
+    #[serde(default)]
+    pub fun_time_rule_ids: Vec<String>,
+}
+
+impl ChildPolicyBundle {
+    pub fn pack_fun_time(&mut self, today: Weekday) {
+        let mins = Some(self.fun_time.mins_on(today));
+        for r in self.app_rules.iter_mut().filter(|r| r.in_fun_time()) {
+            r.daily_limit_mins = mins;
+            self.fun_time_rule_ids.push(r.id.clone());
+        }
+        for r in self.web_rules.iter_mut().filter(|r| r.in_fun_time()) {
+            r.daily_limit_mins = mins;
+            self.fun_time_rule_ids.push(r.id.clone());
+        }
+    }
+
+    pub fn unpack_fun_time(&mut self) {
+        let ids = &self.fun_time_rule_ids;
+        self.app_rules.iter_mut().filter(|r| ids.contains(&r.id)).for_each(|r| r.daily_limit_mins = None);
+        self.web_rules.iter_mut().filter(|r| ids.contains(&r.id)).for_each(|r| r.daily_limit_mins = None);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -827,6 +883,12 @@ pub struct AppRule {
     pub allowed_window: Option<TimeWindow>,
 }
 
+impl AppRule {
+    pub fn in_fun_time(&self) -> bool {
+        self.action == AppAction::Limit && self.daily_limit_mins.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUsageDay {
     pub date: String,
@@ -877,6 +939,9 @@ pub struct AppLimitStatus {
     pub allowed_now: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    /// What is in Fun time, on its own entry only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1362,6 +1427,8 @@ pub struct ChildStatus {
     pub request_eligibility: RequestEligibility,
     #[serde(default)]
     pub local_ai: LocalAiSummary,
+    #[serde(default)]
+    pub fun_time: FunTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1380,6 +1447,8 @@ pub struct ChildBackupEntry {
     pub focus_windows: Vec<FocusWindow>,
     #[serde(default)]
     pub time_bank_mins: u32,
+    #[serde(default)]
+    pub fun_time: FunTime,
 }
 
 /// Portable, secret-free household configuration snapshot for backup & migration.
@@ -1646,6 +1715,10 @@ pub enum Request {
     },
     RemoveWebRule {
         rule_id: String,
+    },
+    SetFunTime {
+        username: String,
+        fun_time: FunTime,
     },
     GetWebActivity {
         username: String,
