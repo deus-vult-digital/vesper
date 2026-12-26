@@ -84,6 +84,8 @@ const SIGKILL_RETRY_INTERVAL_SECS: u64 = 30;
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
 const SETTING_LAST_AUTO_UPDATE_VER: &str = "auto_update_last_attempted_version";
+/// The version auto-update last tried on each computer, by device ID.
+const SETTING_AUTO_UPDATE_ATTEMPTS: &str = "auto_update_attempts";
 
 pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
 /// Synthetic UID range used on a Hub for child accounts that live on remote Spoke computers
@@ -2712,14 +2714,27 @@ impl DaemonState {
         if self.effective_sync_role() == SyncRole::Spoke {
             return Vec::new();
         }
-        let info = self.get_release_info();
-        if !info.auto_update.enabled || !info.update_available {
-            return Vec::new();
-        }
-        let Some(latest) = info.latest_version.as_deref() else {
+        let overview = self.build_maint_overview();
+        let Some(info) = overview.release else { return Vec::new() };
+        let Some(latest) = info.latest_version.as_deref().filter(|_| info.auto_update.enabled) else {
             return Vec::new();
         };
-        if info.last_auto_attempted_version.as_deref() == Some(latest) {
+        let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+        let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
+        let mut attempted: HashMap<String, String> = self.get_json_setting(SETTING_AUTO_UPDATE_ATTEMPTS).unwrap_or_default();
+
+        // A computer that is off now is picked up by a later check, once it is back.
+        let mut targets: Vec<DeviceMaintStatus> = overview.devices.into_iter().filter(|dev| {
+            let behind = if dev.is_local {
+                info.update_available
+            } else {
+                info.auto_update.include_spokes && ver_by_id.get(&dev.device_id).is_none_or(|v| is_newer_semver(latest, v))
+            };
+            behind
+                && dev.online && dev.active_job_id.is_none() && dev.platform.is_linux() && !is_declarative_pkg_manager(&dev.pkg_manager)
+                && attempted.get(&dev.device_id).is_none_or(|v| v != latest)
+        }).collect();
+        if targets.is_empty() {
             return Vec::new();
         }
         if info.auto_update.only_when_idle && self.any_child_actively_using_pc() {
@@ -2727,48 +2742,27 @@ impl DaemonState {
             return Vec::new();
         }
 
-        // Persist attempted version BEFORE queueing jobs so a failed upgrade never retry-loops.
+        // Persist the attempts BEFORE queueing jobs so a failed upgrade never retry-loops.
+        attempted.retain(|_, v| v == latest);
+        attempted.extend(targets.iter().map(|d| (d.device_id.clone(), latest.to_string())));
         {
             let store = self.lock_store();
             let _ = store.set_setting(SETTING_LAST_AUTO_UPDATE_VER, latest);
+            let _ = store.set_setting(SETTING_AUTO_UPDATE_ATTEMPTS, &serde_json::json!(attempted).to_string());
+            let names: Vec<&str> = targets.iter().map(|d| d.device_name.as_str()).collect();
             let _ = store.append_audit(
                 AuditSeverity::Info,
                 "auto-update",
                 "auto_update_triggered",
-                &format!(
-                    "auto-update triggered for Vesper v{latest} (include_spokes={})",
-                    info.auto_update.include_spokes
-                ),
+                &format!("auto-update triggered for Vesper v{latest} on {}", names.join(", ")),
             );
         }
 
-        let actor = PeerIdentity::synthetic(0, "auto-update", true);
-        let overview = self.build_maint_overview();
-        let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
-        let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
-
         // Dispatch Spokes first so the Hub queues their updates before restarting itself.
-        let mut targets: Vec<DeviceMaintStatus> = overview.devices;
         targets.sort_by_key(|d| i32::from(d.is_local));
-
+        let actor = PeerIdentity::synthetic(0, "auto-update", true);
         let mut queued = Vec::new();
         for dev in targets {
-            if !dev.online || dev.active_job_id.is_some() || !dev.platform.is_linux() || is_declarative_pkg_manager(&dev.pkg_manager) {
-                continue;
-            }
-            if !dev.is_local && !info.auto_update.include_spokes {
-                continue;
-            }
-            let needs_update = if dev.is_local {
-                true
-            } else {
-                ver_by_id
-                    .get(&dev.device_id)
-                    .is_none_or(|v| is_newer_semver(latest, v))
-            };
-            if !needs_update {
-                continue;
-            }
             let target = if dev.is_local { None } else { Some(dev.device_id) };
             if let Response::Ok { data: ResponseData::MaintJob(job) } =
                 self.queue_vesper_update(&actor, target)

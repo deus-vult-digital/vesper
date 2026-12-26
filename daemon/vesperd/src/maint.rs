@@ -884,8 +884,8 @@ pub fn spawn_release_check_loop(state: Arc<DaemonState>) {
                                 latest = ?info.latest_version,
                                 "newer Vesper release detected"
                             );
-                            let _ = state.maybe_trigger_auto_update();
                         }
+                        let _ = state.maybe_trigger_auto_update();
                     }
                     Ok(None) => {
                         debug!("upstream Vesper release check returned no result (offline or unreachable)");

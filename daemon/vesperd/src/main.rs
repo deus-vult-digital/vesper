@@ -1180,6 +1180,20 @@ mod tests {
 
         // Second call for the same version must NOT retry-loop!
         assert!(hub.maybe_trigger_auto_update().is_empty());
+
+        // A laptop that was off is updated when it comes back, once, even with the Hub up to date.
+        let check_in = |id: &str| handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+            device_id: id.into(), device_name: id.into(), version: "0.9.0".into(), maint_status: None, ..build_spoke_heartbeat(&make_state(15))
+        }).unwrap();
+        check_in("late-pc");
+        let jobs = hub.maybe_trigger_auto_update();
+        assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["late-pc"]);
+        assert!(hub.maybe_trigger_auto_update().is_empty());
+        hub.record_release_check(Some(env!("CARGO_PKG_VERSION").into()), None, None);
+        assert!(!hub.get_release_info().update_available);
+        check_in("later-pc");
+        let jobs = hub.maybe_trigger_auto_update();
+        assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["later-pc"]);
     }
 
     #[tokio::test]
