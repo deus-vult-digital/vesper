@@ -4,18 +4,24 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.5] — 2026-12-26
+
+Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
+
+**Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub. A permanent key is planned, and tablets are best updated once it is in use.
+
 ### Added
 - **Fun time (`vesperd`, `web/app.js`, `Panel.qml`, tablets)**: click **Fun time** on games, apps and websites in the search, and they share one daily limit across the child's devices.
   - Weekdays and weekends have their own amounts, 1 hour and 2 hours to start with. **No School Today** uses the weekend amount.
   - Two games open at once count once. Anything with its own limit does not use Fun time.
   - The child's menu shows one **Fun time** row with the time left, and they can ask for more there. It gives one warning and one message when it runs out, however many things are open.
-  - Update children's laptops and tablets too. On an older version, each thing gets the full amount to itself.
+  - Update children's laptops too. On an older laptop or tablet, each thing gets the full amount to itself.
 
 ### Security
 - **Home Wi-Fi sync**: laptops and tablets now encrypt their connection to the Hub at a home address, on the same port.
   - Devices that are already paired switch by themselves at their next sync after both sides are updated. Older ones keep syncing as before.
   - A device that has switched connects only to its own Hub. If you put an older Vesper back on the Hub, its devices keep their limits but stop syncing until the Hub is updated again.
-  - A phone or computer that opens the Guardian Console over Home Wi-Fi is not covered. Use Tailscale for that.
+  - A phone or computer that opens the Guardian Console over Home Wi-Fi is not covered, and neither are `vesperctl` commands from a parent's own computer. Use Tailscale for those.
 - **SQLite**: updated to 3.55, which fixes a published flaw (RUSTSEC-2026-0459).
 
 ### Fixed
