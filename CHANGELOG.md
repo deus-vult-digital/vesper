@@ -11,6 +11,12 @@ All notable changes to **Vesper** are documented in this file.
 - **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
 
 ### Changed
+- **Local AI (`vesperctl ai host`, `vesperd`, `Service.qml`, `web/app.js`)**: one switch per child in **Setup → 08 · Local AI** now does the whole setup.
+  - The parent's computer shares its model, publishes it, and starts it after each sign-in. `vesperctl ai publish` is no longer needed.
+  - Each laptop checks that it can reach the model. The console shows **Ready**, or what is missing, with the exact Tailscale rule when one blocks the laptop.
+  - If Tailscale needs an administrator's permission, the popout asks once with **Allow Sharing**.
+  - Model, app and `--auto-approve` choices moved under **Advanced**.
+  - **Stop Sharing with Family** and `vesperctl ai clear` now turn Local AI off for every child.
 - **Updates on Arch and Omarchy (`packaging/vesper-self-update`, `packaging/PKGBUILD`)**: **Update Now** no longer asks a parent administrator at the computer for a password. It still installs only a newer Vesper signed with the Deus Vult key. An enrolled child can't start an update, even with an administrator account. The update that brings this change asks for the password one last time.
 
 ## [0.18.4] — 2026-12-26

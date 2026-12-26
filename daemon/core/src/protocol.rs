@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
 /// Stable error codes returned over the Unix socket JSON protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +703,9 @@ pub struct SyncHeartbeatRequest {
     pub recent_web_visits: Vec<ChildWebSyncVisit>,
     #[serde(default)]
     pub pin_unlocks: Vec<SpokePinUnlock>,
+    /// Whether this laptop can use the shared Local AI model (`None` when no child here has it).
+    #[serde(default)]
+    pub local_ai_check: Option<LocalAiCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -981,11 +985,54 @@ pub struct LocalAiGrant {
     pub omp_auto_approve: bool,
 }
 
+/// What a Linux Spoke found when its `vesperd` last asked the shared model for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAiCheckResult {
+    Ok,
+    /// Tailscale is not running on the laptop.
+    NoTailscale,
+    /// The host is off, or a Tailscale access rule blocks this laptop.
+    Unreachable,
+    /// The host answers but the model is not running.
+    ModelOff,
+    /// The host refuses the key.
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiCheck {
+    pub result: LocalAiCheckResult,
+    #[serde(default)]
+    pub tailscale_ip: Option<Ipv4Addr>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiLaptop {
+    pub device_name: String,
+    pub online: bool,
+    pub check: LocalAiCheck,
+}
+
+/// What the parent computer running the model last said about sharing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiHostReport {
+    pub host: String,
+    #[serde(default)]
+    pub tailscale_ip: Option<Ipv4Addr>,
+    /// `None` when sharing works.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildLocalAiStatus {
     pub username: String,
     pub display_name: String,
     pub policy: ChildLocalAiPolicy,
+    #[serde(default)]
+    pub laptops: Vec<LocalAiLaptop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,6 +1041,8 @@ pub struct LocalAiAdminStatus {
     pub tailscale_running: bool,
     pub tailscale_dns: Option<String>,
     pub host: Option<LocalAiHostPublic>,
+    #[serde(default)]
+    pub host_report: Option<LocalAiHostReport>,
     pub children: Vec<ChildLocalAiStatus>,
 }
 
@@ -1796,7 +1845,11 @@ pub enum Request {
         #[serde(default)]
         models: Vec<LocalAiModelInfo>,
     },
-    /// Admin clears the published Omarchy Local AI host bundle (triggers Spoke key wipe).
+    /// The parent computer running the model says whether sharing it works.
+    ReportLocalAiHost {
+        report: LocalAiHostReport,
+    },
+    /// Admin stops sharing: clears the published host (triggers Spoke key wipe) and turns every child off.
     ClearLocalAiHost,
     /// Admin updates a child's Local AI sharing policy.
     SetChildLocalAi {
@@ -1843,6 +1896,9 @@ pub enum ResponseData {
         release: Option<Box<VesperReleaseInfo>>,
         #[serde(default)]
         local_ai_published: bool,
+        /// A child has Local AI turned on, so the parent computer with the model should share it.
+        #[serde(default)]
+        local_ai_wanted: bool,
     },
     Login(LoginDecision),
     Subscribed,

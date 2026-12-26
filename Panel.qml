@@ -557,6 +557,26 @@ Ui.Panel {
           }
         }
 
+        // This computer has the family's AI model but can't share it yet
+        Column {
+          objectName: "localAiHostNotice"
+          visible: root.isParentView && root.famService && root.famService.localAiHost.problem !== ""
+          width: parent.width
+          spacing: Style.space(6)
+
+          BodyLabel { font.bold: true; text: strings.t("localAi.needsYou") }
+          BodyLabel { opacity: 0.84; text: root.famService ? root.famService.localAiHost.problem : "" }
+          ActionBtn {
+            objectName: "allowSharingBtn"
+            visible: root.famService && root.famService.localAiHost.needsOperator
+            width: parent.width
+            active: true
+            enabled: !(root.famService && root.famService.localAiHostBusy)
+            text: strings.t("localAi.allowSharing")
+            onClicked: root.famService.hostLocalAi(true)
+          }
+        }
+
         // Gliff & Focus banners (kid view only)
         AccentBanner {
           visible: root.isKidView && root.remoteViewing

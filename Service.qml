@@ -75,6 +75,9 @@ Item {
   property bool hasOmpHarness: false
   property string userHomeDir: ""
   property string lastAppliedLocalAiKey: ""
+  property string lastLocalAiHostKey: ""
+  property var localAiHost: Model.parseLocalAiHost("")
+  readonly property bool localAiHostBusy: aiHostProc.running
 
   signal statusUpdated(var nextState)
   signal requestSent(bool ok, string message)
@@ -336,6 +339,16 @@ Item {
     aiPublishProc.running = true
   }
 
+  // Does nothing on a computer without the model, or when another computer already shares one.
+  // Tailscale lets only an administrator name the user who may share, so allowing it asks for the password once.
+  function hostLocalAi(allowSharing) {
+    if (aiHostProc.running) { aiHostProc.again = true; return }
+    aiHostProc.command = ctlArgs(allowSharing ? ["ai", "host", "--allow-sharing"] : ["ai", "host"])
+    aiHostTimeout.restart()
+    aiHostProc.running = true
+    if (allowSharing) root.panelCommand("close")
+  }
+
   function launchLocalAi(host, recipe, harness) {
     var safeHost = Model.sanitizePlainText(host || "", 64)
     var safeRecipe = Model.sanitizePlainText(recipe || "", 128)
@@ -465,7 +478,7 @@ Item {
 
   Component.onCompleted: { refresh(); startWatch(); probeLocalAiHarnesses() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc, aiLaunchProc]) {
+    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHostProc, aiHarnessProc, aiLaunchProc]) {
       if (p.running) p.running = false
     }
   }
@@ -504,6 +517,13 @@ Item {
             )
           }
           if (next.daemonReachable && !root.setupState.loaded) root.refreshSetup()
+          if (next.daemonReachable) {
+            const hostKey = next.localAiWanted ? (next.localAiPublished ? "published" : "wanted") : ""
+            if (hostKey !== root.lastLocalAiHostKey) {
+              root.lastLocalAiHostKey = hostKey
+              root.hostLocalAi(false)
+            }
+          }
         } else {
           if (wasBlocked && next.managed && next.allowed) {
             root.hideOverlay()
@@ -757,6 +777,23 @@ Item {
     onExited: { aiPublishTimeout.stop() }
   }
   Timer { id: aiPublishTimeout; interval: 15000; onTriggered: { if (aiPublishProc.running) aiPublishProc.signal(9) } }
+
+  Process {
+    id: aiHostProc
+    objectName: "aiHostProc"
+    property bool again: false
+    stdout: StdioCollector { id: aiHostOut }
+    onExited: function(exitCode) {
+      aiHostTimeout.stop()
+      if (exitCode === 0) root.localAiHost = Model.parseLocalAiHost(aiHostOut.text)
+      if (again) { again = false; root.hostLocalAi(false) }
+      // Tailscale may still be starting after sign-in.
+      else if (root.lastLocalAiHostKey !== "" && (exitCode !== 0 || root.localAiHost.problem !== "")) aiHostRetry.restart()
+    }
+  }
+  Timer { id: aiHostRetry; interval: 120000; onTriggered: if (root.lastLocalAiHostKey !== "") root.hostLocalAi(false) }
+  // Loading a large model takes minutes.
+  Timer { id: aiHostTimeout; interval: 1200000; onTriggered: { if (aiHostProc.running) aiHostProc.signal(9) } }
 
   Timer {
     id: shellRestartTimeout

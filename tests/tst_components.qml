@@ -654,6 +654,46 @@ Item {
       fakeBar.shell = null
     }
 
+    function test_parent_computer_shares_its_model_when_a_child_is_turned_on() {
+      var svc = create("Service.qml", { manifest: ({ id: "dev.deusvult.vesper", version: "0.18.2" }) })
+      var statusProc = findChild(svc, "statusProc"), hostProc = findChild(svc, "aiHostProc")
+      var receive = (payload) => {
+        statusProc.stdout.text = JSON.stringify({ type: "ok", data: { kind: "status", payload: Object.assign({ daemon_version: "0.18.2", managed: true, children: [] }, payload) } })
+        statusProc.stdout.streamFinished()
+      }
+      var finish = (outcome) => {
+        hostProc.stdout.text = JSON.stringify({ type: "ok", outcome: outcome })
+        hostProc.running = false
+        hostProc.exited(0, 0)
+      }
+
+      receive({ is_admin: true, local_ai_wanted: false })
+      verify(!hostProc.running, "no child has Local AI on")
+      receive({ is_admin: true, caller_is_child: true, local_ai_wanted: true })
+      verify(!hostProc.running, "a child's own tray never shares")
+      receive({ is_admin: true, local_ai_wanted: true })
+      verify(hostProc.running)
+      compare(hostProc.command, ["env", "vesperctl", "--json", "ai", "host"])
+
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      finish({ hosting: true, problem: "dad-spark needs an administrator password once.", needs_operator: true })
+      var allow = findChild(panel, "allowSharingBtn")
+      verify(allow.visible)
+      panel.open()
+      allow.clicked()
+      compare(hostProc.command, ["env", "vesperctl", "--json", "ai", "host", "--allow-sharing"])
+      verify(!panel.opened, "the popout must give the keyboard back for the password")
+      verify(!allow.enabled, "a second click would be lost while the first one runs")
+      finish({ hosting: true, problem: null, needs_operator: false })
+      verify(!allow.visible)
+      receive({ is_admin: true, local_ai_wanted: true })
+      verify(!hostProc.running, "an unchanged status does not share again")
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
+
     function test_service_remote_hub_ctl_args_and_console_launch() {
       var svc = create("Service.qml", {
         manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" })

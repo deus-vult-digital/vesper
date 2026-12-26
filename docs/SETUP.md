@@ -329,30 +329,38 @@ vesperctl maint health-check [--device alex-laptop]  # read the result with main
 vesperctl maint log <job-id>
 ```
 
-## 11. Omarchy Local AI Sharing (`pi` & `omp`, Zero-SSH Tailnet)
+## 11. Local AI on Your Own Computer (Omarchy, `pi` & `omp`)
 
-Share local coding models running on a parent's Omarchy 4.6+ GPU machine (`omarchy-local-ai`) with children's Omarchy laptops over Tailscale **without giving kids SSH access or admin credentials**, managed from **Setup → 08 · Local AI Sharing** or `vesperctl ai`:
+Children's Omarchy laptops can use an AI model that runs on a parent's Omarchy 4.6+ computer, over Tailscale and **without SSH access or admin rights**.
 
-### Prerequisites
+### Turn it on
 
-- **Parent GPU host**: Omarchy 4.6+ with `omarchy-local-ai`, Tailscale running with MagicDNS + HTTPS certificates (`sudo tailscale set --operator=$USER`), and at least one text model shared via Omarchy's Agents panel (Tailscale icon) or `omarchy models share <recipe>`. If your Vesper Hub runs on a separate headless server (e.g. NixOS), sign the parent GPU host into the Hub once with `vesperctl login <hub-url> [--tailscale]` (no local `vesperd` required).
-- **Kids' Omarchy laptops**: Paired as Linux Spokes with Tailscale running on the same tailnet, plus `pi` and/or `omp` (`oh-my-pi`) installed (`omarchy-install-ai-cli pi` / `omarchy-install-ai-cli omp`). *(Omarchy's native remote-model client requires Tailscale HTTPS on port 443, so LAN-only households without Tailscale cannot use this feature. Android tablet Spokes never receive the Omarchy host key.)*
+Open **Setup → 08 · Local AI** in the Guardian Console and switch the child on. The parent's computer then shares its model, starts it, and starts it again after each sign-in. The console shows **Ready** once the child's laptop has reached the model.
 
-### Quick setup
+It needs these once:
 
-1. **Publish the parent host once** (from the parent user's desktop session on the Omarchy GPU machine — works both on a desktop Hub and from a remote parent desktop signed in via `vesperctl login`):
-   ```bash
-   vesperctl ai publish
-   ```
-   `vesperctl` runs `omarchy-local-ai share --export` and `status --json` locally as the parent user and publishes the host's Tailscale DNS, key, and shared text models to the Hub (`POST /api/rpc` over Tailscale/Guardian auth when remote, or `/run/vesper/ctl.sock` when local), stored in `vesperd`'s `0600` SQLite database. While Vesper's parent tray plugin is running on that GPU machine, `Service.qml` watches `~/.local/state/omarchy/agent-local/status.json` and automatically re-publishes with `--if-published-host` whenever you start, stop, or share models (other signed-in parent PCs will not overwrite the published GPU host).
-2. **Grant access per child** in **Setup → 08 · Local AI Sharing** (or via CLI):
-   - Toggle each child **Enable / Disable**.
-   - Allow all shared text models or restrict the child to specific recipe checkboxes.
-   - Pick the default agent harness (**Auto**, **Pi**, or **OMP**). **`omp` launches without `--auto-approve` by default**; opt in per child only if you want unattended tool execution.
-3. **Automatic provisioning & bar launcher on kids' PCs**:
-   - On the next Hub-Spoke heartbeat (or immediately on a shared Hub PC), `Service.qml` runs `vesperctl ai apply --quiet` inside the child's own user session.
-   - `vesperctl ai apply` writes `~/.config/omarchy/agent-local/remotes/<host>.{json,key}` (`0600`, under `remotes/.lock`, tagged `vesper_managed: true` with no `ssh` field so manually paired hosts are never touched), ensures `~/.pi/agent` exists, runs `omarchy-local-ai network --write` (updating Omarchy's Agents panel and `~/.pi/agent/extensions/omarchy-local.ts` for `pi`), and generates `~/.omp/agent/extensions/vesper-local-ai.ts` for `omp` using `!cat -- <key_path>` (never embedding the raw key).
-   - While the child's session is allowed, their Omarchy bar popout shows a compact **Local AI** section listing their authorized models (plus a `Pi | OMP` toggle pill when both harnesses are installed). Clicking an active model opens it via `vesperctl ai launch`, and the section hides automatically during lockouts or downtime.
+- The parent's computer has a text model set up in Omarchy's Agents panel, runs the Vesper tray, and is signed in to the Hub (section 8) or is the Hub itself.
+- Tailscale runs on both computers, with MagicDNS and HTTPS certificates on. Android tablets can't use Local AI.
+- `pi` or `omp` is on the child's laptop. Omarchy includes `pi`; `omarchy-install-ai-cli omp` adds the other.
+
+The console or the tray says what is missing:
+
+- **An administrator password, once.** Tailscale lets a user share only after an administrator allows it. Click **Allow Sharing** in the popout on the parent's computer.
+- **A Tailscale access rule.** Only families who changed Tailscale's default rules need one. The console shows the exact line to add and a link to the page. Vesper can't add it, because that would need a key that controls your whole Tailscale network.
+- **A Tailscale sign-in to the Hub.** A computer that signs in to the Hub over home Wi-Fi does not share by itself, because the model's key would cross the Wi-Fi unencrypted. `vesperctl ai publish` still does it if you choose to.
+
+Good to know:
+
+- A model you stop stays stopped until you next sign in to that computer.
+- If several computers have a model, the first one that shares it is used. To switch, choose **Advanced → Stop Sharing with Family**, stop the model's computer or run `vesperctl logout` on it, and turn the child on again.
+- **Advanced** holds the models a child may use, the app (`pi` or `omp`), and `--auto-approve` for `omp`, which is off unless you turn it on.
+
+### What happens underneath
+
+- The tray runs `vesperctl ai host`, which calls `omarchy-local-ai share` and `start`, then publishes the model's address and key to the Hub. The Hub stores the key in its `0600` database.
+- On the child's laptop the tray runs `vesperctl ai apply`. It writes `~/.config/omarchy/agent-local/remotes/<host>.{json,key}` (`0600`, tagged `vesper_managed`), updates `pi` through `omarchy-local-ai network --write`, and writes `~/.omp/agent/extensions/vesper-local-ai.ts` for `omp`, which reads the key from its file. Hosts you paired yourself are never touched.
+- The laptop's `vesperd` asks the model for its model list when something changes, every minute while it fails, and every 30 minutes while it works. It reports only the result.
+- While the child's time allows, their popout lists the models. Clicking one opens it.
 
 ### Security & revocation boundary
 
@@ -365,6 +373,7 @@ Share local coding models running on a parent's Omarchy 4.6+ GPU machine (`omarc
 ```bash
 # Parent / Hub commands (work locally or over remote `vesperctl login`)
 vesperctl ai status
+vesperctl ai host [--allow-sharing]   # what the parent tray runs
 vesperctl ai publish [--quiet] [--if-published-host]
 vesperctl ai enable alex [--recipes qwen3.8-27b-gufo] [--harness auto|pi|omp] [--omp-auto-approve]
 vesperctl ai disable alex
@@ -386,7 +395,7 @@ vesperctl ai harnesses [--json]
 | **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
 | **Rules** | **01 · Games, Apps & Websites** (one search box for limits, for one child or all of them), **02 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **03 · Scheduled Focus Windows**, **04 · DNS & Browser Safety** (including tablet Private DNS), and **Copy Rules to Siblings**. |
 | **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
-| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI Sharing** (Omarchy Tailnet models for `pi` & `omp`). |
+| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI** (one switch per child to use the model on a parent's computer). |
 
 ### CLI Reference (`vesperctl`)
 

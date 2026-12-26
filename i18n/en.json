@@ -135,6 +135,8 @@
   "bank.use": "Use %1m",
   "bank.redeemed": "Added +%1m from your time bank",
   "localAi.section": "Local AI",
+  "localAi.needsYou": "Local AI needs you",
+  "localAi.allowSharing": "Allow Sharing",
   "localAi.open": "Open",
   "localAi.offline": "Offline"
 }

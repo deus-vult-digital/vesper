@@ -14,6 +14,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::auth::uid_for_username;
 
+use crate::local_ai::check_local_ai_if_due;
 use crate::maint::{describe_job_action, probe_local_maint_status};
 use crate::setup::discover_spoke_accounts;
 use crate::state::{DaemonState, end_of_local_day_utc};
@@ -620,6 +621,12 @@ pub fn handle_hub_heartbeat(
         state.emit_event(Event::MaintJobUpdated { job: Box::new(j) });
     }
 
+    state.record_local_ai_check(
+        req.device_id.trim(),
+        req.usage_today.into_iter().map(|u| u.username).collect(),
+        req.local_ai_check,
+    );
+
     let redirect_hub_url = state.effective_redirect_hub_url();
     Ok(SyncHeartbeatResponse {
         hub_time: now,
@@ -1013,6 +1020,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         web_usage_today,
         recent_web_visits,
         pin_unlocks,
+        local_ai_check: state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()),
     }
 }
 
@@ -1064,6 +1072,9 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                     }
                     if let Some(new_hub_url) = redirect_target {
                         try_cutover_spoke_hub(&state, &hub_url, &new_hub_url, token.as_deref()).await;
+                    }
+                    if check_local_ai_if_due(&state).await {
+                        continue; // Tell the Hub now, so a parent watching the switch sees the result.
                     }
                 }
                 Err(e) => {

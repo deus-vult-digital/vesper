@@ -354,6 +354,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetSpokeRedirect { .. }
         | Request::SetSpokeHubUrl { .. }
         | Request::PublishLocalAiHost { .. }
+        | Request::ReportLocalAiHost { .. }
         | Request::ClearLocalAiHost
         | Request::SetChildLocalAi { .. }
         | Request::GetLocalAiAdminStatus => {

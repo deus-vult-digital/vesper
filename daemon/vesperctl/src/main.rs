@@ -14,7 +14,7 @@ use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, GrantKind,
-    LocalAiHarness, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
+    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
@@ -177,7 +177,13 @@ enum AiCliAction {
         #[arg(long)]
         if_published_host: bool,
     },
-    /// Stop sharing this host's local models with household accounts.
+    /// Share this computer's model when a child has Local AI on (the parent tray runs this).
+    Host {
+        /// First let this user change Tailscale Serve, which asks for an administrator password.
+        #[arg(long)]
+        allow_sharing: bool,
+    },
+    /// Stop sharing with the household and turn Local AI off for every child.
     Clear,
     /// Allow a child to use the household's shared local AI models.
     Enable {
@@ -666,6 +672,12 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Ai { action: AiCliAction::Publish { quiet, if_published_host } } => {
             return run_ai_publish(&transport, quiet, if_published_host, cli.json).await;
         }
+        Commands::Ai { action: AiCliAction::Host { allow_sharing } } => {
+            if allow_sharing {
+                local_ai::allow_sharing()?;
+            }
+            return run_ai_host(&transport, cli.json).await;
+        }
         Commands::Ai { action: AiCliAction::Apply { quiet } } => {
             return run_ai_apply(&transport, quiet, cli.json).await;
         }
@@ -859,6 +871,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 policy: ChildLocalAiPolicy::default(),
             },
             AiCliAction::Publish { .. }
+            | AiCliAction::Host { .. }
             | AiCliAction::Apply { .. }
             | AiCliAction::Launch { .. }
             | AiCliAction::Harnesses => unreachable!(),
@@ -2076,7 +2089,7 @@ fn print_human(data: &ResponseData) {
                     println!("  - {} ({}) [{}]", m.name, m.recipe, m.unit);
                 }
             } else {
-                println!("Published host: none (run `vesperctl ai publish` on a parent Omarchy machine sharing models)");
+                println!("Published host: none (turn a child on while signed in on the parent computer with the model)");
             }
             for c in &st.children {
                 let recipes = if c.policy.allowed_recipes.is_empty() {
@@ -2186,6 +2199,80 @@ async fn run_ai_publish(
             }
             Ok(())
         }
+        Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
+    }
+}
+
+async fn local_ai_admin_status(transport: &Transport) -> Result<LocalAiAdminStatus, String> {
+    match send_request(transport, &Request::GetLocalAiAdminStatus).await? {
+        Response::Ok { data: ResponseData::LocalAiAdminStatus(st) } => Ok(*st),
+        Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
+        _ => Err("unexpected daemon response for GetLocalAiAdminStatus".to_string()),
+    }
+}
+
+/// Makes the parent's switch real on the computer that has the model: shares it, publishes it and starts
+/// it once per sign-in. Other computers do nothing. What went wrong goes to the Hub for the console.
+async fn run_ai_host(transport: &Transport, as_json: bool) -> Result<(), String> {
+    let outcome = host_local_ai(transport).await?;
+    if as_json {
+        println!("{}", json!({ "type": "ok", "outcome": outcome }));
+    } else if let Some(problem) = outcome.problem {
+        return Err(problem);
+    } else {
+        println!("{}", if outcome.hosting { "Sharing this computer's model with the family." } else { "Nothing to share from this computer." });
+    }
+    Ok(())
+}
+
+async fn host_local_ai(transport: &Transport) -> Result<local_ai::HostOutcome, String> {
+    let nothing = local_ai::HostOutcome::default();
+    let Some(engine) = local_ai::find_binary("omarchy-local-ai") else {
+        return Ok(nothing);
+    };
+    let status = local_ai_admin_status(transport).await?;
+    if !status.children.iter().any(|c| c.policy.enabled) {
+        local_ai::forget_start();
+        return Ok(nothing);
+    }
+    let Some(model) = local_ai::pick_model(&engine)? else {
+        return Ok(nothing);
+    };
+    let exported = local_ai::export_local_ai_host()?;
+    if status.host.as_ref().is_some_and(|h| h.host != exported.host) {
+        return Ok(nothing);
+    }
+
+    // The key must not cross home Wi-Fi unencrypted unless a parent already chose that with `ai publish`.
+    let mut outcome = local_ai::HostOutcome { hosting: true, ..nothing };
+    if status.host.is_none() && matches!(transport, Transport::Remote { hub_url, .. } if !hub_url.starts_with("https://")) {
+        outcome.problem = Some(format!(
+            "{} signs in to Vesper over home Wi-Fi, which is not encrypted. Sign it in with the Hub's Tailscale address.",
+            exported.host
+        ));
+    } else if let Err(e) = local_ai::share_model(&engine, &model) {
+        outcome.needs_operator = e.contains("--operator");
+        outcome.problem = Some(if outcome.needs_operator {
+            format!("{} needs an administrator password once. Open Vesper in its bar and click Allow Sharing.", exported.host)
+        } else {
+            format!("{} could not share its model: {e}", exported.host)
+        });
+    } else {
+        // Published before the model loads, which can take minutes, so laptops are ready when it is.
+        run_ai_publish(transport, true, false, false).await?;
+        if let Err(e) = local_ai::start_once(&engine, &model) {
+            outcome.problem = Some(format!("{} could not start its model: {e}", exported.host));
+        }
+        run_ai_publish(transport, true, false, false).await?;
+    }
+
+    let report = LocalAiHostReport {
+        host: exported.host,
+        tailscale_ip: local_ai::tailscale_ip(),
+        problem: outcome.problem.clone(),
+    };
+    match send_request(transport, &Request::ReportLocalAiHost { report }).await? {
+        Response::Ok { .. } => Ok(outcome),
         Response::Error { code, message } => Err(format!("[{code:?}] {message}")),
     }
 }
@@ -2846,6 +2933,7 @@ mod tests {
                 outdated_devices: vec![],
             })),
             local_ai_published: false,
+            local_ai_wanted: false,
         });
 
         enrich_status_response(&transport, &mut status_resp).await;

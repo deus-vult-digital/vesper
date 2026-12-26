@@ -328,6 +328,14 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
 .check-row input[type="checkbox"]:checked + i { background: var(--o2); border-color: var(--o2); box-shadow: inset 0 0 0 3px var(--bg); }
 .check-row input[type="checkbox"]:focus-visible + i { outline: 2px solid var(--o1); outline-offset: 2px; }
 
+.check-row.switch i { width: 34px; height: 20px; border-radius: 10px; position: relative; }
+.check-row.switch i::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--mute); transition: transform 150ms var(--ease), background-color 150ms var(--ease);
+}
+.check-row.switch input[type="checkbox"]:checked + i { box-shadow: none; }
+.check-row.switch input[type="checkbox"]:checked + i::after { transform: translateX(14px); background: var(--bg); }
+
 /* DNS Provider Cards */
 .provider-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .provider-btn {

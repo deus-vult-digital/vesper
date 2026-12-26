@@ -122,6 +122,135 @@ pub fn export_local_ai_host() -> Result<ExportedHostShare, String> {
     parse_export_and_status(&export_out.stdout, status_json.as_ref(), shared_json.as_ref())
 }
 
+/// What `vesperctl ai host` did, for the parent tray.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HostOutcome {
+    /// This computer has the model the family uses.
+    pub hosting: bool,
+    pub problem: Option<String>,
+    /// Tailscale wants an administrator to let this user share, once.
+    pub needs_operator: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HostModel {
+    recipe: String,
+    shared: bool,
+    running: bool,
+}
+
+/// Runs the engine and returns its output, or the reason it gave without its "Error: " prefix.
+fn run_engine(engine: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new(engine)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run omarchy-local-ai: {e}"))?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let why = stderr
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("Error: "))
+        .unwrap_or_else(|| stderr.trim());
+    Err(if why.is_empty() { "no reason given".to_string() } else { why.to_string() })
+}
+
+/// The text model this computer should offer the family, or `None` when it has none set up.
+pub fn pick_model(engine: &Path) -> Result<Option<HostModel>, String> {
+    let raw = run_engine(engine, &["status", "--json"])?;
+    let status: Value = serde_json::from_slice(&raw).map_err(|e| format!("invalid omarchy-local-ai status: {e}"))?;
+    let shared: Vec<String> = read_shares();
+    Ok(choose_model(&status, &shared))
+}
+
+/// Prefers a model the parent already shares, then one that is running, then the one used last.
+fn choose_model(status: &Value, shared: &[String]) -> Option<HostModel> {
+    let last = status.get("last").and_then(Value::as_str).unwrap_or_default();
+    status
+        .get("models")?
+        .as_object()?
+        .iter()
+        // A model still downloading, or whose setup failed, has an `install` record.
+        .filter(|(_, m)| m.get("kind").and_then(Value::as_str).unwrap_or("text") == "text" && m.get("install").is_none_or(Value::is_null))
+        .map(|(recipe, m)| HostModel {
+            recipe: recipe.clone(),
+            shared: shared.contains(recipe),
+            running: matches!(m.get("unit").and_then(Value::as_str), Some("active" | "activating")),
+        })
+        .max_by_key(|m| (m.shared, m.running, m.recipe == last))
+}
+
+fn read_shares() -> Vec<String> {
+    current_user_home()
+        .ok()
+        .and_then(|home| fs::read(home.join(".config/omarchy/agent-local/shares.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|v| serde_json::from_value(v.get("recipes")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn share_model(engine: &Path, model: &HostModel) -> Result<(), String> {
+    if model.shared {
+        return Ok(());
+    }
+    run_engine(engine, &["share", &model.recipe]).map(drop)
+}
+
+/// Starts the model the first time in each sign-in, so one a parent stops stays stopped.
+/// A failed start is remembered and reported again, not repeated.
+pub fn start_once(engine: &Path, model: &HostModel) -> Result<(), String> {
+    let marker = start_marker();
+    if model.running {
+        return write_marker(&marker, "");
+    }
+    if let Ok(earlier) = fs::read_to_string(&marker) {
+        return if earlier.is_empty() { Ok(()) } else { Err(earlier) };
+    }
+    let started = run_engine(engine, &["start", &model.recipe]).map(drop);
+    write_marker(&marker, started.as_ref().err().map_or("", String::as_str))?;
+    started
+}
+
+/// Forgets this sign-in's start, so turning a child on again starts the model again.
+pub fn forget_start() {
+    let _ = fs::remove_file(start_marker());
+}
+
+/// Emptied by the system at sign-out and restart.
+fn start_marker() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        // SAFETY: `getuid` has no preconditions and cannot fail.
+        .map_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })), PathBuf::from)
+        .join("vesper-local-ai-started")
+}
+
+fn write_marker(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(path, text.as_bytes(), 0o600)
+}
+
+/// Lets this user change Tailscale Serve. A cancelled prompt is not an error: sharing then reports what it still needs.
+pub fn allow_sharing() -> Result<(), String> {
+    let name = Command::new("id").arg("-un").output().map_err(|e| format!("failed to run id: {e}"))?;
+    let operator = format!("--operator={}", String::from_utf8_lossy(&name.stdout).trim());
+    Command::new("pkexec")
+        .args(["tailscale", "set", &operator])
+        .status()
+        .map(drop)
+        .map_err(|e| format!("failed to run pkexec: {e}"))
+}
+
+pub fn tailscale_ip() -> Option<std::net::Ipv4Addr> {
+    let out = Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 fn omarchy_state_dir(home: &Path) -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         PathBuf::from(xdg).join("omarchy").join("agent-local")
@@ -765,6 +894,33 @@ mod tests {
         assert_eq!(m.ctx, Some(131072));
         assert_eq!(m.max_tokens, Some(65536));
         assert_eq!(m.input, vec!["text".to_string(), "image".to_string()]);
+    }
+
+    #[test]
+    fn offers_the_model_a_parent_already_chose() {
+        let status = json!({
+            "last": "used-last",
+            "models": {
+                "a-running": { "kind": "text", "unit": "active" },
+                "b-shared": { "kind": "text", "unit": "inactive" },
+                "downloading": { "kind": "text", "unit": "inactive", "install": { "phase": "download" } },
+                "picture": { "kind": "image", "unit": "active" },
+                "used-last": { "kind": "text", "unit": "inactive" }
+            }
+        });
+        let pick = |status: &Value, shared: &[&str]| {
+            let shared: Vec<String> = shared.iter().map(ToString::to_string).collect();
+            choose_model(status, &shared).map(|m| (m.recipe, m.shared, m.running))
+        };
+        assert_eq!(pick(&status, &["b-shared", "picture"]), Some(("b-shared".into(), true, false)));
+        assert_eq!(pick(&status, &[]), Some(("a-running".into(), false, true)));
+
+        let mut idle = status.clone();
+        idle["models"]["a-running"]["unit"] = json!("inactive");
+        assert_eq!(pick(&idle, &["downloading"]), Some(("used-last".into(), false, false)));
+
+        let unusable = json!({ "last": null, "models": { "downloading": status["models"]["downloading"], "picture": status["models"]["picture"] } });
+        assert_eq!(pick(&unusable, &["downloading", "picture"]), None);
     }
 
     #[test]

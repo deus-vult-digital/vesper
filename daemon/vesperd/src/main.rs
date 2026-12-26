@@ -627,6 +627,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         }).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1086,6 +1087,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         })
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1128,7 +1130,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None,
         }).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1170,7 +1172,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None,
         }).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -2608,6 +2610,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -2835,6 +2838,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb).unwrap();
         let store = hub.lock_store();
@@ -3698,6 +3702,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         }).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -3795,6 +3800,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         }).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -3819,6 +3825,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
+            local_ai_check: None,
         }).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

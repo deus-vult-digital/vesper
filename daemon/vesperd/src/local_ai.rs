@@ -1,12 +1,20 @@
+use chrono::Utc;
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use std::path::Path;
+use vesper_common::http_client::curl_request_raw;
 use vesper_common::protocol::{
-    ChildLocalAiPolicy, LocalAiGrant, LocalAiHostBundle, LocalAiHostPublic, LocalAiModelInfo,
+    ChildLocalAiPolicy, LocalAiCheck, LocalAiCheckResult, LocalAiGrant, LocalAiHostBundle, LocalAiHostPublic, LocalAiModelInfo,
     LocalAiSummary,
 };
 
+use crate::state::DaemonState;
+
 const MAX_MODELS: usize = 64;
 const MAX_ALLOWED_RECIPES: usize = 64;
+/// A request counts as use on the host for five minutes, so a working model is asked rarely.
+const RECHECK_WORKING_SECS: i64 = 30 * 60;
+const RECHECK_FAILING_SECS: i64 = 60;
 
 /// Validates a short tailnet hostname (RFC 1123 single label, lowercase alphanumeric + hyphens).
 pub fn validate_host(raw: &str) -> Result<String, String> {
@@ -230,6 +238,56 @@ pub fn build_child_grant(
     })
 }
 
+/// On a Spoke with the shared key, asks the model for its model list when a check is due.
+/// Returns `true` when the result changed.
+pub async fn check_local_ai_if_due(state: &DaemonState) -> bool {
+    let host = state.lock_store().get_local_ai_host().ok().flatten();
+    let previous = state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Asking for a stopped model still tells a blocked laptop from an idle host.
+    let next = match host.and_then(|h| {
+        let m = h.models.iter().find(|m| m.unit == "active").or(h.models.first())?;
+        Some((format!("https://{}/local-ai/{}/v1/models", h.dns, m.recipe), h.key, h.revision))
+    }) {
+        None => None,
+        Some((url, key, revision)) => {
+            if let Some((checked_revision, ref p)) = previous {
+                let wait = if p.result == LocalAiCheckResult::Ok { RECHECK_WORKING_SECS } else { RECHECK_FAILING_SECS };
+                if checked_revision == revision && (Utc::now() - p.checked_at).num_seconds() < wait {
+                    return false;
+                }
+            }
+            let tailscale_ip = local_tailscale_ip().await;
+            let result = match ask_model(&url, &key).await {
+                Err(()) if tailscale_ip.is_none() => LocalAiCheckResult::NoTailscale,
+                Err(()) => LocalAiCheckResult::Unreachable,
+                Ok(result) => result,
+            };
+            Some((revision, LocalAiCheck { result, tailscale_ip, checked_at: Utc::now() }))
+        }
+    };
+    let changed = previous.map(|(_, p)| p.result) != next.as_ref().map(|(_, n)| n.result);
+    *state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    changed
+}
+
+/// `Err` when the host can't be reached at all.
+async fn ask_model(url: &str, key: &str) -> Result<LocalAiCheckResult, ()> {
+    match curl_request_raw("GET", url, 8, &[], Some(key), None, None).await {
+        Ok((200, ..)) => Ok(LocalAiCheckResult::Ok),
+        Ok((401 | 403, ..)) => Ok(LocalAiCheckResult::Refused),
+        Ok(_) => Ok(LocalAiCheckResult::ModelOff),
+        Err(_) => Err(()),
+    }
+}
+
+async fn local_tailscale_ip() -> Option<Ipv4Addr> {
+    let out = tokio::process::Command::new("tailscale").args(["ip", "-4"]).output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Checks whether the `omarchy-local-ai` engine is installed on this host.
 pub fn omarchy_local_ai_installed() -> bool {
     for path in [
@@ -259,7 +317,7 @@ fn is_valid_dns_label(s: &str) -> bool {
     bytes.iter().all(|&b| is_lower_alnum(b) || b == b'-')
 }
 
-fn sanitize_label(raw: &str, fallback: &str, max_len: usize) -> String {
+pub fn sanitize_label(raw: &str, fallback: &str, max_len: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -313,6 +371,30 @@ mod tests {
         assert!(validate_host_key("short").is_err());
         assert!(validate_host_key("has space 1234567890").is_err());
         assert!(validate_host_key("bad;shell_1234567890").is_err());
+    }
+
+    #[tokio::test]
+    async fn tells_a_blocked_laptop_from_a_stopped_model_and_a_wrong_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, expected) in [
+            ("200 OK", LocalAiCheckResult::Ok),
+            ("401 Unauthorized", LocalAiCheckResult::Refused),
+            ("502 Bad Gateway", LocalAiCheckResult::ModelOff),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            });
+            assert_eq!(ask_model(&url, "host_key_1234567890").await, Ok(expected), "{status}");
+            assert!(server.await.unwrap().contains("Authorization: Bearer host_key_1234567890"));
+        }
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        assert_eq!(ask_model(&format!("http://{closed}/v1/models"), "host_key_1234567890").await, Err(()));
     }
 
     #[test]

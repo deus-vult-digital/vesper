@@ -138,9 +138,10 @@ function buildFixture() {
           { recipe: 'inkling-2-mini', name: 'Inkling 2 Mini', vendor: 'thinking-machines', unit: 'inactive', ctx: 262144, max_tokens: 16384, input: ['text'] },
         ],
       },
+      host_report: { host: 'dad-spark', tailscale_ip: '100.64.0.7', problem: null },
       children: [
-        { username: 'alex', display_name: 'Alex', policy: { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false } },
-        { username: 'maya', display_name: 'Maya', policy: { enabled: false, allowed_recipes: [], preferred_harness: 'auto', omp_auto_approve: false } },
+        { username: 'alex', display_name: 'Alex', policy: { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false }, laptops: [{ device_name: 'alex-laptop', online: true, check: { result: 'ok', tailscale_ip: '100.64.0.9', checked_at: iso(1) } }] },
+        { username: 'maya', display_name: 'Maya', laptops: [{ device_name: 'maya-desktop', online: true, check: { result: 'unreachable', tailscale_ip: '100.64.0.8', checked_at: iso(1) } }], policy: { enabled: false, allowed_recipes: [], preferred_harness: 'auto', omp_auto_approve: false } },
       ],
     },
     notifications: { webhook_url: 'https://ntfy.family.ts.net/vesper', pwa_url: 'https://hub.family.ts.net:8443', on_requests: true, on_security_alerts: true, weekly_digest: true, quiet_start: '21:30', quiet_end: '07:00', min_request_interval_mins: 5 },
@@ -923,11 +924,14 @@ async function main() {
     })()`);
     assert.equal(secDeepCheck, true, 'Hash deep link #activity/all/security must show All kids security events');
 
-    // 4. Setup tab: 01-08 numbering, OUTDATED Spoke accent button, Quiet Hours, 08 Local AI Sharing
+    // 4. Setup tab: 01-08 numbering, OUTDATED Spoke accent button, Quiet Hours, 08 Local AI
     await cdp.eval(`document.querySelector('[data-tab="settings"]').click()`);
     await cdp.waitFor(() => document.getElementById('sec-settings-local_ai') !== null);
     await cdp.eval(`document.querySelector('#sec-settings-local_ai .collapse-head')?.click()`);
-    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('dad-spark'));
+    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('Works on alex-laptop.'));
+    const clickAi = (label) => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-local_ai button')).find((b) => b.textContent === '${label}').click()`);
+    assert.equal(await cdp.eval(`document.querySelectorAll('#sec-settings-local_ai select').length`), 0, 'model and app choices stay under Advanced');
+    await clickAi('Advanced');
     const setupCheck = await cdp.eval(`(() => {
       const txt = document.getElementById('tab-settings').textContent;
       const sections = ['01', '02', '03', '04', '05', '06', '07', '08'].every((n) => txt.includes(n));
@@ -957,7 +961,7 @@ async function main() {
     assert.equal(setupCheck.showsOffline, true, 'Offline Spoke must display offline indicator in System Maintenance');
     assert.equal(setupCheck.nixExcludedFromPkgSelect, true, 'Declarative NixOS and Android devices must be excluded from imperative Linux package target dropdown');
     assert.equal(setupCheck.hasQuietPill, true, '06 Alerts must display configured quiet hours summary');
-    assert.equal(setupCheck.hasLocalAiHost, true, '08 Local AI Sharing must show published host, models, and omp auto-approve option');
+    assert.equal(setupCheck.hasLocalAiHost, true, '08 Local AI must show published host, models, and omp auto-approve option');
     // Update Now updates only Vesper; the full system update is a separate, named button.
     const clickMaya = (label) => cdp.eval(`(() => {
       const row = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop'));
@@ -971,15 +975,16 @@ async function main() {
     assert.equal(recordedMaintJobs.at(-1).action, 'system_update');
     await cdp.eval(`(() => {
       const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
-      const enableBtn = mayaAiRow && Array.from(mayaAiRow.querySelectorAll('button')).find((b) => b.textContent === 'Enable');
-      enableBtn?.click();
+      mayaAiRow.querySelector('input[role=switch]').click();
     })()`);
-    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('2 Enabled'));
+    // One switch turns a child on, and a laptop that Tailscale blocks shows the exact rule to add.
+    await cdp.waitFor(() => (document.getElementById('sec-settings-local_ai')?.textContent || '').includes('{"src": ["100.64.0.8"], "dst": ["100.64.0.7"], "ip": ["tcp:443"]},'));
+    assert.equal(overview.local_ai.children[1].policy.enabled, true);
 
     // An empty model list means "all models" to the Hub, so unticking every model must not be saved as one.
     const alexEntry = overview.local_ai.children.find((c) => c.username === 'alex');
     await cdp.eval(`(() => {
-      const row = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('@alex'));
+      const row = document.querySelector('[data-ai-advanced=alex]');
       row.querySelectorAll('input[type=checkbox]').forEach((b) => { b.checked = false; });
       Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'Save Model & Harness Settings').click();
     })()`);

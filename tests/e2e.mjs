@@ -623,6 +623,95 @@ test('a parent checks the laptop for leftover AI keys from the Hub', { skip: pro
   hub.ctl('pat', ['ai', 'clear']);
 });
 
+// Stands in for `omarchy-local-ai` on the parent's computer, with its files, output and errors.
+const FAKE_ENGINE = `#!/usr/bin/env python3
+import json, os, sys
+home = os.environ["HOME"]
+conf = home + "/.config/omarchy/agent-local"
+os.makedirs(conf, exist_ok=True)
+has = lambda f: os.path.exists(home + "/" + f)
+shares = json.load(open(conf + "/shares.json"))["recipes"] if os.path.exists(conf + "/shares.json") else []
+cmd = sys.argv[1:]
+open(home + "/engine.log", "a").write(" ".join(cmd) + "\\n")
+if cmd == ["share", "--export"]:
+    print(json.dumps({"schema": 1, "host": "gpu-box", "dns": "gpu-box.example.ts.net", "key": "k" * 40, "shared": shares}))
+elif cmd == ["status", "--json"]:
+    print(json.dumps({"last": "qwen-coder", "share_error": "", "models": {"qwen-coder": {"kind": "text", "name": "Qwen Coder", "unit": "active" if has("running") else "inactive"}}}))
+elif cmd[0] == "share":
+    if not has("operator"): sys.exit("Error: Let this user change Tailscale Serve: sudo tailscale set --operator=$USER")
+    json.dump({"recipes": [cmd[1]]}, open(conf + "/shares.json", "w"))
+elif cmd[0] == "start":
+    if has("busy"): sys.exit("Error: Not enough free memory")
+    open(home + "/running", "w")
+`;
+// Answers for the shared model with the HTTP status in /etc/model-answer, or not at all.
+const FAKE_CURL = `#!/bin/bash
+case "\${@: -1}" in */local-ai/*) ;; *) exec /usr/bin/curl "$@" ;; esac
+while [ "$1" != -D ]; do shift; done
+[ -s /etc/model-answer ] || exit 28
+printf 'HTTP/1.1 %s X\\r\\n\\r\\n' "$(cat /etc/model-answer)" > "$2"
+`;
+
+test("turning a child on shares the parent computer's model, and the console says what each laptop found", async () => {
+  fs.writeFileSync(path.join(hub.dir, 'bin/omarchy-local-ai'), FAKE_ENGINE, { mode: 0o755 });
+  fs.writeFileSync(path.join(hub.dir, 'bin/tailscale'), '#!/bin/sh\n[ "$1" = ip ] && echo 100.64.0.7\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(kid.dir, 'bin/curl'), FAKE_CURL, { mode: 0o755 });
+  const home = path.join(hub.dir, 'home/pat');
+  const touch = (f) => { fs.writeFileSync(path.join(home, f), ''); fs.chownSync(path.join(home, f), 3000, 3000); };
+  const drop = (f) => fs.rmSync(path.join(home, f), { force: true });
+  const starts = () => fs.readFileSync(path.join(home, 'engine.log'), 'utf8').split('\n').filter((l) => l.startsWith('start')).length;
+  const host = () => JSON.parse(hub.ctl('pat', ['--json', 'ai', 'host'], { env: { XDG_RUNTIME_DIR: '/home/pat' } })).outcome;
+  const nothing = { hosting: false, problem: null, needs_operator: false };
+  const wanted = (m, u) => m.json(u, ['--local', 'status']).local_ai_wanted;
+  const alexRow = async () => (await web('GET', '/api/local-ai')).children.find((c) => c.username === 'alex');
+  const found = (result) => until(`laptop to report ${result}`, async () => (await alexRow()).laptops[0]?.check.result === result);
+  const report = async () => (await web('GET', '/api/local-ai')).host_report;
+
+  assert.deepEqual(host(), nothing, 'nothing is shared before a parent asks');
+  assert.equal(wanted(hub, 'pat'), false);
+  kid.refused('alex', ['--local', 'ai', 'enable', 'alex'], /admin|forbidden/i);
+
+  await web('POST', '/api/kids/alex/local-ai', { enabled: true });
+  assert.equal(wanted(hub, 'pat'), true);
+  assert.equal(host().needs_operator, true, 'Tailscale wants an administrator once');
+  assert.match((await report()).problem, /password once/);
+  assert.equal((await web('GET', '/api/local-ai')).host, null);
+
+  touch('operator');
+  assert.deepEqual(host(), { hosting: true, problem: null, needs_operator: false });
+  assert.equal(starts(), 1);
+  assert.deepEqual(await report(), { host: 'gpu-box', tailscale_ip: '100.64.0.7', problem: null });
+  await found('no_tailscale');
+  assert.equal(wanted(kid, 'sam'), false, "a laptop's own daemon never asks for a host");
+
+  // Each of these is a new problem, checked again when the parent's computer publishes a change.
+  const answers = (code) => fs.writeFileSync(path.join(kid.dir, 'etc/model-answer'), code);
+  const republish = () => { fs.existsSync(path.join(home, 'running')) ? drop('running') : touch('running'); host(); };
+  fs.writeFileSync(path.join(kid.dir, 'bin/tailscale'), '#!/bin/sh\n[ "$1" = ip ] && echo 100.64.0.9\n', { mode: 0o755 });
+  republish();
+  await found('unreachable');
+  assert.equal((await alexRow()).laptops[0].check.tailscale_ip, '100.64.0.9');
+  answers('502'); republish(); await found('model_off');
+  answers('200'); republish(); await found('ok');
+  assert.equal((await alexRow()).laptops[0].device_name, 'kid-pc');
+  assert.equal(starts(), 1, 'a model the parent stops stays stopped until the next sign-in');
+
+  // The next sign-in starts it again; a start that fails says why and is not repeated.
+  drop('vesper-local-ai-started'); drop('running'); touch('busy');
+  assert.match(host().problem, /Not enough free memory/);
+  assert.match(host().problem, /Not enough free memory/);
+  assert.equal(starts(), 2);
+  drop('busy'); drop('vesper-local-ai-started');
+  assert.equal(host().problem, null);
+  assert.equal(starts(), 3);
+
+  await web('POST', '/api/local-ai/clear');
+  assert.equal(wanted(hub, 'pat'), false, 'stopping turns every child off, so the tray does not share it again');
+  assert.deepEqual(host(), nothing);
+  await until('laptop check withdrawn', async () => (await alexRow()).laptops.length === 0);
+  for (const [m, b] of [[hub, 'omarchy-local-ai'], [hub, 'tailscale'], [kid, 'curl'], [kid, 'tailscale']]) fs.rmSync(path.join(m.dir, 'bin', b));
+});
+
 // --- Other parent computers, backups and moving house -------------------------------------------
 
 test("a parent's own computer signs in to the Hub, runs commands there and signs out", async () => {

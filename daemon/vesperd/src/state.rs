@@ -23,7 +23,7 @@ use vesper_common::protocol::{
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
     DeviceMaintStatus, DeviceRecord, ErrorCode, Event, FocusModeState, Grant, GrantKind,
-    InstalledApp, LocalAiAdminStatus, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
+    InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
@@ -39,7 +39,7 @@ use crate::apps::{
     is_trackable_user_app_with_index,
 };
 use crate::local_ai::{
-    build_child_grant, build_child_summary, omarchy_local_ai_installed, sanitize_models,
+    build_child_grant, build_child_summary, omarchy_local_ai_installed, sanitize_label, sanitize_models,
     to_public_host, validate_child_policy, validate_dns, validate_host, validate_host_key,
 };
 use crate::maint::{
@@ -66,6 +66,7 @@ use crate::webfilter::{apply_web_policies, normalize_rule_domain, validate_web_p
 use crate::webhistory::scan_user_browser_history;
 
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
+const SETTING_LOCAL_AI_HOST_REPORT: &str = "local_ai_host_report";
 const SETTING_NOTIFICATIONS: &str = "notification_config";
 const SETTING_OWNER_RECORD: &str = "owner_record";
 const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
@@ -188,6 +189,10 @@ pub struct DaemonState {
     last_web_scan: Mutex<Option<Instant>>,
     web_scan_seen: Mutex<HashMap<u32, bool>>,
     last_web_blocked_fingerprint: Mutex<String>,
+    /// Hub: each laptop's last Local AI check, with the children enrolled on it. Laptops resend it every sync.
+    local_ai_checks: Mutex<HashMap<String, (Vec<String>, LocalAiCheck)>>,
+    /// Spoke: this laptop's own last Local AI check, and the host revision it was made with.
+    pub local_ai_check: Mutex<Option<(u64, LocalAiCheck)>>,
     #[cfg(test)]
     pub local_pkg_manager_override: Option<String>,
 }
@@ -220,6 +225,8 @@ impl DaemonState {
             last_app_warnings: Mutex::new(HashMap::new()),
             term_sent_at: Mutex::new(HashMap::new()),
             last_app_blocked_emit: Mutex::new(HashMap::new()),
+            local_ai_checks: Mutex::new(HashMap::new()),
+            local_ai_check: Mutex::new(None),
             grace_secs,
             app_kill_grace_secs: 5,
             app_blocked_cooldown_secs: APP_BLOCKED_EVENT_COOLDOWN_SECS,
@@ -1350,6 +1357,7 @@ impl DaemonState {
             Request::PublishLocalAiHost { host, dns, key, models } => {
                 self.handle_publish_local_ai_host(peer, &host, &dns, &key, &models)
             }
+            Request::ReportLocalAiHost { report } => self.handle_report_local_ai_host(&report),
             Request::ClearLocalAiHost => self.handle_clear_local_ai_host(peer),
             Request::SetChildLocalAi { username, policy } => {
                 self.handle_set_child_local_ai(peer, &username, &policy)
@@ -1744,9 +1752,9 @@ impl DaemonState {
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false }),
                 Err(e) => db_err(e),
             };
         }
@@ -1779,7 +1787,10 @@ impl DaemonState {
             Some(Box::new(self.build_release_info(&store)))
         };
         let local_ai_published = !caller_is_child && store.get_local_ai_host().ok().flatten().is_some();
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, children: statuses, pending_requests, release, local_ai_published })
+        let local_ai_wanted = !caller_is_child
+            && self.effective_sync_role_with_store(&store) != SyncRole::Spoke
+            && targets.iter().any(|c| store.get_child_local_ai(c.uid).is_ok_and(|p| p.enabled));
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, children: statuses, pending_requests, release, local_ai_published, local_ai_wanted })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {
@@ -2273,13 +2284,32 @@ impl DaemonState {
             .ok()
             .flatten()
             .map(|b| to_public_host(&b));
+        let host_report = store
+            .get_setting(SETTING_LOCAL_AI_HOST_REPORT)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        let devices = store.list_sync_devices(Utc::now()).unwrap_or_default();
+        let checks = self.local_ai_checks.lock().unwrap_or_else(|e| e.into_inner());
         let children = store
             .list_children()
             .unwrap_or_default()
             .into_iter()
             .map(|c| {
                 let policy = store.get_child_local_ai(c.uid).unwrap_or_default();
+                let laptops = devices
+                    .iter()
+                    .filter_map(|d| {
+                        let (users, check) = checks.get(&d.device_id)?;
+                        users.contains(&c.username).then(|| LocalAiLaptop {
+                            device_name: d.device_name.clone(),
+                            online: d.online,
+                            check: check.clone(),
+                        })
+                    })
+                    .collect();
                 ChildLocalAiStatus {
+                    laptops,
                     username: c.username,
                     display_name: c.display_name,
                     policy,
@@ -2291,6 +2321,7 @@ impl DaemonState {
             tailscale_running: ts.running,
             tailscale_dns: ts.dns_name,
             host,
+            host_report,
             children,
         }
     }
@@ -2353,9 +2384,64 @@ impl DaemonState {
         )))
     }
 
+    /// Keeps what the computer running the model says about sharing, for the console to show.
+    /// Once a host is published, only that host may report.
+    fn handle_report_local_ai_host(&self, report: &LocalAiHostReport) -> Response {
+        let host = match validate_host(&report.host) {
+            Ok(v) => v,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
+        let clean = LocalAiHostReport {
+            problem: report.problem.as_deref().map(|p| sanitize_label(p, "Sharing did not work.", 300)),
+            tailscale_ip: report.tailscale_ip,
+            host,
+        };
+        let changed = {
+            let store = self.lock_store();
+            if store.get_local_ai_host().ok().flatten().is_some_and(|h| h.host != clean.host) {
+                return Response::err(ErrorCode::Conflict, "another computer shares the household's model");
+            }
+            let raw = serde_json::to_string(&clean).unwrap_or_default();
+            let changed = store.get_setting(SETTING_LOCAL_AI_HOST_REPORT).ok().flatten().as_deref() != Some(raw.as_str());
+            if changed && let Err(e) = store.set_setting(SETTING_LOCAL_AI_HOST_REPORT, &raw) {
+                return db_err(e);
+            }
+            changed
+        };
+        if changed {
+            self.emit(Event::LocalAiChanged { child_uid: None, username: None, revision: 0 });
+        }
+        Response::ok(ResponseData::LocalAiAdminStatus(Box::new(self.build_local_ai_admin_status())))
+    }
+
+    /// Hub: remembers whether a laptop can use the shared model, and tells the console when that changes.
+    pub fn record_local_ai_check(&self, device_id: &str, users: Vec<String>, check: Option<LocalAiCheck>) {
+        let result = check.as_ref().map(|c| c.result);
+        let previous = {
+            let mut checks = self.local_ai_checks.lock().unwrap_or_else(|e| e.into_inner());
+            match check {
+                Some(c) => checks.insert(device_id.to_string(), (users, c)),
+                None => checks.remove(device_id),
+            }
+        };
+        if previous.map(|(_, c)| c.result) != result {
+            self.emit(Event::LocalAiChanged { child_uid: None, username: None, revision: 0 });
+        }
+    }
+
     fn handle_clear_local_ai_host(&self, peer: &PeerIdentity) -> Response {
         let cleared = {
             let store = self.lock_store();
+            // A child left on would make the parent's tray share the model again.
+            for c in store.list_children().unwrap_or_default() {
+                let policy = store.get_child_local_ai(c.uid).unwrap_or_default();
+                if policy.enabled
+                    && let Err(e) = store.set_child_local_ai(c.uid, &ChildLocalAiPolicy { enabled: false, ..policy })
+                {
+                    return db_err(e);
+                }
+            }
+            let _ = store.delete_setting(SETTING_LOCAL_AI_HOST_REPORT);
             match store.clear_local_ai_host() {
                 Ok(was_present) => {
                     if was_present {
