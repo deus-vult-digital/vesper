@@ -18,10 +18,9 @@ use vesper_common::protocol::{
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
-use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET};
+use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, has_login_gate, login_gate_files};
 
 const PAM_MARKER: &str = "# vesper-pam-gate";
-const PAM_CANDIDATES: &[&str] = &["system-login", "system-auth", "password-auth", "common-account", "login"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientConfig {
@@ -1593,7 +1592,9 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
 
     if matches!(transport, Transport::Local(_)) {
         let is_headless_hub = sync_role == Some(SyncRole::Hub) && local_children == 0;
-        let (pam_ok, pam_target) = probe_pam_file_in(Path::new("/etc/pam.d"));
+        let gate_files = login_gate_files(Path::new("/etc/pam.d"));
+        let pam_ok = !gate_files.is_empty() && gate_files.iter().all(|f| has_login_gate(f));
+        let pam_target = gate_files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
         if is_headless_hub && !pam_ok {
             checks.push(json!({
                 "name": "pam_login_gate", "ok": true,
@@ -1602,8 +1603,8 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
         } else {
             checks.push(json!({
                 "name": "pam_login_gate", "ok": pam_ok,
-                "detail": if pam_ok { format!("vesper-pam-check active in {}", pam_target.as_deref().unwrap_or("/etc/pam.d")) }
-                    else { format!("not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})", pam_target.as_deref().unwrap_or("none found")) }
+                "detail": if pam_ok { format!("vesper-pam-check active in {}", pam_target) }
+                    else { format!("not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})", if pam_target.is_empty() { "none found" } else { &pam_target }) }
             }));
         }
     }
@@ -2309,28 +2310,10 @@ fn run_ai_harnesses(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn has_pam_gate(raw: &str) -> bool {
-    raw.lines().any(|l| { let t = l.trim(); !t.starts_with('#') && t.contains("pam_exec.so") && t.contains("vesper-pam-check") })
-}
-
-fn probe_pam_file_in(pam_dir: &Path) -> (bool, Option<String>) {
-    let mut first_target = None;
-    for name in PAM_CANDIDATES {
-        let p = pam_dir.join(name);
-        if p.is_file() {
-            if first_target.is_none() { first_target = Some(p.display().to_string()); }
-            if std::fs::read_to_string(&p).ok().is_some_and(|raw| has_pam_gate(&raw)) {
-                return (true, Some(p.display().to_string()));
-            }
-        }
-    }
-    (false, first_target)
-}
-
-fn configure_pam_in_dir(pam_dir: &Path, backup_dir: &Path, helper_bin: &Path, enable: bool) -> Result<(PathBuf, Option<PathBuf>, bool), String> {
-    if enable && !helper_bin.is_file() { return Err(format!("PAM helper binary not found at {}", helper_bin.display())); }
-    let target = probe_pam_file_in(pam_dir).1.map(PathBuf::from)
-        .ok_or_else(|| format!("no supported PAM account file found in {}", pam_dir.display()))?;
+/// Adds the login gate to one PAM file, or removes it. Returns the backup's path when the file changed.
+fn set_login_gate(pam_file: &Path, backup_dir: &Path, helper_bin: &Path, enable: bool) -> Result<Option<PathBuf>, String> {
+    // Fedora links these files elsewhere, so change the real file and keep the link.
+    let target = std::fs::canonicalize(pam_file).map_err(|e| format!("failed to find {}: {e}", pam_file.display()))?;
     let original = std::fs::read_to_string(&target).map_err(|e| format!("failed to read {} (run with sudo): {e}", target.display()))?;
 
     let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
@@ -2343,7 +2326,7 @@ fn configure_pam_in_dir(pam_dir: &Path, backup_dir: &Path, helper_bin: &Path, en
         lines.insert(at, format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}", helper_bin.display()));
     }
     let updated = format!("{}\n", lines.join("\n"));
-    if updated.trim_end() == original.trim_end() { return Ok((target, None, false)); }
+    if updated.trim_end() == original.trim_end() { return Ok(None); }
 
     std::fs::create_dir_all(backup_dir).map_err(|e| format!("failed to create backup dir {}: {e}", backup_dir.display()))?;
     let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("pam");
@@ -2355,19 +2338,30 @@ fn configure_pam_in_dir(pam_dir: &Path, backup_dir: &Path, helper_bin: &Path, en
     // Screen lockers read this file as the user, so keep it readable whatever root's umask is.
     if let Ok(meta) = std::fs::metadata(&target) { let _ = std::fs::set_permissions(&tmp_path, meta.permissions()); }
     std::fs::rename(&tmp_path, &target).map_err(|e| format!("failed to replace {}: {e}", target.display()))?;
-    Ok((target, Some(backup_path), true))
+    Ok(Some(backup_path))
 }
 
 fn run_setup_pam(enable: bool, as_json: bool) -> Result<(), String> {
     let helper = if Path::new("/usr/bin/vesper-pam-check").is_file() { Path::new("/usr/bin/vesper-pam-check") } else { Path::new("/usr/local/bin/vesper-pam-check") };
-    let (target, backup, changed) = configure_pam_in_dir(Path::new("/etc/pam.d"), Path::new("/var/lib/vesper/pam-backups"), helper, enable)?;
+    if enable && !helper.is_file() { return Err(format!("PAM helper binary not found at {}", helper.display())); }
+    let files = login_gate_files(Path::new("/etc/pam.d"));
+    if files.is_empty() { return Err("no supported PAM account file found in /etc/pam.d".to_string()); }
+    let mut results = Vec::new();
+    for file in files {
+        let backup = set_login_gate(&file, Path::new("/var/lib/vesper/pam-backups"), helper, enable)?;
+        if !as_json {
+            match &backup {
+                None => println!("PAM login gate already {} in {}.", if enable { "enabled" } else { "disabled" }, file.display()),
+                Some(bak) => println!("{} Vesper PAM login gate in {}.\nBackup saved to: {}", if enable { "Enabled" } else { "Disabled" }, file.display(), bak.display()),
+            }
+        }
+        results.push((file, backup));
+    }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "enabled": enable, "changed": changed, "target": target, "backup": backup })).map_err(|e| e.to_string())?);
-    } else if !changed {
-        println!("PAM login gate already {} in {}.", if enable { "enabled" } else { "disabled" }, target.display());
-    } else {
-        println!("{} Vesper PAM login gate in {}.", if enable { "Enabled" } else { "Disabled" }, target.display());
-        if let Some(bak) = backup { println!("Backup saved to: {}", bak.display()); }
+        let changed = results.iter().any(|(_, backup)| backup.is_some());
+        let (target, backup) = &results[0];
+        let targets: Vec<_> = results.iter().map(|(file, _)| file).collect();
+        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "enabled": enable, "changed": changed, "target": target, "targets": targets, "backup": backup })).map_err(|e| e.to_string())?);
     }
     Ok(())
 }
@@ -2452,36 +2446,44 @@ mod tests {
         std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::write(pam_dir.join("system-auth"), "auth required pam_unix.so\naccount required pam_unix.so\nsession optional pam_systemd.so\n").unwrap();
 
-        assert!(!probe_pam_file_in(&pam_dir).0);
-        let (target, bak, changed) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("enable pam");
-        assert!(changed && bak.expect("backup created").is_file() && probe_pam_file_in(&pam_dir).0);
-        let content = std::fs::read_to_string(&target).unwrap();
+        // Fedora: both files need the gate, and they are links into another folder.
+        let real = base.join("authselect");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("password-auth"), "auth required pam_unix.so\naccount required pam_unix.so\n").unwrap();
+        std::os::unix::fs::symlink(real.join("password-auth"), pam_dir.join("password-auth")).unwrap();
+        let files = login_gate_files(&pam_dir);
+        assert_eq!(files, [pam_dir.join("system-auth"), pam_dir.join("password-auth")]);
+
+        let set = |file: &Path, enable| set_login_gate(file, &backup_dir, &helper, enable).expect("set the gate");
         let first_account = |s: &str| s.lines().find(|l| l.trim_start_matches('-').starts_with("account")).unwrap().to_string();
-        assert!(first_account(&content).contains("vesper-pam-check"));
-
-        let (_, bak2, changed2) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("idempotent");
-        assert!(!changed2 && bak2.is_none());
-
-        let (_, bak3, changed3) = configure_pam_in_dir(&pam_dir, &backup_dir, &helper, false).expect("disable pam");
-        assert!(changed3 && bak3.expect("disable backup").is_file() && !probe_pam_file_in(&pam_dir).0);
-        assert!(!std::fs::read_to_string(&target).unwrap().contains("vesper-pam-check"));
+        for file in &files {
+            assert!(!has_login_gate(file));
+            assert!(set(file, true).expect("backup created").is_file() && has_login_gate(file));
+            assert!(first_account(&std::fs::read_to_string(file).unwrap()).contains("vesper-pam-check"));
+            assert!(set(file, true).is_none(), "enabling twice changes nothing");
+        }
+        assert!(pam_dir.join("password-auth").is_symlink() && has_login_gate(&real.join("password-auth")));
+        for file in &files {
+            assert!(set(file, false).expect("backup created").is_file() && !has_login_gate(file));
+            std::fs::remove_file(file).unwrap();
+        }
 
         // Debian and Ubuntu: `success=1` skips the next account line, so a gate right after pam_unix
         // would be skipped and every login, root included, would land on pam_deny.
         let debian = "# local modules\naccount\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so \naccount\trequisite\t\t\tpam_deny.so\naccount\trequired\t\t\tpam_permit.so\n";
         let gate = format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}\n", helper.display());
         let expected = debian.replacen("account\t[success=1", &format!("{gate}account\t[success=1"), 1);
-        std::fs::remove_file(&target).unwrap();
         let common = pam_dir.join("common-account");
         std::fs::write(&common, debian).unwrap();
-        configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("enable on Debian");
+        assert_eq!(login_gate_files(&pam_dir), std::slice::from_ref(&common));
+        set(&common, true);
         assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
 
         // Enabling again repairs a gate that an older Vesper put in the skipped position.
         std::fs::write(&common, debian.replacen("account\trequisite", &format!("{gate}account\trequisite"), 1)).unwrap();
-        assert!(configure_pam_in_dir(&pam_dir, &backup_dir, &helper, true).expect("repair").2);
+        assert!(set(&common, true).is_some());
         assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
-        configure_pam_in_dir(&pam_dir, &backup_dir, &helper, false).expect("disable on Debian");
+        set(&common, false);
         assert_eq!(std::fs::read_to_string(&common).unwrap(), debian);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -88,6 +88,8 @@ vesperctl kid add alex --display-name "Alex"
 vesperctl pin set
 ```
 
+The Parent PIN needs at least 6 characters. Shorter PINs from older versions keep working until you change them.
+
 Set either a **daily screen-time budget** or **Open Daytime** (unlimited general daytime with enforced bedtime/downtime windows, plus app, game, and website limits):
 
 ```bash
@@ -155,6 +157,7 @@ To prevent a child from logging back into a fresh TTY or display-manager session
 sudo vesperctl setup pam --enable
 ```
 
+- On Fedora, changes both `system-auth` and `password-auth`, which together cover text and desktop logins.
 - Automatically backs up your PAM file to `/var/lib/vesper/pam-backups/` before inserting `account required pam_exec.so quiet stdout` pointing to `/usr/bin/vesper-pam-check` (or `/usr/local/bin/vesper-pam-check` on source/tarball installs) before the other `account` lines. Uninstalling Vesper removes the line first.
 - `vesper-pam-check` **never** blocks `root` or unmanaged/admin accounts.
 - Roll back anytime with `sudo vesperctl setup pam --disable`.

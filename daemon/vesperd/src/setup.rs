@@ -1,4 +1,5 @@
 use vesper_common::auth::username_is_admin;
+use vesper_common::{has_login_gate, login_gate_files};
 use vesper_common::protocol::{CandidateAccount, PamStatus, TailscaleInfo};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -90,41 +91,11 @@ pub fn probe_pam_status() -> PamStatus {
 pub fn probe_pam_status_in(pam_dir: &Path, helper_bin: &Path) -> PamStatus {
     let helper_present = helper_bin.exists()
         || Path::new("/usr/local/bin/vesper-pam-check").exists();
-    let candidates = [
-        "system-login",
-        "system-auth",
-        "password-auth",
-        "common-account",
-        "login",
-    ];
-    let mut target_file: Option<String> = None;
-    for name in &candidates {
-        let p = pam_dir.join(name);
-        if p.is_file() {
-            if target_file.is_none() {
-                target_file = Some(p.display().to_string());
-            }
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                let active = raw.lines().any(|line| {
-                    let trimmed = line.trim();
-                    !trimmed.starts_with('#')
-                        && trimmed.contains("pam_exec.so")
-                        && trimmed.contains("vesper-pam-check")
-                });
-                if active {
-                    return PamStatus {
-                        installed: true,
-                        helper_present,
-                        target_file: Some(p.display().to_string()),
-                    };
-                }
-            }
-        }
-    }
+    let files = login_gate_files(pam_dir);
     PamStatus {
-        installed: false,
+        installed: !files.is_empty() && files.iter().all(|f| has_login_gate(f)),
         helper_present,
-        target_file,
+        target_file: files.first().map(|f| f.display().to_string()),
     }
 }
 

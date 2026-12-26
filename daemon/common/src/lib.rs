@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 pub mod auth;
 pub mod http_client;
 
@@ -10,6 +12,23 @@ pub use vesper_core::{MAX_GRANT_MINUTES, MAX_TEXT_LEN, REQUEST_REASK_WINDOW_SECS
 pub const DEFAULT_CTL_SOCKET: &str = "/run/vesper/ctl.sock";
 pub const DEFAULT_WEB_SOCKET: &str = "/run/vesper/web.sock";
 pub const DEFAULT_DB_PATH: &str = "/var/lib/vesper/state.db";
+
+/// The PAM files that together cover every login on this system. Fedora's desktop and SSH logins
+/// use `password-auth`, and its text logins use `system-auth`.
+pub fn login_gate_files(pam_dir: &Path) -> Vec<PathBuf> {
+    let present = |names: &[&str]| names.iter().map(|n| pam_dir.join(n)).filter(|p| p.is_file()).collect::<Vec<_>>();
+    [&["system-login"][..], &["system-auth", "password-auth"], &["common-account"], &["login"]]
+        .into_iter()
+        .map(present)
+        .find(|files| !files.is_empty())
+        .unwrap_or_default()
+}
+
+pub fn has_login_gate(pam_file: &Path) -> bool {
+    std::fs::read_to_string(pam_file).is_ok_and(|raw| {
+        raw.lines().any(|l| !l.trim().starts_with('#') && l.contains("pam_exec.so") && l.contains("vesper-pam-check"))
+    })
+}
 
 /// Maximum newline-delimited JSON frame accepted over the control socket (64 KiB).
 pub const MAX_WIRE_LINE_BYTES: usize = 64 * 1024;
