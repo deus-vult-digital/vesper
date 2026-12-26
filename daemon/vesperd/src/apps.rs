@@ -417,6 +417,21 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Vec<u8> {
     buf
 }
 
+/// The app ID in a Flatpak sandbox's `.flatpak-info`. The folder belongs to the child, so anything but
+/// a plain file is ignored: opening a pipe would hang the scan.
+fn sandbox_flatpak_id(root: &Path) -> Option<String> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(root.join(".flatpak-info"))
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?
+        .take(MAX_ENVIRON_BYTES as u64);
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).ok()?;
+    String::from_utf8_lossy(&raw).lines().find_map(|l| l.strip_prefix("name=")).map(str::to_string)
+}
+
 fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> {
     let proc_dir = Path::new("/proc").join(pid.to_string());
     let status_text = fs::read_to_string(proc_dir.join("status")).ok()?;
@@ -437,7 +452,12 @@ fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> 
         .unwrap_or_default();
 
     let cmdline_bytes = read_bounded_bytes(&proc_dir.join("cmdline"), MAX_CMDLINE_BYTES);
-    let environ_bytes = read_bounded_bytes(&proc_dir.join("environ"), MAX_ENVIRON_BYTES);
+    // The sandbox itself says which Flatpak app it holds, so its own file is used, not the variable.
+    let environ = read_bounded_bytes(&proc_dir.join("environ"), MAX_ENVIRON_BYTES);
+    let mut environ_bytes = environ.split(|&b| b == 0).filter(|e| !e.starts_with(b"FLATPAK_ID=")).collect::<Vec<_>>().join(&0);
+    if let Some(id) = sandbox_flatpak_id(&proc_dir.join("root")) {
+        environ_bytes.extend_from_slice(format!("\0FLATPAK_ID={id}").as_bytes());
+    }
 
     let app = parse_proc_process(pid, uid, comm, exe_name, &cmdline_bytes, &environ_bytes)?;
     debug!(
@@ -624,6 +644,11 @@ pub fn parse_proc_process(
         {
             env.desktop_id = None;
         }
+    }
+
+    // A browser or chat app opened from a game inherits the game's Steam ID, but is not the game.
+    if matches!(infer_category(&primary_bin, None, None).as_deref(), Some("browsers" | "chat")) {
+        env.steam_appid = None;
     }
 
     // 4. Steam games (native + Proton/Wine/reaper) always attribute to `steam:<appid>`.
@@ -3016,6 +3041,26 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_id_comes_only_from_a_plain_sandbox_file() {
+        let root = std::env::temp_dir().join(format!("vesper-flatpak-info-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let info = root.join(".flatpak-info");
+        assert_eq!(sandbox_flatpak_id(&root), None);
+
+        fs::write(&info, "[Application]\nname=org.kde.krita\nruntime=runtime/org.kde.Platform/x86_64/6.9\n").unwrap();
+        assert_eq!(sandbox_flatpak_id(&root).as_deref(), Some("org.kde.krita"));
+
+        fs::rename(&info, root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), &info).unwrap();
+        assert_eq!(sandbox_flatpak_id(&root), None);
+
+        fs::remove_file(&info).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&info).status().unwrap().success());
+        assert_eq!(sandbox_flatpak_id(&root), None, "a pipe must not hang the scan");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn named_pipes_and_endless_databases_do_not_stall_app_discovery() {
         let dir = tempfile::tempdir().unwrap();
         let pipe = dir.path().join("game.desktop");
@@ -3343,6 +3388,10 @@ mod tests {
         assert_eq!(reaper.steam_appid.as_deref(), Some("1091500"));
         assert_eq!(reaper.app_key, "steam:1091500");
         assert_eq!(reaper.category.as_deref(), Some("games"));
+
+        // A browser opened from a game is still a browser.
+        let browser = parse_proc_process(302, 1001, "firefox".into(), "firefox".into(), &nul_join(&["firefox"]), b"SteamAppId=1091500").unwrap();
+        assert_eq!((browser.app_key.as_str(), browser.category.as_deref()), ("bin:firefox", Some("browsers")));
 
         // Bare Steam `reaper` without AppId is ignored instead of leaking `bin:reaper`.
         assert!(parse_proc_process(
