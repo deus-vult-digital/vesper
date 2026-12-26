@@ -56,6 +56,7 @@ class DeviceOwnerController(
 
         val ANTI_TAMPER_RESTRICTIONS = listOf(
             UserManager.DISALLOW_SAFE_BOOT,
+            UserManager.DISALLOW_FACTORY_RESET,
             UserManager.DISALLOW_APPS_CONTROL,
             UserManager.DISALLOW_CONFIG_DATE_TIME,
             UserManager.DISALLOW_ADD_USER,
@@ -94,8 +95,8 @@ class DeviceOwnerController(
     /**
      * Applies the hardened Device Owner baseline:
      * - Protects Vesper (and Tailscale if installed) from uninstall
-     * - Blocks Safe Mode, Force Stop / Clear Data, clock changes, guest users, sideloaded APKs,
-     *   and Private DNS tampering
+     * - Blocks Safe Mode, factory reset from Settings, Force Stop / Clear Data, clock changes, guest users,
+     *   sideloaded APKs, and Private DNS tampering
      * - Enables automatic network time and grants Vesper Lock Task privileges
      */
     @Synchronized
