@@ -16,6 +16,14 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Base64
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import kotlin.concurrent.thread
+import kotlin.io.path.createTempDirectory
 
 class AndroidSpokeHelpersTest {
 
@@ -46,6 +54,43 @@ class AndroidSpokeHelpersTest {
         opened += "launcher" to 2 * hour + 7_000L
         assertEquals("launcher", restarted.packageAt(2 * hour + 11_000L))
         assertEquals("launcher", restarted.packageAt(2 * hour + 60_000L))
+    }
+
+    @Test
+    fun anEncryptedHubMustHoldTheRememberedKey() {
+        val dir = createTempDirectory("hub-key").toFile()
+        val file = File(dir, "hub.p12")
+        val made = ProcessBuilder(
+            File(System.getProperty("java.home"), "bin/keytool").path, "-genkeypair", "-alias", "hub", "-keyalg", "EC",
+            "-dname", "CN=vesper-hub", "-storetype", "PKCS12", "-storepass", "test-only", "-keystore", file.path,
+        ).start().waitFor()
+        assertEquals(0, made)
+        val store = KeyStore.getInstance("PKCS12").apply { file.inputStream().use { load(it, "test-only".toCharArray()) } }
+        dir.deleteRecursively()
+        val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, "test-only".toCharArray()) }
+        val tls = SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
+        val requests = mutableListOf<String>()
+        val server = tls.serverSocketFactory.createServerSocket(0)
+        thread(isDaemon = true) {
+            while (true) {
+                runCatching {
+                    server.accept().use { s ->
+                        val first = s.getInputStream().bufferedReader().readLine() ?: return@use
+                        requests += first
+                        s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray())
+                    }
+                }
+            }
+        }
+        fun pinOf(encoded: ByteArray) = "sha256//" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(encoded))
+        val url = "https://127.0.0.1:${server.localPort}/api/pair/hub"
+        val client = SyncClient()
+        assertEquals("{}", client.getJson(url, pinOf(store.getCertificate("hub").publicKey.encoded)))
+        requests.clear()
+        assertThrows(SSLException::class.java) { client.getJson(url, pinOf(byteArrayOf(1))) }
+        assertThrows("without a key, only public certificates count", SSLException::class.java) { client.getJson(url) }
+        assertThrows(IllegalArgumentException::class.java) { client.getJson(url.replace("https", "http"), pinOf(byteArrayOf(1))) }
+        assertTrue("nothing may be sent to another machine", requests.isEmpty())
     }
 
     @Test

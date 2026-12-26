@@ -5,6 +5,10 @@ All notable changes to **Vesper** are documented in this file.
 ## [Unreleased]
 
 ### Security
+- **Home Wi-Fi sync**: laptops and tablets now encrypt their connection to the Hub at a home address, on the same port.
+  - Devices that are already paired switch by themselves at their next sync after both sides are updated. Older ones keep syncing as before.
+  - A device that has switched connects only to its own Hub. If you put an older Vesper back on the Hub, its devices keep their limits but stop syncing until the Hub is updated again.
+  - A phone or computer that opens the Guardian Console over Home Wi-Fi is not covered. Use Tailscale for that.
 - **SQLite**: updated to 3.55, which fixes a published flaw (RUSTSEC-2026-0459).
 
 ### Fixed

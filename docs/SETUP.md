@@ -187,8 +187,9 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
 3. **Automatic Child Creation**: On approval, Vesper creates the child account on **both** the Hub (remote-only child accounts do not need to exist in the Hub's `/etc/passwd`) and the kid's Spoke, and begins syncing policies immediately. Any additional unenrolled users on a paired Spoke appear with a 1-click **+ Enroll** button.
 4. *(Home Wi-Fi with `ufw` on the Hub)*: Enable **Home Wi-Fi (LAN)** in **Setup → 03 · Access & Security** and run `sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp` on the **Hub** only; kid machines connect outbound and need zero inbound firewall rules.
-5. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
-6. Manage or unpair machines anytime:
+5. *(Home Wi-Fi)*: The laptop's sync with the Hub is encrypted. The Hub makes its own key, the laptop receives it during pairing, and it connects only to a Hub that has it. Moving the Hub with `vesperctl hub export` moves the key too.
+6. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
+7. Manage or unpair machines anytime:
    ```bash
    vesperctl sync status
    vesperctl sync unclaimed

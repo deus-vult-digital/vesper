@@ -21,7 +21,7 @@ use crate::protocol::{
     CandidateAccount, ChildAppSyncUsage, ChildRecord, ChildSyncUsage, DeviceMaintStatus,
     DevicePlatform, Grant, GrantKind, InstalledApp, PairAnnounceBody, PairLocalDecisionBody,
     PairPollResponse, RequestBlockReason, RequestEligibility, RequestKind, SpokePinUnlock,
-    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncedRequestResolution, TimeRequest,
+    SyncHeartbeatRequest, SyncHeartbeatResponse, SyncedRequestResolution, TimeRequest, TrustedHub,
     WarningLevel, WebFilterPolicy, WebRuleAction,
 };
 use crate::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -32,6 +32,7 @@ const SETTING_DEVICE_NAME: &str = "mobile_device_name";
 const SETTING_PLATFORM: &str = "mobile_platform";
 const SETTING_APP_VERSION: &str = "mobile_app_version";
 const SETTING_HUB_URL: &str = "mobile_hub_url";
+const SETTING_TRUSTED_HUB: &str = "mobile_trusted_hub";
 const SETTING_SYNC_TOKEN: &str = "mobile_sync_token";
 const SETTING_BOUND_USERNAME: &str = "mobile_bound_username";
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
@@ -94,12 +95,16 @@ pub struct HeartbeatPayload {
     pub endpoint_url: String,
     pub bearer_token: String,
     pub body_json: String,
+    /// When set, the Hub must hold this key; see `TrustedHub`.
+    pub hub_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatApplyResult {
     pub state: SpokeEnforcementState,
     pub redirect_hub_url: Option<String>,
+    /// A Hub key to try. Once an encrypted connection with it works, pass it to `trust_hub_pin`.
+    pub offered_hub: Option<TrustedHub>,
     pub resolved_requests: Vec<SyncedRequestResolution>,
     pub hub_clock_skew_secs: i64,
 }
@@ -312,6 +317,12 @@ impl SpokeEngine {
         Ok(())
     }
 
+    pub fn trust_hub_pin(&self, hub_url: &str, pin: &str) -> Result<(), String> {
+        let hub = TrustedHub::new(hub_url, pin).ok_or_else(|| "not a Hub key for a home address".to_string())?;
+        let store = self.store.lock().expect("spoke store lock");
+        store.set_setting(SETTING_TRUSTED_HUB, &serde_json::json!(hub).to_string()).map_err(|e| e.to_string())
+    }
+
     pub fn update_hub_url(&self, new_hub_url: &str) -> Result<(), String> {
         let clean = normalize_hub_url(new_hub_url)?;
         let store = self.store.lock().expect("spoke store lock");
@@ -325,6 +336,7 @@ impl SpokeEngine {
         let store = self.store.lock().expect("spoke store lock");
         for key in [
             SETTING_HUB_URL,
+            SETTING_TRUSTED_HUB,
             SETTING_SYNC_TOKEN,
             SETTING_BOUND_USERNAME,
             SETTING_LAST_SYNC_AT,
@@ -438,6 +450,9 @@ impl SpokeEngine {
                 Some(&grant.device_name),
                 first_kid,
             )?;
+            if let Some(pin) = grant.hub_pin.as_deref() {
+                let _ = self.trust_hub_pin(&grant.hub_url, pin);
+            }
             return Ok(PairPollOutcome::Approved {
                 hub_url: grant.hub_url,
                 device_name: grant.device_name,
@@ -659,11 +674,22 @@ impl SpokeEngine {
             local_ai_check: None,
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let trusted = self.trusted_hub();
+        let base = trusted.as_ref().map_or_else(|| hub_url.trim_end_matches('/').to_string(), TrustedHub::https_url);
         Ok(HeartbeatPayload {
-            endpoint_url: format!("{}/api/sync/heartbeat", hub_url.trim_end_matches('/')),
+            endpoint_url: format!("{base}/api/sync/heartbeat"),
             bearer_token: sync_token,
             body_json,
+            hub_pin: trusted.map(|t| t.pin),
         })
+    }
+
+    /// The remembered key for the Hub this tablet is paired with now.
+    fn trusted_hub(&self) -> Option<TrustedHub> {
+        let store = self.store.lock().expect("spoke store lock");
+        let hub_url = store.get_setting(SETTING_HUB_URL).ok()??;
+        let raw = store.get_setting(SETTING_TRUSTED_HUB).ok()??;
+        serde_json::from_str::<TrustedHub>(&raw).ok().filter(|t| t.hub_url == hub_url.trim().trim_end_matches('/'))
     }
 
     pub fn apply_heartbeat_response_json(
@@ -828,9 +854,14 @@ impl SpokeEngine {
         }
 
         let state = self.evaluate_state_at(installed_apps, now_local);
+        let offered_hub = match (resp.hub_pin.as_deref(), state.hub_url.as_deref(), self.trusted_hub()) {
+            (Some(pin), Some(url), None) => TrustedHub::new(url, pin),
+            _ => None,
+        };
         Ok(HeartbeatApplyResult {
             state,
             redirect_hub_url,
+            offered_hub,
             resolved_requests,
             hub_clock_skew_secs,
         })
@@ -1990,6 +2021,7 @@ mod tests {
             other => panic!("expected challenge, got {other:?}"),
         };
 
+        let pin = format!("sha256//{}=", "A".repeat(43));
         let digits: String = code_display.chars().filter(|c| c.is_ascii_digit()).collect();
         let nonce = engine.pairing_nonce();
         let sealed = seal_pairing_grant(
@@ -2001,7 +2033,7 @@ mod tests {
                 sync_token: "sync-secret-token-abcdef123456".into(),
                 device_name: "Maya Tablet".into(),
                 kids: vec!["maya".into()],
-                hub_pin: None,
+                hub_pin: Some(pin.clone()),
             },
         )
         .unwrap();
@@ -2027,6 +2059,20 @@ mod tests {
         let state = engine.evaluate_state(&[]);
         assert!(state.paired);
         assert_eq!(state.bound_username.as_deref(), Some("maya"));
+
+        // The key came with the pairing, so the first sync is already encrypted.
+        let hb = engine.build_heartbeat_payload(&[], true, None).unwrap();
+        assert_eq!(hb.endpoint_url, "https://192.168.1.10:8480/api/sync/heartbeat");
+        assert_eq!(hb.hub_pin.as_ref(), Some(&pin));
+        // The key belongs to that address. A new address offers its own with the next sync.
+        engine.update_hub_url("http://192.168.1.20:8480").unwrap();
+        let hb = engine.build_heartbeat_payload(&[], true, None).unwrap();
+        assert_eq!((hb.endpoint_url.as_str(), hb.hub_pin), ("http://192.168.1.20:8480/api/sync/heartbeat", None));
+        let reply = serde_json::json!({ "hub_time": Utc::now(), "parent_pin_hash": null, "children": [], "hub_pin": pin }).to_string();
+        let offered = engine.apply_heartbeat_response_json(&reply, &[]).unwrap().offered_hub.unwrap();
+        engine.trust_hub_pin(&offered.hub_url, &offered.pin).unwrap();
+        assert_eq!(engine.build_heartbeat_payload(&[], true, None).unwrap().hub_pin, Some(pin));
+        assert_eq!(engine.apply_heartbeat_response_json(&reply, &[]).unwrap().offered_hub, None);
         assert_eq!(state.device_name, "Maya Tablet");
     }
 

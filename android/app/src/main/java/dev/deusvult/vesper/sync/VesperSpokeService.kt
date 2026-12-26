@@ -204,6 +204,7 @@ class VesperSpokeService : Service() {
                 url = hb.endpointUrl,
                 bodyJson = hb.bodyJson,
                 bearerToken = hb.bearerToken,
+                hubPin = hb.hubPin,
             )
             val applyJson = vesperApp.core.applyHeartbeatResponseJson(respJson, apps)
             val result = VesperJson.decodeFromString(HeartbeatApplyResultDto.serializer(), applyJson)
@@ -213,6 +214,14 @@ class VesperSpokeService : Service() {
             for (res in result.resolvedRequests) {
                 val (title, text) = requestResolutionNotice(res.status)
                 postAlertNotification(NOTIF_REQUEST_ID, title, text)
+            }
+
+            // Encrypt the connection from now on, once that works with the key the Hub offered.
+            result.offeredHub?.let { hub ->
+                runCatching {
+                    vesperApp.syncClient.getJson(hub.hubUrl.replaceFirst("http://", "https://") + "/api/pair/hub", hub.pin)
+                    vesperApp.core.trustHubPin(hub.hubUrl, hub.pin)
+                }.onFailure { Log.i(TAG, "Hub encryption is not available yet: ${it.message}") }
             }
 
             // Follow Hub migration redirect safely if advertised.

@@ -41,6 +41,7 @@ pub struct FfiHeartbeatRequest {
     pub endpoint_url: String,
     pub bearer_token: String,
     pub body_json: String,
+    pub hub_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -134,6 +135,10 @@ impl VesperSpokeCore {
         self.inner.set_bound_child(&username).map_err(Into::into)
     }
 
+    pub fn trust_hub_pin(&self, hub_url: String, pin: String) -> Result<(), FfiError> {
+        self.inner.trust_hub_pin(&hub_url, &pin).map_err(Into::into)
+    }
+
     pub fn update_hub_url(&self, new_hub_url: String) -> Result<(), FfiError> {
         self.inner.update_hub_url(&new_hub_url).map_err(Into::into)
     }
@@ -212,6 +217,7 @@ impl VesperSpokeCore {
             endpoint_url: payload.endpoint_url,
             bearer_token: payload.bearer_token,
             body_json: payload.body_json,
+            hub_pin: payload.hub_pin,
         })
     }
 

@@ -84,8 +84,13 @@ data class SyncedRequestResolutionDto(
 data class HeartbeatApplyResultDto(
     val state: SpokeEnforcementStateDto,
     @SerialName("redirect_hub_url") val redirectHubUrl: String? = null,
+    @SerialName("offered_hub") val offeredHub: TrustedHubDto? = null,
     @SerialName("resolved_requests") val resolvedRequests: List<SyncedRequestResolutionDto> = emptyList(),
 )
+
+/** A Hub's own key ([pin]) for its home address, which Android can't check any other way. */
+@Serializable
+data class TrustedHubDto(@SerialName("hub_url") val hubUrl: String, val pin: String)
 
 data class DiscoveredHub(
     val deviceName: String,
