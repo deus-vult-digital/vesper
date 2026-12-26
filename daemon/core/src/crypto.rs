@@ -177,11 +177,11 @@ fn compute_migration_mac(
     out
 }
 
-/// Validates and hashes a Parent PIN with Argon2id.
+/// Validates and hashes a new Parent PIN with Argon2id. Shorter PINs set by older versions keep working.
 pub fn hash_pin(pin: &str) -> Result<String, String> {
     let trimmed = pin.trim();
-    if trimmed.len() < 4 || trimmed.len() > 32 {
-        return Err("PIN must be between 4 and 32 characters".to_string());
+    if trimmed.len() < 6 || trimmed.len() > 32 {
+        return Err("A new PIN needs 6 to 32 characters".to_string());
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("PIN cannot contain whitespace or control characters".to_string());

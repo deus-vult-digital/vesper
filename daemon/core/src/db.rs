@@ -1643,7 +1643,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn pin_cooldown_remaining_secs(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<u64> {
+    pub fn pin_cooldown_remaining_secs(&self, child_uid: impl Into<i64>, now: DateTime<Utc>) -> DbResult<u64> {
+        let child_uid = child_uid.into();
         let cutoff = (now - Duration::seconds(PIN_ESCALATION_WINDOW_SECS)).to_rfc3339();
         let timestamps: Vec<DateTime<Utc>> = self.query_vec(
             "SELECT timestamp FROM pin_failures WHERE child_uid = ?1 AND timestamp >= ?2 ORDER BY timestamp DESC",
@@ -1655,7 +1656,8 @@ impl Store {
         Ok(cooldown.saturating_sub((now - timestamps[0]).num_seconds().max(0) as u64))
     }
 
-    pub fn record_pin_failure(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<PinFailureOutcome> {
+    pub fn record_pin_failure(&self, child_uid: impl Into<i64>, now: DateTime<Utc>) -> DbResult<PinFailureOutcome> {
+        let child_uid = child_uid.into();
         self.conn.execute("DELETE FROM pin_failures WHERE timestamp < ?1", params![(now - Duration::hours(24)).to_rfc3339()])?;
         self.conn.execute("INSERT INTO pin_failures (child_uid, timestamp) VALUES (?1, ?2)", params![child_uid, now.to_rfc3339()])?;
         let cutoff = (now - Duration::seconds(PIN_ESCALATION_WINDOW_SECS)).to_rfc3339();
@@ -1665,8 +1667,8 @@ impl Store {
         Ok(PinFailureOutcome { recent_failures: recent, escalated_severe, cooldown_secs })
     }
 
-    pub fn clear_pin_failures(&self, child_uid: u32) -> DbResult<()> {
-        self.conn.execute("DELETE FROM pin_failures WHERE child_uid = ?1", params![child_uid])?;
+    pub fn clear_pin_failures(&self, child_uid: impl Into<i64>) -> DbResult<()> {
+        self.conn.execute("DELETE FROM pin_failures WHERE child_uid = ?1", params![child_uid.into()])?;
         Ok(())
     }
 

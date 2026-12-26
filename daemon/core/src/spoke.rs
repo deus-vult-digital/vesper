@@ -1820,7 +1820,7 @@ mod tests {
             )
             .unwrap();
 
-        let pin_hash = hash_pin("2468").unwrap();
+        let pin_hash = hash_pin("246824").unwrap();
         let now = Utc::now();
         let hub_resp = SyncHeartbeatResponse {
             hub_time: now,
@@ -1941,7 +1941,7 @@ mod tests {
 
         // Parent PIN unlock for browsers temporarily unblocks Chrome and queues pin_unlocks.
         engine
-            .verify_parent_pin_unlock("2468", 30, Some("category:browsers"))
+            .verify_parent_pin_unlock("246824", 30, Some("category:browsers"))
             .unwrap();
         let after_pin = engine.evaluate_state(&apps);
         assert!(!after_pin.block_all_browsers);

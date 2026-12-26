@@ -502,7 +502,10 @@ mod tests {
         let hash = hash_pin("482910").expect("hash pin");
         assert!(verify_pin("482910", &hash));
         assert!(!verify_pin("000000", &hash));
-        assert!(hash_pin("12").is_err());
+        assert!(hash_pin("48291").is_err());
+        // A 4-digit PIN from an older version still unlocks.
+        let older = "$argon2id$v=19$m=19456,t=2,p=1$ijVuqg3/9+QRQbpi4jVjPw$bU+wMjfq674ykXFL3Y0/2qw8hs8qP/KeuvVCJpjuJoA";
+        assert!(verify_pin("4829", older));
         assert!(hash_pin("12 34").is_err());
     }
 

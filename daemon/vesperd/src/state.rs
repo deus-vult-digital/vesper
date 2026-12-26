@@ -3,6 +3,7 @@ use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -107,7 +108,12 @@ fn next_remote_uid(store: &Store, username: &str) -> u32 {
 }
 const WEB_TICKET_TTL_SECS: u64 = 30;
 const WEB_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
-const WEB_AUTH_RATE_LIMIT_UID: u32 = 0;
+/// Wrong console PINs are counted together under this ID, so many devices get no more guesses than one.
+const WEB_AUTH_RATE_LIMIT_UID: i64 = 0;
+/// Addresses a parent signed in from with the PIN, newest last. Each has its own count, so wrong
+/// PINs from another device cannot lock parents out of the devices they use.
+const SETTING_WEB_KNOWN_ADDRESSES: &str = "web_known_addresses";
+const MAX_WEB_KNOWN_ADDRESSES: usize = 32;
 
 pub fn default_reward_presets() -> Vec<RewardPreset> {
     vec![
@@ -765,14 +771,20 @@ impl DaemonState {
         self.web_sessions.lock().expect("web sessions lock").clear();
     }
 
-    pub fn verify_web_pin_login(&self, pin: &str) -> Result<(String, String), (u16, String)> {
+    pub fn verify_web_pin_login(&self, pin: &str, address: Option<Ipv4Addr>) -> Result<(String, String), (u16, String)> {
         // Serialize cooldown check + Argon2id verification + failure recording so concurrent
         // HTTP bursts cannot test more than 3 guesses before the lockout activates.
         let _pin_guard = self.web_pin_lock.lock().expect("web pin lock");
         let now = Utc::now();
+        let mut known: Vec<Ipv4Addr> = self.get_json_setting(SETTING_WEB_KNOWN_ADDRESSES).unwrap_or_default();
+        let limit_id = match address {
+            // Above every user ID, which these counts share a table with.
+            Some(ip) if known.contains(&ip) => (1 << 32) + i64::from(u32::from(ip)),
+            _ => WEB_AUTH_RATE_LIMIT_UID,
+        };
         let (stored_hash, owner_name) = {
             let store = self.lock_store();
-            let cooldown = store.pin_cooldown_remaining_secs(WEB_AUTH_RATE_LIMIT_UID, now).unwrap_or(0);
+            let cooldown = store.pin_cooldown_remaining_secs(limit_id, now).unwrap_or(0);
             if cooldown > 0 {
                 return Err((429, format!("Too many failed PIN attempts. Try again in {cooldown}s.")));
             }
@@ -794,7 +806,13 @@ impl DaemonState {
         if verify_pin(pin, &hash) {
             {
                 let store = self.lock_store();
-                let _ = store.clear_pin_failures(WEB_AUTH_RATE_LIMIT_UID);
+                let _ = store.clear_pin_failures(limit_id);
+                if let Some(ip) = address {
+                    known.retain(|k| *k != ip);
+                    known.push(ip);
+                    known.drain(..known.len().saturating_sub(MAX_WEB_KNOWN_ADDRESSES));
+                    let _ = store.set_setting(SETTING_WEB_KNOWN_ADDRESSES, &serde_json::json!(known).to_string());
+                }
                 let _ = store.append_audit(AuditSeverity::Info, &owner_name, "web_pin_login", "guardian signed into local/LAN console with Parent PIN");
             }
             return Ok((self.create_web_session(&owner_name), owner_name));
@@ -802,7 +820,7 @@ impl DaemonState {
 
         let outcome = {
             let store = self.lock_store();
-            let out = store.record_pin_failure(WEB_AUTH_RATE_LIMIT_UID, now);
+            let out = store.record_pin_failure(limit_id, now);
             if let Ok(ref o) = out {
                 let sev = if o.escalated_severe { AuditSeverity::Severe } else { AuditSeverity::Warn };
                 let _ = store.append_audit(sev, "web-login", "web_pin_failed", &format!("failed Guardian Console PIN attempt ({} recent; cooldown {}s)", o.recent_failures, o.cooldown_secs));

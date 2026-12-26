@@ -160,8 +160,10 @@ private fun VesperMainScreen(
                 onOpenParent = {
                     if (showParentSettings) {
                         showParentSettings = false
-                    } else if (!live.state.paired || !live.state.hasParentPin) {
+                    } else if (!live.state.paired) {
                         showParentSettings = true
+                    } else if (!live.state.hasParentPin) {
+                        notify("Set a Parent PIN on the Hub first. Tablet settings open with it after the next sync.")
                     } else {
                         showParentPinGate = true
                     }

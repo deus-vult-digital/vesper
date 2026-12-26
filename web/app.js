@@ -335,7 +335,7 @@
   );
   const pinInputEl = (placeholder) => el("input", {
     type: "text", class: "pin-mask", inputmode: "numeric", spellcheck: "false",
-    autocapitalize: "off", autocorrect: "off", minlength: "4", maxlength: "32", placeholder, required: "true",
+    autocapitalize: "off", autocorrect: "off", minlength: "6", maxlength: "32", placeholder, required: "true",
   });
 
   function makeCheckbox(checked, text) {
@@ -751,7 +751,7 @@
     const ts = setup.tailscale || {};
     const prog = setupProgress(setup);
     const ownerNameInput = el("input", { type: "text", placeholder: "Your name (e.g. Mom / Dad / Guardian)", value: "" });
-    const pinInput = pinInputEl("Choose a 4–32 char Parent PIN");
+    const pinInput = pinInputEl("Choose a Parent PIN (6 or more digits)");
 
     const stepBox = (num, title, pill, sub, ...body) => el("div", { class: "setup-step" },
       el("div", { class: "step-head" }, el("div", { class: "step-title" }, el("span", { class: "step-num" }, num), title), pill),
@@ -3237,7 +3237,7 @@
 
     // 3. Collapsible: Access, Ownership & Parent PIN
     const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
-    const pinInput = pinInputEl("4–32 characters");
+    const pinInput = pinInputEl("New PIN, 6 or more digits");
     const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
     const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
     const guardianTokens = state.overview.guardian_tokens || [];

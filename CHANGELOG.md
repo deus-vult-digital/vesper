@@ -10,6 +10,13 @@ All notable changes to **Vesper** are documented in this file.
   - **All kids** sets the same limit for every child. Each child keeps their own time.
   - **Change** on a limit sets any number of minutes, allowed days and hours, or a pause for a website. It replaces the separate app and website forms.
 
+### Security
+- **Parent PIN**: a new PIN needs at least 6 characters. A shorter PIN you already use keeps working, but changing it to a longer one is recommended.
+- **Guardian Console sign-in (`vesperd`)**: wrong PINs typed on one device no longer lock parents out of the devices they already use.
+- **Bedtime login gate (`vesperctl setup pam`)**: on Fedora it now covers desktop and text logins. Updating with the installer applies it, or run `sudo vesperctl setup pam --enable` again.
+- **App rules (`vesperd`)**: Flatpak apps are identified by their sandbox, and a browser or chat app opened from a game follows its own rules instead of the game's.
+- **Tablets (Android app)**: settings on a paired tablet stay closed until the Hub has a Parent PIN.
+
 ## [0.18.3] — 2026-12-26
 
 Update the Hub and the children's laptops, in any order.

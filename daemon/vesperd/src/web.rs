@@ -78,7 +78,7 @@ fn spawn_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     config: &Arc<WebConfig>,
 ) {
     let (st, cfg) = (Arc::clone(state), Arc::clone(config));
-    tokio::spawn(async move { handle_http_connection(stream, transport, st, cfg).await });
+    tokio::spawn(async move { handle_http_connection(stream, transport, None, st, cfg).await });
 }
 
 /// Open TCP connections per address. An address is dropped once its last connection closes.
@@ -99,7 +99,7 @@ impl TcpSlots {
         };
         let (st, cfg) = (Arc::clone(state), Arc::clone(config));
         tokio::spawn(async move {
-            handle_http_connection(stream, WebTransport::Tcp, st, cfg).await;
+            handle_http_connection(stream, WebTransport::Tcp, Some(addr), st, cfg).await;
             drop(slot);
         });
     }
@@ -225,6 +225,7 @@ async fn finish_body<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
 async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     transport: WebTransport,
+    address: Option<IpAddr>,
     state: Arc<DaemonState>,
     config: Arc<WebConfig>,
 ) {
@@ -307,7 +308,7 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_HTTP_BODY_BYTES).await else {
             return;
         };
-        handle_auth_endpoint(&mut write_half, &req, transport, &state, &config).await;
+        handle_auth_endpoint(&mut write_half, &req, transport, address, &state, &config).await;
         return;
     }
 
@@ -612,6 +613,7 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
     w: &mut W,
     req: &HttpRequest,
     transport: WebTransport,
+    address: Option<IpAddr>,
     state: &DaemonState,
     config: &WebConfig,
 ) {
@@ -658,7 +660,9 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
                 Ok(p) => p,
                 Err(e) => { let _ = write_json(w, 400, &json!({ "error": e }), None).await; return; }
             };
-            match state.verify_web_pin_login(&pin) {
+            // The console listens on IPv4 only.
+            let ipv4 = match address { Some(IpAddr::V4(ip)) => Some(ip), _ => None };
+            match state.verify_web_pin_login(&pin, ipv4) {
                 Ok((session, actor)) => {
                     let _ = write_json(w, 200, &json!({ "ok": true, "actor": actor }), Some(&cookie_hdr(&session, 86400))).await;
                 }
