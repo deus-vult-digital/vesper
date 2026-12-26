@@ -17,20 +17,25 @@
     { id: "custom", label: "Custom DNS", sub: "Specific IP / DoT Host", ip: "", host: "" },
   ];
 
-  const QUICK_APP_RULES = [
-    { label: "Block All Browsers", ruleLabel: "All Browsers", match_type: "category", match_value: "browsers", action: "block", daily_limit_mins: null },
-    { label: "Block All Games", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null },
-    { label: "Limit All Games (1h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 60 },
-    { label: "Games: Weekends Only (2h/d)", ruleLabel: "All Games", match_type: "category", match_value: "games", action: "limit", daily_limit_mins: 120, allowed_day_mask: 0b1100000 },
-    { label: "Block Chat & Social Apps", ruleLabel: "Chat & Social Apps", match_type: "category", match_value: "chat", action: "block", daily_limit_mins: null },
-    { label: "Limit Browsers (1h/d)", ruleLabel: "Web Browsers", match_type: "category", match_value: "browsers", action: "limit", daily_limit_mins: 60 },
-    { label: "Block Terminals", ruleLabel: "Terminals", match_type: "category", match_value: "terminals", action: "block", daily_limit_mins: null },
+  // What the limits search finds besides the apps on the kids' devices. A site group limits each of its sites.
+  const SITE_GROUPS = [
+    { label: "Social media sites", domains: ["instagram.com", "tiktok.com", "snapchat.com", "x.com", "reddit.com", "facebook.com", "threads.net"] },
+    { label: "Video sites", domains: ["youtube.com", "twitch.tv", "tiktok.com"] },
+    { label: "Game sites", domains: ["roblox.com", "poki.com", "crazygames.com"] },
   ];
-
-  const DOMAIN_BUNDLES = [
-    { label: "+ Social Media", domains: ["instagram.com", "tiktok.com", "snapchat.com", "x.com", "reddit.com", "facebook.com", "threads.net"] },
-    { label: "+ Video & Streams", domains: ["youtube.com", "twitch.tv", "tiktok.com"] },
-    { label: "+ Gaming Portals", domains: ["roblox.com", "poki.com", "crazygames.com"] },
+  const KNOWN_SITES = [
+    ["YouTube", "youtube.com"], ["TikTok", "tiktok.com"], ["Instagram", "instagram.com"], ["Snapchat", "snapchat.com"], ["Reddit", "reddit.com"],
+    ["X (Twitter)", "x.com"], ["Facebook", "facebook.com"], ["Twitch", "twitch.tv"], ["Netflix", "netflix.com"], ["Discord website", "discord.com"],
+    ["Roblox website", "roblox.com"], ["Poki", "poki.com"], ["CrazyGames", "crazygames.com"], ["Pinterest", "pinterest.com"],
+  ];
+  const KNOWN_APPS = [
+    ["Minecraft", "flatpak", "com.mojang.Minecraft", "games"], ["Prism Launcher (Minecraft)", "flatpak", "org.prismlauncher.PrismLauncher", "games"],
+    ["Minecraft on tablets", "android_package", "com.mojang.minecraftpe", "games"], ["Sober (Roblox)", "flatpak", "org.vinegarhq.Sober", "games"],
+    ["Roblox on tablets", "android_package", "com.roblox.client", "games"], ["Stardew Valley", "steam_app_id", "413150", "games"],
+    ["Terraria", "steam_app_id", "105600", "games"], ["Among Us", "steam_app_id", "945360", "games"], ["Geometry Dash", "steam_app_id", "322170", "games"],
+    ["Garry's Mod", "steam_app_id", "4000", "games"], ["Counter-Strike 2", "steam_app_id", "730", "games"],
+    ["Discord", "flatpak", "com.discordapp.Discord", "chat"], ["Discord on tablets", "android_package", "com.discord", "chat"],
+    ["YouTube app on tablets", "android_package", "com.google.android.youtube", null],
   ];
 
   const DAY_BITS = [
@@ -173,19 +178,19 @@
     reportCache: {},
     installedApps: null,
     loadingApps: false,
-    showAppPicker: false,
-    showCustomAppRule: false,
+    showExactApp: false,
+    exactApp: null, // An app typed by its exact ID, shown as a search result.
+    limitSearch: "",
+    editingLimit: "",
+    savingLimit: false,
+    rulesAllKids: false,
     showAddFocusWin: false,
     unsaved: false, // Rules or Setup fields changed since the page was last drawn.
     showCopyRules: false,
     editingFocusWinId: "",
-    editingAppRuleId: "",
-    editingWebRuleId: "",
     showAddComputer: false,
     showAddAccount: false,
     kidMoreMenu: "",
-    appFilterSource: "all",
-    appSearch: "",
     auditCategory: "all",
     auditVisibleCount: 20,
     webActivityView: "domains",
@@ -354,13 +359,13 @@
     return parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : clean.slice(0, 2).toUpperCase();
   }
 
-  function showToast(msg) {
+  function showToast(msg, undo) {
     const t = document.getElementById("toast");
-    t.textContent = msg;
+    t.replaceChildren(msg, ...(undo ? [" ", el("button", { class: "inline-link", type: "button", onClick: () => { showToast("Undoing…"); undo(); } }, "Undo")] : []));
     t.setAttribute("aria-hidden", "false");
     t.classList.add("visible");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => { t.classList.remove("visible"); t.setAttribute("aria-hidden", "true"); }, 3000);
+    state.toastTimer = setTimeout(() => { t.classList.remove("visible"); t.setAttribute("aria-hidden", "true"); }, undo ? 8000 : 3000);
   }
 
   function isEditingForm() {
@@ -643,7 +648,7 @@
     let focusId = "";
 
     if (parsed.tab === "rules") {
-      if (parsed.seg1 && hasKid(parsed.seg1)) state.selectedKid = canonicalKid(parsed.seg1);
+      if (parsed.seg1 && hasKid(parsed.seg1)) { state.selectedKid = canonicalKid(parsed.seg1); state.rulesAllKids = false; }
       const sec = (parsed.seg2 || (!hasKid(parsed.seg1) ? parsed.seg1 : "")).toLowerCase();
       if (["schedule", "focus", "apps", "web"].includes(sec)) focusId = `sec-rules-${sec}`;
     } else if (parsed.tab === "activity") {
@@ -1529,13 +1534,238 @@
     mountKeepScroll(root, out);
   }
 
-  function renderKidPillBar(onSelect) {
-    return el("div", { class: "kid-tabs" }, ...(state.overview.children || []).map((k) => {
-      const u = k.status.child.username;
-      return btn(`${k.status.child.display_name} (@${u})`, `chip${u === state.selectedKid ? " selected" : ""}`, () => { state.selectedKid = u; onSelect(u); });
-    }));
+  const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || DAY_BITS.filter(([b]) => m & b).map(([, name]) => name.slice(0, 3)).join(", ");
+  const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
+  // Selects the saved days, adding an option for days the menu doesn't list (e.g. Mon, Wed, Fri).
+  const selectDays = (sel, mask) => {
+    const value = String(mask || "");
+    if (![...sel.options].some((o) => o.value === value)) sel.append(el("option", { value }, fmtDayMask(mask)));
+    sel.value = value;
+  };
+  const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
+
+  // --- Limits on games, apps and websites ---
+
+  const siteKey = (domain) => `site:${domain}`.toLowerCase();
+  const limitKeyOf = (r) => r.domain ? siteKey(r.domain) : appRuleTargetKey(r).toLowerCase();
+  const limitRules = (kid, key) => [...(kid.app_rules || []), ...(kid.web_rules || [])].filter((r) => limitKeyOf(r) === key);
+
+  /** What the Hub needs to save a rule like `r` again. */
+  function ruleBody(r) {
+    if (r.domain) {
+      // Without paused_until a pause has no end, and is saved again without one.
+      const pause_mins = r.paused_until ? Math.max(1, Math.ceil((new Date(r.paused_until).getTime() - Date.now()) / 60000)) : undefined;
+      return { domain: r.domain, action: r.action, daily_limit_mins: r.action === "limit" ? r.daily_limit_mins || 30 : undefined, pause_mins };
+    }
+    const { label, match_type, match_value, action, daily_limit_mins = null, allowed_day_mask = null, allowed_window: w } = r;
+    return { label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window: w ? `${String(w.start).slice(0, 5)}-${String(w.end).slice(0, 5)}` : null };
   }
 
+  function limitText(r) {
+    const when = [r.allowed_day_mask ? fmtDayMask(r.allowed_day_mask) : "", fmtWin(r.allowed_window)].filter(Boolean).join(", ");
+    let what = when ? "Allowed" : "Always allowed";
+    if (r.action === "block") what = "Blocked";
+    else if (r.action === "limit") what = `${r.daily_limit_mins % 60 ? fmtSecs(r.daily_limit_mins * 60) : `${r.daily_limit_mins / 60}h`} a day`;
+    else if (r.action === "pause") what = !r.paused_until ? "Paused" : new Date(r.paused_until).getTime() > Date.now() ? `Paused until ${fmtAuditTime(r.paused_until)}` : "Pause ended";
+    return when ? `${what}, ${when}` : what;
+  }
+
+  /** Saves the new rules before removing the ones they replace, so a failure never leaves the app without a limit. */
+  async function replaceLimits(username, key, bodies) {
+    const old = limitRules(state.overview.children.find((k) => k.status.child.username === username), key);
+    for (const body of bodies) await api("POST", `/api/kids/${enc(username)}/${body.domain ? "web-rules" : "apps"}`, body);
+    for (const r of old) {
+      // The Hub keeps one rule per website, so saving a website already replaced its old rule.
+      if (!r.domain) await api("DELETE", `/api/apps/${enc(r.id)}`);
+      else if (bodies.length === 0) await api("DELETE", `/api/web-rules/${enc(r.id)}`);
+    }
+  }
+
+  /** Gives every target of `thing` the same rule for each child, or no rule when `rule` is null. */
+  async function setLimit(kids, thing, rule) {
+    if (state.savingLimit) return;
+    state.savingLimit = true;
+    const undo = [];
+    let failed = "";
+    try {
+      for (const kid of kids) {
+        for (const target of thing.targets) {
+          const username = kid.status.child.username, key = limitKeyOf(target), old = limitRules(kid, key);
+          undo.push([username, key, old.map(ruleBody)]);
+          // Allowed days and hours stay as they were unless `rule` sets them.
+          const when = rule?.action !== "block" && old[0] ? { allowed_day_mask: old[0].allowed_day_mask, allowed_window: old[0].allowed_window } : {};
+          await replaceLimits(username, key, rule ? [ruleBody({ label: old[0]?.label || thing.label, ...target, ...when, ...rule })] : []);
+        }
+      }
+      Object.assign(state, { limitSearch: "", editingLimit: "", exactApp: null, showExactApp: false });
+    } catch (err) { failed = err.message; }
+    await refreshOverview();
+    state.savingLimit = false;
+    const who = kids.length > 1 ? "all kids" : kids[0].status.child.display_name;
+    showToast(failed || (rule ? `${thing.label}: ${limitText(rule)} for ${who}` : `Removed the limit on ${thing.label} for ${who}`), async () => {
+      try { for (const u of undo) await replaceLimits(...u); showToast("Undone"); } catch (err) { showToast(err.message); }
+      refreshOverview();
+    });
+  }
+
+  const LIMIT_CHOICES = [
+    ["30m", "sm", { action: "limit", daily_limit_mins: 30 }], ["1h", "sm", { action: "limit", daily_limit_mins: 60 }],
+    ["Block", "danger sm", { action: "block" }], ["Allow", "ok sm", { action: "allow" }],
+  ];
+
+  function limitButtons(kids, thing) {
+    const has = (rule) => kids.every((kid) => thing.targets.every((t) => {
+      const [r] = limitRules(kid, limitKeyOf(t));
+      return r && r.action === rule.action && (r.daily_limit_mins ?? null) === (rule.daily_limit_mins ?? null);
+    }));
+    // A website without a rule is already allowed.
+    return LIMIT_CHOICES.filter(([, , rule]) => rule.action !== "allow" || !thing.targets[0].domain).map(([label, cls, rule]) =>
+      btn(label, `${cls}${has(rule) ? " selected" : ""}`, () => setLimit(kids, thing, rule), { "aria-pressed": has(rule), "aria-label": `${label}: ${thing.label}` }));
+  }
+
+  /** Everything the search can find: apps on the kids' devices, groups, well-known games and sites, and anything already limited. */
+  function limitThings(kids) {
+    const things = new Map();
+    const add = (label, targets, category, sub) => {
+      const key = targets.map(limitKeyOf).join(" ");
+      if (!things.has(key)) things.set(key, { key, label, targets, category, sub });
+      return things.get(key);
+    };
+    const noun = (category) => ({ games: "Game", chat: "Chat app", browsers: "Browser" })[category] || "App";
+    for (const a of state.installedApps || []) {
+      const thing = add(a.label, [{ match_type: a.match_type, match_value: a.match_value }], a.category, noun(a.category));
+      if (a.device_name) thing.sub += `${thing.sub.includes(" on ") ? "," : " on"} ${a.device_name}`;
+    }
+    for (const [value, label] of CATEGORY_LABELS) add(label, [{ match_type: "category", match_value: value }], null, `Every ${value === "terminals" ? "terminal" : noun(value).toLowerCase()}, now and later`);
+    for (const g of SITE_GROUPS) add(g.label, g.domains.map((domain) => ({ domain })), null, g.domains.join(", "));
+    for (const [label, domain] of KNOWN_SITES) add(label, [{ domain }], null, `Website, ${domain}`);
+    for (const [label, match_type, match_value, category] of KNOWN_APPS) add(label, [{ match_type, match_value }], category, `${noun(category)}, not installed yet`);
+    for (const kid of kids) {
+      for (const r of kid.app_rules || []) add(r.label, [{ match_type: r.match_type, match_value: r.match_value }], null, "App");
+      for (const r of kid.web_rules || []) add(r.domain, [{ domain: r.domain }], null, "Website");
+    }
+    return [...things.values()];
+  }
+
+  /** The limit each child has on `thing`, in words; "" when nobody has one. */
+  function currentLimit(kids, thing) {
+    const texts = kids.map((kid) => {
+      const each = thing.targets.map((t) => limitRules(kid, limitKeyOf(t))[0]).map((r) => r ? limitText(r) : "");
+      return each.every((t) => t === each[0]) ? each[0] : "Different for each site";
+    });
+    if (texts.every((t) => t === texts[0])) return texts[0];
+    return kids.map((kid, i) => `${kid.status.child.display_name}: ${texts[i] || "No limit"}`).join(" · ");
+  }
+
+  function renderLimitResults(kids) {
+    const list = document.getElementById("limitResults") || el("div", { id: "limitResults" });
+    const q = state.limitSearch.trim().toLowerCase();
+    const domain = q.replace(/^https?:\/\//, "").replace(/[/?#:].*$/, "").replace(/^www\./, "");
+    const starts = (t) => t.label.toLowerCase().startsWith(q);
+    const found = !q ? [] : limitThings(kids).filter((t) => `${t.label} ${t.sub} ${t.targets.map((x) => x.domain || x.match_value).join(" ")}`.toLowerCase().includes(q)
+      || t.targets.length === 1 && t.targets[0].domain === domain).sort((a, b) => starts(b) - starts(a));
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(domain) && !found.some((t) => t.targets.length === 1 && t.targets[0].domain === domain)) {
+      found.push({ label: domain, targets: [{ domain }], sub: "Website" });
+    }
+    if (state.exactApp) found.unshift(state.exactApp);
+    list.replaceChildren(...found.slice(0, 12).map((thing) => {
+      const now = currentLimit(kids, thing);
+      const group = !now && kids.length === 1 && thing.category ? limitRules(kids[0], `category:${thing.category}`)[0] : null;
+      return el("div", { class: "list-row limit-row" },
+        el("div", null,
+          el("div", { class: "row-title" }, thing.label),
+          el("div", { class: "kid-sub" }, [thing.sub, now ? `Now: ${now}` : "", group ? `Follows ${group.label}: ${limitText(group)}` : ""].filter(Boolean).join(" · "))
+        ),
+        el("div", { class: "btn-row gap-6" }, ...limitButtons(kids, thing))
+      );
+    }), ...(q && !found.length ? [el("div", { class: "hint" },
+      state.loadingApps ? "Looking for apps on the kids' devices…" : `Nothing called “${state.limitSearch.trim()}” on the kids' devices. For a website, type its address, like example.com. `,
+      state.loadingApps ? null : el("button", { class: "inline-link", type: "button", onClick: () => loadInstalledApps(true) }, "Look again")
+    )] : []));
+    return list;
+  }
+
+  /** The form under Change: any number of minutes, plus days and hours for an app or a pause for a website. */
+  function renderLimitForm(kids, thing) {
+    const [r = {}] = limitRules(kids[0], thing.key), site = Boolean(thing.targets[0].domain);
+    const mins = el("input", { type: "number", min: "1", max: "1440", value: r.daily_limit_mins || "", ...(site ? { required: "true" } : { placeholder: "No limit" }) });
+    const days = el("select", null, el("option", { value: "" }, "Any day"), el("option", { value: String(0b0011111) }, "Weekdays only"), el("option", { value: String(0b1100000) }, "Weekends only"));
+    selectDays(days, r.allowed_day_mask);
+    const [start, end] = ["start", "end"].map((k) => el("input", { type: "time", value: String(r.allowed_window?.[k] || "").slice(0, 5) }));
+    const pause = (label, pause_mins) => btn(label, "sm", () => setLimit(kids, thing, { action: "pause", paused_until: new Date(Date.now() + pause_mins * 60000).toISOString() }));
+    return el("form", {
+      class: "sub-box",
+      onSubmit: (e) => {
+        e.preventDefault();
+        const limit = mins.value ? { action: "limit", daily_limit_mins: Number(mins.value) } : { action: "allow", daily_limit_mins: null };
+        setLimit(kids, thing, site ? limit : { ...limit, allowed_day_mask: Number(days.value) || null, allowed_window: start.value && end.value ? { start: start.value, end: end.value } : null });
+      },
+    },
+      el("div", { class: "btn-row gap-6 mb-12" }, ...limitButtons(kids, thing), ...(site ? [pause("Pause 1h", 60), pause("Pause 24h", 1440)] : [])),
+      el("div", { class: "form-grid two" },
+        field("Daily limit (minutes)", mins),
+        site ? null : field("Allowed days", days),
+        site ? null : el("div", { class: "field" }, el("span", null, "Allowed hours (optional)"), el("div", { class: "time-range" }, start, el("span", { class: "time-sep" }, "to"), end))
+      ),
+      el("div", { class: "btn-row mt-10" }, submitBtn("Save", "hot sm"))
+    );
+  }
+
+  function renderLimitRow(kids, thing) {
+    const editing = state.editingLimit === thing.key;
+    const rule = limitRules(kids[0], thing.key)[0];
+    const canGrant = kids.length === 1 && !rule.domain && (rule.action !== "allow" || rule.allowed_day_mask || rule.allowed_window);
+    return el("div", { class: "list-row limit-row" },
+      el("div", null, el("div", { class: "row-title" }, thing.label), el("div", { class: "kid-sub" }, currentLimit(kids, thing))),
+      el("div", { class: "btn-row gap-6" },
+        canGrant ? btn("+30m", "ok sm", () => grantApp(kids[0].status.child, thing.label, appRuleTargetKey(rule), 30), { title: `Allow ${thing.label} for 30 more minutes` }) : null,
+        btn(editing ? "Close" : "Change", "sm", () => { state.editingLimit = editing ? "" : thing.key; renderRules(); }, { "aria-expanded": editing }),
+        btn("Remove", "sm", () => setLimit(kids, thing, null))
+      ),
+      editing ? renderLimitForm(kids, thing) : null
+    );
+  }
+
+  function renderExactAppForm() {
+    const label = el("input", { type: "text", placeholder: "e.g. Stardew Valley", required: "true" });
+    const type = el("select", null, ...[
+      ["binary", "Program name"], ["flatpak", "Flatpak App ID"], ["steam_app_id", "Steam AppID"], ["desktop_id", "Desktop ID"],
+      ["android_package", "Android Package ID"], ["apple_bundle_id", "iPad / iOS Bundle ID"],
+    ].map(([value, text]) => el("option", { value }, text)));
+    const id = el("input", { type: "text", placeholder: "e.g. firefox, org.kde.krita or 413150", required: "true" });
+    return el("form", {
+      class: "sub-box",
+      onSubmit: (e) => {
+        e.preventDefault();
+        state.exactApp = { label: label.value.trim(), targets: [{ match_type: type.value, match_value: id.value.trim() }], sub: id.value.trim() };
+        state.showExactApp = false;
+        renderRules();
+      },
+    },
+      el("div", { class: "form-grid two" }, field("Name", label), field("Kind of ID", type), field("Exact ID", id)),
+      el("div", { class: "btn-row mt-10" }, submitBtn("Choose a Limit", "hot sm"))
+    );
+  }
+
+  function renderLimitsCard(kids) {
+    const search = el("input", { id: "limitSearch", type: "text", value: state.limitSearch, spellcheck: "false", placeholder: "Type a name, like Minecraft or youtube.com", "aria-label": "Search games, apps and websites" });
+    // The site groups appear in the search only; each of their sites has its own row here.
+    const limited = limitThings(kids).filter((t) => t.targets.length === 1 && kids.some((k) => limitRules(k, t.key).length))
+      .map((t) => ({ ...t, label: kids.map((k) => limitRules(k, t.key)[0]).find(Boolean).label || t.targets[0].domain }));
+    const list = el("div", { class: `mt-10${state.limitSearch.trim() ? " hidden" : ""}` },
+      ...(limited.length ? limited.map((t) => renderLimitRow(kids, t)) : [el("div", { class: "hint" }, "No limits yet.")]),
+      state.showExactApp ? renderExactAppForm() : null,
+      el("div", { class: "hint" }, "Firefox applies website limits after it restarts. On a shared computer they apply to everyone. ",
+        el("button", { class: "inline-link", type: "button", onClick: () => { state.showExactApp = !state.showExactApp; renderRules(); } }, state.showExactApp ? "Cancel" : "Use an exact app ID"))
+    );
+    search.addEventListener("input", (e) => {
+      e.stopPropagation(); // A search is not an unsaved edit.
+      state.limitSearch = search.value;
+      list.classList.toggle("hidden", Boolean(search.value.trim()));
+      renderLimitResults(kids);
+    });
+    return el("div", { id: "sec-rules-apps", class: "card" }, makeEyebrow("01", "Games, Apps & Websites"), search, renderLimitResults(kids), list);
+  }
   function renderRules() {
     const root = document.getElementById("tab-rules");
     const kids = state.overview.children || [];
@@ -1546,16 +1776,37 @@
       return;
     }
 
+    // The search keeps its place when a live update or the app list redraws the page.
+    const mountRules = (nodes) => {
+      const at = document.activeElement?.id === "limitSearch" ? document.activeElement.selectionStart : null;
+      mountKeepScroll(root, nodes);
+      if (at === null) return;
+      const search = document.getElementById("limitSearch");
+      search.focus({ preventScroll: true });
+      search.setSelectionRange(at, at);
+    };
     const current = kids.find((k) => k.status.child.username === state.selectedKid) || kids[0];
     state.selectedKid = current.status.child.username;
     const kidEnc = enc(state.selectedKid);
     const siblings = kids.filter((k) => k.status.child.username !== state.selectedKid);
-    const pillBar = renderKidPillBar(() => {
+    const pickKid = (username) => {
+      state.rulesAllKids = !username;
+      if (username) state.selectedKid = username;
       state.editingFocusWinId = "";
-      state.editingAppRuleId = "";
-      state.editingWebRuleId = "";
+      state.editingLimit = "";
       renderRules();
-    });
+    };
+    const allKids = state.rulesAllKids && kids.length > 1;
+    const kidPill = (label, username, on) => btn(label, `chip${on ? " selected" : ""}`, () => pickKid(username), { "aria-pressed": on });
+    const pillBar = el("div", { class: "kid-tabs" },
+      ...kids.map((k) => kidPill(`${k.status.child.display_name} (@${k.status.child.username})`, k.status.child.username, !allKids && k === current)),
+      kids.length > 1 ? kidPill("All kids", "", allKids) : null
+    );
+    if (allKids) {
+      mountRules([el("div", { class: "rules-toolbar" }, pillBar), renderLimitsCard(kids),
+        el("p", { class: "hint" }, "Choose one child to set bedtime, focus times and web filtering.")]);
+      return;
+    }
 
     const toolbar = el("div", { class: "rules-toolbar" },
       pillBar,
@@ -1604,44 +1855,18 @@
                   });
                 }
               }
-              if (cpApps.input.checked) {
-                const appSig = (r) => {
-                  const win = r.allowed_window ? `${String(r.allowed_window.start).slice(0, 5)}-${String(r.allowed_window.end).slice(0, 5)}` : "";
-                  return `${r.match_type}|${String(r.match_value || "").toLowerCase()}|${r.action}|${r.daily_limit_mins || ""}|${r.allowed_day_mask || ""}|${win}`;
-                };
-                const existingAppSigs = new Set((t.app_rules || []).map(appSig));
-                const existingByTarget = new Map();
-                for (const er of (t.app_rules || [])) {
-                  const k = `${er.match_type}|${String(er.match_value || "").toLowerCase()}`;
-                  if (!existingByTarget.has(k)) existingByTarget.set(k, []);
-                  existingByTarget.get(k).push(er);
+              const copyLimits = async (rules) => {
+                for (const r of rules) {
+                  // A pause that has run out is not copied.
+                  if (r.paused_until && new Date(r.paused_until).getTime() <= Date.now()) continue;
+                  const key = limitKeyOf(r), body = ruleBody(r);
+                  const same = limitRules(t, key).some((x) => JSON.stringify(ruleBody(x)) === JSON.stringify(body));
+                  if (!same) await replaceLimits(t.status.child.username, key, [body]);
                 }
-                for (const r of (current.app_rules || [])) {
-                  if (existingAppSigs.has(appSig(r))) continue;
-                  const targetKey = `${r.match_type}|${String(r.match_value || "").toLowerCase()}`;
-                  const stale = existingByTarget.get(targetKey) || [];
-                  const win = r.allowed_window ? `${String(r.allowed_window.start).slice(0, 5)}-${String(r.allowed_window.end).slice(0, 5)}` : null;
-                  await api("POST", `/api/kids/${tEnc}/apps`, {
-                    label: r.label, match_type: r.match_type, match_value: r.match_value,
-                    action: r.action, daily_limit_mins: r.daily_limit_mins ?? null,
-                    allowed_day_mask: r.allowed_day_mask ?? null, allowed_window: win,
-                  });
-                  for (const oldRule of stale) {
-                    await api("DELETE", `/api/apps/${enc(oldRule.id)}`);
-                  }
-                  existingByTarget.delete(targetKey);
-                }
-              }
+              };
+              if (cpApps.input.checked) await copyLimits(current.app_rules || []);
               if (cpWeb.input.checked) {
-                for (const r of (current.web_rules || [])) {
-                  // Without paused_until a pause has no end, and is copied without one.
-                  const pauseMins = r.action === "pause" && r.paused_until ? Math.ceil((new Date(r.paused_until).getTime() - Date.now()) / 60000) : null;
-                  if (pauseMins !== null && pauseMins <= 0) continue;
-                  const body = { domain: r.domain, action: r.action };
-                  if (r.action === "limit") body.daily_limit_mins = r.daily_limit_mins || 30;
-                  if (pauseMins !== null) body.pause_mins = pauseMins;
-                  await api("POST", `/api/kids/${tEnc}/web-rules`, body);
-                }
+                await copyLimits(current.web_rules || []);
                 if (current.web_policy) {
                   await api("PUT", `/api/kids/${tEnc}/web-filter`, current.web_policy);
                 }
@@ -1681,15 +1906,6 @@
     }
 
     // 1. Daily Schedule & Bedtime
-    const dayNameForMask = (m) => DAY_BITS.find(([b]) => b === m)?.[1] || DAY_BITS.filter(([b]) => m & b).map(([, name]) => name.slice(0, 3)).join(", ");
-    const fmtDayMask = (m) => m === 0b0011111 ? "Weekdays" : m === 0b1100000 ? "Weekends" : m === 0b1111111 ? "Every day" : dayNameForMask(m);
-    // Selects the saved days, adding an option for days the menu doesn't list (e.g. Mon, Wed, Fri).
-    const selectDays = (sel, mask) => {
-      const value = String(mask || "");
-      if (![...sel.options].some((o) => o.value === value)) sel.append(el("option", { value }, fmtDayMask(mask)));
-      sel.value = value;
-    };
-    const fmtWin = (w) => w ? `${String(w.start).slice(0, 5)}–${String(w.end).slice(0, 5)}` : "";
     // The form edits the weekday and weekend rows. Rows for any other days are listed as overrides and saved
     // unchanged. A day without a row has no limit.
     const FORM_MASKS = [0b0011111, 0b1100000, 0b1111111];
@@ -1764,7 +1980,7 @@
 
     const hasGamesRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "games");
     const hasChatRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "chat");
-    const socialDomains = (DOMAIN_BUNDLES.find((b) => b.label.includes("Social"))?.domains) || ["instagram.com", "tiktok.com", "snapchat.com", "x.com", "reddit.com"];
+    const socialDomains = SITE_GROUPS[0].domains;
     const existingWebSet = new Set((current.web_rules || []).map((r) => String(r.domain || "").toLowerCase()));
     const missingSocialDomains = socialDomains.filter((d) => !existingWebSet.has(d));
     const applyNoGamesOrSocial = async () => {
@@ -1837,7 +2053,7 @@
         act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(dayOverrides), `Schedule saved for ${current.status.child.display_name}`);
       },
     },
-      makeEyebrow("01", "Daily Schedule & Bedtime"),
+      makeEyebrow("02", "Daily Schedule & Bedtime"),
       el("div", { class: "btn-row mb-12" }, ...SCHEDULE_PRESETS.map((p) => btn(p.label, "chip", () => {
         wdMins.value = p.wd === null ? "" : String(p.wd); weMins.value = p.we === null ? "" : String(p.we);
         wdStart.value = p.wdStart; wdEnd.value = p.wdEnd; weStart.value = p.weStart; weEnd.value = p.weEnd;
@@ -1902,7 +2118,7 @@
     const fwPause = makeCheckbox(true, "Pause daily play-budget burn during this window");
     const focusWinCard = el("div", { id: "sec-rules-focus", class: "card" },
       el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
-        makeEyebrow("02", "Scheduled Focus Windows"),
+        makeEyebrow("03", "Scheduled Focus Windows"),
         btn(state.showAddFocusWin ? "Close" : "+ Add Window", state.showAddFocusWin ? "sm" : "chip sm", () => {
           state.showAddFocusWin = !state.showAddFocusWin;
           renderRules();
@@ -1982,295 +2198,8 @@
       ) : null
     );
 
-    // 2. Apps & Games Rules
-    const labelInput = el("input", { type: "text", placeholder: "e.g. Stardew Valley or All Games", required: "true" });
-    const matchTypeSel = el("select", null,
-      el("option", { value: "category" }, "Category (games, browsers, chat, terminals)"),
-      el("option", { value: "android_package" }, "Android Package ID"),
-      el("option", { value: "apple_bundle_id" }, "iPad / iOS Bundle ID"),
-      el("option", { value: "steam_app_id" }, "Steam AppID"),
-      el("option", { value: "flatpak" }, "Flatpak App ID"),
-      el("option", { value: "binary" }, "Binary Name"),
-      el("option", { value: "desktop_id" }, "Desktop ID")
-    );
-    const matchValInput = el("input", { type: "text", placeholder: "e.g. games", required: "true" });
-    const actionSel = el("select", null, el("option", { value: "limit" }, "Daily Limit"), el("option", { value: "block" }, "Block"), el("option", { value: "allow" }, "Allow (Optional Hours)"));
-    const limitInput = el("input", { type: "number", min: "1", max: "1440", value: "60" });
-    const limitWrap = field("Daily limit (minutes)", limitInput);
-    const appDaysSel = el("select", null,
-      el("option", { value: "" }, "Any day"),
-      el("option", { value: String(0b0011111) }, "Weekdays only"),
-      el("option", { value: String(0b1100000) }, "Weekends only")
-    );
-    const appWinStart = el("input", { type: "time" });
-    const appWinEnd = el("input", { type: "time" });
-    const appDaysWrap = field("Allowed days (optional)", appDaysSel);
-    const appWinWrap = el("div", { class: "field" }, el("span", null, "Allowed hours (optional, blank = anytime)"), el("div", { class: "time-range" }, appWinStart, el("span", { class: "time-sep" }, "to"), appWinEnd));
-    const ph = { category: "games, browsers, chat, or terminals", android_package: "e.g. com.mattermost.rn", apple_bundle_id: "e.g. com.mattermost.rnbeta", steam_app_id: "e.g. 413150 (Stardew Valley)", flatpak: "e.g. com.discordapp.Discord", binary: "e.g. firefox", desktop_id: "e.g. org.prismlauncher.PrismLauncher" };
-    matchTypeSel.addEventListener("change", () => { matchValInput.placeholder = ph[matchTypeSel.value] || "match value"; });
-    actionSel.addEventListener("change", () => {
-      limitWrap.classList.toggle("hidden", actionSel.value !== "limit");
-      const hideWin = actionSel.value === "block";
-      appDaysWrap.classList.toggle("hidden", hideWin);
-      appWinWrap.classList.toggle("hidden", hideWin);
-    });
-
-    const addRule = (label, match_type, match_value, action, daily_limit_mins, toast, allowed_day_mask = null, allowed_window = null) =>
-      act("POST", `/api/kids/${kidEnc}/apps`, { label, match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window },
-        toast || `${action === "block" ? "Blocked" : action === "allow" ? "Allowed" : `Limited ${daily_limit_mins}m/d:`} ${label}`);
-
-    const pickerListEl = el("div", { class: "app-picker-list" });
-    const renderPickerRows = () => {
-      clear(pickerListEl);
-      if (state.loadingApps && state.installedApps === null) { pickerListEl.appendChild(el("div", { class: "empty" }, "Scanning installed Steam games, Flatpaks, and desktop apps...")); return; }
-      const q = state.appSearch.trim().toLowerCase();
-      const filtered = (state.installedApps || []).filter((a) =>
-        (state.appFilterSource === "all" || a.source === state.appFilterSource) &&
-        (!q || a.label.toLowerCase().includes(q) || a.match_value.toLowerCase().includes(q) || (a.category || "").toLowerCase().includes(q) || (a.device_name || "").toLowerCase().includes(q))
-      );
-      if (filtered.length === 0) { pickerListEl.appendChild(el("div", { class: "empty" }, "No matching installed apps or games found.")); return; }
-      for (const app of filtered.slice(0, 45)) {
-        pickerListEl.appendChild(el("div", { class: "list-row" },
-          el("div", { style: "min-width:0;" },
-            el("div", { class: "row-title" }, app.label),
-            el("div", { class: "kid-sub mono" }, `${app.source} · ${app.match_value}${app.category ? ` · ${app.category}` : ""}${app.device_name ? ` · on ${app.device_name}` : ""}`)
-          ),
-          el("div", { class: "btn-row" },
-            btn("30m/d", "sm", () => addRule(app.label, app.match_type, app.match_value, "limit", 30)),
-            btn("1h/d", "sm", () => addRule(app.label, app.match_type, app.match_value, "limit", 60)),
-            btn("Allow", "ok sm", () => addRule(app.label, app.match_type, app.match_value, "allow", null)),
-            btn("Block", "danger sm", () => addRule(app.label, app.match_type, app.match_value, "block", null))
-          )
-        ));
-      }
-    };
-
-    const discovered = state.installedApps || [];
-    const counts = {
-      all: discovered.length,
-      android: discovered.filter((a) => a.source === "android").length,
-      ios: discovered.filter((a) => a.source === "ios").length,
-      steam: discovered.filter((a) => a.source === "steam").length,
-      flatpak: discovered.filter((a) => a.source === "flatpak").length,
-      desktop: discovered.filter((a) => a.source === "desktop").length,
-    };
-    const pickerSearch = el("input", { type: "text", value: state.appSearch, placeholder: "Search installed Steam games, Flatpaks, and apps..." });
-    pickerSearch.addEventListener("input", (e) => {
-      e.stopPropagation(); // A search is not an unsaved edit.
-      state.appSearch = pickerSearch.value;
-      renderPickerRows();
-    });
-    if (state.showAppPicker) renderPickerRows();
-
-    const applyQuickAppRule = async (qr) => {
-      const sameTarget = (current.app_rules || []).filter((r) =>
-        r.match_type === qr.match_type && String(r.match_value || "").toLowerCase() === String(qr.match_value || "").toLowerCase()
-      );
-      const exactMatch = sameTarget.find((r) =>
-        r.action === qr.action
-        && (r.daily_limit_mins ?? null) === (qr.daily_limit_mins ?? null)
-        && (r.allowed_day_mask ?? null) === (qr.allowed_day_mask ?? null)
-        && !r.allowed_window
-      );
-      if (exactMatch) {
-        showToast(`"${qr.label}" is already active`);
-        return;
-      }
-      try {
-        await api("POST", `/api/kids/${kidEnc}/apps`, {
-          label: qr.ruleLabel,
-          match_type: qr.match_type,
-          match_value: qr.match_value,
-          action: qr.action,
-          daily_limit_mins: qr.daily_limit_mins ?? null,
-          allowed_day_mask: qr.allowed_day_mask ?? null,
-          allowed_window: null,
-        });
-        for (const stale of sameTarget) {
-          await api("DELETE", `/api/apps/${enc(stale.id)}`);
-        }
-        showToast(sameTarget.length > 0 ? `Updated "${qr.ruleLabel}" (${qr.label})` : `Added "${qr.label}"`);
-        refreshOverview();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-
-    const appsCard = el("div", { id: "sec-rules-apps", class: "card" },
-      makeEyebrow("03", "Apps, Steam & Flatpak Rules"),
-      el("div", { class: "btn-row mb-12" },
-        ...QUICK_APP_RULES.map((qr) => btn(`+ ${qr.label}`, "chip", () => applyQuickAppRule(qr))),
-        btn(state.showAppPicker ? "Hide Installed Apps" : `Browse Installed Apps (${counts.all})`, `chip${state.showAppPicker ? " selected" : ""}`, () => {
-          state.showAppPicker = !state.showAppPicker;
-          if (state.showAppPicker && state.installedApps === null) loadInstalledApps(false); else renderRules();
-        }),
-        btn(state.showCustomAppRule ? "Hide Custom Rule" : "+ Custom Rule", `chip${state.showCustomAppRule ? " selected" : ""}`, () => {
-          state.showCustomAppRule = !state.showCustomAppRule;
-          renderRules();
-        })
-      ),
-      state.showAppPicker ? el("div", { class: "app-picker-box" },
-        el("div", { class: "btn-row mb-10" },
-          ...[["all", "All"], ["android", "Android"], ["ios", "iPad/iOS"], ["steam", "Steam"], ["flatpak", "Flatpak"], ["desktop", "Desktop"]]
-            .filter(([k]) => k === "all" || counts[k] > 0 || ["steam", "flatpak", "desktop"].includes(k))
-            .map(([k, lbl]) =>
-            btn(`${lbl} (${counts[k]})`, `chip${state.appFilterSource === k ? " selected" : ""}`, () => { state.appFilterSource = k; renderRules(); })
-          ),
-          btn("Rescan", "sm ml-auto", () => loadInstalledApps(true))
-        ),
-        pickerSearch, pickerListEl
-      ) : null,
-      ...(current.app_rules.length === 0
-        ? [el("div", { class: "kid-sub" }, "No app rules yet. Pick a preset, browse installed apps, or click + Custom Rule.")]
-        : current.app_rules.map((r) => {
-            const editing = state.editingAppRuleId === r.id;
-            if (!editing) {
-              return el("div", { class: "list-row" },
-                el("div", null,
-                  el("div", { style: "font-weight:500;" }, r.label),
-                  el("div", { class: "kid-sub mono" }, `${r.action.toUpperCase()} · ${r.match_type}:${r.match_value}${r.daily_limit_mins ? ` · ${r.daily_limit_mins}m/day` : ""}${r.allowed_day_mask ? ` · ${fmtDayMask(r.allowed_day_mask)}` : ""}${r.allowed_window ? ` · ${fmtWin(r.allowed_window)}` : ""}`)
-                ),
-                el("div", { class: "btn-row gap-6" },
-                  (r.action !== "allow" || r.allowed_day_mask || r.allowed_window)
-                    ? btn("+30m", "ok sm", () => grantApp(current.status.child, r.label, appRuleTargetKey(r), 30),
-                      { title: `Grant +30m temporary access to ${r.label}` })
-                    : null,
-                  btn("Edit", "sm", () => { state.editingAppRuleId = r.id; renderRules(); }),
-                  btn("Remove", "danger sm", () => act("DELETE", `/api/apps/${enc(r.id)}`, undefined, `Removed ${r.label}`))
-                )
-              );
-            }
-            const eLbl = el("input", { type: "text", value: r.label, required: "true" });
-            const eAct = el("select", null,
-              el("option", { value: "limit" }, "Daily Limit"),
-              el("option", { value: "block" }, "Block"),
-              el("option", { value: "allow" }, "Allow (Optional Hours)")
-            );
-            eAct.value = r.action;
-            const eLim = el("input", { type: "number", min: "1", max: "1440", value: String(r.daily_limit_mins || 60) });
-            const eLimWrap = field("Daily limit (minutes)", eLim);
-            const eDays = el("select", null,
-              el("option", { value: "" }, "Any day"),
-              el("option", { value: String(0b0011111) }, "Weekdays only"),
-              el("option", { value: String(0b1100000) }, "Weekends only")
-            );
-            selectDays(eDays, r.allowed_day_mask);
-            const eStart = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.start).slice(0, 5) : "" });
-            const eEnd = el("input", { type: "time", value: r.allowed_window ? String(r.allowed_window.end).slice(0, 5) : "" });
-            const eDaysWrap = field("Allowed days", eDays);
-            const eWinWrap = el("div", { class: "field" }, el("span", null, "Allowed hours (optional)"), el("div", { class: "time-range" }, eStart, el("span", { class: "time-sep" }, "to"), eEnd));
-            const syncEditVis = () => {
-              eLimWrap.classList.toggle("hidden", eAct.value !== "limit");
-              const hideWin = eAct.value === "block";
-              eDaysWrap.classList.toggle("hidden", hideWin);
-              eWinWrap.classList.toggle("hidden", hideWin);
-            };
-            syncEditVis();
-            eAct.addEventListener("change", syncEditVis);
-            return el("form", {
-              class: "sub-box",
-              onSubmit: async (e) => {
-                e.preventDefault();
-                try {
-                  const win = eAct.value !== "block" && eStart.value && eEnd.value ? `${eStart.value}-${eEnd.value}` : null;
-                  const dmask = eAct.value !== "block" && eDays.value ? Number(eDays.value) : null;
-                  await api("POST", `/api/kids/${kidEnc}/apps`, {
-                    label: eLbl.value.trim(), match_type: r.match_type, match_value: r.match_value,
-                    action: eAct.value, daily_limit_mins: eAct.value === "limit" ? Number(eLim.value) : null,
-                    allowed_day_mask: dmask, allowed_window: win,
-                  });
-                  await api("DELETE", `/api/apps/${enc(r.id)}`);
-                  state.editingAppRuleId = "";
-                  showToast(`Updated rule "${eLbl.value.trim()}"`);
-                  refreshOverview();
-                } catch (err) { showToast(err.message); }
-              },
-            },
-              el("div", { class: "kid-sub mono mb-8" }, `${r.match_type}:${r.match_value}`),
-              el("div", { class: "form-grid two" }, field("Rule label", eLbl), field("Action", eAct), eLimWrap, eDaysWrap, eWinWrap),
-              el("div", { class: "btn-row mt-10" },
-                submitBtn("Save Changes", "hot sm"),
-                btn("Cancel", "sm", () => { state.editingAppRuleId = ""; renderRules(); })
-              )
-            );
-          })),
-      state.showCustomAppRule ? el("form", {
-        class: "divider",
-        onSubmit: (e) => {
-          e.preventDefault();
-          const win = appWinStart.value && appWinEnd.value ? `${appWinStart.value}-${appWinEnd.value}` : null;
-          const dmask = appDaysSel.value ? Number(appDaysSel.value) : null;
-          addRule(labelInput.value.trim(), matchTypeSel.value, matchValInput.value.trim(), actionSel.value, actionSel.value === "limit" ? Number(limitInput.value) : null, "App rule added", dmask, win);
-        },
-      },
-        el("div", { class: "form-grid two" }, field("Rule label", labelInput), field("Match type", matchTypeSel), field("Match value", matchValInput), field("Action", actionSel), limitWrap, appDaysWrap, appWinWrap),
-        el("div", { class: "btn-row mt-14" }, submitBtn("Add App Rule", "hot"))
-      ) : null
-    );
-
-    // 4. Web & DNS Filtering
+    // 4. DNS & browser safety
     const wp = current.web_policy || { enabled: false, dns_server: "", block_doh_dot: true, apply_browser_policies: false, force_safe_search: true, disable_incognito: true, blocked_domains: [], allowed_domains: [] };
-    const webRules = current.web_rules || [];
-    const formatRuleInfo = (r) => {
-      if (r.action === "block") return { kind: "danger", text: "Banned", removeLabel: "Unblock" };
-      if (r.action === "pause") {
-        const active = !r.paused_until || new Date(r.paused_until).getTime() > Date.now();
-        return {
-          kind: active ? "warn" : "",
-          text: active ? (r.paused_until ? `Paused until ${fmtAuditTime(r.paused_until)}` : "Paused") : "Pause expired",
-          removeLabel: "Resume",
-        };
-      }
-      return { kind: "ok", text: `${r.daily_limit_mins || 30}m/day`, removeLabel: "Remove" };
-    };
-
-    const wrDomain = el("input", { type: "text", placeholder: "e.g. youtube.com or tiktok.com", required: "true" });
-    const wrPreset = el("select", null,
-      el("option", { value: "block" }, "Ban Site"),
-      el("option", { value: "pause:60" }, "Pause for 1 hour"),
-      el("option", { value: "pause:1440" }, "Pause Today (24h)"),
-      el("option", { value: "limit:30" }, "Limit 30m / day"),
-      el("option", { value: "limit:60" }, "Limit 1h / day"),
-      el("option", { value: "limit:custom" }, "Custom daily limit...")
-    );
-    const wrCustomMins = el("input", { type: "number", min: "1", max: "1440", value: "45", placeholder: "Minutes/day" });
-    const wrCustomWrap = field("Daily limit (minutes)", wrCustomMins);
-    wrCustomWrap.classList.add("hidden");
-    wrPreset.addEventListener("change", () => { wrCustomWrap.classList.toggle("hidden", wrPreset.value !== "limit:custom"); });
-
-    const wrForm = el("form", {
-      class: "mt-10",
-      onSubmit: (e) => {
-        e.preventDefault();
-        const domain = wrDomain.value.trim();
-        if (!domain) return;
-        const v = wrPreset.value;
-        let payload;
-        let msg;
-        if (v === "block") {
-          payload = { domain, action: "block" };
-          msg = `Banned ${domain}`;
-        } else if (v.startsWith("pause:")) {
-          const mins = Number(v.split(":")[1]) || 60;
-          payload = { domain, action: "pause", pause_mins: mins };
-          msg = `Paused ${domain} for ${mins >= 1440 ? "24h" : `${mins}m`}`;
-        } else {
-          const mins = v === "limit:custom" ? Math.max(1, Number(wrCustomMins.value) || 30) : (Number(v.split(":")[1]) || 30);
-          payload = { domain, action: "limit", daily_limit_mins: mins };
-          msg = `Limited ${domain} to ${mins}m/day`;
-        }
-        act("POST", `/api/kids/${kidEnc}/web-rules`, payload, msg, {
-          onSuccess: () => { wrDomain.value = ""; },
-        });
-      },
-    },
-      el("div", { class: "form-grid two" },
-        field("Website domain or URL", wrDomain),
-        field("Rule action", wrPreset),
-        wrCustomWrap
-      ),
-      el("div", { class: "btn-row mt-10" }, submitBtn("Add Website Rule", "hot sm"))
-    );
 
     const initialDns = (wp.enabled && wp.dns_server) ? wp.dns_server.trim() : "";
     const initialDnsHost = (wp.dns_hostname || "").trim();
@@ -2331,7 +2260,7 @@
         await api("PUT", `/api/kids/${kidEnc}/web-filter`, {
           ...wp, dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, disable_devtools: false, blocked_domains: [],
         });
-        showToast(`Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Website Rules`);
+        showToast(`Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Limits`);
         refreshOverview();
       } catch (err) {
         showToast(err.message);
@@ -2339,7 +2268,6 @@
     };
 
     const dnsForm = el("form", {
-      class: "divider",
       onSubmit: (e) => {
         e.preventDefault();
         const dnsVal = dnsMode === "network" ? null : (wfDns.value.trim() || null);
@@ -2354,7 +2282,6 @@
         }, dnsVal ? `DNS set to ${dnsVal}${dnsHostVal ? ` (${dnsHostVal})` : ""}` : (dnsHostVal ? `Private DNS set to ${dnsHostVal}` : (doh ? "Using Router / Network DNS (DoT/DoH bypass blocked)" : "Using Router / Network DNS (unchanged)")));
       },
     },
-      el("div", { class: "row-title", style: "margin-bottom:4px;" }, "DNS & Browser Safety"),
       el("div", { class: "kid-sub mb-12" }, "Keep your router's existing DNS (UniFi UDM, Pi-hole, AdGuard) or override per-child via isolated nftables (Linux) and Private DNS (Android / iPad)."),
       el("div", { class: "form-grid" },
         providerGrid, wfDnsWrap, wfDnsHostWrap, wfDoh.row, wfBrowser.row, wfBrowserSub,
@@ -2364,111 +2291,19 @@
               el("div", { class: "row-title" }, `Legacy blocked domains (${legacyBlocked.length})`),
               el("div", { class: "kid-sub mono" }, legacyBlocked.join(", "))
             ),
-            btn("Move to Website Rules", "ok sm", migrateLegacyDomains)
+            btn("Move to Limits", "ok sm", migrateLegacyDomains)
           )
         ) : null
       ),
       el("div", { class: "btn-row mt-14" }, submitBtn("Save Web & DNS Settings", "hot"))
     );
 
-    const applyDomainBundle = async (bundle) => {
-      const existingBanned = new Set(webRules.filter((r) => r.action === "block").map((r) => String(r.domain || "").toLowerCase()));
-      const toAdd = bundle.domains.filter((d) => !existingBanned.has(d.toLowerCase()));
-      if (toAdd.length === 0) {
-        showToast(`All sites in ${bundle.label.replace(/^\+\s*/, "")} are already banned`);
-        return;
-      }
-      try {
-        for (const domain of toAdd) {
-          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
-        }
-        showToast(`Banned ${toAdd.length} site${toAdd.length === 1 ? "" : "s"} (${bundle.label.replace(/^\+\s*/, "")})`);
-        refreshOverview();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-
     const webCard = el("div", { id: "sec-rules-web", class: "card" },
-      el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
-        makeEyebrow("04", "Web & DNS Filtering"),
-        btn("Browsing Activity →", "sm", () => navigate(`activity/${kidEnc}/websites`))
-      ),
-      el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Website Rules (Ban · Pause · Daily Limits)"),
-      el("div", { class: "kid-sub mb-10" }, "Brave, Chromium, Chrome & Vivaldi apply website bans immediately; Firefox picks up updated rules on next restart. On dedicated kid laptops, parent desktops are untouched; on shared PCs, browser blocks apply system-wide."),
-      el("div", { class: "btn-row mb-12" }, ...DOMAIN_BUNDLES.map((b) => btn(b.label, "chip", () => applyDomainBundle(b), { title: `Ban ${b.domains.join(", ")}` }))),
-      ...(webRules.length === 0
-        ? [el("div", { class: "kid-sub" }, "No per-website rules yet. Pick a bundle above, add a domain below, or click Ban / Pause / 30m/d from Activity & Reports.")]
-        : webRules.map((r) => {
-            const info = formatRuleInfo(r);
-            const editing = state.editingWebRuleId === r.id;
-            if (!editing) {
-              return el("div", { class: "list-row" },
-                el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;" },
-                  el("span", { class: "row-title mono" }, r.domain),
-                  makePill(info.kind, info.text)
-                ),
-                el("div", { class: "btn-row gap-6" },
-                  btn("Edit", "sm", () => { state.editingWebRuleId = r.id; renderRules(); }),
-                  btn(info.removeLabel, r.action === "block" ? "ok sm" : "danger sm", () =>
-                    act("DELETE", `/api/web-rules/${enc(r.id)}`, undefined, `Removed rule for ${r.domain}`))
-                )
-              );
-            }
-            const ePreset = el("select", null,
-              el("option", { value: "block" }, "Ban Site"),
-              el("option", { value: "pause:60" }, "Pause for 1 hour"),
-              el("option", { value: "pause:1440" }, "Pause Today (24h)"),
-              el("option", { value: "limit:30" }, "Limit 30m / day"),
-              el("option", { value: "limit:60" }, "Limit 1h / day"),
-              el("option", { value: "limit:custom" }, "Custom daily limit...")
-            );
-            const eMins = el("input", { type: "number", min: "1", max: "1440", value: String(r.daily_limit_mins || 45) });
-            const eMinsWrap = field("Daily limit (minutes)", eMins);
-            if (r.action === "block") ePreset.value = "block";
-            else if (r.action === "pause") ePreset.value = "pause:60";
-            else if (r.daily_limit_mins === 30) ePreset.value = "limit:30";
-            else if (r.daily_limit_mins === 60) ePreset.value = "limit:60";
-            else ePreset.value = "limit:custom";
-            eMinsWrap.classList.toggle("hidden", ePreset.value !== "limit:custom");
-            ePreset.addEventListener("change", () => { eMinsWrap.classList.toggle("hidden", ePreset.value !== "limit:custom"); });
-            return el("form", {
-              class: "sub-box",
-              onSubmit: (e) => {
-                e.preventDefault();
-                const v = ePreset.value;
-                let payload;
-                let msg;
-                if (v === "block") {
-                  payload = { domain: r.domain, action: "block" };
-                  msg = `Banned ${r.domain}`;
-                } else if (v.startsWith("pause:")) {
-                  const mins = Number(v.split(":")[1]) || 60;
-                  payload = { domain: r.domain, action: "pause", pause_mins: mins };
-                  msg = `Paused ${r.domain} for ${mins >= 1440 ? "24h" : `${mins}m`}`;
-                } else {
-                  const mins = v === "limit:custom" ? Math.max(1, Number(eMins.value) || 30) : (Number(v.split(":")[1]) || 30);
-                  payload = { domain: r.domain, action: "limit", daily_limit_mins: mins };
-                  msg = `Limited ${r.domain} to ${mins}m/day`;
-                }
-                act("POST", `/api/kids/${kidEnc}/web-rules`, payload, msg, {
-                  onSuccess: () => { state.editingWebRuleId = ""; },
-                });
-              },
-            },
-              el("div", { class: "kid-sub mono mb-8" }, r.domain),
-              el("div", { class: "form-grid two" }, field("Rule action", ePreset), eMinsWrap),
-              el("div", { class: "btn-row mt-10" },
-                submitBtn("Save Changes", "hot sm"),
-                btn("Cancel", "sm", () => { state.editingWebRuleId = ""; renderRules(); })
-              )
-            );
-          })),
-      wrForm,
+      makeEyebrow("04", "DNS & Browser Safety"),
       dnsForm
     );
 
-    mountKeepScroll(root, [toolbar, copyCard, schedForm, focusWinCard, appsCard, webCard].filter(Boolean));
+    mountRules([toolbar, copyCard, renderLimitsCard([current]), schedForm, focusWinCard, webCard]);
   }
 
   function selectActivityKid(username) {
@@ -3109,7 +2944,7 @@
             state.webActivityView = "urls";
             renderActivity();
           }),
-          btn("Manage Rules →", "sm", () => navigate(`rules/${enc(webRulesTarget)}/web`))
+          btn("Manage Rules →", "sm", () => navigate(`rules/${enc(webRulesTarget)}/apps`))
         )
       ),
       (mergedDomains.length > 0 || webVisits.length > 0) ? webSearchInput : null,
@@ -3152,8 +2987,8 @@
         || state.selectedKid;
       const kEnc = matchedKid ? enc(matchedKid) : "";
       if (a.startsWith("maint_job") || a.startsWith("auto_update")) return "settings/maint";
-      if ((a.startsWith("web_policy") || a.startsWith("web_rule")) && kEnc) return `rules/${kEnc}/web`;
-      if ((a === "app_blocked" || a.startsWith("app_rule")) && kEnc) return `rules/${kEnc}/apps`;
+      if (a.startsWith("web_policy") && kEnc) return `rules/${kEnc}/web`;
+      if ((a === "app_blocked" || a.startsWith("app_rule") || a.startsWith("web_rule")) && kEnc) return `rules/${kEnc}/apps`;
       if (a.startsWith("focus_") && kEnc) return `rules/${kEnc}/focus`;
       if ((a === "schedule_updated" || a.startsWith("holiday_")) && kEnc) return `rules/${kEnc}/schedule`;
       if (a.startsWith("remote_")) return "settings/gliff";

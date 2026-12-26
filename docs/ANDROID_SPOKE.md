@@ -63,8 +63,8 @@ You can optionally include `android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE` 
 
 A common tablet setup is allowing internet-connected apps like **Mattermost**, Duolingo, or Spotify while blocking all web browsers completely:
 
-1. Open the Vesper Guardian Console -> **Rules** -> select your child -> **03 · Apps, Steam & Flatpak Rules**.
-2. Click **`+ Block All Browsers`** (creates `category:browsers` with action `block`).
+1. Open the Vesper Guardian Console -> **Rules** -> select your child.
+2. Search for **Web Browsers** and click **Block** (creates `category:browsers` with action `block`).
 3. Leave apps like Mattermost (`com.mattermost.rn`) untouched—Android's normal internet stays online for every non-blocked app.
 
 What happens on the tablet:
@@ -72,7 +72,7 @@ What happens on the tablet:
 - Vesper automatically detects every browser on the device—both known browsers (Chrome, Firefox, Brave, Edge, Opera, Vivaldi, Samsung Internet, DuckDuckGo, Kiwi, Tor, etc.) and any app that declares an `ACTION_VIEW` `http/https` intent handler—and suspends them at the OS level via `setPackagesSuspended`.
 - If a new browser is ever installed, the running Vesper service receives `PACKAGE_ADDED` and suspends it immediately.
 - When a child taps a web link inside Mattermost or another app, Vesper's lightweight `BrowserBlockedActivity` catches the intent and displays a clean "Web Browsers Blocked" screen where they can ask a parent for temporary access or a parent can enter the Parent PIN.
-- Note: Android apps using embedded WebViews (in-app sign-in screens) still work for OAuth login inside Mattermost; pair with **Private DNS** (**Rules → 04 · Web & DNS Filtering → Private DNS / DoT hostname (Tablets & Mobile, optional)**, e.g. `family.cloudflare-dns.com` or your NextDNS/AdGuard DoT hostname) to filter all DNS lookups across every app and WebView on the tablet.
+- Note: Android apps using embedded WebViews (in-app sign-in screens) still work for OAuth login inside Mattermost; pair with **Private DNS** (**Rules → 04 · DNS & Browser Safety → Private DNS / DoT hostname (Tablets & Mobile, optional)**, e.g. `family.cloudflare-dns.com` or your NextDNS/AdGuard DoT hostname) to filter all DNS lookups across every app and WebView on the tablet.
 
 ---
 

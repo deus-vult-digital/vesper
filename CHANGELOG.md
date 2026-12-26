@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **One search box for every limit (`web/app.js`)**: type the name of a game, app or website in **Rules** and click **30m**, **1h**, **Block** or **Allow**. It saves at once, with **Undo**.
+  - It finds apps on the kids' devices, groups such as all games or social media sites, well-known games before they are installed, and any web address.
+  - **All kids** sets the same limit for every child. Each child keeps their own time.
+  - **Change** on a limit sets any number of minutes, allowed days and hours, or a pause for a website. It replaces the separate app and website forms.
+
 ## [0.18.3] — 2026-12-26
 
 Update the Hub and the children's laptops, in any order.

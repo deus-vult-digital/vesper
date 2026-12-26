@@ -98,7 +98,7 @@ vesperctl schedule set alex --weekday 120 --weekend 240 --window 07:00-20:00 --w
 vesperctl schedule set alex --weekday unlimited --weekend unlimited --window 07:00-20:30 --weekend-window 07:30-21:30
 ```
 
-In the Guardian Console under **Rules → 01 · Daily Schedule & Bedtime**, you can also pick **Open Daytime (Bedtime Only)** or **No Limits (24/7)** presets, add optional per-day schedule overrides (`+ Add Day Override`), and use **Copy Rules to Siblings…** to mirror schedules, Focus windows, app rules, and website rules across children without duplicating entries.
+In the Guardian Console under **Rules → 02 · Daily Schedule & Bedtime**, you can also pick **Open Daytime (Bedtime Only)** or **No Limits (24/7)** presets, add optional per-day schedule overrides (`+ Add Day Override`), and use **Copy Rules to Siblings…** to mirror schedules, Focus windows, app rules, and website rules across children without duplicating entries.
 
 ### Everyday Family Commands
 
@@ -140,11 +140,11 @@ vesperctl grant alex 30 --kind app-unlock --target steam:413150
 
 ## 4. Web Filtering, Website Rules & Browser Activity
 
-Configure web filtering per child in **Rules → 04 · Web & DNS Filtering** (or via `vesperctl web`):
+Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (or via `vesperctl web`):
 
 - **Router / Network DNS (Default)**: Preserves your router or network DNS (such as UniFi UDM, Pi-hole, or AdGuard) without forcing a port-53 `nftables` redirect. You can still toggle **Block encrypted DNS bypass (DoT port 853 & browser DoH)** and managed browser policies independently.
 - **Per-Child DNS Override**: Optionally redirect DNS for one child via per-UID `nftables` rules on Linux (`vesperctl web set alex --dns 1.1.1.3`) and/or set a Tailscale-safe **Private DNS / DoT hostname** for Android tablets (`vesperctl web set alex --dns-hostname family.cloudflare-dns.com`) without affecting parent accounts.
-- **Website Rules & Managed Browser Policies**: Add per-site **Website Rules** (ban, pause, daily time limits, or allowed windows) or quick bundles (**Video & Streams**, **Social Media**, **Gaming Portals**). Vesper writes managed enterprise policies for Brave, Chromium, Chrome, Vivaldi (`/etc/vivaldi/policies/managed/vesper.json`), and Firefox (`/etc/firefox/policies/policies.json`).
+- **Website Rules & Managed Browser Policies**: Search for a site in **Rules → 01 · Games, Apps & Websites** to block, pause or limit it, or for a group (**Video sites**, **Social media sites**, **Game sites**). Vesper writes managed enterprise policies for Brave, Chromium, Chrome, Vivaldi (`/etc/vivaldi/policies/managed/vesper.json`), and Firefox (`/etc/firefox/policies/policies.json`).
 - **Combined Activity & Browser URL Tracking**: The **Activity** tab defaults to an **All Children** 7-day view with a per-child filter, screen-time chart, Apps & Games breakdown, Websites & Recent URLs, Audit Trail, and CSV export. Vesper tracks browser histories across Brave, Brave Origin, Chrome, Chromium, Vivaldi, Firefox, Zen, and LibreWolf (native, Flatpak, and Snap).
 
 ## 5. Enable PAM Bedtime & Lockout Login Gate (Recommended)
@@ -198,7 +198,7 @@ Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
 ### Android Tablet Spokes (Device Owner DPC)
 
-Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Tablet Pairing JSON** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and use **`+ Block All Browsers`** (`category:browsers`) plus **Private DNS** to block all browsers while keeping approved internet apps like Mattermost online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
+Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Tablet Pairing JSON** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and block **Web Browsers** in **Rules**, and use **Private DNS** to filter the rest while approved internet apps like Mattermost stay online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
 
 ## 8. Dedicated Headless Server Hub, Parent Desktop Access & Hub Migration
 
@@ -379,7 +379,7 @@ vesperctl ai harnesses [--json]
 | --- | --- |
 | **Overview** | Live status cards for every child, **Pause All** / **Dinner**, **No School Today**, Focus Mode, Time Bank awards, inline per-game `+30m` unlocks, and `Req Pending` / `Cooldown` badges. |
 | **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
-| **Rules** | Per-child **01 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **02 · Scheduled Focus Windows**, **03 · Apps, Steam & Flatpak Rules** (including **`+ Block All Browsers`** and Android package IDs), **04 · Web & DNS Filtering** (including tablet Private DNS), and **Copy Rules to Siblings**. |
+| **Rules** | **01 · Games, Apps & Websites** (one search box for limits, for one child or all of them), **02 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **03 · Scheduled Focus Windows**, **04 · DNS & Browser Safety** (including tablet Private DNS), and **Copy Rules to Siblings**. |
 | **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
 | **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI Sharing** (Omarchy Tailnet models for `pi` & `omp`). |
 

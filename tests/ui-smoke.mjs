@@ -399,7 +399,10 @@ async function startMockServer() {
     }
     if (url.pathname === '/api/apps/installed') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ apps: [] }));
+      res.end(JSON.stringify({ apps: [
+        { label: 'Stardew Valley', match_type: 'steam_app_id', match_value: '413150', source: 'steam', category: 'games', device_name: 'alex-laptop' },
+        { label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', source: 'flatpak', category: null, device_name: 'maya-desktop' },
+      ] }));
       return;
     }
     if (url.pathname === '/api/events') {
@@ -681,17 +684,47 @@ async function main() {
     assert.equal(recordedGrants.at(-1)?.kind, 'app_unlock', 'Specific game chip must send app_unlock grant');
     assert.equal(recordedGrants.at(-1)?.target, 'steam:413150', 'Stardew Valley chip must target steam:413150');
 
-    // 2. Rules tab: Open Daytime preset, + Block Games & Social Media, Per-Day Override, and + Video & Streams bundle
+    // 2. Rules tab: the limits search, Open Daytime preset, + Block Games & Social Media and Per-Day Override
+    const searchLimits = (text) => cdp.eval(`(() => {
+      const search = document.getElementById('limitSearch');
+      search.value = ${JSON.stringify(text)};
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      return document.getElementById('limitResults').textContent;
+    })()`);
     await cdp.eval(`document.querySelector('[data-tab="rules"]').click()`);
     await cdp.waitFor(() => document.getElementById('sec-rules-web') !== null);
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules button')).find((b) => b.textContent.includes('Add Day Override'))?.click()`);
     await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Save Day Override'));
     await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Day Override')?.click()`);
     await cdp.waitFor(() => document.getElementById('sec-rules-schedule').textContent.includes('Per-Day Overrides (1)'));
-    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-web button')).find((b) => b.textContent === '+ Video & Streams')?.click()`);
-    await cdp.waitFor(() => document.getElementById('sec-rules-web').textContent.includes('twitch.tv'));
-    const hasDupBox = await cdp.eval(`document.getElementById('sec-rules-web').textContent.includes('Additional blocked domains')`);
-    assert.equal(hasDupBox, false, 'Duplicate Additional blocked domains input must be removed');
+    const limit = (label) => cdp.eval(`document.querySelector('#sec-rules-apps button[aria-label="${label}"]').click()`);
+    const alexRules = () => { const k = overview.children[0]; return { apps: k.app_rules, web: k.web_rules }; };
+    const alexBefore = structuredClone(alexRules());
+    await cdp.waitFor(() => document.getElementById('sec-rules-apps').textContent.includes('All Games'));
+    assert.match(await searchLimits('stardew'), /Stardew Valley.*Game on alex-laptop.*Follows All Games: 1h a day/);
+    assert.match(await searchLimits('https://www.chess.com/play'), /chess\.com.*Website/, 'a pasted address must be offered as a website');
+    assert.match(await searchLimits('nosuchgame'), /Nothing called “nosuchgame”/);
+    await searchLimits('video sites');
+    await limit('Block: Video sites');
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Video sites: Blocked for Alex'));
+    assert.deepEqual(alexRules().web.map((r) => [r.domain, r.action]).sort(), [['tiktok.com', 'block'], ['twitch.tv', 'block'], ['youtube.com', 'block']]);
+    await cdp.eval(`document.querySelector('#toast button').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent === 'Undone');
+    const plain = (rules) => rules.map(({ id, ...rule }) => rule);
+    assert.deepEqual(plain(alexRules().web), plain(alexBefore.web), 'Undo must bring back the limit it replaced and remove the new ones');
+
+    // All kids: one click limits everyone, and Undo gives each child back what they had.
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent === 'All kids').click()`);
+    await cdp.waitFor(() => document.getElementById('sec-rules-schedule') === null);
+    const gamesOf = () => overview.children.map((k) => k.app_rules.filter((r) => r.match_value === 'games').map((r) => [r.action, r.daily_limit_mins ?? null]));
+    const gamesBefore = gamesOf();
+    await searchLimits('all games');
+    await limit('30m: All Games');
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('All Games: 30m a day for all kids'));
+    assert.deepEqual(gamesOf(), overview.children.map(() => [['limit', 30]]), 'each child must end up with exactly one rule');
+    await cdp.eval(`document.querySelector('#toast button').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent === 'Undone');
+    assert.deepEqual(gamesOf(), gamesBefore);
 
     // Switch to Maya and apply Open Daytime (Bedtime Only) + 1-click Block Games & Social Media
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya'))?.click()`);
@@ -763,16 +796,14 @@ async function main() {
     assert.equal(await dnsChoice(), pickedDns, 'a live update must not reset a DNS provider being chosen');
     await redrawSchedule(`document.getElementById('refreshBtn').click()`);
 
-    // Rules -> 03 Apps shows quick +30m unlock button on blocked/limited rules AND Block All Browsers preset
+    // Limits show a quick +30m unlock button on blocked/limited rules
     const hasQuickAppUnlock = await cdp.eval(`(() => {
       const row = Array.from(document.querySelectorAll('#sec-rules-apps .list-row')).find((r) => r.textContent.includes('All Games'));
       return Boolean(row && Array.from(row.querySelectorAll('button')).some((b) => b.textContent === '+30m'));
     })()`);
-    assert.equal(hasQuickAppUnlock, true, 'Rules -> 03 Apps must include a quick +30m unlock button on blocked/limited rules');
-    const hasBlockBrowsersBtn = await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-apps button')).some((b) => b.textContent.includes('Block All Browsers'))`);
-    assert.equal(hasBlockBrowsersBtn, true, 'Rules -> 03 Apps must include the Block All Browsers quick preset');
+    assert.equal(hasQuickAppUnlock, true, 'Limits must include a quick +30m unlock button on blocked/limited rules');
     const hasPrivateDnsInput = await cdp.eval(`document.getElementById('sec-rules-web').textContent.includes('Private DNS / DoT hostname')`);
-    assert.equal(hasPrivateDnsInput, true, 'Rules -> 04 Web Filtering must include Private DNS / DoT hostname field for tablets');
+    assert.equal(hasPrivateDnsInput, true, 'Rules -> 04 DNS must include Private DNS / DoT hostname field for tablets');
     // Select Alex back before Activity tab checks
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Alex'))?.click()`);
     await cdp.waitFor(() => document.querySelector('#tab-rules .kid-tabs button.selected')?.textContent.includes('Alex'));
@@ -1099,8 +1130,9 @@ async function main() {
     await signIn();
     await cdp.waitFor(() => document.getElementById('sec-rules-apps') !== null);
     assert.match(await cdp.eval(`document.querySelector('#tab-rules .kid-tabs .selected').textContent`), /Maya/, 'A rules link opened before sign-in must keep its child');
-    await click('#sec-rules-apps', 'Browse Installed Apps (0)');
-    await cdp.waitFor(() => document.querySelector('.app-picker-list')?.textContent.includes('No matching installed apps'));
+    for (let i = 0; i < 100 && !/Krita.*App on maya-desktop/.test(await searchLimits('krita')); i++) await new Promise((r) => setTimeout(r, 30));
+    assert.match(await searchLimits('krita'), /App on maya-desktop · Now: 30m a day, Mon, Wed, Fri, 15:00–18:00/);
+    await searchLimits('');
     cdp.errors = cdp.errors.filter((e) => !e.includes('401'));
 
     // Copying rules sends a timed pause's remaining minutes, an open-ended pause without an end, and no expired pause.
@@ -1117,27 +1149,26 @@ async function main() {
     assert.deepEqual(await submit('#sec-rules-focus', 'Add Focus Window'), [['POST /api/kids/maya/focus-windows', { label: 'Reading', day_mask: 96, window: '09:00-10:15', pause_budget: true }]]);
 
     const krita = { label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', action: 'limit', daily_limit_mins: 45, allowed_day_mask: monWedFriMask, allowed_window: '15:00-18:00' };
-    await click('#sec-rules-apps', 'Edit');
+    await click('#sec-rules-apps', 'Change');
     await fill('#sec-rules-apps form', { 'Daily limit': '45' });
-    assert.deepEqual(await submit('#sec-rules-apps', 'Save Changes'), [['POST /api/kids/maya/apps', krita], ['DELETE /api/apps/ar9', {}]]);
-    await click('#sec-rules-apps', '+ Custom Rule');
-    await fill('#sec-rules-apps form', { 'Rule label': 'Firefox', 'Match type': 'binary', 'Match value': 'firefox', Action: 'allow', 'Allowed days': '31', 'Allowed hours': ['16:00', '18:00'] });
-    assert.deepEqual(await submit('#sec-rules-apps', 'Add App Rule'), [['POST /api/kids/maya/apps', { label: 'Firefox', match_type: 'binary', match_value: 'firefox', action: 'allow', daily_limit_mins: null, allowed_day_mask: 31, allowed_window: '16:00-18:00' }]]);
+    assert.deepEqual(await submit('#sec-rules-apps', 'Save'), [['POST /api/kids/maya/apps', krita], ['DELETE /api/apps/ar9', {}]]);
+    await click('#sec-rules-apps', 'Use an exact app ID');
+    await fill('#sec-rules-apps form', { Name: 'Firefox', 'Kind of ID': 'binary', 'Exact ID': 'firefox' });
+    assert.deepEqual(await submit('#sec-rules-apps', 'Choose a Limit'), []);
+    assert.deepEqual(await submit('#sec-rules-apps', '1h'), [['POST /api/kids/maya/apps', { label: 'Firefox', match_type: 'binary', match_value: 'firefox', action: 'limit', daily_limit_mins: 60, allowed_day_mask: null, allowed_window: null }]]);
 
+    mayaSaved.app_rules = [];
     mayaSaved.web_rules = [];
     await submit('.topbar', 'Refresh R');
-    for (const [fields, rule] of [
-      [{ 'Rule action': 'block' }, { action: 'block' }],
-      [{ 'Rule action': 'pause:1440' }, { action: 'pause', pause_mins: 1440 }],
-      [{ 'Rule action': 'limit:custom', 'Daily limit': '25' }, { action: 'limit', daily_limit_mins: 25 }],
-    ]) {
-      await fill('#sec-rules-web form', { 'Website domain': 'site.example', ...fields });
-      const saved = [['POST /api/kids/maya/web-rules', { domain: 'site.example', ...rule }]];
-      assert.deepEqual(await submit('#sec-rules-web', 'Add Website Rule'), saved);
-      await click('#sec-rules-web', 'Edit');
-      await fill('#sec-rules-web form', fields);
-      assert.deepEqual(await submit('#sec-rules-web', 'Save Changes'), saved);
-    }
+    await searchLimits('site.example');
+    assert.deepEqual(await submit('#sec-rules-apps', '30m'), [['POST /api/kids/maya/web-rules', { domain: 'site.example', action: 'limit', daily_limit_mins: 30 }]]);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('site.example'));
+    await click('#sec-rules-apps', 'Change');
+    await fill('#sec-rules-apps form', { 'Daily limit': '25' });
+    assert.deepEqual(await submit('#sec-rules-apps', 'Save'), [['POST /api/kids/maya/web-rules', { domain: 'site.example', action: 'limit', daily_limit_mins: 25 }]]);
+    await click('#sec-rules-apps', 'Change');
+    assert.deepEqual(await submit('#sec-rules-apps', 'Pause 24h'), [['POST /api/kids/maya/web-rules', { domain: 'site.example', action: 'pause', pause_mins: 1440 }]]);
+    assert.match((await submit('#sec-rules-apps', 'Remove')).join(), /^DELETE \/api\/web-rules\/wr\d+,/);
 
     const filter = {
       enabled: true, dns_server: '9.9.9.9', dns_hostname: 'dns.quad9.net', block_doh_dot: true, apply_browser_policies: false,

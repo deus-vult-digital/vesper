@@ -291,6 +291,7 @@ button, input, select { font: inherit; color: inherit; }
 .btn.danger:hover:not(:disabled) { background: rgba(var(--danger-rgb), 0.16); border-color: rgba(var(--danger-rgb), 0.85); box-shadow: 0 0 18px -8px rgba(var(--danger-rgb), 0.65); }
 .btn.danger:active:not(:disabled) { background: rgba(var(--danger-rgb), 0.22); }
 .btn.sm { font-size: 12px; padding: 6px 12px; }
+.btn.sm.selected { border-color: var(--o2); background: rgba(var(--o2-rgb), 0.2); color: var(--fg); }
 .btn.chip { font: 500 11.5px/1 var(--mono); padding: 7px 12px; }
 .btn.chip.selected { border-color: var(--o2); background: rgba(var(--o2-rgb), 0.17); color: var(--fg); }
 .btn.chip.selected:hover:not(:disabled) { border-color: var(--o1); background: rgba(var(--o2-rgb), 0.25); }
@@ -410,8 +411,9 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
 .kid-break-track { height: 7px; border-radius: 999px; background: rgba(var(--fg-rgb), 0.08); overflow: hidden; }
 .kid-break-fill { height: 100%; border-radius: 999px; background: var(--grad); transition: width 260ms var(--ease); }
 .kid-break-val { font: 500 12px/1.2 var(--mono); color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
-.app-picker-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 14px; }
-.app-picker-list { margin-top: 10px; max-height: 290px; overflow-y: auto; padding-right: 4px; }
+.limit-row { flex-wrap: wrap; }
+.limit-row > div:first-child { flex: 1 1 200px; min-width: 0; }
+.limit-row > .sub-box { flex-basis: 100%; margin-top: 0; }
 
 .bar-chart-wrap { margin-top: 8px; }
 .bar-vals, .bar-labels { display: flex; gap: 10px; }
@@ -454,6 +456,7 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
   transition: opacity 200ms var(--ease), transform 200ms var(--ease);
 }
 .toast.visible { opacity: 1; transform: translateY(0); }
+.toast.visible .inline-link { pointer-events: auto; margin-left: 8px; }
 
 .empty { color: var(--mute); font-size: 14px; padding: 10px 0; }
 .hint { color: var(--mute); font-size: 12.5px; margin-top: 6px; }
