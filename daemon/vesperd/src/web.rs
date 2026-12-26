@@ -3,12 +3,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
@@ -147,41 +147,70 @@ pub async fn serve_tcp_listener(
     }
 }
 
-/// Runs the local (`127.0.0.1:<port>`) or LAN (`0.0.0.0:<port>`) Guardian Console listener,
-/// hot-rebinding automatically whenever the parent toggles LAN access in Setup.
+/// A console listener and the port it is bound to. SO_REUSEPORT lets the one for this computer stay open next
+/// to the Home Wi-Fi one on the same port. Linux gives connections to 127.0.0.1 to the more specific listener.
+struct ConsoleListener(Option<(u16, TcpListener)>);
+
+impl ConsoleListener {
+    /// Opens, moves or closes the listener. Leaves one that is already right alone. Returns `false` when it can't bind.
+    fn set(&mut self, ip: Ipv4Addr, port: Option<u16>) -> bool {
+        if self.0.as_ref().map(|(p, _)| *p) == port {
+            return true;
+        }
+        self.0 = None;
+        let Some(port) = port else { return true };
+        let bind = || {
+            let socket = TcpSocket::new_v4()?;
+            socket.set_reuseaddr(true)?;
+            socket.set_reuseport(true)?;
+            socket.bind((ip, port).into())?;
+            socket.listen(1024)
+        };
+        match bind() {
+            Ok(l) => {
+                info!(addr = %ip, port, "listening on Guardian Console TCP endpoint");
+                self.0 = Some((port, l));
+                true
+            }
+            Err(e) => {
+                warn!(addr = %ip, port, "failed to bind TCP Guardian Console: {e}");
+                false
+            }
+        }
+    }
+
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        match &self.0 {
+            Some((_, l)) => l.accept().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Runs the Guardian Console on this computer (`127.0.0.1:<port>`) and, while the parent has Home Wi-Fi on, on the LAN.
 pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
     let mut reload_rx = state.subscribe_tcp_web_reload();
     let mut slots = TcpSlots::default();
+    let (mut local, mut lan) = (ConsoleListener(None), ConsoleListener(None));
     loop {
         let (lan_enabled, port) = *reload_rx.borrow_and_update();
-        let bind_addr = format!("{}:{port}", if lan_enabled { "0.0.0.0" } else { "127.0.0.1" });
-        let listener = match TcpListener::bind(&bind_addr).await {
-            Ok(l) => {
-                info!(addr = %bind_addr, lan_enabled, "listening on Guardian Console TCP endpoint");
-                l
-            }
-            Err(e) => {
-                warn!(addr = %bind_addr, "failed to bind TCP Guardian Console: {e}");
-                tokio::select! {
-                    res = reload_rx.changed() => if res.is_err() { return; } else { continue; },
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => continue,
-                }
-            }
-        };
-
+        let local_ok = local.set(Ipv4Addr::LOCALHOST, Some(port));
+        let bound = lan.set(Ipv4Addr::UNSPECIFIED, lan_enabled.then_some(port)) && local_ok;
         loop {
-            tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, addr)) => slots.spawn(stream, addr.ip(), &state, &config),
-                    Err(e) => warn!("TCP web accept error: {e}"),
-                },
+            let accepted = tokio::select! {
+                accepted = local.accept() => accepted,
+                accepted = lan.accept() => accepted,
                 changed = reload_rx.changed() => {
                     if changed.is_err() {
                         return;
                     }
-                    info!("reloading Guardian Console TCP listener for updated Local/LAN settings");
                     break;
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if !bound => break,
+            };
+            match accepted {
+                Ok((stream, addr)) => slots.spawn(stream, addr.ip(), &state, &config),
+                Err(e) => warn!("TCP web accept error: {e}"),
             }
         }
     }
@@ -1609,4 +1638,49 @@ async fn write_json<W: AsyncWrite + Unpin>(
     w.write_all(head.as_bytes()).await?;
     w.write_all(&body).await?;
     w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The console restarted its listener whenever Home Wi-Fi changed, which reset or refused the next request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_home_wifi_on_and_off_never_drops_a_request_on_this_computer() {
+        let state = Arc::new(DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30));
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let lan = |enabled| {
+            let resp = state.handle_request(&admin, Request::SetLanWeb { enabled, port: Some(port) });
+            assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
+        };
+        state.handle_request(&admin, Request::SetParentPin { pin: "482915".into() });
+        lan(false);
+        let config = WebConfig { allowed_parents: vec![], allow_dev_unauth: false };
+        let server = tokio::spawn(serve_tcp_web(Arc::clone(&state), Arc::new(config)));
+        let get = || async move {
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await?;
+            sock.write_all(b"GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await?;
+            let mut out = String::new();
+            sock.read_to_string(&mut out).await?;
+            Ok::<_, std::io::Error>(out)
+        };
+        while get().await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let mut dropped = Vec::new();
+        for round in 0..100 {
+            lan(round % 2 == 0);
+            let (a, b, c) = tokio::join!(get(), get(), get());
+            for reply in [a, b, c] {
+                match reply {
+                    Ok(r) => assert!(r.starts_with("HTTP/1.1 200"), "{r}"),
+                    Err(e) => dropped.push(e.to_string()),
+                }
+            }
+        }
+        assert!(dropped.is_empty(), "{} of 300 requests failed: {:?}", dropped.len(), &dropped[..dropped.len().min(3)]);
+        server.abort();
+    }
 }

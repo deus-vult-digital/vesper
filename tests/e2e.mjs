@@ -848,7 +848,10 @@ test('the console adds children, changes the PIN and Wi-Fi access, and makes a n
   assert.match(hub.ctl('pat', ['kid', 'list']), /Noa/);
   await web('POST', '/api/setup/lan', { enabled: true });
   assert.equal((await web('GET', '/api/setup/status')).web_access.lan_enabled, true);
+  const onWifi = () => request('GET', `${HUB_URL}/api/pair/hub`).then((r) => r.status === 200, () => false);
+  await until('the console on Home Wi-Fi', onWifi);
   await web('POST', '/api/setup/lan', { enabled: false });
+  await until('Home Wi-Fi to close', async () => !(await onWifi()));
   const [one, two] = [await web('POST', '/api/sync/rotate-token'), await web('POST', '/api/sync/rotate-token')];
   assert.notEqual(one.sync_token, two.sync_token);
   await web('POST', '/api/settings/pin', { pin: '135790' });

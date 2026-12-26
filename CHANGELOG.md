@@ -20,6 +20,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
+- **Home Wi-Fi switch (`vesperd`)**: turning Home Wi-Fi access on or off no longer interrupts the console on the Hub computer. Before, the next click could fail with a connection error.
 
 ### Changed
 - **Guardian Console (`web/app.js`)**: an open page now updates the time used and left every minute.
