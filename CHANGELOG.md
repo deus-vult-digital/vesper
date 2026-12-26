@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Installing a Hub on a server (`packaging/install-linux.sh`, `vesperctl setup hub`)**: `--hub` now needs no other options. It asks for a Parent PIN, then prints the address to open on a phone.
+  - It uses Tailscale when the server is signed in to it, and home Wi-Fi otherwise. `--tailscale` never falls back to home Wi-Fi.
+  - If `ufw` is on, it opens Vesper's two ports to private home networks only.
+  - `sudo vesperctl setup hub` finishes a setup that stopped early. It refuses to run on a Hub that already has an owner.
+
 ## [0.18.5] — 2026-12-26
 
 Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.

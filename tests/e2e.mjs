@@ -148,7 +148,7 @@ function request(method, url, { body, headers = {}, socketPath } = {}) {
   });
 }
 
-let hub, kid, cookie;
+let hub, kid, cookie, fresh;
 /** Guardian Console call with the signed-in parent's session; fails the test unless it succeeds. */
 async function web(method, route, body) {
   const r = await request(method, `http://127.0.0.1:8480${route}`, { body, headers: { Cookie: cookie } });
@@ -170,7 +170,7 @@ before(async () => {
 });
 
 after(() => {
-  for (const m of [hub, kid]) { m?.daemon?.kill('SIGKILL'); m?.keeper?.kill('SIGKILL'); }
+  for (const m of [hub, kid, fresh]) { m?.daemon?.kill('SIGKILL'); m?.keeper?.kill('SIGKILL'); }
   if (process.exitCode && process.env.CI) for (const m of [hub, kid]) console.error(`--- ${m.name}\n${fs.readFileSync(`${m.dir}/vesperd.log`, 'utf8').slice(-4000)}`);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -874,4 +874,62 @@ test('uninstalling Vesper removes the login gate first', () => {
   assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
   assert.doesNotMatch(fs.readFileSync(pam, 'utf8'), /vesper-pam-check/);
   for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+});
+
+const FAKE_TAILSCALE = `#!/bin/sh
+on=/var/lib/serve-on
+case "$*" in
+  "status --json") echo '{"BackendState":"Running","Self":{"DNSName":"new-hub.example.ts.net.","UserID":7},"User":{"7":{"LoginName":"${OWNER}"}}}' ;;
+  "serve status --json") [ -e $on ] && echo '{"Web":{"new-hub.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"unix:/run/vesper/web.sock"}}}}}' || echo '{}' ;;
+  "serve --bg --https=8443 unix:/run/vesper/web.sock") vesperctl --local --json setup status > $on ;;
+  *) exit 1 ;;
+esac
+`;
+
+test('a new Hub asks only for a PIN, prints the address to open, and is set up once', async () => {
+  hub.refused('root', ['setup', 'hub', '--owner', 'robin@example.com'], /already belongs to/);
+  await hub.stop();
+  const start = async (name) => {
+    fresh?.daemon.kill('SIGKILL');
+    fresh?.keeper.kill('SIGKILL');
+    fresh = new Machine(name, [['pat', 3000, true], ['alex', 3001]], defaultBin, ['--headless']);
+    await fresh.start();
+  };
+  const setup = (input, args = []) => fresh.run('root', ['vesperctl', 'setup', 'hub', ...args], { input, env: { SUDO_USER: 'pat' } });
+  const state = () => { const s = fresh.json('pat', ['setup', 'status']); return { owner: s.owner?.display_name, pin: s.pin_configured, lan: s.web_access.lan_enabled, login: s.owner?.tailscale_login, guardians: s.co_guardians }; };
+
+  await start('new-hub');
+  fs.mkdirSync(path.join(fresh.dir, 'etc/ufw'), { recursive: true });
+  fs.writeFileSync(path.join(fresh.dir, 'etc/ufw/ufw.conf'), 'ENABLED=yes\n');
+  fs.writeFileSync(path.join(fresh.dir, 'bin/ufw'), '#!/bin/sh\necho "$*" >> /var/lib/ufw.log\n', { mode: 0o755 });
+  const untouched = state();
+  assert.equal(untouched.owner, undefined);
+  for (const u of ['alex', 'pat']) fresh.refused(u, ['setup', 'hub'], /sudo vesperctl setup hub/);
+  assert.match(setup(`${PIN}\n`, ['--tailscale']).err, /Tailscale is not ready/);
+  assert.match(setup('\n').out, /Nothing is set up yet/);
+  assert.notEqual(setup('12\n').code, 0, 'a short PIN is refused');
+  assert.deepEqual(state(), untouched, 'a setup that stops early changes nothing and can run again');
+
+  const wifi = setup(`${PIN}\n`);
+  assert.equal(wifi.code, 0, wifi.err);
+  assert.ok(wifi.out.includes(HUB_URL), wifi.out);
+  await until('the new Hub on Home Wi-Fi', async () => (await request('POST', `${HUB_URL}/api/auth/login`, { body: { pin: PIN } })).status === 200);
+  const rules = fs.readFileSync(path.join(fresh.dir, 'lib/ufw.log'), 'utf8').trim().split('\n');
+  assert.equal(rules.length, 6);
+  for (const r of rules) assert.match(r, /^allow proto (tcp|udp) from (192\.168\.0\.0\/16|10\.0\.0\.0\/8|172\.16\.0\.0\/12) to any port (8480|8481)$/);
+  const claimed = state();
+  assert.deepEqual([claimed.owner, claimed.guardians], ['Pat', []]);
+  fs.writeFileSync(path.join(fresh.dir, 'bin/tailscale'), FAKE_TAILSCALE, { mode: 0o755 });
+  assert.match(setup('135790\n', ['--owner', 'robin@example.com']).err, /already belongs to Pat/);
+  assert.deepEqual(state(), claimed, 'a Hub with an owner is left alone');
+  assert.ok(!fs.existsSync(path.join(fresh.dir, 'lib/serve-on')));
+
+  await start('tailscale-hub');
+  fs.writeFileSync(path.join(fresh.dir, 'bin/tailscale'), FAKE_TAILSCALE, { mode: 0o755 });
+  const tailscale = setup(`${PIN}\n`);
+  assert.equal(tailscale.code, 0, tailscale.err);
+  assert.match(tailscale.out, /https:\/\/new-hub\.example\.ts\.net:8443/);
+  assert.equal(state().lan, false, 'Home Wi-Fi stays closed when Tailscale works');
+  const whenOpened = JSON.parse(fs.readFileSync(path.join(fresh.dir, 'lib/serve-on'), 'utf8')).data.payload;
+  assert.equal(whenOpened.owner.tailscale_login, OWNER, 'the parent is known before Tailscale lets anyone in');
 });

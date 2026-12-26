@@ -16,16 +16,14 @@ Run the Hub on a **dedicated headless Linux server** with remote parent desktops
 
 ```bash
 # On any systemd Linux server (Debian, Ubuntu, Fedora, Arch, or VM)
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
-  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
-vesperctl pin set
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
 
 # On each parent Omarchy/Arch desktop (remote bar widget, vesper-console & vesperctl)
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
   --parent --hub https://vesper-hub.your-tailnet.ts.net:8443 --tailscale
 ```
 
-No Tailscale? Omit `--owner` and `--tailscale`, run `vesperctl setup lan --enable` and `vesperctl token create "Parent Laptop"` on the Hub, then `vesperctl login <hub-url>` on your desktop. Migrating an existing Hub? Use `vesperctl hub export` / `import` and `vesperctl sync migrate-spokes` for zero-re-pair cutover ([migration guide](docs/SETUP.md#migrating-an-existing-hub-to-a-new-server-zero-spoke-re-pairing)).
+The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. Without Tailscale, run `vesperctl token create "Parent Laptop"` on the Hub, then `vesperctl login <hub-url>` on your desktop. Migrating an existing Hub? Use `vesperctl hub export` / `import` and `vesperctl sync migrate-spokes` for zero-re-pair cutover ([migration guide](docs/SETUP.md#migrating-an-existing-hub-to-a-new-server-zero-spoke-re-pairing)).
 
 **Option B · Desktop Hub** *(single PC or parent-hosted desktop)*:
 

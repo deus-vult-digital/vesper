@@ -23,9 +23,10 @@ vesperctl ping
 For a **dedicated headless server Hub** (no desktop files, PAM, browser policies, or Omarchy theme watcher):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
-  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
 ```
+
+It asks for a Parent PIN and prints the address to open. See [Section 8](#8-dedicated-headless-server-hub-parent-desktop-access--hub-migration) for the options.
 
 *(Also supports `--version vX.Y.Z`, `--headless`, and `--spoke --hub <url> --token <token> --name <machine> --kid <user>` for manual Spoke setup.)*
 
@@ -217,13 +218,18 @@ You can run Vesper's Hub on a dedicated headless Linux server (Debian, Ubuntu, F
 Install `vesperd` and `vesperctl` without desktop launchers, PAM hooks, or browser policies:
 
 ```bash
-# On the headless server (Tailscale Serve HTTPS recommended)
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- \
-  --hub --owner parent@example.com --tailscale --https-port 8443 --name vesper-hub
-
-vesperctl pin set
-vesperctl doctor
+# On the headless server
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
 ```
+
+The installer asks for a Parent PIN and prints the address to open on your phone:
+
+- **Tailscale**, when the server is signed in to it. The parent whose account it is signed in with is let in without a password, so don't sign a child's device in with that account. The first time, Tailscale may print a link to turn on HTTPS and wait until you click it.
+- **Home Wi-Fi**, when Tailscale isn't running. You sign in with the PIN. If `ufw` is on, the installer opens ports 8480/tcp and 8481/udp to private home networks only. A phone's browser isn't encrypted on Home Wi-Fi, so prefer Tailscale.
+
+If the installer stops before the Hub has an owner, run `sudo vesperctl setup hub` to finish. It refuses to run on a Hub that already has one. To add Tailscale later, run `vesperctl setup tailscale`.
+
+Options: `--owner <tailscale-login>` when the server isn't signed in to Tailscale as the parent (for example, a tagged server), `--tailscale` to never fall back to home Wi-Fi, `--https-port` and `--name`.
 
 From a source or release tarball, pass `--headless` to `sudo ./packaging/install.sh --headless`. When running with `--headless`, `vesperd` skips desktop theme watching and `vesperctl doctor` treats local PAM and local child accounts as unnecessary because kids are enforced on their Spokes.
 
@@ -277,6 +283,7 @@ vesperctl token revoke <token-id>
    curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
    vesperctl hub import vesper-hub.vesper
    ```
+   Press Enter when the installer asks for a PIN: the old Hub's PIN comes with the archive.
 3. **Expose the new Hub** via Tailscale Serve (`vesperctl setup tailscale --https-port 8443`) or Home Wi-Fi LAN (`vesperctl setup lan --enable`), and verify with `vesperctl status`.
 4. **Cut over existing Spokes automatically** (no re-pairing required):
    - If the new server reuses the old Hub's Tailscale hostname and port, Spokes reconnect automatically.

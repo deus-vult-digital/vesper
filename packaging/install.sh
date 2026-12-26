@@ -138,7 +138,7 @@ fi
 
 if (( HEADLESS == 1 )); then
   echo "Vesper headless server installed to $PREFIX and vesperd.service started."
-  echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' or 'vesperctl hub import <archive.vesper>'."
+  echo "Set up this Hub with: sudo vesperctl setup hub"
 else
   echo "Vesper installed to $PREFIX and vesperd.service started."
   echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' from your guardian account."

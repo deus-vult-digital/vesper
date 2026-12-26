@@ -1,3 +1,4 @@
+mod hub_setup;
 mod local_ai;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -298,6 +299,14 @@ enum SetupCliAction {
         #[arg(long)] enable_tailscale: bool,
         #[arg(long, default_value_t = 8443)] https_port: u16,
     },
+    /// Set up this computer as the Hub: choose a Parent PIN, then get the address to open on a phone.
+    Hub {
+        /// Tailscale login of the parent. Only needed when this computer isn't signed in as that parent.
+        #[arg(long)] owner: Option<String>,
+        /// Never fall back to home Wi-Fi when Tailscale isn't ready.
+        #[arg(long)] tailscale: bool,
+        #[arg(long, default_value_t = 8443)] https_port: u16,
+    },
     WebTicket,
     Lan { #[arg(long, conflicts_with = "disable")] enable: bool, #[arg(long, conflicts_with = "enable")] disable: bool, #[arg(long)] port: Option<u16> },
     PairSpoke { #[arg(long, default_value = "kids-pc")] name: String, #[arg(long = "kid")] kids: Vec<String>, #[arg(long)] lan: bool },
@@ -489,6 +498,7 @@ fn is_strictly_local_command(cmd: &Commands) -> bool {
         cmd,
         Commands::Setup {
             action: SetupCliAction::Pam { .. }
+                | SetupCliAction::Hub { .. }
                 | SetupCliAction::PairCode { .. }
                 | SetupCliAction::PairAccept
                 | SetupCliAction::PairReject
@@ -669,6 +679,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
             return run_setup_pam(enable, cli.json);
         }
+        Commands::Setup { action: SetupCliAction::Hub { owner, tailscale, https_port } } => {
+            let Transport::Local(socket) = &transport else { return Err("run this on the Hub itself, without --hub".to_string()) };
+            return hub_setup::run(socket, owner, tailscale, https_port).await;
+        }
         Commands::Ai { action: AiCliAction::Publish { quiet, if_published_host } } => {
             return run_ai_publish(&transport, quiet, if_published_host, cli.json).await;
         }
@@ -838,7 +852,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
             SetupCliAction::SetHub { hub_url } => Request::SetSpokeHubUrl { hub_url },
             SetupCliAction::Unpair { keep_children } => Request::UnpairSpoke { keep_children },
-            SetupCliAction::Pam { .. } => unreachable!(),
+            SetupCliAction::Pam { .. } | SetupCliAction::Hub { .. } => unreachable!(),
         },
         Commands::Remote { action } => match action {
             RemoteCliAction::Status => Request::GetRemoteStatus,

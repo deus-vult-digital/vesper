@@ -4,7 +4,7 @@ set -euo pipefail
 # Universal Linux single-command installer for Vesper (Deus Vult Digital).
 # Works on Fedora, Ubuntu, Debian, Bazzite, Arch, and any systemd Linux distro (x86_64 / aarch64).
 # Standard:     curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
-# Headless Hub: ... | bash -s -- --hub [--owner parent@example.com] [--tailscale] [--https-port 8443] [--name vesper-hub]
+# Headless Hub: ... | bash -s -- --hub   (options: --owner <tailscale-login>, --tailscale, --https-port 8443, --name vesper-hub)
 # Spoke:        ... | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
 
 REPO="deus-vult-digital/vesper"
@@ -108,12 +108,6 @@ if (( HUB_MODE == 1 )); then
   printf 'VESPERD_EXTRA_ARGS="%s"\n' "$EXTRA_ARGS" | write_root_secret /etc/vesper/vesperd.env
   $SUDO systemctl restart vesperd.service
   wait_daemon || true
-  if [[ -n "$OWNER_LOGIN" || "$ENABLE_TS" -eq 1 ]]; then
-    CLAIM_ARGS=(setup claim-owner --https-port "$HTTPS_PORT")
-    [[ -n "$OWNER_LOGIN" ]] && CLAIM_ARGS+=(--tailscale-login "$OWNER_LOGIN")
-    (( ENABLE_TS == 1 )) && CLAIM_ARGS+=(--enable-tailscale)
-    $SUDO vesperctl "${CLAIM_ARGS[@]}" || log "Note: claim-owner skipped (already claimed or tailscale not ready yet)."
-  fi
 elif (( SPOKE_MODE == 1 )); then
   log "Configuring Spoke sync to Hub (${HUB_URL}) as '${DEVICE_NAME}'..."
   $SUDO install -d -m 755 /etc/vesper
@@ -135,16 +129,13 @@ fi
 
 log "Vesper ${VERSION} installed and running!"
 if (( HUB_MODE == 1 )); then
-  printf '\nHeadless Vesper Hub (%s) is ready!\n' "$DEVICE_NAME"
-  printf 'Next steps on this server:\n'
-  printf '  1. Set Parent PIN:               vesperctl pin set\n'
-  if (( ENABLE_TS == 0 )); then
-    printf '  2. Expose via Tailscale Serve:   vesperctl setup claim-owner --enable-tailscale\n'
-    printf '     (or Home Wi-Fi LAN):          vesperctl setup lan --enable\n'
-  fi
-  printf '  3. Connect a Parent Desktop:     vesperctl token create "Parent Desktop"\n'
-  printf '     Then on your parent PC:       vesperctl login <hub-url>\n'
-  printf '  4. Migrating an existing Hub?    vesperctl hub import <backup.vesper>\n'
+  # Asks for the Parent PIN in this terminal, then prints the address to open on a phone.
+  HUB_ARGS=(--https-port "$HTTPS_PORT")
+  [[ -z "$OWNER_LOGIN" ]] || HUB_ARGS+=(--owner "$OWNER_LOGIN")
+  (( ENABLE_TS == 0 )) || HUB_ARGS+=(--tailscale)
+  TERMINAL=/dev/null
+  if { : </dev/tty; } 2>/dev/null; then TERMINAL=/dev/tty; fi
+  $SUDO vesperctl setup hub "${HUB_ARGS[@]}" <"$TERMINAL" || log "Vesper is installed. The message above says what is left to do."
 elif (( SPOKE_MODE == 1 )); then
   printf '\nThis kid machine (%s) is paired to %s.\nVerify sync with: vesperctl sync status\n' "$DEVICE_NAME" "$HUB_URL"
 else
