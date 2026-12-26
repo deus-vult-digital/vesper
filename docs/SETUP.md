@@ -231,6 +231,8 @@ If the installer stops before the Hub has an owner, run `sudo vesperctl setup hu
 
 Options: `--owner <tailscale-login>` when the server isn't signed in to Tailscale as the parent (for example, a tagged server), `--tailscale` to never fall back to home Wi-Fi, `--https-port` and `--name`.
 
+In a script with no terminal, use `--tailscale`. When Tailscale is ready, the installer then finishes without a PIN, and tells you to set one with `vesperctl pin set`. Without `--tailscale` it installs Vesper but sets nothing up, because home Wi-Fi needs the PIN.
+
 From a source or release tarball, pass `--headless` to `sudo ./packaging/install.sh --headless`. When running with `--headless`, `vesperd` skips desktop theme watching and `vesperctl doctor` treats local PAM and local child accounts as unnecessary because kids are enforced on their Spokes.
 
 ### Parent Access on a Separate Desktop (Omarchy Bar, `vesper-console`, `vesperctl`)

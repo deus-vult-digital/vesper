@@ -17,7 +17,7 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     }
     let mut status = send(socket, Request::GetSetupStatus).await?;
     if let Some(o) = &status.owner {
-        return Err(format!("this Hub already belongs to {}, so nothing was changed. To change how it opens, use Setup → Access & Security in the console", o.display_name));
+        return Err(format!("this Hub already belongs to {}, so nothing was changed. To change how it opens, use Setup → Access & Security in the console, or run: vesperctl setup lan --enable", o.display_name));
     }
 
     // Check everything a parent may have to fix before the Hub gets an owner, so they can run this again.
@@ -32,7 +32,10 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     if !by_tailscale && status.web_access.lan_urls.is_empty() {
         return Err("this computer has no home network address. Connect it, then run: sudo vesperctl setup hub".to_string());
     }
-    if !status.pin_configured && !choose_pin(socket).await? {
+    // An unattended install asks for Tailscale by name and has nobody to type a PIN, which Tailscale doesn't need.
+    let unattended = tailscale_only && !std::io::stdin().is_terminal();
+    let has_pin = status.pin_configured || choose_pin(socket).await?;
+    if !has_pin && !unattended {
         println!("\nNothing is set up yet. Import the old Hub with: vesperctl hub import <file>\nOr start fresh with: sudo vesperctl setup hub");
         return Ok(());
     }
@@ -47,6 +50,9 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
         status = send(socket, Request::GetSetupStatus).await?;
         if let (Ok(()), Some(url)) = (&served, &status.tailscale.serve_url) {
             println!("\nYour Vesper Hub is ready. On a phone or computer signed in to Tailscale as {login}, open:\n\n  {url}\n\nThat Tailscale account opens the parent console, so don't sign a child's device in with it.");
+            if !has_pin {
+                println!("No Parent PIN is set, so you can't give extra time on a child's screen yet. To set one, run: vesperctl pin set");
+            }
             return Ok(());
         }
         let problem = format!("Tailscale can't open the console yet{}. To try again later, run: vesperctl setup tailscale", served.err().map_or_else(String::new, |e| format!(": {e}")));

@@ -988,4 +988,14 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
   assert.equal(state().lan, false, 'Home Wi-Fi stays closed when Tailscale works');
   const whenOpened = JSON.parse(fs.readFileSync(path.join(fresh.dir, 'lib/serve-on'), 'utf8')).data.payload;
   assert.equal(whenOpened.owner.tailscale_login, OWNER, 'the parent is known before Tailscale lets anyone in');
+
+  // An install script with no terminal reads the PIN from /dev/null.
+  await start('unattended-hub');
+  fs.writeFileSync(path.join(fresh.dir, 'bin/tailscale'), FAKE_TAILSCALE, { mode: 0o755 });
+  assert.match(setup('', []).out, /Nothing is set up yet/, 'without --tailscale it still needs a PIN');
+  assert.equal(state().owner, undefined);
+  const unattended = setup('', ['--owner', 'robin@example.com', '--tailscale']);
+  assert.equal(unattended.code, 0, unattended.err);
+  assert.match(unattended.out, /as robin@example\.com, open:\s+https:\/\/new-hub[\s\S]*No Parent PIN is set/);
+  assert.deepEqual([state().login, state().pin, state().lan], ['robin@example.com', false, false]);
 });
