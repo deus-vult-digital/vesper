@@ -942,7 +942,7 @@ case "$*" in
 esac
 `;
 
-test('a new Hub asks only for a PIN, prints the address to open, and is set up once', async () => {
+test('a new Hub asks only for a PIN, prints the address to open, and is set up once', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no setup command' }, async () => {
   hub.refused('root', ['setup', 'hub', '--owner', 'robin@example.com'], /already belongs to/);
   await hub.stop();
   const start = async (name) => {
