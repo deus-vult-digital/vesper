@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.4] — 2026-12-26
+
+Update the Hub, the children's laptops and parents' own computers, in any order.
+
+**Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub. A permanent key is planned, and tablets are best updated once it is in use.
+
 ### Added
 - **One search box for every limit (`web/app.js`)**: type the name of a game, app or website in **Rules** and click **30m**, **1h**, **Block** or **Allow**. It saves at once, with **Undo**.
   - It finds apps on the kids' devices, groups such as all games or social media sites, well-known games before they are installed, and any web address.
