@@ -2042,6 +2042,7 @@ fn print_human(data: &ResponseData) {
         ResponseData::WebTicket { url, .. } => println!("{url}"),
         ResponseData::HubPairing { hub_url, lan_hub_url, sync_token } => print_hub_pairing(hub_url.as_deref(), lan_hub_url.as_deref(), sync_token, "kids-pc", &[], false),
         ResponseData::SyncDeviceRemoved { device_id } => println!("Removed synced Spoke device '{device_id}'."),
+        ResponseData::DeviceChildConfirmed { device_id, username } => println!("'{device_id}' now fully manages {username}."),
         ResponseData::FamilyLockUpdated { locked, count } => println!("{} {count} child account(s).", if *locked { "Paused" } else { "Resumed" }),
         ResponseData::FocusModeUpdated { username, focus } => {
             if focus.active {
@@ -2979,6 +2980,8 @@ mod tests {
                             active_users: vec![],
                             local_users: vec![],
                             gliff_ready: false,
+                            own_key: false,
+                            unconfirmed_children: vec![],
                         }],
                         redirect_hub_url: None,
                     });

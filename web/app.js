@@ -3331,15 +3331,28 @@
             : null
         ), true),
       ...(devices.length === 0 ? [] : [
+        (() => {
+          const older = devices.filter((d) => d.role !== "hub" && !d.own_key);
+          return older.length === 0 ? null : el("div", { class: "kid-sub mb-8" },
+            `${older.length} older ${older.length === 1 ? "device still uses" : "devices still use"} the shared household key: `
+            + older.map((d) => `${d.device_name} (v${d.version}, last seen ${fmtAuditTime(d.last_seen)})`).join(", ")
+            + ". Computers move to their own key by themselves once they run a current version"
+            + (older.some((d) => d.platform && d.platform !== "linux") ? "; tablets move when you pair them again." : "."));
+        })(),
         ...devices.map((d) => {
           const enrolledNames = new Set(kids.map((k) => k.status.child.username));
           const ownerU = (owner?.username || "").toLowerCase();
           const newUsers = (d.local_users || []).filter((u) => u.username && !enrolledNames.has(u.username) && u.username.toLowerCase() !== ownerU);
           return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
             el("div", null, el("div", { class: "row-title" }, d.device_name),
+              d.unconfirmed_children?.length ? el("div", { class: "kid-sub" }, `Waiting for your OK: ${d.unconfirmed_children.map((n) => kids.find((k) => k.status.child.username === n)?.status.child.display_name || n).join(", ")}. Limits already apply here; usage, requests and unlocks from this computer wait until you allow them.`) : null,
               el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.platform && d.platform !== "linux" ? ` · ${d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)}` : ""}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
             el("div", { class: "btn-row gap-6" },
               ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset))),
+              ...(d.unconfirmed_children || []).map((name) => {
+                const label = kids.find((k) => k.status.child.username === name)?.status.child.display_name || name;
+                return btn(`Allow ${label} here`, "hot sm", () => act("POST", `/api/sync/devices/${enc(d.device_id)}/children`, { username: name }, `${d.device_name} now manages ${label}`));
+              }),
               d.platform && d.platform !== "linux" ? makePill("plan", d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)) : null,
               d.gliff_ready ? makePill("ok", "Gliff") : null,
               makePill(d.online ? "ok" : "", d.online ? "Online" : "Offline"),

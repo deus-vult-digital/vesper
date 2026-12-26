@@ -1235,6 +1235,10 @@ async fn route_api(
             run(Request::SetSpokeRedirect { new_hub_url: opt!(v, "new_hub_url") })
         }
         ("DELETE", ["api", "sync", "devices", id]) => run(Request::RemoveSyncDevice { device_id: (*id).to_string() }),
+        ("POST", ["api", "sync", "devices", id, "children"]) => {
+            let v = json_body!();
+            run(Request::ConfirmDeviceChild { device_id: (*id).to_string(), username: field!(v, "username") })
+        }
         ("GET", ["api", "tokens"]) => run(Request::ListGuardianTokens),
         ("POST", ["api", "tokens"]) => {
             let v = json_body!();

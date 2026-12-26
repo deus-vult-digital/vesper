@@ -263,6 +263,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetLanWeb { .. }
         | Request::PrepareHubPairing
         | Request::RemoveSyncDevice { .. }
+        | Request::ConfirmDeviceChild { .. }
         | Request::RotateSyncToken
         | Request::LockAllChildren { .. }
         | Request::UnlockAllChildren

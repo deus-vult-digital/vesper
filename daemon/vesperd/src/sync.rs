@@ -1505,9 +1505,29 @@ mod tests {
         assert_eq!(seen, [("alex", true), ("sam", false)], "a child the device reports gets limits only; others nothing");
         assert_eq!((domains("alex"), domains("sam")), (1, 0), "what the device reports for an unconfirmed child is held back");
 
+        // The Console lists the child as waiting, and one confirmation lets the laptop manage it fully.
+        hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()], None).unwrap();
+        let key = hub.lock_store().active_device_key("laptop-a").unwrap().unwrap();
+        assert!(hub.lock_store().confirm_device_key(&key.id, "laptop-a", Utc::now()).unwrap());
+        let mut beat = build_spoke_heartbeat(&spoke);
+        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into() }];
+        handle_hub_heartbeat(&hub, beat.clone(), Some(&key.children)).unwrap();
+        let waiting = || {
+            let devices = hub.lock_store().list_sync_devices(Utc::now()).unwrap();
+            let d = devices.iter().find(|d| d.device_id == "laptop-a").unwrap();
+            (d.own_key, d.unconfirmed_children.clone())
+        };
+        assert_eq!(waiting(), (true, vec!["sam".to_string()]));
+        let confirm = Request::ConfirmDeviceChild { device_id: "laptop-a".into(), username: "sam".into() };
+        assert!(matches!(hub.handle_request(&admin, confirm), Response::Ok { .. }));
+        assert_eq!(waiting(), (true, vec![]));
+        let key = hub.lock_store().active_device_key("laptop-a").unwrap().unwrap();
+        let reply = handle_hub_heartbeat(&hub, beat, Some(&key.children)).unwrap();
+        assert!(reply.children.iter().any(|b| b.username == "sam" && b.local_ai.enabled));
+        assert_eq!(domains("sam"), 1);
+
         let reply = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
         assert_eq!(reply.children.len(), 3, "the household key still sees every child");
-        assert_eq!(domains("sam"), 1);
     }
 
     #[test]

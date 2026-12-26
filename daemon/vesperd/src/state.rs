@@ -1447,6 +1447,7 @@ impl DaemonState {
             Request::SetLanWeb { enabled, port } => self.handle_set_lan_web(peer, enabled, port),
             Request::PrepareHubPairing => self.handle_prepare_hub_pairing(peer),
             Request::RemoveSyncDevice { device_id } => self.handle_remove_sync_device(peer, &device_id),
+            Request::ConfirmDeviceChild { device_id, username } => self.handle_confirm_device_child(peer, &device_id, &username),
             Request::RotateSyncToken => self.handle_rotate_sync_token(peer),
             Request::LockAllChildren { minutes, reason } => self.handle_lock_all_children(peer, minutes, reason),
             Request::UnlockAllChildren => self.handle_unlock_all_children(peer),
@@ -3872,6 +3873,30 @@ impl DaemonState {
             Ok(false) => Response::err(ErrorCode::NotFound, format!("synced device '{clean}' not found")),
             Err(e) => db_err(e),
         }
+    }
+
+    fn handle_confirm_device_child(&self, peer: &PeerIdentity, device_id: &str, username: &str) -> Response {
+        let store = self.lock_store();
+        let Some(key) = store.active_device_key(device_id.trim()).ok().flatten().filter(|k| k.confirmed_at.is_some()) else {
+            return Response::err(ErrorCode::NotFound, "this device syncs with the household key, which already sees every child");
+        };
+        let Some(child) = store.get_child_by_username(username.trim()).ok().flatten() else {
+            return Response::err(ErrorCode::NotFound, format!("no child named '{}'", username.trim()));
+        };
+        let mut children = key.children.clone();
+        if !children.contains(&child.username) {
+            children.push(child.username.clone());
+        }
+        if let Err(e) = store.set_device_key_children(&key.id, &children) {
+            return db_err(e);
+        }
+        let _ = store.append_audit(
+            AuditSeverity::Info,
+            &peer.username,
+            "device_child_confirmed",
+            &format!("let '{}' fully manage {}", key.device_name, child.display_name),
+        );
+        Response::ok(ResponseData::DeviceChildConfirmed { device_id: device_id.trim().to_string(), username: child.username })
     }
 
     fn handle_rotate_sync_token(&self, peer: &PeerIdentity) -> Response {

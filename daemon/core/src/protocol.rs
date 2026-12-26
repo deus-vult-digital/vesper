@@ -374,6 +374,12 @@ pub struct DeviceRecord {
     pub local_users: Vec<CandidateAccount>,
     #[serde(default)]
     pub gliff_ready: bool,
+    /// The device syncs with its own key rather than the household's shared one.
+    #[serde(default)]
+    pub own_key: bool,
+    /// Children it reports that a parent has not confirmed for it; it gets only their limits.
+    #[serde(default)]
+    pub unconfirmed_children: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1795,6 +1801,11 @@ pub enum Request {
     RemoveSyncDevice {
         device_id: String,
     },
+    /// Admin lets a device with its own key fully manage a child it reports.
+    ConfirmDeviceChild {
+        device_id: String,
+        username: String,
+    },
     /// Admin rotates the Hub sync token (invalidating previous tokens) and returns fresh pairing info.
     RotateSyncToken,
 
@@ -2100,6 +2111,10 @@ pub enum ResponseData {
     },
     SyncDeviceRemoved {
         device_id: String,
+    },
+    DeviceChildConfirmed {
+        device_id: String,
+        username: String,
     },
     FamilyLockUpdated {
         locked: bool,

@@ -1379,7 +1379,7 @@ impl Store {
     }
 
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
-        self.query_vec(
+        let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1398,9 +1398,19 @@ impl Store {
                     active_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
                     local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     gliff_ready: r.get::<_, i64>(10)? != 0,
+                    own_key: false,
+                    unconfirmed_children: Vec::new(),
                 })
             },
-        )
+        )?;
+        let children: Vec<String> = self.list_children()?.into_iter().map(|c| c.username).collect();
+        for d in &mut devices {
+            let Some(key) = self.active_device_key(&d.device_id)?.filter(|k| k.confirmed_at.is_some()) else { continue };
+            d.own_key = true;
+            let reported = |name: &String| d.local_users.iter().any(|u| &u.username == name) || d.active_users.contains(name);
+            d.unconfirmed_children = children.iter().filter(|c| !key.children.contains(c) && reported(c)).cloned().collect();
+        }
+        Ok(devices)
     }
 
     pub fn upsert_remote_usage(&self, username: &str, device_id: &str, date: &str, active_secs: u64, idle_secs: u64) -> DbResult<()> {

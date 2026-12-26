@@ -100,9 +100,9 @@ function buildFixture() {
       role: 'hub', device_id: 'hub-desktop', device_name: 'Living Room Hub',
       redirect_hub_url: null,
       devices: [
-        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }] },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }] },
-        { device_id: 'leo-tablet', device_name: 'leo-tablet', platform: 'android', version: '0.11.1', online: true, gliff_ready: false, active_users: ['leo'], local_users: [{ username: 'leo', display_name: 'Leo' }] },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }, { username: 'maya', display_name: 'Maya' }], own_key: true, unconfirmed_children: ['maya'] },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }], own_key: true },
+        { device_id: 'leo-tablet', device_name: 'leo-tablet', role: 'spoke', platform: 'android', version: '0.11.1', last_seen: iso(3), online: true, gliff_ready: false, active_users: ['leo'], local_users: [{ username: 'leo', display_name: 'Leo' }] },
       ],
       unclaimed: [],
     },
@@ -1269,6 +1269,10 @@ async function main() {
     await cdp.eval(`window.location.hash = '#settings/maint'`);
     await cdp.waitFor(() => document.querySelector('#sec-settings-maint .divider') !== null);
     await submit('#sec-settings-computers', '+ Add Computer');
+    const computers = await cdp.eval(`document.querySelector('#sec-settings-computers').textContent`);
+    assert.match(computers, /1 older device still uses the shared household key: leo-tablet \(v0\.11\.1, last seen /);
+    assert.match(computers, /Waiting for your OK: Maya\./);
+    assert.deepEqual(await submit('#sec-settings-computers', 'Allow Maya here'), [['POST /api/sync/devices/alex-laptop/children', { username: 'maya' }]]);
     for (const [scope, label, confirm, request] of [
       ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
       ['#sec-settings-computers', 'Rotate Sync Token', 'Confirm Rotate Token', ['POST /api/sync/rotate-token', {}]],
