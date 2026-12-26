@@ -93,535 +93,505 @@ pub fn handle_hub_heartbeat(
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
 
-    let (
-        parent_pin_hash,
-        bundles,
-        newly_imported_requests,
-        updated_maint_jobs,
-        pending_maint_jobs,
-        remote_keys,
-        local_ai_host,
-        acked_pin_unlock_ids,
-        resolved_requests,
-        acked_bank_redemption_ids,
-        acked_maint_job_ids,
-        status_changed_uids,
-        status_events,
-    ) = {
-        let store = state.lock_store();
+    let store = state.lock_store();
 
-        store
-            .upsert_sync_device(
-                req.device_id.trim(),
-                req.device_name.trim(),
-                SyncRole::Spoke,
-                req.version.trim(),
-                now,
-            )
-            .map_err(|e| e.to_string())?;
-        let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
-        let apps_opt = if req.installed_apps.is_empty() {
-            None
-        } else {
-            Some(req.installed_apps.as_slice())
-        };
-        let local_users_opt = if req.local_users.is_empty() {
-            None
-        } else {
-            Some(req.local_users.as_slice())
-        };
-        let _ = store.upsert_sync_device_meta(
+    store
+        .upsert_sync_device(
             req.device_id.trim(),
-            req.ssh_host.as_deref(),
-            req.lan_ip.as_deref(),
-            &req.active_users,
-            local_users_opt,
-            req.gliff_ready,
-            apps_opt,
-        );
+            req.device_name.trim(),
+            SyncRole::Spoke,
+            req.version.trim(),
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
+    let apps_opt = if req.installed_apps.is_empty() {
+        None
+    } else {
+        Some(req.installed_apps.as_slice())
+    };
+    let local_users_opt = if req.local_users.is_empty() {
+        None
+    } else {
+        Some(req.local_users.as_slice())
+    };
+    let _ = store.upsert_sync_device_meta(
+        req.device_id.trim(),
+        req.ssh_host.as_deref(),
+        req.lan_ip.as_deref(),
+        &req.active_users,
+        local_users_opt,
+        req.gliff_ready,
+        apps_opt,
+    );
 
-        // Persist spoke maintenance capabilities & pending update counts.
-        if let Some(mut st) = req.maint_status {
-            st.device_id = req.device_id.trim().to_string();
-            st.device_name = req.device_name.trim().to_string();
-            st.platform = req.platform;
-            st.is_local = false;
-            st.online = true;
-            let _ = store.upsert_device_maint_status(&st);
+    // Persist spoke maintenance capabilities & pending update counts.
+    if let Some(mut st) = req.maint_status {
+        st.device_id = req.device_id.trim().to_string();
+        st.device_name = req.device_name.trim().to_string();
+        st.platform = req.platform;
+        st.is_local = false;
+        st.online = true;
+        let _ = store.upsert_device_maint_status(&st);
+    }
+
+    // Merge progress/results for maintenance jobs originally queued on this Hub for this spoke.
+    let mut updated_maint_jobs = Vec::new();
+    let mut acked_maint_job_ids = Vec::new();
+    for remote_job in &req.maint_job_updates {
+        if remote_job.device_id != req.device_id.trim() {
+            continue;
         }
-
-        // Merge progress/results for maintenance jobs originally queued on this Hub for this spoke.
-        let mut updated_jobs = Vec::new();
-        let mut acked_maint_job_ids = Vec::new();
-        for remote_job in &req.maint_job_updates {
-            if remote_job.device_id != req.device_id.trim() {
-                continue;
+        let is_terminal = matches!(
+            remote_job.status,
+            MaintJobStatus::Succeeded | MaintJobStatus::Failed
+        );
+        let Ok(Some(existing)) = store.get_maint_job(&remote_job.id) else {
+            // Ack orphaned terminal jobs so the Spoke stops resending them indefinitely.
+            if is_terminal {
+                acked_maint_job_ids.push(remote_job.id.clone());
             }
-            let is_terminal = matches!(
+            continue;
+        };
+        if existing.device_id != req.device_id.trim() {
+            continue;
+        }
+        if existing.status != remote_job.status || existing.log_tail != remote_job.log_tail {
+            let transitioned_done = is_terminal && existing.status != remote_job.status;
+            if let Ok(saved) = store.update_maint_job(
+                &remote_job.id,
                 remote_job.status,
-                MaintJobStatus::Succeeded | MaintJobStatus::Failed
-            );
-            let Ok(Some(existing)) = store.get_maint_job(&remote_job.id) else {
-                // Ack orphaned terminal jobs so the Spoke stops resending them indefinitely.
+                remote_job.exit_code,
+                remote_job.summary.as_deref(),
+                &remote_job.log_tail,
+                remote_job.started_at,
+                remote_job.finished_at,
+            ) {
+                if transitioned_done {
+                    let _ = store.append_audit(
+                        if saved.status == MaintJobStatus::Succeeded {
+                            AuditSeverity::Info
+                        } else {
+                            AuditSeverity::Warn
+                        },
+                        &saved.requested_by,
+                        if saved.status == MaintJobStatus::Succeeded {
+                            "maint_job_succeeded"
+                        } else {
+                            "maint_job_failed"
+                        },
+                        &format!(
+                            "{} on {}: {}",
+                            describe_job_action(&saved),
+                            saved.device_name,
+                            saved.summary.as_deref().unwrap_or("completed")
+                        ),
+                    );
+                }
                 if is_terminal {
                     acked_maint_job_ids.push(remote_job.id.clone());
                 }
-                continue;
-            };
-            if existing.device_id != req.device_id.trim() {
-                continue;
+                updated_maint_jobs.push(saved);
             }
-            if existing.status != remote_job.status || existing.log_tail != remote_job.log_tail {
-                let transitioned_done = is_terminal && existing.status != remote_job.status;
-                if let Ok(saved) = store.update_maint_job(
-                    &remote_job.id,
-                    remote_job.status,
-                    remote_job.exit_code,
-                    remote_job.summary.as_deref(),
-                    &remote_job.log_tail,
-                    remote_job.started_at,
-                    remote_job.finished_at,
-                ) {
-                    if transitioned_done {
-                        let _ = store.append_audit(
-                            if saved.status == MaintJobStatus::Succeeded {
-                                AuditSeverity::Info
-                            } else {
-                                AuditSeverity::Warn
-                            },
-                            &saved.requested_by,
-                            if saved.status == MaintJobStatus::Succeeded {
-                                "maint_job_succeeded"
-                            } else {
-                                "maint_job_failed"
-                            },
-                            &format!(
-                                "{} on {}: {}",
-                                describe_job_action(&saved),
-                                saved.device_name,
-                                saved.summary.as_deref().unwrap_or("completed")
-                            ),
-                        );
-                    }
-                    if is_terminal {
-                        acked_maint_job_ids.push(remote_job.id.clone());
-                    }
-                    updated_jobs.push(saved);
-                }
-            } else if is_terminal {
-                acked_maint_job_ids.push(remote_job.id.clone());
-            }
+        } else if is_terminal {
+            acked_maint_job_ids.push(remote_job.id.clone());
         }
+    }
 
-        // Idempotently apply earned time-bank redemptions made on the spoke, capping each
-        // redemption to the Hub's available balance so concurrent Spokes cannot double-spend.
-        // This runs before the usage below is recorded, and as of the moment of redemption: minutes
-        // the child already played on this redemption must not be granted again.
-        let mut acked_bank_redemption_ids = Vec::new();
-        let mut status_changed_uids: HashSet<u32> = HashSet::new();
-        for red in req.bank_redemptions.iter().take(50) {
-            let red_id = red.id.trim();
-            if red_id.is_empty() || red_id.len() > 64 {
-                continue;
-            }
-            if red.minutes == 0 || red.minutes > MAX_GRANT_MINUTES {
-                acked_bank_redemption_ids.push(red_id.to_string());
-                continue;
-            }
-            let Ok(Some(child)) = store.get_child_by_username(red.username.trim()) else {
-                continue;
-            };
-            match store.record_bank_redemption(red, true) {
-                Ok(true) => {
-                    let Ok((granted_mins, remaining_mins)) =
-                        store.redeem_up_to_time_bank_mins(child.uid, red.minutes)
-                    else {
-                        continue;
-                    };
-                    if granted_mins > 0 {
-                        let redeemed_at = red.created_at.min(now).with_timezone(&Local);
-                        let reason = format!("Redeemed {granted_mins}m on {}", req.device_name);
-                        let _ = state.maybe_extend_downtime_for_grant(
-                            &store,
-                            &child,
-                            granted_mins,
-                            redeemed_at,
-                            "time_bank",
-                            Some(reason.clone()),
-                        );
-                        let effective_mins = state.effective_screen_time_grant_mins(
-                            &store,
-                            &child,
-                            granted_mins,
-                            redeemed_at,
-                        );
-                        let expires_at = end_of_local_day_utc(redeemed_at)
-                            .max(redeemed_at.to_utc() + chrono::Duration::minutes(i64::from(granted_mins)));
-                        let grant = Grant {
-                            id: red_id.to_string(),
-                            child_uid: child.uid,
-                            kind: GrantKind::ScreenTime,
-                            target: None,
-                            delta_mins: effective_mins,
-                            expires_at,
-                            granted_by: "time_bank".to_string(),
-                            reason: Some(reason),
-                            created_at: red.created_at,
-                        };
-                        let _ = store.insert_synced_grant(child.uid, &grant);
-                        let detail = if granted_mins < red.minutes {
-                            format!(
-                                "synced {}m bank redemption from {} (capped from {}m; {}m left in bank)",
-                                granted_mins, req.device_name, red.minutes, remaining_mins
-                            )
-                        } else {
-                            format!(
-                                "synced {}m bank redemption from {} ({}m left in bank)",
-                                granted_mins, req.device_name, remaining_mins
-                            )
-                        };
-                        let _ = store.append_audit(
-                            AuditSeverity::Info,
-                            &child.username,
-                            "time_bank_synced",
-                            &detail,
-                        );
-                        status_changed_uids.insert(child.uid);
-                    } else {
-                        let _ = store.append_audit(
-                            AuditSeverity::Warn,
-                            &child.username,
-                            "time_bank_redemption_rejected",
-                            &format!(
-                                "rejected {}m bank redemption from {} (0m available in time bank)",
-                                red.minutes, req.device_name
-                            ),
-                        );
-                    }
-                    acked_bank_redemption_ids.push(red_id.to_string());
-                }
-                Ok(false) => {
-                    acked_bank_redemption_ids.push(red_id.to_string());
-                }
-                Err(_) => {}
-            }
+    // Idempotently apply earned time-bank redemptions made on the spoke, capping each
+    // redemption to the Hub's available balance so concurrent Spokes cannot double-spend.
+    // This runs before the usage below is recorded, and as of the moment of redemption: minutes
+    // the child already played on this redemption must not be granted again.
+    let mut acked_bank_redemption_ids = Vec::new();
+    let mut status_changed_uids: HashSet<u32> = HashSet::new();
+    for red in req.bank_redemptions.iter().take(50) {
+        let red_id = red.id.trim();
+        if red_id.is_empty() || red_id.len() > 64 {
+            continue;
         }
-
-        // Record remote device's reported usage for today.
-        for u in &req.usage_today {
-            if u.date == today_s {
-                let _ = store.upsert_remote_usage(
-                    &u.username,
-                    req.device_id.trim(),
-                    &u.date,
-                    u.active_secs,
-                    u.idle_secs,
-                );
-            }
+        if red.minutes == 0 || red.minutes > MAX_GRANT_MINUTES {
+            acked_bank_redemption_ids.push(red_id.to_string());
+            continue;
         }
-
-        // Record remote device's per-app usage for today (filtering out infra/plumbing keys
-        // in case a Spoke is still on an older release).
-        for au in &req.app_usage_today {
-            if au.usage.date == today_s
-                && !au.username.trim().is_empty()
-                && !au.usage.app_key.trim().is_empty()
-                && !crate::apps::is_ignored_app_key(&au.usage.app_key)
-            {
-                let _ = store.upsert_remote_app_usage(
-                    &au.username,
-                    req.device_id.trim(),
-                    &au.usage,
-                );
-            }
-        }
-
-        // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks).
-        let mut status_events = Vec::new();
-        for ev in req.recent_events.iter().take(25) {
-            let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
-            // A Hub restored from a backup sees old events again, so only the last day can alert.
-            if is_new && ev.action == "pin_unlock_failed" && ev.severity == AuditSeverity::Severe && now - ev.timestamp < chrono::Duration::days(1) {
-                status_events.push(Event::SecurityAlert {
-                    child_uid: store.get_child_by_username(&ev.actor).ok().flatten().map(|c| c.uid),
-                    severity: ev.severity,
-                    action: ev.action.clone(),
-                    message: format!("{} (on {})", ev.details, req.device_name),
-                });
-            }
-        }
-
-        // Record remote device's per-domain web usage and recent visited URLs.
-        // Bound per child (rather than a small flat cap across the whole heartbeat) so
-        // multi-kid Spokes do not starve later children's browsing history on the Hub.
-        let mut usage_per_child: HashMap<&str, usize> = HashMap::new();
-        for wu in req.web_usage_today.iter().take(600) {
-            let uname = wu.username.trim();
-            if wu.usage.date == today_s && !uname.is_empty() && !wu.usage.domain.trim().is_empty() {
-                let count = usage_per_child.entry(uname).or_insert(0);
-                if *count < 40 {
-                    *count += 1;
-                    let _ = store.upsert_remote_web_usage(uname, req.device_id.trim(), &wu.usage);
-                }
-            }
-        }
-        let mut visits_per_child: HashMap<&str, usize> = HashMap::new();
-        for wv in req.recent_web_visits.iter().take(800) {
-            let uname = wv.username.trim();
-            if !uname.is_empty() && !wv.visit.url.trim().is_empty() {
-                let count = visits_per_child.entry(uname).or_insert(0);
-                if *count < 50 {
-                    *count += 1;
-                    let _ = store.upsert_remote_web_visit(uname, req.device_id.trim(), &wv.visit);
-                }
-            }
-        }
-
-        // Idempotently import pending requests created on the spoke while enforcing the
-        // Hub's authoritative rate limits (at most one pending request per child, and no
-        // new requests until 10m before an approved grant expires). Return Hub-side
-        // resolutions (including rate-limit rejections) so the Spoke clears them locally.
-        let now_local = Local::now();
-        let mut imported = Vec::new();
-        let mut resolved_requests = Vec::new();
-        let mut seen_resolved_ids: HashSet<String> = HashSet::new();
-        for pending in req.pending_requests.iter().take(50) {
-            let Ok(Some(child)) = store.get_child_by_username(&pending.username) else {
-                continue;
-            };
-            if let Ok(Some(hub_req)) = store.get_request(&pending.id) {
-                if hub_req.status != RequestStatus::Pending
-                    && seen_resolved_ids.insert(hub_req.id.clone())
-                {
-                    resolved_requests.push(SyncedRequestResolution {
-                        id: hub_req.id,
-                        status: hub_req.status,
-                        resolved_at: hub_req.resolved_at,
-                        resolved_by: hub_req.resolved_by,
-                    });
-                }
-                continue;
-            }
-            let eligibility = state.evaluate_child_request_eligibility(&store, &child, now_local);
-            if !eligibility.allowed {
-                let reason = eligibility
-                    .message
-                    .as_deref()
-                    .unwrap_or("request rate limit active");
-                let _ = store.append_audit(
-                    AuditSeverity::Info,
-                    &pending.username,
-                    "request_rate_limited",
-                    &format!(
-                        "rejected synced request {} (+{}m) from {}: {reason}",
-                        pending.id, pending.requested_mins, req.device_name
-                    ),
-                );
-                if seen_resolved_ids.insert(pending.id.clone()) {
-                    resolved_requests.push(SyncedRequestResolution {
-                        id: pending.id.clone(),
-                        status: RequestStatus::Expired,
-                        resolved_at: Some(now),
-                        resolved_by: Some("rate-limit".to_string()),
-                    });
-                }
-                continue;
-            }
-            if store.upsert_synced_request(child.uid, pending).unwrap_or(false) {
-                let _ = store.append_audit(
-                    AuditSeverity::Info,
-                    &pending.username,
-                    "request_synced",
-                    &format!(
-                        "synced request {} (+{}m) from {}",
-                        pending.id, pending.requested_mins, req.device_name
-                    ),
-                );
-                imported.push(pending.clone());
-            }
-        }
-
-        // Idempotently apply local Parent PIN unlocks made on the spoke so the Hub persists
-        // their grants (and clears matching manual locks) instead of overwriting them on sync.
-        let mut acked_pin_unlock_ids = Vec::new();
-        let max_expiry = now + chrono::Duration::hours(48);
-        let max_delta = MAX_GRANT_MINUTES.saturating_mul(2);
-        for unlock in req.pin_unlocks.iter().take(25) {
-            let unlock_id = unlock.id.trim();
-            if unlock_id.is_empty() || unlock_id.len() > 64 || unlock.username.trim().is_empty() {
-                continue;
-            }
-            let Ok(Some(child)) = store.get_child_by_username(unlock.username.trim()) else {
-                continue;
-            };
-            match store.record_spoke_pin_unlock(unlock, true) {
-                Ok(true) => {
-                    for g in unlock.grants.iter().take(5) {
-                        let gid = g.id.trim();
-                        if gid.is_empty()
-                            || gid.len() > 64
-                            || g.expires_at <= now
-                            || g.expires_at > max_expiry
-                            || g.delta_mins == 0
-                            || g.delta_mins > max_delta
-                        {
-                            continue;
-                        }
-                        if !matches!(
-                            g.kind,
-                            GrantKind::ScreenTime | GrantKind::DowntimeBypass | GrantKind::AppUnlock
-                        ) {
-                            continue;
-                        }
-                        let clean_target = g
-                            .target
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty())
-                            .map(|t| t.chars().take(MAX_TEXT_LEN).collect::<String>());
-                        if g.kind == GrantKind::AppUnlock && clean_target.is_none() {
-                            continue;
-                        }
-                        let clean_reason = g
-                            .reason
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|r| !r.is_empty())
-                            .map(|r| r.chars().take(MAX_TEXT_LEN).collect::<String>())
-                            .unwrap_or_else(|| format!("Parent PIN unlock on {}", req.device_name));
-                        let sanitized = Grant {
-                            id: gid.to_string(),
-                            child_uid: child.uid,
-                            kind: g.kind,
-                            target: clean_target,
-                            delta_mins: g.delta_mins,
-                            expires_at: g.expires_at,
-                            granted_by: "local-pin".to_string(),
-                            reason: Some(clean_reason),
-                            created_at: g.created_at,
-                        };
-                        let _ = store.insert_synced_grant(child.uid, &sanitized);
-                    }
-                    if unlock.cleared_manual_lock_until.is_some()
-                        && child.manual_lock_until == unlock.cleared_manual_lock_until
-                    {
-                        let _ = store.set_manual_lock(child.uid, None);
-                    }
-                    status_changed_uids.insert(child.uid);
-                    acked_pin_unlock_ids.push(unlock_id.to_string());
-                }
-                Ok(false) => {
-                    acked_pin_unlock_ids.push(unlock_id.to_string());
-                }
-                Err(_) => {}
-            }
-        }
-
-        // Spokes before 0.16.0 do not know these rule types, and reject the whole response over one of them.
-        let lacks_mobile_app_rules = is_newer_semver("0.16.0", &req.version);
-        let children = store.list_children().map_err(|e| e.to_string())?;
-        let mut bundles = Vec::with_capacity(children.len());
-        for child in children {
-            if status_changed_uids.contains(&child.uid)
-                && let Some(ev) = state.build_child_status_event(&store, &child)
-            {
-                status_events.push(ev);
-            }
-            let schedules = store.get_schedules(child.uid).unwrap_or_default();
-            let mut app_rules = store.list_app_rules(child.uid).unwrap_or_default();
-            if lacks_mobile_app_rules {
-                app_rules.retain(|r| !matches!(r.match_type, AppMatchType::AndroidPackage | AppMatchType::AppleBundleId));
-            }
-            let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
-            let active_grants = store.active_grants(child.uid, now).unwrap_or_default();
-
-            // Other-devices usage for THIS spoke = Hub's own local usage + all OTHER spokes' usage.
-            let hub_local = store.active_secs_on_date(child.uid, today).unwrap_or(0);
-            let other_spokes = store
-                .other_devices_active_secs(&child.username, req.device_id.trim(), today)
-                .unwrap_or(0);
-            let other_devices_active_secs = hub_local.saturating_add(other_spokes);
-            let mut other_devices_app_usage = store
-                .pooled_app_usage_on_date(&child, today, req.device_id.trim())
-                .unwrap_or_default();
-            // One Fun time total for the other devices, with their websites, which are not sent on their own.
-            other_devices_app_usage.retain(|u| u.app_key != FUN_TIME_KEY);
-            let fun_secs = store.fun_time_used_secs(&child, today, req.device_id.trim());
-            if fun_secs > 0 {
-                other_devices_app_usage.push(AppUsageDay {
-                    date: today.format("%Y-%m-%d").to_string(), app_key: FUN_TIME_KEY.to_string(), app_label: "Fun time".to_string(),
-                    category: Some(FUN_TIME.to_string()), active_secs: fun_secs, blocked_attempts: 0,
-                });
-            }
-
-            let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
-            let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
-            let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
-            let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
-            let has_pending_request = store.pending_request_count(child.uid).unwrap_or(0) > 0;
-            let request_cooldown = state.active_request_cooldown_for_sync(&store, &child, now_local);
-            let holiday_date = store.get_child_holiday_date(child.uid).ok().flatten();
-            let day = if holiday_date.as_deref() == Some(today.format("%Y-%m-%d").to_string().as_str()) { chrono::Weekday::Sat } else { today.weekday() };
-            let mut bundle = ChildPolicyBundle {
-                username: child.username,
-                display_name: child.display_name,
-                enabled: child.enabled,
-                manual_lock_until: child.manual_lock_until,
-                schedules,
-                app_rules,
-                web_policy,
-                active_grants,
-                other_devices_active_secs,
-                remote_enabled: store.is_child_remote_enabled(child.uid).unwrap_or(false),
-                focus_until: if focus.active { focus.until } else { None },
-                focus_pause_budget: focus.active && focus.pause_budget,
-                focus_reason: if focus.active { focus.reason } else { None },
-                holiday_date,
-                focus_windows,
-                time_bank_mins,
-                web_rules,
-                other_devices_app_usage,
-                has_pending_request,
-                request_cooldown,
-                local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
-                fun_time: store.get_fun_time(child.uid),
-                fun_time_rule_ids: Vec::new(),
-            };
-            bundle.pack_fun_time(day);
-            bundles.push(bundle);
-        }
-
-        let pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
-        let pending_maint = store
-            .list_queued_maint_jobs_for_device(req.device_id.trim())
-            .unwrap_or_default();
-        let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
-        // Spokes report usage for every enrolled child, idle or not, so `usage_today` lists who
-        // is enrolled on this device. (`local_users` omits admin accounts.)
-        let device_has_local_ai_child = bundles
-            .iter()
-            .any(|b| b.local_ai.enabled && req.usage_today.iter().any(|u| u.username == b.username));
-        let local_ai_host = if req.platform == DevicePlatform::Linux && device_has_local_ai_child {
-            store.get_local_ai_host().ok().flatten()
-        } else {
-            None
+        let Ok(Some(child)) = store.get_child_by_username(red.username.trim()) else {
+            continue;
         };
-        (
-            pin_hash,
-            bundles,
-            imported,
-            updated_jobs,
-            pending_maint,
-            remote_keys,
-            local_ai_host,
-            acked_pin_unlock_ids,
-            resolved_requests,
-            acked_bank_redemption_ids,
-            acked_maint_job_ids,
-            status_changed_uids,
-            status_events,
-        )
+        match store.record_bank_redemption(red, true) {
+            Ok(true) => {
+                let Ok((granted_mins, remaining_mins)) =
+                    store.redeem_up_to_time_bank_mins(child.uid, red.minutes)
+                else {
+                    continue;
+                };
+                if granted_mins > 0 {
+                    let redeemed_at = red.created_at.min(now).with_timezone(&Local);
+                    let reason = format!("Redeemed {granted_mins}m on {}", req.device_name);
+                    let _ = state.maybe_extend_downtime_for_grant(
+                        &store,
+                        &child,
+                        granted_mins,
+                        redeemed_at,
+                        "time_bank",
+                        Some(reason.clone()),
+                    );
+                    let effective_mins = state.effective_screen_time_grant_mins(
+                        &store,
+                        &child,
+                        granted_mins,
+                        redeemed_at,
+                    );
+                    let expires_at = end_of_local_day_utc(redeemed_at)
+                        .max(redeemed_at.to_utc() + chrono::Duration::minutes(i64::from(granted_mins)));
+                    let grant = Grant {
+                        id: red_id.to_string(),
+                        child_uid: child.uid,
+                        kind: GrantKind::ScreenTime,
+                        target: None,
+                        delta_mins: effective_mins,
+                        expires_at,
+                        granted_by: "time_bank".to_string(),
+                        reason: Some(reason),
+                        created_at: red.created_at,
+                    };
+                    let _ = store.insert_synced_grant(child.uid, &grant);
+                    let detail = if granted_mins < red.minutes {
+                        format!(
+                            "synced {}m bank redemption from {} (capped from {}m; {}m left in bank)",
+                            granted_mins, req.device_name, red.minutes, remaining_mins
+                        )
+                    } else {
+                        format!(
+                            "synced {}m bank redemption from {} ({}m left in bank)",
+                            granted_mins, req.device_name, remaining_mins
+                        )
+                    };
+                    let _ = store.append_audit(
+                        AuditSeverity::Info,
+                        &child.username,
+                        "time_bank_synced",
+                        &detail,
+                    );
+                    status_changed_uids.insert(child.uid);
+                } else {
+                    let _ = store.append_audit(
+                        AuditSeverity::Warn,
+                        &child.username,
+                        "time_bank_redemption_rejected",
+                        &format!(
+                            "rejected {}m bank redemption from {} (0m available in time bank)",
+                            red.minutes, req.device_name
+                        ),
+                    );
+                }
+                acked_bank_redemption_ids.push(red_id.to_string());
+            }
+            Ok(false) => {
+                acked_bank_redemption_ids.push(red_id.to_string());
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Record remote device's reported usage for today.
+    for u in &req.usage_today {
+        if u.date == today_s {
+            let _ = store.upsert_remote_usage(
+                &u.username,
+                req.device_id.trim(),
+                &u.date,
+                u.active_secs,
+                u.idle_secs,
+            );
+        }
+    }
+
+    // Record remote device's per-app usage for today (filtering out infra/plumbing keys
+    // in case a Spoke is still on an older release).
+    for au in &req.app_usage_today {
+        if au.usage.date == today_s
+            && !au.username.trim().is_empty()
+            && !au.usage.app_key.trim().is_empty()
+            && !crate::apps::is_ignored_app_key(&au.usage.app_key)
+        {
+            let _ = store.upsert_remote_app_usage(
+                &au.username,
+                req.device_id.trim(),
+                &au.usage,
+            );
+        }
+    }
+
+    // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks).
+    let mut status_events = Vec::new();
+    for ev in req.recent_events.iter().take(25) {
+        let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
+        // A Hub restored from a backup sees old events again, so only the last day can alert.
+        if is_new && ev.action == "pin_unlock_failed" && ev.severity == AuditSeverity::Severe && now - ev.timestamp < chrono::Duration::days(1) {
+            status_events.push(Event::SecurityAlert {
+                child_uid: store.get_child_by_username(&ev.actor).ok().flatten().map(|c| c.uid),
+                severity: ev.severity,
+                action: ev.action.clone(),
+                message: format!("{} (on {})", ev.details, req.device_name),
+            });
+        }
+    }
+
+    // Record remote device's per-domain web usage and recent visited URLs.
+    // Bound per child (rather than a small flat cap across the whole heartbeat) so
+    // multi-kid Spokes do not starve later children's browsing history on the Hub.
+    let mut usage_per_child: HashMap<&str, usize> = HashMap::new();
+    for wu in req.web_usage_today.iter().take(600) {
+        let uname = wu.username.trim();
+        if wu.usage.date == today_s && !uname.is_empty() && !wu.usage.domain.trim().is_empty() {
+            let count = usage_per_child.entry(uname).or_insert(0);
+            if *count < 40 {
+                *count += 1;
+                let _ = store.upsert_remote_web_usage(uname, req.device_id.trim(), &wu.usage);
+            }
+        }
+    }
+    let mut visits_per_child: HashMap<&str, usize> = HashMap::new();
+    for wv in req.recent_web_visits.iter().take(800) {
+        let uname = wv.username.trim();
+        if !uname.is_empty() && !wv.visit.url.trim().is_empty() {
+            let count = visits_per_child.entry(uname).or_insert(0);
+            if *count < 50 {
+                *count += 1;
+                let _ = store.upsert_remote_web_visit(uname, req.device_id.trim(), &wv.visit);
+            }
+        }
+    }
+
+    // Idempotently import pending requests created on the spoke while enforcing the
+    // Hub's authoritative rate limits (at most one pending request per child, and no
+    // new requests until 10m before an approved grant expires). Return Hub-side
+    // resolutions (including rate-limit rejections) so the Spoke clears them locally.
+    let now_local = Local::now();
+    let mut newly_imported_requests = Vec::new();
+    let mut resolved_requests = Vec::new();
+    let mut seen_resolved_ids: HashSet<String> = HashSet::new();
+    for pending in req.pending_requests.iter().take(50) {
+        let Ok(Some(child)) = store.get_child_by_username(&pending.username) else {
+            continue;
+        };
+        if let Ok(Some(hub_req)) = store.get_request(&pending.id) {
+            if hub_req.status != RequestStatus::Pending
+                && seen_resolved_ids.insert(hub_req.id.clone())
+            {
+                resolved_requests.push(SyncedRequestResolution {
+                    id: hub_req.id,
+                    status: hub_req.status,
+                    resolved_at: hub_req.resolved_at,
+                    resolved_by: hub_req.resolved_by,
+                });
+            }
+            continue;
+        }
+        let eligibility = state.evaluate_child_request_eligibility(&store, &child, now_local);
+        if !eligibility.allowed {
+            let reason = eligibility
+                .message
+                .as_deref()
+                .unwrap_or("request rate limit active");
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &pending.username,
+                "request_rate_limited",
+                &format!(
+                    "rejected synced request {} (+{}m) from {}: {reason}",
+                    pending.id, pending.requested_mins, req.device_name
+                ),
+            );
+            if seen_resolved_ids.insert(pending.id.clone()) {
+                resolved_requests.push(SyncedRequestResolution {
+                    id: pending.id.clone(),
+                    status: RequestStatus::Expired,
+                    resolved_at: Some(now),
+                    resolved_by: Some("rate-limit".to_string()),
+                });
+            }
+            continue;
+        }
+        if store.upsert_synced_request(child.uid, pending).unwrap_or(false) {
+            let _ = store.append_audit(
+                AuditSeverity::Info,
+                &pending.username,
+                "request_synced",
+                &format!(
+                    "synced request {} (+{}m) from {}",
+                    pending.id, pending.requested_mins, req.device_name
+                ),
+            );
+            newly_imported_requests.push(pending.clone());
+        }
+    }
+
+    // Idempotently apply local Parent PIN unlocks made on the spoke so the Hub persists
+    // their grants (and clears matching manual locks) instead of overwriting them on sync.
+    let mut acked_pin_unlock_ids = Vec::new();
+    let max_expiry = now + chrono::Duration::hours(48);
+    let max_delta = MAX_GRANT_MINUTES.saturating_mul(2);
+    for unlock in req.pin_unlocks.iter().take(25) {
+        let unlock_id = unlock.id.trim();
+        if unlock_id.is_empty() || unlock_id.len() > 64 || unlock.username.trim().is_empty() {
+            continue;
+        }
+        let Ok(Some(child)) = store.get_child_by_username(unlock.username.trim()) else {
+            continue;
+        };
+        match store.record_spoke_pin_unlock(unlock, true) {
+            Ok(true) => {
+                for g in unlock.grants.iter().take(5) {
+                    let gid = g.id.trim();
+                    if gid.is_empty()
+                        || gid.len() > 64
+                        || g.expires_at <= now
+                        || g.expires_at > max_expiry
+                        || g.delta_mins == 0
+                        || g.delta_mins > max_delta
+                    {
+                        continue;
+                    }
+                    if !matches!(
+                        g.kind,
+                        GrantKind::ScreenTime | GrantKind::DowntimeBypass | GrantKind::AppUnlock
+                    ) {
+                        continue;
+                    }
+                    let clean_target = g
+                        .target
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.chars().take(MAX_TEXT_LEN).collect::<String>());
+                    if g.kind == GrantKind::AppUnlock && clean_target.is_none() {
+                        continue;
+                    }
+                    let clean_reason = g
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(|r| r.chars().take(MAX_TEXT_LEN).collect::<String>())
+                        .unwrap_or_else(|| format!("Parent PIN unlock on {}", req.device_name));
+                    let sanitized = Grant {
+                        id: gid.to_string(),
+                        child_uid: child.uid,
+                        kind: g.kind,
+                        target: clean_target,
+                        delta_mins: g.delta_mins,
+                        expires_at: g.expires_at,
+                        granted_by: "local-pin".to_string(),
+                        reason: Some(clean_reason),
+                        created_at: g.created_at,
+                    };
+                    let _ = store.insert_synced_grant(child.uid, &sanitized);
+                }
+                if unlock.cleared_manual_lock_until.is_some()
+                    && child.manual_lock_until == unlock.cleared_manual_lock_until
+                {
+                    let _ = store.set_manual_lock(child.uid, None);
+                }
+                status_changed_uids.insert(child.uid);
+                acked_pin_unlock_ids.push(unlock_id.to_string());
+            }
+            Ok(false) => {
+                acked_pin_unlock_ids.push(unlock_id.to_string());
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Spokes before 0.16.0 do not know these rule types, and reject the whole response over one of them.
+    let lacks_mobile_app_rules = is_newer_semver("0.16.0", &req.version);
+    let children = store.list_children().map_err(|e| e.to_string())?;
+    let mut bundles = Vec::with_capacity(children.len());
+    for child in children {
+        if status_changed_uids.contains(&child.uid)
+            && let Some(ev) = state.build_child_status_event(&store, &child)
+        {
+            status_events.push(ev);
+        }
+        let schedules = store.get_schedules(child.uid).unwrap_or_default();
+        let mut app_rules = store.list_app_rules(child.uid).unwrap_or_default();
+        if lacks_mobile_app_rules {
+            app_rules.retain(|r| !matches!(r.match_type, AppMatchType::AndroidPackage | AppMatchType::AppleBundleId));
+        }
+        let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
+        let active_grants = store.active_grants(child.uid, now).unwrap_or_default();
+
+        // Other-devices usage for THIS spoke = Hub's own local usage + all OTHER spokes' usage.
+        let hub_local = store.active_secs_on_date(child.uid, today).unwrap_or(0);
+        let other_spokes = store
+            .other_devices_active_secs(&child.username, req.device_id.trim(), today)
+            .unwrap_or(0);
+        let other_devices_active_secs = hub_local.saturating_add(other_spokes);
+        let mut other_devices_app_usage = store
+            .pooled_app_usage_on_date(&child, today, req.device_id.trim())
+            .unwrap_or_default();
+        // One Fun time total for the other devices, with their websites, which are not sent on their own.
+        other_devices_app_usage.retain(|u| u.app_key != FUN_TIME_KEY);
+        let fun_secs = store.fun_time_used_secs(&child, today, req.device_id.trim());
+        if fun_secs > 0 {
+            other_devices_app_usage.push(AppUsageDay {
+                date: today.format("%Y-%m-%d").to_string(), app_key: FUN_TIME_KEY.to_string(), app_label: "Fun time".to_string(),
+                category: Some(FUN_TIME.to_string()), active_secs: fun_secs, blocked_attempts: 0,
+            });
+        }
+
+        let focus = store.get_child_focus(child.uid, now).unwrap_or_default();
+        let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
+        let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
+        let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
+        let has_pending_request = store.pending_request_count(child.uid).unwrap_or(0) > 0;
+        let request_cooldown = state.active_request_cooldown_for_sync(&store, &child, now_local);
+        let holiday_date = store.get_child_holiday_date(child.uid).ok().flatten();
+        let day = if holiday_date.as_deref() == Some(today.format("%Y-%m-%d").to_string().as_str()) { chrono::Weekday::Sat } else { today.weekday() };
+        let mut bundle = ChildPolicyBundle {
+            username: child.username,
+            display_name: child.display_name,
+            enabled: child.enabled,
+            manual_lock_until: child.manual_lock_until,
+            schedules,
+            app_rules,
+            web_policy,
+            active_grants,
+            other_devices_active_secs,
+            remote_enabled: store.is_child_remote_enabled(child.uid).unwrap_or(false),
+            focus_until: if focus.active { focus.until } else { None },
+            focus_pause_budget: focus.active && focus.pause_budget,
+            focus_reason: if focus.active { focus.reason } else { None },
+            holiday_date,
+            focus_windows,
+            time_bank_mins,
+            web_rules,
+            other_devices_app_usage,
+            has_pending_request,
+            request_cooldown,
+            local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
+            fun_time: store.get_fun_time(child.uid),
+            fun_time_rule_ids: Vec::new(),
+        };
+        bundle.pack_fun_time(day);
+        bundles.push(bundle);
+    }
+
+    let parent_pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
+    let pending_maint_jobs = store
+        .list_queued_maint_jobs_for_device(req.device_id.trim())
+        .unwrap_or_default();
+    let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
+    // Spokes report usage for every enrolled child, idle or not, so `usage_today` lists who
+    // is enrolled on this device. (`local_users` omits admin accounts.)
+    let device_has_local_ai_child = bundles
+        .iter()
+        .any(|b| b.local_ai.enabled && req.usage_today.iter().any(|u| u.username == b.username));
+    let local_ai_host = if req.platform == DevicePlatform::Linux && device_has_local_ai_child {
+        store.get_local_ai_host().ok().flatten()
+    } else {
+        None
     };
+    drop(store);
 
     for uid in status_changed_uids {
         state.clear_grace_deadline(uid);
@@ -912,104 +882,80 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
-    let (
-        usage_today,
-        app_usage_today,
-        web_usage_today,
-        recent_web_visits,
-        recent_events,
-        pending_requests,
-        maint_status,
-        maint_job_updates,
-        bank_redemptions,
-        pin_unlocks,
-    ) = {
-        let store = state.lock_store();
+    let store = state.lock_store();
 
-        let children = store.list_children().unwrap_or_default();
-        let mut usage_today = Vec::with_capacity(children.len());
-        let mut app_usage_today = Vec::new();
-        let mut web_usage_today = Vec::new();
-        let mut recent_web_visits = Vec::new();
-        for child in children {
-            let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
-            usage_today.push(ChildSyncUsage {
+    let children = store.list_children().unwrap_or_default();
+    let mut usage_today = Vec::with_capacity(children.len());
+    let mut app_usage_today = Vec::new();
+    let mut web_usage_today = Vec::new();
+    let mut recent_web_visits = Vec::new();
+    for child in children {
+        let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
+        usage_today.push(ChildSyncUsage {
+            username: child.username.clone(),
+            date: today_s.clone(),
+            active_secs,
+            idle_secs,
+        });
+        for usage in store.app_usage_on_date(child.uid, today).unwrap_or_default() {
+            app_usage_today.push(ChildAppSyncUsage {
                 username: child.username.clone(),
-                date: today_s.clone(),
-                active_secs,
-                idle_secs,
+                usage,
             });
-            for usage in store.app_usage_on_date(child.uid, today).unwrap_or_default() {
-                app_usage_today.push(ChildAppSyncUsage {
-                    username: child.username.clone(),
-                    usage,
-                });
-            }
-            for usage in store.web_usage_on_date(child.uid, today).unwrap_or_default().into_iter().take(40) {
-                web_usage_today.push(ChildWebSyncUsage {
-                    username: child.username.clone(),
-                    usage,
-                });
-            }
-            for visit in store.recent_web_visits_for_child(child.uid, 50).unwrap_or_default() {
-                recent_web_visits.push(ChildWebSyncVisit {
-                    username: child.username.clone(),
-                    visit,
-                });
-            }
         }
-        let recent_events = store
-            .recent_spoke_activity_events(&state.sync.device_id, 20)
-            .unwrap_or_default();
-        let pending_requests: Vec<_> = store
-            .list_requests(false)
-            .unwrap_or_default()
-            .into_iter()
-            .take(50)
-            .collect();
-        let existing_maint = store
-            .get_device_maint_status(&state.sync.device_id)
-            .ok()
-            .flatten();
-        let running_job_id = store
-            .list_running_maint_jobs_for_device(&state.sync.device_id)
-            .ok()
-            .and_then(|v| v.into_iter().next().map(|j| j.id));
-        let maint_status = Some(probe_local_maint_status(
-            &state.sync.device_id,
-            &dev_name,
-            existing_maint.as_ref(),
-            running_job_id,
-        ));
-        let maint_job_updates = store
-            .list_unsynced_maint_jobs_for_device(&state.sync.device_id, 5)
-            .unwrap_or_default();
-        let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
-        let mut pin_unlocks = Vec::new();
-        let mut stale_unlock_ids = Vec::new();
-        for u in store.list_unsynced_spoke_pin_unlocks().unwrap_or_default() {
-            if is_pin_unlock_relevant(&u, now) {
-                pin_unlocks.push(u);
-            } else {
-                stale_unlock_ids.push(u.id);
-            }
+        for usage in store.web_usage_on_date(child.uid, today).unwrap_or_default().into_iter().take(40) {
+            web_usage_today.push(ChildWebSyncUsage {
+                username: child.username.clone(),
+                usage,
+            });
         }
-        if !stale_unlock_ids.is_empty() {
-            let _ = store.mark_spoke_pin_unlocks_synced(&stale_unlock_ids);
+        for visit in store.recent_web_visits_for_child(child.uid, 50).unwrap_or_default() {
+            recent_web_visits.push(ChildWebSyncVisit {
+                username: child.username.clone(),
+                visit,
+            });
         }
-        (
-            usage_today,
-            app_usage_today,
-            web_usage_today,
-            recent_web_visits,
-            recent_events,
-            pending_requests,
-            maint_status,
-            maint_job_updates,
-            bank_redemptions,
-            pin_unlocks,
-        )
-    };
+    }
+    let recent_events = store
+        .recent_spoke_activity_events(&state.sync.device_id, 20)
+        .unwrap_or_default();
+    let pending_requests: Vec<_> = store
+        .list_requests(false)
+        .unwrap_or_default()
+        .into_iter()
+        .take(50)
+        .collect();
+    let existing_maint = store
+        .get_device_maint_status(&state.sync.device_id)
+        .ok()
+        .flatten();
+    let running_job_id = store
+        .list_running_maint_jobs_for_device(&state.sync.device_id)
+        .ok()
+        .and_then(|v| v.into_iter().next().map(|j| j.id));
+    let maint_status = Some(probe_local_maint_status(
+        &state.sync.device_id,
+        &dev_name,
+        existing_maint.as_ref(),
+        running_job_id,
+    ));
+    let maint_job_updates = store
+        .list_unsynced_maint_jobs_for_device(&state.sync.device_id, 5)
+        .unwrap_or_default();
+    let bank_redemptions = store.list_unsynced_bank_redemptions().unwrap_or_default();
+    let mut pin_unlocks = Vec::new();
+    let mut stale_unlock_ids = Vec::new();
+    for u in store.list_unsynced_spoke_pin_unlocks().unwrap_or_default() {
+        if is_pin_unlock_relevant(&u, now) {
+            pin_unlocks.push(u);
+        } else {
+            stale_unlock_ids.push(u.id);
+        }
+    }
+    if !stale_unlock_ids.is_empty() {
+        let _ = store.mark_spoke_pin_unlocks_synced(&stale_unlock_ids);
+    }
+    drop(store);
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();

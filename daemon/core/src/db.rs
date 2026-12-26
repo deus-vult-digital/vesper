@@ -378,14 +378,19 @@ impl Store {
         stmt.query_map(params, f)?.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    fn query_opt<T, P, F>(&self, sql: &str, params: P, f: F) -> DbResult<Option<T>>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        self.conn.query_row(sql, params, f).optional().map_err(Into::into)
+    }
+
     // --- Children ---
 
     pub fn add_child(&self, uid: u32, username: &str, display_name: &str) -> DbResult<ChildRecord> {
         let now = Utc::now();
-        let exists: Option<u32> = self
-            .conn
-            .query_row("SELECT uid FROM children WHERE uid = ?1 OR username = ?2", params![uid, username], |r| r.get(0))
-            .optional()?;
+        let exists: Option<u32> = self.query_opt("SELECT uid FROM children WHERE uid = ?1 OR username = ?2", params![uid, username], |r| r.get(0))?;
         if exists.is_some() {
             return Err(DbError::Conflict(format!("child '{username}' (uid {uid}) is already enrolled")));
         }
@@ -405,11 +410,11 @@ impl Store {
     }
 
     pub fn get_child_by_username(&self, username: &str) -> DbResult<Option<ChildRecord>> {
-        self.conn.query_row(&format!("SELECT {CHILD_COLS} FROM children WHERE username = ?1"), params![username], row_to_child).optional().map_err(Into::into)
+        self.query_opt(&format!("SELECT {CHILD_COLS} FROM children WHERE username = ?1"), params![username], row_to_child)
     }
 
     pub fn get_child_by_uid(&self, uid: u32) -> DbResult<Option<ChildRecord>> {
-        self.conn.query_row(&format!("SELECT {CHILD_COLS} FROM children WHERE uid = ?1"), params![uid], row_to_child).optional().map_err(Into::into)
+        self.query_opt(&format!("SELECT {CHILD_COLS} FROM children WHERE uid = ?1"), params![uid], row_to_child)
     }
 
     pub fn list_children(&self) -> DbResult<Vec<ChildRecord>> {
@@ -436,10 +441,7 @@ impl Store {
     }
 
     pub fn get_child_focus(&self, child_uid: u32, now: DateTime<Utc>) -> DbResult<FocusModeState> {
-        let row: Option<(Option<String>, i64, Option<String>)> = self
-            .conn
-            .query_row("SELECT focus_until, focus_pause_budget, focus_reason FROM children WHERE uid = ?1", params![child_uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
+        let row: Option<(Option<String>, i64, Option<String>)> = self.query_opt("SELECT focus_until, focus_pause_budget, focus_reason FROM children WHERE uid = ?1", params![child_uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let Some((until_raw, pause_i, reason)) = row else { return Ok(FocusModeState::default()); };
         let until = until_raw.as_deref().map(parse_dt);
         if until.is_some_and(|dt| dt > now) {
@@ -579,25 +581,11 @@ impl Store {
 
     pub fn first_pending_request_for_child(&self, child_uid: u32) -> DbResult<Option<TimeRequest>> {
         let pending_s = serde_json::to_string(&RequestStatus::Pending)?;
-        self.conn
-            .query_row(
-                &format!("{REQUEST_SELECT} WHERE r.child_uid = ?1 AND r.status = ?2 ORDER BY r.created_at ASC LIMIT 1"),
-                params![child_uid, pending_s],
-                row_to_request,
-            )
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&format!("{REQUEST_SELECT} WHERE r.child_uid = ?1 AND r.status = ?2 ORDER BY r.created_at ASC LIMIT 1"), params![child_uid, pending_s], row_to_request)
     }
 
     pub fn get_child_request_cooldown(&self, child_uid: u32) -> DbResult<Option<ApprovedRequestCooldown>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT request_cooldown_json FROM children WHERE uid = ?1",
-                params![child_uid],
-                |r| r.get(0),
-            )
-            .optional()?
+        let raw: Option<String> = self.query_opt("SELECT request_cooldown_json FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0))?
             .flatten();
         Ok(raw.and_then(|s| serde_json::from_str::<ApprovedRequestCooldown>(&s).ok()))
     }
@@ -616,14 +604,7 @@ impl Store {
     }
 
     pub fn get_child_synced_has_pending_request(&self, child_uid: u32) -> DbResult<bool> {
-        let flag: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT synced_has_pending_request FROM children WHERE uid = ?1",
-                params![child_uid],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let flag: Option<i64> = self.query_opt("SELECT synced_has_pending_request FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0))?;
         Ok(flag.unwrap_or(0) != 0)
     }
 
@@ -642,14 +623,7 @@ impl Store {
     }
 
     pub fn get_request(&self, request_id: &str) -> DbResult<Option<TimeRequest>> {
-        self.conn
-            .query_row(
-                &format!("{REQUEST_SELECT} WHERE r.id = ?1"),
-                params![request_id],
-                row_to_request,
-            )
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(&format!("{REQUEST_SELECT} WHERE r.id = ?1"), params![request_id], row_to_request)
     }
 
     pub fn resolve_request(&self, request_id: &str, approve: bool, resolved_by: &str) -> DbResult<TimeRequest> {
@@ -810,7 +784,7 @@ impl Store {
     // --- Earned Time Bank ---
 
     pub fn get_time_bank_mins(&self, child_uid: u32) -> DbResult<u32> {
-        let v: i64 = self.conn.query_row("SELECT time_bank_mins FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0)).optional()?.unwrap_or(0);
+        let v: i64 = self.query_opt("SELECT time_bank_mins FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0))?.unwrap_or(0);
         Ok(v.max(0) as u32)
     }
 
@@ -953,10 +927,7 @@ impl Store {
     }
 
     pub fn app_active_secs_on_date(&self, child_uid: u32, date: NaiveDate, app_key: &str) -> DbResult<u64> {
-        let secs: Option<i64> = self
-            .conn
-            .query_row("SELECT active_secs FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 AND app_key = ?3", params![child_uid, date.format("%Y-%m-%d").to_string(), app_key], |r| r.get(0))
-            .optional()?;
+        let secs: Option<i64> = self.query_opt("SELECT active_secs FROM usage_app_daily WHERE child_uid = ?1 AND date = ?2 AND app_key = ?3", params![child_uid, date.format("%Y-%m-%d").to_string(), app_key], |r| r.get(0))?;
         Ok(secs.unwrap_or(0).max(0) as u64)
     }
 
@@ -989,7 +960,7 @@ impl Store {
     // --- Web & DNS Filter Policies ---
 
     pub fn get_web_policy(&self, child_uid: u32) -> DbResult<WebFilterPolicy> {
-        let raw: Option<String> = self.conn.query_row("SELECT policy_json FROM web_policies WHERE child_uid = ?1", params![child_uid], |r| r.get(0)).optional()?;
+        let raw: Option<String> = self.query_opt("SELECT policy_json FROM web_policies WHERE child_uid = ?1", params![child_uid], |r| r.get(0))?;
         raw.map_or_else(|| Ok(WebFilterPolicy::default()), |s| Ok(serde_json::from_str(&s)?))
     }
 
@@ -1020,14 +991,7 @@ impl Store {
         paused_until: Option<DateTime<Utc>>,
     ) -> DbResult<WebRule> {
         let now = Utc::now();
-        let existing_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM web_rules WHERE child_uid = ?1 AND domain = ?2",
-                params![child_uid, domain],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let existing_id: Option<String> = self.query_opt("SELECT id FROM web_rules WHERE child_uid = ?1 AND domain = ?2", params![child_uid, domain], |r| r.get(0))?;
         let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let paused_s = paused_until.map(|d| d.to_rfc3339());
         self.conn.execute(
@@ -1428,14 +1392,7 @@ impl Store {
     }
 
     pub fn daily_usage_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<(u64, u64)> {
-        let row: Option<(i64, i64)> = self
-            .conn
-            .query_row(
-                "SELECT active_secs, idle_secs FROM usage_daily WHERE child_uid = ?1 AND date = ?2",
-                params![child_uid, date.format("%Y-%m-%d").to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let row: Option<(i64, i64)> = self.query_opt("SELECT active_secs, idle_secs FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child_uid, date.format("%Y-%m-%d").to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let (a, i) = row.unwrap_or((0, 0));
         Ok((a.max(0) as u64, i.max(0) as u64))
     }
@@ -1635,7 +1592,7 @@ impl Store {
     }
 
     pub fn active_secs_on_date(&self, child_uid: u32, date: NaiveDate) -> DbResult<u64> {
-        let secs: Option<i64> = self.conn.query_row("SELECT active_secs FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child_uid, date.format("%Y-%m-%d").to_string()], |r| r.get(0)).optional()?;
+        let secs: Option<i64> = self.query_opt("SELECT active_secs FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child_uid, date.format("%Y-%m-%d").to_string()], |r| r.get(0))?;
         Ok(secs.unwrap_or(0).max(0) as u64)
     }
 
@@ -1651,10 +1608,7 @@ impl Store {
         for offset in (0..days).rev() {
             let day = today - Duration::days(i64::from(offset));
             let date_s = day.format("%Y-%m-%d").to_string();
-            let (a, i, b): (i64, i64, i64) = self
-                .conn
-                .query_row("SELECT active_secs, idle_secs, bonus_mins FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child.uid, date_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?
+            let (a, i, b): (i64, i64, i64) = self.query_opt("SELECT active_secs, idle_secs, bonus_mins FROM usage_daily WHERE child_uid = ?1 AND date = ?2", params![child.uid, date_s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .unwrap_or((0, 0, 0));
             let (rem_a, rem_i) = self.other_devices_usage_on_date(&child.username, exclude_id, day).unwrap_or((0, 0));
             let active_secs = (a.max(0) as u64).saturating_add(rem_a);
@@ -1674,7 +1628,7 @@ impl Store {
     }
 
     pub fn get_setting(&self, key: &str) -> DbResult<Option<String>> {
-        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional().map_err(Into::into)
+        self.query_opt("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
     }
 
     pub fn delete_setting(&self, key: &str) -> DbResult<()> {
@@ -1797,7 +1751,7 @@ impl Store {
 
     pub fn add_remote_key(&self, label: &str, public_key: &str) -> DbResult<RemoteKey> {
         let (id, now) = (Uuid::new_v4().to_string(), Utc::now());
-        if self.conn.query_row("SELECT id FROM remote_keys WHERE public_key = ?1", params![public_key], |r| r.get::<_, String>(0)).optional()?.is_some() {
+        if self.query_opt("SELECT id FROM remote_keys WHERE public_key = ?1", params![public_key], |r| r.get::<_, String>(0))?.is_some() {
             return Err(DbError::Conflict("SSH public key is already registered".to_string()));
         }
         self.conn.execute("INSERT INTO remote_keys (id, label, public_key, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, label, public_key, now.to_rfc3339()])?;
@@ -1805,7 +1759,7 @@ impl Store {
     }
 
     pub fn remove_remote_key(&self, key_id: &str) -> DbResult<String> {
-        let label: String = self.conn.query_row("SELECT label FROM remote_keys WHERE id = ?1", params![key_id], |r| r.get(0)).optional()?
+        let label: String = self.query_opt("SELECT label FROM remote_keys WHERE id = ?1", params![key_id], |r| r.get(0))?
             .ok_or_else(|| DbError::NotFound(format!("remote SSH key '{key_id}' not found")))?;
         self.conn.execute("DELETE FROM remote_keys WHERE id = ?1", params![key_id])?;
         Ok(label)
@@ -1833,7 +1787,7 @@ impl Store {
     }
 
     pub fn is_child_remote_enabled(&self, child_uid: u32) -> DbResult<bool> {
-        Ok(self.conn.query_row("SELECT enabled FROM child_remote WHERE child_uid = ?1", params![child_uid], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) != 0)
+        Ok(self.query_opt("SELECT enabled FROM child_remote WHERE child_uid = ?1", params![child_uid], |r| r.get::<_, i64>(0))?.unwrap_or(0) != 0)
     }
 
     // --- Omarchy Local AI Sharing ---
@@ -2021,7 +1975,7 @@ impl Store {
     }
 
     pub fn get_maint_job(&self, job_id: &str) -> DbResult<Option<MaintJob>> {
-        self.conn.query_row(&format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs WHERE id = ?1"), params![job_id], row_to_maint_job).optional().map_err(Into::into)
+        self.query_opt(&format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs WHERE id = ?1"), params![job_id], row_to_maint_job)
     }
 
     pub fn list_maint_jobs(&self, limit: u32) -> DbResult<Vec<MaintJob>> {
@@ -2076,7 +2030,7 @@ impl Store {
     }
 
     pub fn get_device_maint_status(&self, device_id: &str) -> DbResult<Option<DeviceMaintStatus>> {
-        self.conn.query_row(&format!("SELECT {DEVICE_MAINT_COLS} FROM device_maint_status WHERE device_id = ?1"), params![device_id], row_to_device_maint_status).optional().map_err(Into::into)
+        self.query_opt(&format!("SELECT {DEVICE_MAINT_COLS} FROM device_maint_status WHERE device_id = ?1"), params![device_id], row_to_device_maint_status)
     }
 
     pub fn list_device_maint_statuses(&self) -> DbResult<Vec<DeviceMaintStatus>> {
@@ -2205,6 +2159,18 @@ fn merge_app_usage_rows(local: Vec<AppUsageDay>, remote: Vec<AppUsageDay>, limit
     merged
 }
 
+const TOKEN_COLS: &str = "id, label, created_by, created_at, last_used_at";
+
+fn row_to_guardian_token(r: &Row<'_>) -> rusqlite::Result<GuardianTokenRecord> {
+    Ok(GuardianTokenRecord {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        created_by: r.get(2)?,
+        created_at: parse_dt(&r.get::<_, String>(3)?),
+        last_used_at: r.get::<_, Option<String>>(4)?.map(|s| parse_dt(&s)),
+    })
+}
+
 fn row_to_maint_job(row: &Row<'_>) -> rusqlite::Result<MaintJob> {
     Ok(MaintJob {
         id: row.get(0)?,
@@ -2272,40 +2238,11 @@ impl Store {
     }
 
     pub fn list_guardian_tokens(&self) -> DbResult<Vec<GuardianTokenRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, label, created_by, created_at, last_used_at
-             FROM guardian_tokens
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(GuardianTokenRecord {
-                id: r.get(0)?,
-                label: r.get(1)?,
-                created_by: r.get(2)?,
-                created_at: parse_dt(&r.get::<_, String>(3)?),
-                last_used_at: r.get::<_, Option<String>>(4)?.map(|s| parse_dt(&s)),
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        self.query_vec(&format!("SELECT {TOKEN_COLS} FROM guardian_tokens ORDER BY created_at DESC"), [], row_to_guardian_token)
     }
 
     pub fn revoke_guardian_token(&self, token_id: &str) -> DbResult<Option<String>> {
-        let label: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT label FROM guardian_tokens WHERE id = ?1",
-                params![token_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if label.is_none() {
-            return Ok(None);
-        }
-        self.conn.execute(
-            "DELETE FROM guardian_tokens WHERE id = ?1",
-            params![token_id],
-        )?;
-        Ok(label)
+        self.query_opt("DELETE FROM guardian_tokens WHERE id = ?1 RETURNING label", params![token_id], |r| r.get(0))
     }
 
     pub fn authenticate_guardian_token_hash(
@@ -2313,33 +2250,11 @@ impl Store {
         token_hash: &str,
         now: DateTime<Utc>,
     ) -> DbResult<Option<GuardianTokenRecord>> {
-        let found: Option<GuardianTokenRecord> = self
-            .conn
-            .query_row(
-                "SELECT id, label, created_by, created_at, last_used_at
-                 FROM guardian_tokens WHERE token_hash = ?1",
-                params![token_hash],
-                |r| {
-                    Ok(GuardianTokenRecord {
-                        id: r.get(0)?,
-                        label: r.get(1)?,
-                        created_by: r.get(2)?,
-                        created_at: parse_dt(&r.get::<_, String>(3)?),
-                        last_used_at: r.get::<_, Option<String>>(4)?.map(|s| parse_dt(&s)),
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(mut rec) = found {
-            let _ = self.conn.execute(
-                "UPDATE guardian_tokens SET last_used_at = ?2 WHERE id = ?1",
-                params![rec.id, now.to_rfc3339()],
-            );
-            rec.last_used_at = Some(now);
-            Ok(Some(rec))
-        } else {
-            Ok(None)
-        }
+        let found = self.query_opt(&format!("SELECT {TOKEN_COLS} FROM guardian_tokens WHERE token_hash = ?1"), params![token_hash], row_to_guardian_token)?;
+        Ok(found.map(|rec| {
+            let _ = self.conn.execute("UPDATE guardian_tokens SET last_used_at = ?2 WHERE id = ?1", params![rec.id, now.to_rfc3339()]);
+            GuardianTokenRecord { last_used_at: Some(now), ..rec }
+        }))
     }
 
     /// Writes a WAL-consistent, self-contained SQLite snapshot of the live store to `dest_path`.
