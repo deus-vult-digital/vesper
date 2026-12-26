@@ -299,11 +299,11 @@ pub(crate) fn copy_sqlite_snapshot(src: &Path, tag: &str) -> Result<PathBuf, Str
 }
 
 pub(crate) fn open_snapshot_connection(tmp: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut conn = Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .or_else(|_| Connection::open_with_flags(tmp, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     // The file is the child's, so its tables can be views that never finish.
     let deadline = Instant::now() + Duration::from_secs(1);
-    conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
+    conn.progress_handler(10_000, Some(move || Instant::now() > deadline))?;
     Ok(conn)
 }
 

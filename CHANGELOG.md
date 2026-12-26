@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **SQLite**: updated to 3.55, which fixes a published flaw (RUSTSEC-2026-0459).
+
+### Fixed
+- **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
+
 ## [0.18.4] — 2026-12-26
 
 Update the Hub, the children's laptops and parents' own computers, in any order.
