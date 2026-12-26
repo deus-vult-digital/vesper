@@ -7,7 +7,9 @@ set -euo pipefail
 #   vesper-self-update
 #
 # As a normal user (the Omarchy tray, or the Guardian Console through vesper-console)
-# it asks for an administrator password with pkexec, and only when a newer version exists.
+# it becomes root with pkexec, and only when a newer version exists. The Arch package lets a
+# parent administrator at this PC do that without a password (50-vesper-self-update.rules).
+# Everywhere else pkexec asks for an administrator password.
 # As root (vesper-maint-runner on Hub-managed PCs) it updates directly.
 #
 # The last line of output says what happened. Exit codes: 0 updated or already current,
@@ -37,6 +39,19 @@ fetch() {
 # True when version $1 is newer than $2.
 newer() {
   [[ "$1" != "$2" && "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+# The polkit rule skips the password for administrators, and a child's own laptop may have
+# only one account, which is both. Such a child must not start an update.
+refuse_admin_child() {
+  local children
+  [[ -n "${PKEXEC_UID:-}" && " $(id -nG "$PKEXEC_UID") " == *" wheel "* ]] || return 0
+  # A parent's PC that is signed in to a Hub runs no vesperd and has no enrolled children.
+  systemctl is-enabled --quiet vesperd.service 2>/dev/null || systemctl is-active --quiet vesperd.service || return 0
+  children="$(timeout 10 vesperctl --local --json kid list 2>/dev/null)" \
+    || fail "Vesper could not check who is asking for this update. Try again, or run 'sudo vesper-self-update' in a terminal."
+  ! grep -Eq "\"uid\": *$PKEXEC_UID(,|\$)" <<<"$children" \
+    || fail "A parent has to update Vesper on this PC, from the Guardian Console."
 }
 
 # Starts the new programs before installing them. One built against newer system
@@ -145,6 +160,7 @@ main() {
   fi
 
   if (( EUID == 0 )); then
+    [[ "$kind" != arch ]] || refuse_admin_child
     # The tray and the Hub may both ask; the second waits, then finds nothing to do.
     exec {lock_fd}>"$LOCK_FILE"
     flock -w 300 "$lock_fd" || fail "Another Vesper update is still running."

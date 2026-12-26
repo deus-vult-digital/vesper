@@ -39,6 +39,8 @@ package() {
   install -Dm755 packaging/vesper-remote-gliff "$pkgdir/usr/bin/vesper-remote-gliff"
   install -Dm755 packaging/vesper-self-update "$pkgdir/usr/bin/vesper-self-update"
   install -Dm755 packaging/vesper-maint-runner "$pkgdir/usr/bin/vesper-maint-runner"
+  install -Dm644 packaging/dev.deusvult.vesper.policy "$pkgdir/usr/share/polkit-1/actions/dev.deusvult.vesper.policy"
+  install -Dm644 packaging/50-vesper-self-update.rules "$pkgdir/usr/share/polkit-1/rules.d/50-vesper-self-update.rules"
   install -Dm644 packaging/vesper.desktop "$pkgdir/usr/share/applications/vesper.desktop"
   install -Dm644 web/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vesper.svg"
   install -Dm644 packaging/vesperd.service "$pkgdir/usr/lib/systemd/system/vesperd.service"

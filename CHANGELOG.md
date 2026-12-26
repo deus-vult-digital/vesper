@@ -10,6 +10,9 @@ All notable changes to **Vesper** are documented in this file.
 ### Fixed
 - **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
 
+### Changed
+- **Updates on Arch and Omarchy (`packaging/vesper-self-update`, `packaging/PKGBUILD`)**: **Update Now** no longer asks a parent administrator at the computer for a password. It still installs only a newer Vesper signed with the Deus Vult key. An enrolled child can't start an update, even with an administrator account. The update that brings this change asks for the password one last time.
+
 ## [0.18.4] — 2026-12-26
 
 Update the Hub, the children's laptops and parents' own computers, in any order.

@@ -312,7 +312,7 @@ Item {
     // Through env, so a missing helper exits with an error instead of failing silently.
     selfUpdateProc.command = ["env", "vesper-self-update"]
     selfUpdateProc.running = true
-    // The open popout would hold the keyboard that the password prompt needs.
+    // The open popout would hold the keyboard that a password prompt needs.
     root.panelCommand("close")
   }
 

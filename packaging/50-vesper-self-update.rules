@@ -1,0 +1,10 @@
+// An administrator at this computer may update Vesper without a password. The program takes
+// no options and installs only a newer Vesper package signed with the Deus Vult key.
+// It refuses an enrolled child who is also an administrator, which can't be checked here.
+// Everyone else, and anyone signed in remotely, still needs an administrator password.
+polkit.addRule(function(action, subject) {
+  if (action.id == "dev.deusvult.vesper.self-update" && action.lookup("user") == "root" &&
+      subject.local && subject.active && subject.isInGroup("wheel")) {
+    return polkit.Result.YES;
+  }
+});

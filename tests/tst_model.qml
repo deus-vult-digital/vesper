@@ -910,7 +910,7 @@ TestCase {
     verify(selfSum.canUpdateNow)
     compare(selfSum.updateCount, 1)
     compare(selfSum.updatableDevices.length, 0)
-    verify(selfSum.summaryLine.indexOf("password") !== -1)
+    verify(selfSum.summaryLine.indexOf("updates only Vesper") !== -1)
     verify(selfSum.actionable)
     verify(Model.parentBarActive(selfBehind, "0.15.2", "0.15.2"))
     compare(selfSum.titleText, "This PC behind · v0.16.0")

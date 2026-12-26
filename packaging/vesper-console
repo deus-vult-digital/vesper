@@ -21,7 +21,7 @@ tray_version() {
 }
 
 # The Guardian Console's "Update Now" for this PC opens vesper://update. A web page can only
-# ask: the link carries no options, and vesper-self-update asks for the administrator password.
+# ask: the link carries no options, and vesper-self-update decides who may update.
 if [[ "${1:-}" == vesper:* ]]; then
   if [[ "${1%/}" != "vesper://update" ]]; then
     notify_err "Unknown Vesper link."

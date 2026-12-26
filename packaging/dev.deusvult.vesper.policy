@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Vesper</vendor>
+  <vendor_url>https://github.com/deus-vult-digital/vesper</vendor_url>
+  <action id="dev.deusvult.vesper.self-update">
+    <description>Update Vesper and nothing else</description>
+    <message>Enter an administrator password to update Vesper</message>
+    <icon_name>vesper</icon_name>
+    <!-- 50-vesper-self-update.rules lets a parent administrator skip the password. -->
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/vesper-self-update</annotate>
+  </action>
+</policyconfig>
