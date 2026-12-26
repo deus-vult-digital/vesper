@@ -171,25 +171,19 @@ pub enum RequestBlockReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEligibility {
     pub allowed: bool,
-    #[serde(default)]
     pub reason: Option<RequestBlockReason>,
     /// Seconds until the child can submit another request (`0` when allowed or waiting on a pending request).
     #[serde(default)]
     pub wait_secs: u64,
     /// Wall-clock timestamp when the child can request again (for wall-clock grants or bedtime cutoffs).
-    #[serde(default)]
     pub retry_at: Option<DateTime<Utc>>,
     /// Expiration timestamp of the active approved grant when wall-clock based.
-    #[serde(default)]
     pub grant_expires_at: Option<DateTime<Utc>>,
     /// Kind of the active pending request or approved grant causing the wait, if known.
-    #[serde(default)]
     pub active_kind: Option<RequestKind>,
     /// Target app/category of the active pending request or approved grant, if any.
-    #[serde(default)]
     pub active_target: Option<String>,
     /// Human-readable explanation for CLI errors and UI notices.
-    #[serde(default)]
     pub message: Option<String>,
 }
 
@@ -213,16 +207,13 @@ impl Default for RequestEligibility {
 pub struct ApprovedRequestCooldown {
     pub request_id: String,
     pub kind: RequestKind,
-    #[serde(default)]
     pub target: Option<String>,
     pub approved_at: DateTime<Utc>,
     /// Wall-clock expiration of the approved grant (or end-of-day ceiling for capped `MoreTime`).
     pub expires_at: DateTime<Utc>,
     /// Local YYYY-MM-DD date for capped `MoreTime` grants whose expiry tracks daily active usage.
-    #[serde(default)]
     pub budget_date: Option<String>,
     /// Total active-seconds ceiling today at which the approved `MoreTime` grant expires.
-    #[serde(default)]
     pub budget_target_secs: Option<u64>,
 }
 
@@ -281,7 +272,6 @@ pub struct AccessDecision {
     pub warning_level: WarningLevel,
     #[serde(default)]
     pub limited_by_window: bool,
-    #[serde(default)]
     pub window_ends_at: Option<String>,
 }
 
@@ -313,10 +303,6 @@ pub enum DevicePlatform {
 impl DevicePlatform {
     pub fn is_linux(self) -> bool {
         self == Self::Linux
-    }
-
-    pub fn is_mobile(self) -> bool {
-        matches!(self, Self::Android | Self::Ipados | Self::Ios)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -380,9 +366,7 @@ pub struct DeviceRecord {
     pub online: bool,
     #[serde(default)]
     pub platform: DevicePlatform,
-    #[serde(default)]
     pub ssh_host: Option<String>,
-    #[serde(default)]
     pub lan_ip: Option<String>,
     #[serde(default)]
     pub active_users: Vec<String>,
@@ -469,7 +453,6 @@ pub struct PairAnnounceBody {
     pub platform: DevicePlatform,
     #[serde(default)]
     pub transport: String,
-    #[serde(default)]
     pub address: Option<String>,
     #[serde(default)]
     pub candidate_users: Vec<CandidateAccount>,
@@ -499,9 +482,7 @@ pub struct SealedGrant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairPollResponse {
     pub status: String,
-    #[serde(default)]
     pub grant: Option<SealedGrant>,
-    #[serde(default)]
     pub hub_name: Option<String>,
 }
 
@@ -509,7 +490,6 @@ pub struct PairPollResponse {
 pub struct PairLocalDecisionBody {
     pub device_id: String,
     pub nonce: String,
-    #[serde(default)]
     pub code: Option<String>,
 }
 
@@ -521,7 +501,6 @@ pub struct SpokePairCodeInfo {
     #[serde(default)]
     pub discovered_hubs: Vec<String>,
     pub reason: Option<String>,
-    #[serde(default)]
     pub challenge_hub_name: Option<String>,
 }
 
@@ -587,9 +566,7 @@ pub struct WebRule {
     pub child_uid: u32,
     pub domain: String,
     pub action: WebRuleAction,
-    #[serde(default)]
     pub daily_limit_mins: Option<u32>,
-    #[serde(default)]
     pub paused_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -610,7 +587,6 @@ pub struct WebDomainUsageDay {
     pub last_url: String,
     #[serde(default)]
     pub last_title: String,
-    #[serde(default)]
     pub last_visited_at: Option<DateTime<Utc>>,
 }
 
@@ -654,14 +630,11 @@ pub struct ChildPolicyBundle {
     #[serde(default)]
     pub remote_enabled: bool,
     /// Optional active Homework / Focus Mode expiration synced from Hub to Spokes.
-    #[serde(default)]
     pub focus_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub focus_pause_budget: bool,
-    #[serde(default)]
     pub focus_reason: Option<String>,
     /// Optional YYYY-MM-DD holiday / "No School Today" override synced from Hub to Spokes.
-    #[serde(default)]
     pub holiday_date: Option<String>,
     /// Recurring scheduled Focus windows synced from Hub to Spokes.
     #[serde(default)]
@@ -681,7 +654,6 @@ pub struct ChildPolicyBundle {
     pub has_pending_request: bool,
     /// Active approved-request cooldown state synced from Hub to Spokes so the
     /// 10-minute-before-expiry re-request limit is enforced uniformly across devices.
-    #[serde(default)]
     pub request_cooldown: Option<ApprovedRequestCooldown>,
     /// Per-child Omarchy Local AI sharing access synced from Hub to Spokes.
     #[serde(default)]
@@ -719,7 +691,6 @@ pub struct SpokePinUnlock {
     pub id: String,
     pub username: String,
     pub grants: Vec<Grant>,
-    #[serde(default)]
     pub cleared_manual_lock_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -734,13 +705,10 @@ pub struct SyncHeartbeatRequest {
     pub usage_today: Vec<ChildSyncUsage>,
     #[serde(default)]
     pub pending_requests: Vec<TimeRequest>,
-    #[serde(default)]
     pub maint_status: Option<DeviceMaintStatus>,
     #[serde(default)]
     pub maint_job_updates: Vec<MaintJob>,
-    #[serde(default)]
     pub ssh_host: Option<String>,
-    #[serde(default)]
     pub lan_ip: Option<String>,
     #[serde(default)]
     pub active_users: Vec<String>,
@@ -763,7 +731,6 @@ pub struct SyncHeartbeatRequest {
     #[serde(default)]
     pub pin_unlocks: Vec<SpokePinUnlock>,
     /// Whether this laptop can use the shared Local AI model (`None` when no child here has it).
-    #[serde(default)]
     pub local_ai_check: Option<LocalAiCheck>,
 }
 
@@ -771,9 +738,7 @@ pub struct SyncHeartbeatRequest {
 pub struct SyncedRequestResolution {
     pub id: String,
     pub status: RequestStatus,
-    #[serde(default)]
     pub resolved_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub resolved_by: Option<String>,
 }
 
@@ -785,7 +750,6 @@ pub struct SyncHeartbeatResponse {
     #[serde(default)]
     pub pending_maint_jobs: Vec<MaintJob>,
     /// Authorized Guardian SSH keys synced from Hub to Spokes for Gliff screen assist (`None` on older hubs).
-    #[serde(default)]
     pub remote_keys: Option<Vec<RemoteKey>>,
     /// IDs of `SpokePinUnlock` records accepted and persisted by the Hub.
     #[serde(default)]
@@ -805,7 +769,6 @@ pub struct SyncHeartbeatResponse {
     pub redirect_hub_url: Option<String>,
     /// Optional Omarchy Local AI host bundle synced to a Linux Spoke when a child enrolled on it is enabled.
     /// `None` clears any cached host key on Spokes.
-    #[serde(default)]
     pub local_ai_host: Option<LocalAiHostBundle>,
     /// The Hub's own key (`sha256//<base64>`). A device that reaches the Hub over `http://` switches
     /// to an encrypted connection with exactly this key, and never goes back.
@@ -844,7 +807,6 @@ pub struct WebFilterPolicy {
     pub dns_server: Option<String>,
     /// Optional DNS-over-TLS / DNS-over-HTTPS hostname for mobile Spokes
     /// (e.g. `family.cloudflare-dns.com` for Android Private DNS or Apple managed DNS).
-    #[serde(default)]
     pub dns_hostname: Option<String>,
     /// Enforce per-UID nftables DNS redirect + reject DoT (853) and disable browser DoH.
     #[serde(default = "default_true_flag")]
@@ -877,9 +839,7 @@ pub struct AppRule {
     pub match_value: String,
     pub action: AppAction,
     pub daily_limit_mins: Option<u32>,
-    #[serde(default)]
     pub allowed_day_mask: Option<u8>,
-    #[serde(default)]
     pub allowed_window: Option<TimeWindow>,
 }
 
@@ -906,7 +866,6 @@ pub struct InstalledApp {
     pub match_value: String,
     pub source: String,
     pub category: Option<String>,
-    #[serde(default)]
     pub device_name: Option<String>,
 }
 
@@ -937,7 +896,6 @@ pub struct AppLimitStatus {
     pub daily_limit_secs: Option<u64>,
     pub remaining_secs: Option<u64>,
     pub allowed_now: bool,
-    #[serde(default)]
     pub reason: Option<String>,
     /// What is in Fun time, on its own entry only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -999,9 +957,7 @@ pub struct LocalAiModelInfo {
     pub vendor: String,
     #[serde(default)]
     pub unit: String,
-    #[serde(default)]
     pub ctx: Option<u32>,
-    #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub input: Vec<String>,
@@ -1049,9 +1005,7 @@ pub struct ChildLocalAiPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAiSummary {
     pub enabled: bool,
-    #[serde(default)]
     pub host: Option<String>,
-    #[serde(default)]
     pub dns: Option<String>,
     #[serde(default)]
     pub revision: u64,
@@ -1099,7 +1053,6 @@ pub enum LocalAiCheckResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAiCheck {
     pub result: LocalAiCheckResult,
-    #[serde(default)]
     pub tailscale_ip: Option<Ipv4Addr>,
     pub checked_at: DateTime<Utc>,
 }
@@ -1115,10 +1068,8 @@ pub struct LocalAiLaptop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAiHostReport {
     pub host: String,
-    #[serde(default)]
     pub tailscale_ip: Option<Ipv4Addr>,
     /// `None` when sharing works.
-    #[serde(default)]
     pub problem: Option<String>,
 }
 
@@ -1137,7 +1088,6 @@ pub struct LocalAiAdminStatus {
     pub tailscale_running: bool,
     pub tailscale_dns: Option<String>,
     pub host: Option<LocalAiHostPublic>,
-    #[serde(default)]
     pub host_report: Option<LocalAiHostReport>,
     pub children: Vec<ChildLocalAiStatus>,
 }
@@ -1362,19 +1312,14 @@ pub fn build_outdated_devices(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VesperReleaseInfo {
     pub current_version: String,
-    #[serde(default)]
     pub latest_version: Option<String>,
     #[serde(default)]
     pub update_available: bool,
-    #[serde(default)]
     pub release_url: Option<String>,
-    #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
     pub checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub auto_update: AutoUpdatePolicy,
-    #[serde(default)]
     pub last_auto_attempted_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_device_name: Option<String>,
@@ -1388,7 +1333,6 @@ pub struct VesperReleaseInfo {
 pub struct MaintOverview {
     pub devices: Vec<DeviceMaintStatus>,
     pub jobs: Vec<MaintJob>,
-    #[serde(default)]
     pub release: Option<VesperReleaseInfo>,
 }
 
@@ -1405,13 +1349,9 @@ pub struct ChildStatus {
     pub app_usage_today: Vec<AppUsageDay>,
     #[serde(default)]
     pub remote_enabled: bool,
-    #[serde(default)]
     pub active_remote_session: Option<ActiveRemoteSession>,
-    #[serde(default)]
     pub active_device_name: Option<String>,
-    #[serde(default)]
     pub active_ssh_host: Option<String>,
-    #[serde(default)]
     pub focus_mode: Option<FocusModeState>,
     #[serde(default)]
     pub holiday_today: bool,
@@ -1565,7 +1505,6 @@ pub struct SetupStatus {
     pub pam: PamStatus,
     #[serde(default)]
     pub reward_presets: Vec<RewardPreset>,
-    #[serde(default)]
     pub pair_code: Option<SpokePairCodeInfo>,
 }
 
@@ -1575,7 +1514,6 @@ pub struct GuardianTokenRecord {
     pub label: String,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
-    #[serde(default)]
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
@@ -1615,9 +1553,7 @@ pub enum Request {
     VerifyPinUnlock {
         pin: String,
         grant_mins: u32,
-        #[serde(default)]
         username: Option<String>,
-        #[serde(default)]
         target: Option<String>,
     },
 
@@ -1678,9 +1614,7 @@ pub enum Request {
         match_value: String,
         action: AppAction,
         daily_limit_mins: Option<u32>,
-        #[serde(default)]
         allowed_day_mask: Option<u8>,
-        #[serde(default)]
         allowed_window: Option<TimeWindow>,
     },
     RemoveAppRule {
@@ -1708,9 +1642,7 @@ pub enum Request {
         username: String,
         domain: String,
         action: WebRuleAction,
-        #[serde(default)]
         daily_limit_mins: Option<u32>,
-        #[serde(default)]
         pause_mins: Option<u32>,
     },
     RemoveWebRule {
@@ -1853,7 +1785,6 @@ pub enum Request {
     /// Admin sends a pairing challenge so the target unclaimed computer generates & shows a fresh 6-digit code on screen.
     ChallengeUnclaimedDevice {
         device_id: String,
-        #[serde(default)]
         device_name: Option<String>,
         #[serde(default)]
         kids: Vec<String>,
@@ -1899,7 +1830,6 @@ pub enum Request {
     /// Child (for themselves via SO_PEERCRED) or admin redeems banked minutes into screen time today.
     RedeemTimeBank {
         minutes: u32,
-        #[serde(default)]
         username: Option<String>,
     },
     /// Admin queues system updates across all online machines (or only outdated/pending ones).
@@ -1934,7 +1864,6 @@ pub enum Request {
     },
     /// Hub admin sets or clears a migration redirect URL sent to connected Spokes.
     SetSpokeRedirect {
-        #[serde(default)]
         new_hub_url: Option<String>,
     },
     /// Spoke admin updates the Hub URL without unpairing or clearing children/sync token.
@@ -1987,7 +1916,6 @@ pub enum ResponseData {
         is_admin: bool,
         #[serde(default)]
         caller_is_child: bool,
-        #[serde(default)]
         daemon_version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_version: Option<String>,

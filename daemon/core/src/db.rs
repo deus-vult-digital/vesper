@@ -1001,10 +1001,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn list_all_web_policies(&self) -> DbResult<Vec<(u32, WebFilterPolicy)>> {
-        self.query_vec("SELECT child_uid, policy_json FROM web_policies ORDER BY child_uid ASC", [], |r| Ok((r.get(0)?, parse_json_col(r, 1)?)))
-    }
-
     // --- Website Rules (Ban / Pause / Daily Limit) & Browsing Activity ---
 
     pub fn list_web_rules(&self, child_uid: u32) -> DbResult<Vec<WebRule>> {
@@ -1874,20 +1870,32 @@ impl Store {
         key: &str,
         models: &[LocalAiModelInfo],
     ) -> DbResult<(LocalAiHostBundle, bool)> {
-        let now = Utc::now();
-        let existing = self.get_local_ai_host()?;
-        let changed = match &existing {
-            Some(prev) => {
-                prev.host != host || prev.dns != dns || prev.key != key || prev.models != models
-            }
-            None => true,
+        let prev = self.get_local_ai_host()?;
+        let unchanged = prev.as_ref().is_some_and(|p| p.host == host && p.dns == dns && p.key == key && p.models == models);
+        let bundle = LocalAiHostBundle {
+            host: host.to_string(),
+            dns: dns.to_string(),
+            key: key.to_string(),
+            revision: prev.map_or(1, |p| if unchanged { p.revision } else { p.revision.saturating_add(1).max(1) }),
+            models: models.to_vec(),
+            updated_at: Utc::now(),
         };
-        let revision = match &existing {
-            Some(prev) if !changed => prev.revision,
-            Some(prev) => prev.revision.saturating_add(1).max(1),
-            None => 1,
-        };
-        let models_json = serde_json::to_string(models)?;
+        self.write_local_ai_host(&bundle)?;
+        Ok((bundle, !unchanged))
+    }
+
+    /// Replaces the cached Local AI host bundle on a Spoke from a Hub sync heartbeat.
+    /// Returns `true` if the stored state changed.
+    pub fn replace_synced_local_ai_host(&self, bundle: Option<&LocalAiHostBundle>) -> DbResult<bool> {
+        let Some(b) = bundle else { return self.clear_local_ai_host() };
+        if self.get_local_ai_host()?.is_some_and(|p| LocalAiHostBundle { updated_at: b.updated_at, ..p } == *b) {
+            return Ok(false);
+        }
+        self.write_local_ai_host(b)?;
+        Ok(true)
+    }
+
+    fn write_local_ai_host(&self, b: &LocalAiHostBundle) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO local_ai_host (id, host, dns, api_key, models_json, revision, updated_at)
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
@@ -1898,73 +1906,9 @@ impl Store {
                models_json = excluded.models_json,
                revision = excluded.revision,
                updated_at = excluded.updated_at",
-            params![host, dns, key, models_json, revision as i64, now.to_rfc3339()],
+            params![b.host, b.dns, b.key, serde_json::to_string(&b.models)?, b.revision as i64, b.updated_at.to_rfc3339()],
         )?;
-        Ok((
-            LocalAiHostBundle {
-                host: host.to_string(),
-                dns: dns.to_string(),
-                key: key.to_string(),
-                revision,
-                models: models.to_vec(),
-                updated_at: now,
-            },
-            changed,
-        ))
-    }
-
-    /// Replaces the cached Local AI host bundle on a Spoke from a Hub sync heartbeat.
-    /// Returns `true` if the stored state changed.
-    pub fn replace_synced_local_ai_host(
-        &self,
-        bundle: Option<&LocalAiHostBundle>,
-    ) -> DbResult<bool> {
-        let prev = self.get_local_ai_host()?;
-        match bundle {
-            None => {
-                if prev.is_none() {
-                    return Ok(false);
-                }
-                self.conn.execute("DELETE FROM local_ai_host WHERE id = 1", [])?;
-                Ok(true)
-            }
-            Some(b) => {
-                let changed = match &prev {
-                    Some(p) => {
-                        p.host != b.host
-                            || p.dns != b.dns
-                            || p.key != b.key
-                            || p.revision != b.revision
-                            || p.models != b.models
-                    }
-                    None => true,
-                };
-                if !changed {
-                    return Ok(false);
-                }
-                let models_json = serde_json::to_string(&b.models)?;
-                self.conn.execute(
-                    "INSERT INTO local_ai_host (id, host, dns, api_key, models_json, revision, updated_at)
-                     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(id) DO UPDATE SET
-                       host = excluded.host,
-                       dns = excluded.dns,
-                       api_key = excluded.api_key,
-                       models_json = excluded.models_json,
-                       revision = excluded.revision,
-                       updated_at = excluded.updated_at",
-                    params![
-                        b.host,
-                        b.dns,
-                        b.key,
-                        models_json,
-                        b.revision as i64,
-                        b.updated_at.to_rfc3339()
-                    ],
-                )?;
-                Ok(true)
-            }
-        }
+        Ok(())
     }
 
     pub fn clear_local_ai_host(&self) -> DbResult<bool> {
@@ -2082,10 +2026,6 @@ impl Store {
 
     pub fn list_maint_jobs(&self, limit: u32) -> DbResult<Vec<MaintJob>> {
         self.query_vec(&format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs ORDER BY created_at DESC LIMIT ?1"), params![i64::from(limit.clamp(1, 200))], row_to_maint_job)
-    }
-
-    pub fn list_maint_jobs_for_device(&self, device_id: &str, limit: u32) -> DbResult<Vec<MaintJob>> {
-        self.query_vec(&format!("SELECT {MAINT_JOB_COLS} FROM maint_jobs WHERE device_id = ?1 ORDER BY created_at DESC LIMIT ?2"), params![device_id, i64::from(limit.clamp(1, 100))], row_to_maint_job)
     }
 
     pub fn list_unsynced_maint_jobs_for_device(&self, device_id: &str, limit: u32) -> DbResult<Vec<MaintJob>> {

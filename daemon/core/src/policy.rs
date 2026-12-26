@@ -181,24 +181,6 @@ fn next_allowed_label<Tz: TimeZone>(
     None
 }
 
-/// Evaluates whether a child account is currently allowed to use the computer.
-pub fn evaluate_access<Tz: TimeZone>(
-    child: &ChildRecord,
-    schedules: &[DaySchedule],
-    active_secs_today: u64,
-    active_grants: &[Grant],
-    now_local: DateTime<Tz>,
-) -> AccessDecision {
-    evaluate_access_with_holiday(
-        child,
-        schedules,
-        active_secs_today,
-        active_grants,
-        now_local,
-        false,
-    )
-}
-
 /// Evaluates access with an optional "No School Today" (holiday) override that applies
 /// the weekend schedule for today without mutating saved weekday rules.
 pub fn evaluate_access_with_holiday<Tz: TimeZone>(
@@ -236,38 +218,29 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
         .and_then(|s| s.daily_limit_mins)
         .map(|m| u64::from(m) * 60);
 
+    let deny = |reason, next_allowed, limited_by_window, window_ends_at| AccessDecision {
+        allowed: false,
+        active_secs_today,
+        daily_limit_secs,
+        bonus_secs_today,
+        remaining_secs: Some(0),
+        lock_reason: Some(reason),
+        next_allowed,
+        warning_level: WarningLevel::None,
+        limited_by_window,
+        window_ends_at,
+    };
+
     // 1. Account explicitly disabled.
     if !child.enabled {
-        return AccessDecision {
-            allowed: false,
-            active_secs_today,
-            daily_limit_secs,
-            bonus_secs_today,
-            remaining_secs: Some(0),
-            lock_reason: Some(LockReason::Disabled),
-            next_allowed: None,
-            warning_level: WarningLevel::None,
-            limited_by_window: false,
-            window_ends_at: None,
-        };
+        return deny(LockReason::Disabled, None, false, None);
     }
 
     // 2. Manual parent lock active.
     if let Some(lock_until) = child.manual_lock_until
         && lock_until > now_utc
     {
-        return AccessDecision {
-            allowed: false,
-            active_secs_today,
-            daily_limit_secs,
-            bonus_secs_today,
-            remaining_secs: Some(0),
-            lock_reason: Some(LockReason::ManualLock),
-            next_allowed: Some(lock_until.with_timezone(&Local).format("%H:%M").to_string()),
-            warning_level: WarningLevel::None,
-            limited_by_window: false,
-            window_ends_at: None,
-        };
+        return deny(LockReason::ManualLock, Some(lock_until.with_timezone(&Local).format("%H:%M").to_string()), false, None);
     }
 
     // 3. Allowed hours / downtime check (combined with any active downtime bypass grant).
@@ -288,18 +261,7 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
                 (Some((ws, wl)), None) => (Some(ws), Some(wl)),
                 (None, Some((bs, bl))) => (Some(bs), Some(bl)),
                 (None, None) => {
-                    return AccessDecision {
-                        allowed: false,
-                        active_secs_today,
-                        daily_limit_secs,
-                        bonus_secs_today,
-                        remaining_secs: Some(0),
-                        lock_reason: Some(LockReason::OutsideAllowedHours),
-                        next_allowed: next_allowed_label(&now_local, schedules),
-                        warning_level: WarningLevel::None,
-                        limited_by_window: true,
-                        window_ends_at: None,
-                    };
+                    return deny(LockReason::OutsideAllowedHours, next_allowed_label(&now_local, schedules), true, None);
                 }
             }
         }
@@ -314,18 +276,7 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
     });
 
     if budget_remaining == Some(0) {
-        return AccessDecision {
-            allowed: false,
-            active_secs_today,
-            daily_limit_secs,
-            bonus_secs_today,
-            remaining_secs: Some(0),
-            lock_reason: Some(LockReason::DailyLimitReached),
-            next_allowed: next_allowed_label(&now_local, schedules),
-            warning_level: WarningLevel::None,
-            limited_by_window: false,
-            window_ends_at,
-        };
+        return deny(LockReason::DailyLimitReached, next_allowed_label(&now_local, schedules), false, window_ends_at);
     }
 
     // Effective remaining time is the tighter of daily budget and upcoming bedtime cutoff.
@@ -375,17 +326,6 @@ pub fn fun_time_rule() -> AppRule {
         id: String::new(), child_uid: 0, label: "Fun time".to_string(), match_type: crate::protocol::AppMatchType::Category,
         match_value: FUN_TIME.to_string(), action: AppAction::Limit, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
     }
-}
-
-/// Evaluates a matched per-app rule against today's usage and active app grants.
-pub fn evaluate_app_rule(
-    rule: &AppRule,
-    app_key: &str,
-    used_secs_today: u64,
-    active_grants: &[Grant],
-    now_utc: DateTime<Utc>,
-) -> AppDecision {
-    evaluate_app_rule_at(rule, app_key, used_secs_today, active_grants, now_utc.with_timezone(&Local), false, FunTime::default())
 }
 
 /// Returns true if a grant target (e.g. `"category:games"`, `"games"`, `"steam:413150"`,
@@ -788,27 +728,27 @@ mod tests {
         // Thursday 2026-12-03 15:00 (weekday: 120m limit, 07:00-20:00)
         let now = dt(2026, 12, 3, 15, 0);
 
-        let d = evaluate_access(&child, &scheds, 60 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 60 * 60, &[], now, false);
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(60 * 60));
         assert_eq!(d.warning_level, WarningLevel::None);
 
         // 10 minutes left -> FifteenMin warning
-        let d = evaluate_access(&child, &scheds, 110 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 110 * 60, &[], now, false);
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(10 * 60));
         assert_eq!(d.warning_level, WarningLevel::FifteenMin);
 
         // 4 minutes left -> FiveMin warning
-        let d = evaluate_access(&child, &scheds, 116 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 116 * 60, &[], now, false);
         assert_eq!(d.warning_level, WarningLevel::FiveMin);
 
         // 45 seconds left -> OneMin warning
-        let d = evaluate_access(&child, &scheds, 120 * 60 - 45, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 120 * 60 - 45, &[], now, false);
         assert_eq!(d.warning_level, WarningLevel::OneMin);
 
         // Exhausted -> blocked
-        let d = evaluate_access(&child, &scheds, 120 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 120 * 60, &[], now, false);
         assert!(!d.allowed);
         assert_eq!(d.lock_reason, Some(LockReason::DailyLimitReached));
     }
@@ -820,7 +760,7 @@ mod tests {
         // Thursday 20:05 (past 20:00 bedtime)
         let now = dt(2026, 12, 3, 20, 5);
 
-        let d = evaluate_access(&child, &scheds, 30 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 30 * 60, &[], now, false);
         assert!(!d.allowed);
         assert_eq!(d.lock_reason, Some(LockReason::OutsideAllowedHours));
         assert_eq!(d.next_allowed.as_deref(), Some("tomorrow 07:00"));
@@ -838,7 +778,7 @@ mod tests {
             reason: Some("Finish homework".to_string()),
             created_at: now_utc,
         };
-        let d = evaluate_access(&child, &scheds, 30 * 60, &[grant], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 30 * 60, &[grant], now, false);
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(30 * 60));
     }
@@ -863,7 +803,7 @@ mod tests {
         };
 
         // Used full 120m base, but +30m bonus leaves 30m!
-        let d = evaluate_access(&child, &scheds, 120 * 60, &[grant], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 120 * 60, &[grant], now, false);
         assert!(d.allowed);
         assert_eq!(d.bonus_secs_today, 30 * 60);
         assert_eq!(d.remaining_secs, Some(30 * 60));
@@ -875,7 +815,7 @@ mod tests {
         let scheds = default_schedules();
         // Thursday 19:50: 10m before 20:00 bedtime, 110m of daily budget still unused
         let now = dt(2026, 12, 3, 19, 50);
-        let d = evaluate_access(&child, &scheds, 10 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 10 * 60, &[], now, false);
         assert!(d.allowed);
         assert_eq!(d.remaining_secs, Some(10 * 60));
         assert_eq!(d.warning_level, WarningLevel::FifteenMin);
@@ -895,7 +835,7 @@ mod tests {
             reason: Some("Stay up an extra hour".to_string()),
             created_at: now_utc,
         };
-        let d2 = evaluate_access(&child, &scheds, 10 * 60, &[bypass], now);
+        let d2 = evaluate_access_with_holiday(&child, &scheds, 10 * 60, &[bypass], now, false);
         assert!(d2.allowed);
         assert_eq!(d2.remaining_secs, Some(70 * 60));
         assert!(d2.limited_by_window);
@@ -926,7 +866,7 @@ mod tests {
         let scheds = default_schedules();
         // Saturday 2026-12-05 20:30 (weekend: 240m limit, 07:00-21:00)
         let now = dt(2026, 12, 5, 20, 30);
-        let d = evaluate_access(&child, &scheds, 180 * 60, &[], now);
+        let d = evaluate_access_with_holiday(&child, &scheds, 180 * 60, &[], now, false);
         assert!(d.allowed);
         // 60m budget left, 30m until 21:00 bedtime -> 30m remaining
         assert_eq!(d.remaining_secs, Some(30 * 60));
@@ -948,13 +888,13 @@ mod tests {
 
         // Thursday 2026-12-03 20:15 -> still uses weekday 20:00 bedtime (locked).
         let thu = dt(2026, 12, 3, 20, 15);
-        let d_thu = evaluate_access(&child, &scheds, 60 * 60, &[], thu);
+        let d_thu = evaluate_access_with_holiday(&child, &scheds, 60 * 60, &[], thu, false);
         assert!(!d_thu.allowed);
         assert_eq!(d_thu.lock_reason, Some(LockReason::OutsideAllowedHours));
 
         // Friday 2026-12-04 20:15 -> uses Friday override (allowed, 180m limit, 22:30 bedtime).
         let fri = dt(2026, 12, 4, 20, 15);
-        let d_fri = evaluate_access(&child, &scheds, 120 * 60, &[], fri);
+        let d_fri = evaluate_access_with_holiday(&child, &scheds, 120 * 60, &[], fri, false);
         assert!(d_fri.allowed);
         assert_eq!(d_fri.daily_limit_secs, Some(180 * 60));
         assert_eq!(d_fri.remaining_secs, Some(60 * 60));
@@ -992,7 +932,7 @@ mod tests {
 
         // Even after 8 hours of active usage on Thursday 15:00, general daytime stays open until 20:30.
         let afternoon = dt(2026, 12, 3, 15, 0);
-        let d = evaluate_access(&child, &scheds, 8 * 3600, &[], afternoon);
+        let d = evaluate_access_with_holiday(&child, &scheds, 8 * 3600, &[], afternoon, false);
         assert!(d.allowed);
         assert_eq!(d.daily_limit_secs, None);
         assert_eq!(d.remaining_secs, Some(330 * 60));
@@ -1002,7 +942,7 @@ mod tests {
 
         // 10 minutes before bedtime -> FifteenMin warning still fires.
         let near_bedtime = dt(2026, 12, 3, 20, 20);
-        let d_warn = evaluate_access(&child, &scheds, 10 * 3600, &[], near_bedtime);
+        let d_warn = evaluate_access_with_holiday(&child, &scheds, 10 * 3600, &[], near_bedtime, false);
         assert!(d_warn.allowed);
         assert_eq!(d_warn.remaining_secs, Some(10 * 60));
         assert_eq!(d_warn.warning_level, WarningLevel::FifteenMin);
@@ -1010,7 +950,7 @@ mod tests {
 
         // Past 20:30 bedtime -> locked with OutsideAllowedHours.
         let bedtime = dt(2026, 12, 3, 20, 35);
-        let d_bed = evaluate_access(&child, &scheds, 10 * 3600, &[], bedtime);
+        let d_bed = evaluate_access_with_holiday(&child, &scheds, 10 * 3600, &[], bedtime, false);
         assert!(!d_bed.allowed);
         assert_eq!(d_bed.lock_reason, Some(LockReason::OutsideAllowedHours));
         assert_eq!(d_bed.next_allowed.as_deref(), Some("tomorrow 07:00"));
@@ -1028,7 +968,7 @@ mod tests {
             reason: Some("Finish essay".into()),
             created_at: now_utc,
         };
-        let d_ext = evaluate_access(&child, &scheds, 10 * 3600, &[bypass], bedtime);
+        let d_ext = evaluate_access_with_holiday(&child, &scheds, 10 * 3600, &[bypass], bedtime, false);
         assert!(d_ext.allowed);
         assert_eq!(d_ext.remaining_secs, Some(30 * 60));
         assert!(d_ext.limited_by_window);
@@ -1039,7 +979,7 @@ mod tests {
             daily_limit_mins: None,
             allowed_windows: vec![],
         }];
-        let d_open = evaluate_access(&child, &open_all, 14 * 3600, &[], bedtime);
+        let d_open = evaluate_access_with_holiday(&child, &open_all, 14 * 3600, &[], bedtime, false);
         assert!(d_open.allowed);
         assert_eq!(d_open.daily_limit_secs, None);
         assert_eq!(d_open.remaining_secs, None);
