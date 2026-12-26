@@ -61,6 +61,11 @@ class Machine {
     const accounts = users.map(([u, uid]) => `${u}:x:${uid}:${uid}::/home/${u}:/bin/bash\n`).join('');
     const admins = users.filter(([, , admin]) => admin).map(([u]) => u).join(',');
     fs.writeFileSync(path.join(this.dir, 'etc/hostname'), `${name}\n`);
+    // Limits end at midnight, so results would depend on when this runs. Both machines are set to about 08:00.
+    const ahead = new Date().getUTCHours() - 8;
+    const behind = ahead > 12 ? ahead - 24 : ahead; // Etc/GMT+5 is five hours behind UTC
+    fs.rmSync(path.join(this.dir, 'etc/localtime'), { force: true });
+    fs.symlinkSync(`/usr/share/zoneinfo/Etc/GMT${behind > 0 ? '+' : ''}${behind || ''}`, path.join(this.dir, 'etc/localtime'));
     fs.writeFileSync(path.join(this.dir, 'etc/passwd'), `root:x:0:0:root:/root:/bin/bash\n${accounts}`);
     fs.writeFileSync(path.join(this.dir, 'etc/shadow'), ['root', ...users.map(([u]) => u)].map((u) => `${u}:*:20000:0:99999:7:::\n`).join(''));
     fs.writeFileSync(path.join(this.dir, 'etc/group'), `root:x:0:\nsudo:x:27:${admins}\n${users.map(([u, uid]) => `${u}:x:${uid}:\n`).join('')}`);
