@@ -269,10 +269,6 @@
   const codeLine = (text, copyToast, btnLabel = "Copy", cls = "") => el("div", { class: `code-line${cls ? ` ${cls}` : ""}` },
     el("code", null, text), btn(btnLabel, "sm", () => copyText(text, copyToast))
   );
-  const urlBox = (url, copyToast, btnLabel = "Copy URL", extra) => el("div", { class: `url-box${extra ? " mt-8" : ""}` },
-    el("span", { class: "url-text" }, url),
-    extra ? extra : btn(btnLabel, "sm", () => copyText(url, copyToast))
-  );
   const semverParts = (v) => {
     const m = typeof v === "string" ? /^v?(\d+)\.(\d+)\.(\d+)/i.exec(v.trim()) : null;
     return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
@@ -749,7 +745,6 @@
     const setup = state.overview.setup || {};
     const ts = setup.tailscale || {};
     const prog = setupProgress(setup);
-    const pwaUrl = ts.serve_url || window.location.origin;
     const ownerNameInput = el("input", { type: "text", placeholder: "Your name (e.g. Mom / Dad / Guardian)", value: "" });
     const pinInput = pinInputEl("Choose a 4–32 char Parent PIN");
 
@@ -777,15 +772,7 @@
           makePill(ts.running ? "warn" : "danger", ts.running ? "Not Exposed" : "Tailscale Offline"),
           ts.running ? `Tailscale is connected (${ts.dns_name || "host"}). Click once to enable private HTTPS on :8443.`
             : "Install and sign into Tailscale on this machine, then click Enable.",
-          // Nothing reaches the "Install on Phone" tip: this step is hidden once Serve is active. Kept until
-          // it is decided whether the tip comes back.
-          ts.serve_active
-            ? urlBox(pwaUrl, "PWA URL copied", "Copy URL", el("div", { class: "btn-row" },
-                btn("Copy URL", "sm", () => copyText(pwaUrl, "PWA URL copied")),
-                btn(state.showPhoneGuide ? "Hide Phone Tip" : "Install on Phone", "sm", () => { state.showPhoneGuide = !state.showPhoneGuide; renderCurrentTab(); })
-              ))
-            : el("div", { class: "btn-row mt-10" }, btn(state.busyTailscale ? "Enabling Tailscale Serve..." : "1-Click Enable Tailscale Serve (:8443)", "hot", () => configureTailscale(8443, false), { disabled: state.busyTailscale || !ts.installed })),
-          state.showPhoneGuide ? el("div", { class: "hint" }, "On iPhone/Android (connected to Tailscale): open ", el("span", { class: "mono", style: "color:var(--fg);" }, pwaUrl), " in Safari/Chrome → Share / Menu → Add to Home Screen.") : null
+          el("div", { class: "btn-row mt-10" }, btn(state.busyTailscale ? "Enabling Tailscale Serve..." : "1-Click Enable Tailscale Serve (:8443)", "hot", () => configureTailscale(8443, false), { disabled: state.busyTailscale || !ts.installed }))
         ) : null,
 
         !prog.pinDone ? stepBox("3", "Parent Unlock PIN",
@@ -3447,7 +3434,8 @@
       el("div", { class: "divider" },
         el("div", { class: "card-head", style: "margin-bottom:6px;" },
           el("div", null, el("div", { class: "row-title" }, "Tailscale Serve (Automatic HTTPS + Anywhere Access)"),
-            el("div", { class: "kid-sub mono" }, ts.serve_active ? pwaUrl : (ts.dns_name ? `${ts.dns_name} (ready)` : "Optional: install Tailscale for zero open LAN ports"))),
+            el("div", { class: "kid-sub mono" }, ts.serve_active ? pwaUrl : (ts.dns_name ? `${ts.dns_name} (ready)` : "Optional: install Tailscale for zero open LAN ports")),
+            ts.serve_active ? btn(state.showPhoneGuide ? "Hide Phone Tip" : "Install on Phone", "sm mt-8", () => { state.showPhoneGuide = !state.showPhoneGuide; renderSettings(); }) : null),
           el("div", { class: "btn-row gap-6" },
             ts.serve_active ? btn("Copy URL", "sm", () => copyText(pwaUrl, "PWA URL copied")) : null,
             portInput,
@@ -3455,7 +3443,8 @@
               () => configureTailscale(portInput.value, false), { disabled: state.busyTailscale || !ts.installed }),
             ts.serve_active ? btn("Disable", "danger sm", () => configureTailscale(ts.serve_port || 8443, true), { disabled: state.busyTailscale }) : null
           )
-        )
+        ),
+        ts.serve_active && state.showPhoneGuide ? el("div", { class: "hint" }, "On iPhone/Android (connected to Tailscale): open ", el("span", { class: "mono", style: "color:var(--fg);" }, pwaUrl), " in Safari/Chrome → Share / Menu → Add to Home Screen.") : null
       ),
       sync.role !== "spoke" ? el("div", { class: "divider", id: "sec-parent-tokens" },
         el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Parent Desktop Access (Guardian API Tokens)"),

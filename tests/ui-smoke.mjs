@@ -977,6 +977,13 @@ async function main() {
     await cdp.waitFor(() => !Array.from(document.querySelectorAll('#sec-parent-tokens .list-row')).some((r) => r.textContent.includes('Parent Laptop')));
     assert.equal(overview.guardian_tokens.some((t) => t.label === 'Parent Laptop'), false, 'Revoking Parent Desktop token must remove it');
 
+    // The phone tip opens and closes from the Tailscale Serve row.
+    const clickAccess = (label) => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-access button')).find((b) => b.textContent === '${label}').click()`);
+    await clickAccess('Install on Phone');
+    await cdp.waitFor(() => /hub\.family\.ts\.net:8443 in Safari\/Chrome .* Add to Home Screen/.test(document.getElementById('sec-settings-access').textContent));
+    await clickAccess('Hide Phone Tip');
+    await cdp.waitFor(() => !document.getElementById('sec-settings-access').textContent.includes('Add to Home Screen'));
+
     // Expand 07 Advanced -> set and clear Spoke Hub migration redirect
     await cdp.eval(`(() => {
       if (!document.getElementById('sec-hub-migration')) {
