@@ -4,6 +4,24 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.3] — 2026-12-26
+
+Update the Hub and the children's laptops, in any order.
+
+**If you set up Omarchy computers with `vesper.sh`, download it again before the next install.** Older copies of the script have the problem described under Security.
+
+**Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub. A permanent key is planned, and tablets are best updated once it is in use.
+
+### Security
+- **Omarchy installer (`packaging/install-omarchy.sh`)**: running it on a computer that a child already uses could give the child's account control of system files. It now changes each account's files only as that account. Updating an installed Vesper was not affected.
+- **Installers**: the sync token and service settings are readable only by root from the moment they are written.
+- **Parent PIN (`vesperd`, tablets)**:
+  - Wrong PINs now count for 15 minutes instead of 5, so three in 15 minutes start a 30-second wait, and the longest wait lasts its full 8 minutes.
+  - Many sign-in attempts at the same moment can no longer get past the limit.
+- **Hub (`vesperd`)**: one device on the network can no longer make the Hub stop answering by holding connections open, and large uploads are refused before they are read unless the sender is signed in.
+- **Alerts**: a wrong-PIN alert from a child's device still reaches the Hub when many blocked-app entries are waiting.
+- **Tablets (Android app)**: update downloads must use HTTPS, and a home-screen app the child installed can be blocked while it is not the one in use.
+
 ### Fixed
 - **Tray (`Service.qml`, `Panel.qml`, `Overlay.qml`)**:
   - A child's lock screen can no longer be replaced by a message they can close.
@@ -25,6 +43,7 @@ All notable changes to **Vesper** are documented in this file.
   - **Block all browsers** respects a rule that allows one browser.
   - Parent settings lock again when the app is left.
   - A website paused with no end time is now blocked on tablets too.
+  - PIN unlocks on a tablet now show in the child's activity.
 - **Screen assist (`packaging/vesper-remote-gliff`, `vesperd`)**:
   - A session that is cut off is recorded as ended once.
   - Computers set up with the Linux installer now find the screen assist helper, which it puts in `/usr/local/bin`.
