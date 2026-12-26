@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Tablet warnings**: a tablet now gives one warning, 5 minutes before screen time or bedtime runs out, as laptops do. It used to give three, at 15, 5 and 1 minutes. The Vesper notification still shows the minutes left.
+
 ### Fixed
 - **Website time on laptops (`vesperd`)**: a website now counts while its page is open. Before, one long video could run past its limit, because browsers record a visit only when it ends.
   - At the limit, Vesper also pauses a video that is already open. Browsers apply a block only to the next page.

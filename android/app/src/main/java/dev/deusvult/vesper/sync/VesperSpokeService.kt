@@ -285,7 +285,8 @@ class VesperSpokeService : Service() {
 
         if (state.paired && state.boundUsername != null) {
             val warn = state.access.warningLevel
-            if (state.access.allowed && warn != "none" && warn != lastWarningLevel) {
+            // One warning, as on laptops. The Vesper notification always shows the time left.
+            if (state.access.allowed && warn == "five_min" && warn != lastWarningLevel) {
                 val mins = ((state.access.remainingSecs ?: 0L) + 59L) / 60L
                 val title = if (state.access.limitedByWindow) "Bedtime approaching" else "Screen time warning"
                 val text = if (state.access.limitedByWindow) {
