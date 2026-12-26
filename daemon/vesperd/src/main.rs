@@ -83,7 +83,8 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let mut daemon_state = DaemonState::new(store, args.grace_secs, args.tick_secs.saturating_mul(3).max(15));
+    let max_tick_secs = args.tick_secs.saturating_mul(3).max(15);
+    let mut daemon_state = DaemonState::new(store, args.grace_secs, max_tick_secs);
     daemon_state.dry_run = args.dry_run;
     daemon_state.web_socket_path = args.web_socket.clone();
     let sync_token = args.sync_token_file.as_ref().map(|p| {
@@ -114,9 +115,8 @@ async fn main() {
         let mut interval = tokio::time::interval(tick_interval);
         loop {
             interval.tick().await;
-            let now = Instant::now();
-            let elapsed = now.saturating_duration_since(last_tick);
-            last_tick = now;
+            let (elapsed, next_from) = tick_elapsed(last_tick, Instant::now(), max_tick_secs);
+            last_tick = next_from;
             tracker_state.tick(&provider, &proc_provider, elapsed, Local::now());
         }
     });
@@ -196,6 +196,20 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+}
+
+/// Returns the time a check counts and the instant the next check measures from.
+///
+/// Checks count whole seconds, so the leftover fraction carries to the next check instead of
+/// being dropped. A gap longer than `max_tick_secs`, such as sleep, is passed on whole for `tick`
+/// to discard, and nothing of it carries over.
+fn tick_elapsed(last: Instant, now: Instant, max_tick_secs: u64) -> (Duration, Instant) {
+    let elapsed = now.saturating_duration_since(last);
+    let whole = Duration::from_secs(elapsed.as_secs());
+    if whole.as_secs() > max_tick_secs {
+        return (elapsed, now);
+    }
+    (whole, last + whole)
 }
 
 #[cfg(test)]
@@ -4219,5 +4233,29 @@ mod tests {
         }
         assert_eq!(closed, 16, "one address may hold 64 connections");
         srv.abort();
+    }
+
+    #[test]
+    fn checks_that_wake_slightly_early_or_late_still_count_every_second() {
+        use vesper_common::policy::clamp_tick_delta;
+        let max = 15;
+        let start = Instant::now();
+        let (mut last, mut counted) = (start, 0u64);
+        // An hour of 5-second checks that wake 1 ms early and 1 ms late in turn, as timers do.
+        for i in 1..=720u64 {
+            let jitter = if i % 2 == 0 { Duration::from_millis(1) } else { Duration::ZERO };
+            let now = start + Duration::from_secs(5 * i) + jitter - Duration::from_micros(500);
+            let (elapsed, next_from) = tick_elapsed(last, now, max);
+            counted += clamp_tick_delta(elapsed, max);
+            last = next_from;
+        }
+        assert!((3599..=3600).contains(&counted), "an hour of checks counted {counted} s");
+
+        // A long sleep counts nothing, and the next normal check counts only its own 5 seconds.
+        let woke = start + Duration::from_secs(3600 + 8 * 3600) + Duration::from_millis(700);
+        let (elapsed, next_from) = tick_elapsed(last, woke, max);
+        assert_eq!(clamp_tick_delta(elapsed, max), 0);
+        let (elapsed, _) = tick_elapsed(next_from, woke + Duration::from_secs(5), max);
+        assert_eq!(clamp_tick_delta(elapsed, max), 5);
     }
 }

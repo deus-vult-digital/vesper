@@ -8,6 +8,8 @@ All notable changes to **Vesper** are documented in this file.
 
 Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
 
+**Limits on laptops now last as long as you set.** A one-hour limit used to last about 67 minutes on a Linux laptop, and now lasts one hour. This covers the daily limit, app and game limits, and Fun time. Tablets already counted correctly. If the time now feels short to your family, raise the limit.
+
 **Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub. A permanent key is planned, and tablets are best updated once it is in use.
 
 ### Added
@@ -25,6 +27,7 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
 - **SQLite**: updated to 3.55, which fixes a published flaw (RUSTSEC-2026-0459).
 
 ### Fixed
+- **Time limits on Linux (`vesperd`)**: each check dropped the part of a second left over, so about 54 of every 60 minutes were counted. The rest now carries to the next check.
 - **Automatic updates (`vesperd`)**: a laptop that was off when a release came out is now updated when it comes back. Before, it stayed on its old version until the next release.
 - **Home Wi-Fi switch (`vesperd`)**: turning Home Wi-Fi access on or off no longer interrupts the console on the Hub computer. Before, the next click could fail with a connection error.
 
