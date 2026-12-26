@@ -1687,8 +1687,10 @@
 
   /** The form under Change: any number of minutes, plus days and hours for an app or a pause for a website. */
   function renderLimitForm(kids, thing) {
-    const [r = {}] = limitRules(kids[0], thing.key), site = Boolean(thing.targets[0].domain);
-    const mins = el("input", { type: "number", min: "1", max: "1440", value: r.daily_limit_mins || "", ...(site ? { required: "true" } : { placeholder: "No limit" }) });
+    const rules = kids.map((kid) => limitRules(kid, thing.key)[0]), site = Boolean(thing.targets[0].domain);
+    // The form starts empty for a blocked app and for children whose limits differ. Saving it empty changes nothing.
+    const r = rules.every((x) => x && x.action !== "block" && limitText(x) === limitText(rules[0])) ? rules[0] : {};
+    const mins = el("input", { type: "number", min: "1", max: "1440", value: r.daily_limit_mins || "", ...(site ? { required: "true" } : { placeholder: r.action ? "No limit" : "No change" }) });
     const days = el("select", null, el("option", { value: "" }, "Any day"), el("option", { value: String(0b0011111) }, "Weekdays only"), el("option", { value: String(0b1100000) }, "Weekends only"));
     selectDays(days, r.allowed_day_mask);
     const [start, end] = ["start", "end"].map((k) => el("input", { type: "time", value: String(r.allowed_window?.[k] || "").slice(0, 5) }));
@@ -1698,7 +1700,14 @@
       onSubmit: (e) => {
         e.preventDefault();
         const limit = mins.value ? { action: "limit", daily_limit_mins: Number(mins.value) } : { action: "allow", daily_limit_mins: null };
-        setLimit(kids, thing, site ? limit : { ...limit, allowed_day_mask: Number(days.value) || null, allowed_window: start.value && end.value ? { start: start.value, end: end.value } : null });
+        const when = { allowed_day_mask: Number(days.value) || null, allowed_window: start.value && end.value ? { start: start.value, end: end.value } : null };
+        if (!r.action && !mins.value && !when.allowed_day_mask && !when.allowed_window) {
+          state.editingLimit = "";
+          renderRules();
+          showToast(`${thing.label}: nothing changed`);
+          return;
+        }
+        setLimit(kids, thing, site ? limit : { ...limit, ...when });
       },
     },
       el("div", { class: "btn-row gap-6 mb-12" }, ...limitButtons(kids, thing), ...(site ? [pause("Pause 1h", 60), pause("Pause 24h", 1440)] : [])),

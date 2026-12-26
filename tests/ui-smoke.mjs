@@ -1157,8 +1157,30 @@ async function main() {
     assert.deepEqual(await submit('#sec-rules-apps', 'Choose a Limit'), []);
     assert.deepEqual(await submit('#sec-rules-apps', '1h'), [['POST /api/kids/maya/apps', { label: 'Firefox', match_type: 'binary', match_value: 'firefox', action: 'limit', daily_limit_mins: 60, allowed_day_mask: null, allowed_window: null }]]);
 
-    mayaSaved.app_rules = [];
+    // Saving the Change form untouched keeps a block, for one child and when only one of all the kids is blocked.
+    mayaSaved.app_rules = [{ id: 'ar8', label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', action: 'block' }];
     mayaSaved.web_rules = [];
+    const changeKrita = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-apps .limit-row')).find((row) => row.querySelector('.row-title').textContent === 'Krita').querySelector('[aria-expanded]').click()`);
+    const blockedForMaya = structuredClone(mayaSaved.app_rules);
+    await submit('.topbar', 'Refresh R');
+    await changeKrita();
+    assert.deepEqual(await submit('#sec-rules-apps', 'Save'), []);
+    await click('#tab-rules .kid-tabs', 'All kids');
+    for (const first of [[], [{ ...blockedForMaya[0], id: 'ar7', action: 'limit', daily_limit_mins: 60 }]]) {
+      overview.children[0].app_rules = first;
+      await submit('.topbar', 'Refresh R');
+      await changeKrita();
+      assert.deepEqual(await submit('#sec-rules-apps', 'Save'), []);
+    }
+    assert.deepEqual(mayaSaved.app_rules, blockedForMaya);
+    await changeKrita();
+    await fill('#sec-rules-apps form', { 'Daily limit': '20' });
+    await submit('#sec-rules-apps', 'Save');
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Krita: 20m a day for all kids'));
+    assert.deepEqual(overview.children.map((k) => k.app_rules.filter((r) => r.label === 'Krita').map((r) => [r.action, r.daily_limit_mins])), overview.children.map(() => [['limit', 20]]));
+    await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya')).click()`);
+
+    mayaSaved.app_rules = [];
     await submit('.topbar', 'Refresh R');
     await searchLimits('site.example');
     assert.deepEqual(await submit('#sec-rules-apps', '30m'), [['POST /api/kids/maya/web-rules', { domain: 'site.example', action: 'limit', daily_limit_mins: 30 }]]);
