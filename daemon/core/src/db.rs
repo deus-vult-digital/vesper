@@ -318,7 +318,8 @@ impl Store {
                 children_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 confirmed_at TEXT,
-                revoked_at TEXT
+                revoked_at TEXT,
+                expires_at TEXT
             );
             CREATE TABLE IF NOT EXISTS local_ai_host (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2251,7 +2252,7 @@ fn row_to_guardian_token(r: &Row<'_>) -> rusqlite::Result<GuardianTokenRecord> {
     })
 }
 
-const DEVICE_KEY_COLS: &str = "id, device_id, device_name, children_json, created_at, confirmed_at, revoked_at";
+const DEVICE_KEY_COLS: &str = "id, device_id, device_name, children_json, created_at, confirmed_at, revoked_at, expires_at";
 
 fn row_to_device_key(r: &Row<'_>) -> rusqlite::Result<DeviceKeyRecord> {
     Ok(DeviceKeyRecord {
@@ -2262,6 +2263,7 @@ fn row_to_device_key(r: &Row<'_>) -> rusqlite::Result<DeviceKeyRecord> {
         created_at: parse_dt(&r.get::<_, String>(4)?),
         confirmed_at: r.get::<_, Option<String>>(5)?.map(|s| parse_dt(&s)),
         revoked_at: r.get::<_, Option<String>>(6)?.map(|s| parse_dt(&s)),
+        expires_at: r.get::<_, Option<String>>(7)?.map(|s| parse_dt(&s)),
     })
 }
 
@@ -2352,7 +2354,8 @@ impl Store {
     }
 
     /// Stores a new device key by its hash and returns the record. Of the keys the same device
-    /// was given but never used, only the newest stays, in case two replies crossed.
+    /// was given but never used, only the newest stays, in case two replies crossed. Unused keys
+    /// past `expires_at` are deleted.
     pub fn insert_device_key(
         &self,
         key_hash: &str,
@@ -2360,7 +2363,12 @@ impl Store {
         device_name: &str,
         children: &[String],
         now: DateTime<Utc>,
+        expires_at: Option<DateTime<Utc>>,
     ) -> DbResult<DeviceKeyRecord> {
+        self.conn.execute(
+            "DELETE FROM sync_device_keys WHERE confirmed_at IS NULL AND revoked_at IS NULL AND expires_at < ?1",
+            params![now.to_rfc3339()],
+        )?;
         if let Some(dev) = device_id {
             self.conn.execute(
                 "DELETE FROM sync_device_keys WHERE device_id = ?1 AND confirmed_at IS NULL AND revoked_at IS NULL
@@ -2371,8 +2379,9 @@ impl Store {
         }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO sync_device_keys (id, key_hash, device_id, device_name, children_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, key_hash, device_id, device_name, serde_json::to_string(children)?, now.to_rfc3339()],
+            "INSERT INTO sync_device_keys (id, key_hash, device_id, device_name, children_json, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, key_hash, device_id, device_name, serde_json::to_string(children)?, now.to_rfc3339(), expires_at.map(|t| t.to_rfc3339())],
         )?;
         Ok(DeviceKeyRecord {
             id,
@@ -2382,6 +2391,7 @@ impl Store {
             created_at: now,
             confirmed_at: None,
             revoked_at: None,
+            expires_at,
         })
     }
 
@@ -2466,14 +2476,6 @@ impl Store {
             )?;
         }
         Ok(())
-    }
-
-    /// Deletes keys printed for a manual install that no device used before `cutoff`.
-    pub fn expire_unused_device_keys(&self, cutoff: DateTime<Utc>) -> DbResult<usize> {
-        Ok(self.conn.execute(
-            "DELETE FROM sync_device_keys WHERE device_id IS NULL AND confirmed_at IS NULL AND revoked_at IS NULL AND created_at < ?1",
-            params![cutoff.to_rfc3339()],
-        )?)
     }
 
     /// Writes a WAL-consistent, self-contained SQLite snapshot of the live store to `dest_path`.

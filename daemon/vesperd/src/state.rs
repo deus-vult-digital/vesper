@@ -363,12 +363,22 @@ impl DaemonState {
 
     /// Creates a sync key for one laptop or tablet that enforces `children`, and returns it.
     /// The Hub stores only its hash. `device_id` is `None` for a key printed before the device
-    /// exists; such a key binds to the first device that syncs with it.
-    pub fn issue_device_key(&self, device_id: Option<&str>, device_name: &str, children: &[String]) -> Result<String, String> {
+    /// exists; such a key binds to the first device that syncs with it. A key with `valid_for`
+    /// must be used within that time, and its first sync replaces it with a key of the device's own.
+    pub fn issue_device_key(
+        &self,
+        device_id: Option<&str>,
+        device_name: &str,
+        children: &[String],
+        valid_for: Option<ChronoDuration>,
+    ) -> Result<String, String> {
         let raw = format!("vsk_{}", generate_random_hex(24));
         let hash = vesper_common::crypto::hash_sync_device_key(&raw);
+        let now = Utc::now();
         let store = self.lock_store();
-        store.insert_device_key(&hash, device_id, device_name, children, Utc::now()).map_err(|e| e.to_string())?;
+        store
+            .insert_device_key(&hash, device_id, device_name, children, now, valid_for.map(|d| now + d))
+            .map_err(|e| e.to_string())?;
         Ok(raw)
     }
 
@@ -750,7 +760,7 @@ impl DaemonState {
             dev.candidate_users.iter().map(|c| c.username.clone()).collect()
         };
         let sync_token = self
-            .issue_device_key(Some(body.device_id.trim()), &device_name, &kids)
+            .issue_device_key(Some(body.device_id.trim()), &device_name, &kids, None)
             .map_err(|e| (500, format!("failed to create this computer's sync key: {e}")))?;
         let payload = PairingGrantPayload { hub_url, sync_token, device_name, kids: kids.clone(), hub_pin: self.hub_pin() };
         let (sealed, approved_name, remaining) = self
@@ -4370,7 +4380,7 @@ impl DaemonState {
         if clean_kids.is_empty() {
             clean_kids = dev_candidates.iter().map(|c| c.username.clone()).collect();
         }
-        let sync_token = match self.issue_device_key(Some(device_id.trim()), &final_name, &clean_kids) {
+        let sync_token = match self.issue_device_key(Some(device_id.trim()), &final_name, &clean_kids, None) {
             Ok(key) => key,
             Err(e) => return Response::err(ErrorCode::Internal, format!("failed to create this computer's sync key: {e}")),
         };

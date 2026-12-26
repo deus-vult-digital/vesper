@@ -35,6 +35,8 @@ const SETTING_APP_VERSION: &str = "mobile_app_version";
 const SETTING_HUB_URL: &str = "mobile_hub_url";
 const SETTING_TRUSTED_HUB: &str = "mobile_trusted_hub";
 const SETTING_SYNC_TOKEN: &str = "mobile_sync_token";
+/// The tablet's own sync key from the Hub; it replaces the key the tablet was paired with.
+const SETTING_DEVICE_KEY: &str = "mobile_device_key";
 const SETTING_BOUND_USERNAME: &str = "mobile_bound_username";
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
 const SETTING_LAST_SYNC_AT: &str = "mobile_last_sync_at";
@@ -244,6 +246,7 @@ impl SpokeEngine {
         store
             .set_setting(SETTING_SYNC_TOKEN, clean_token)
             .map_err(|e| e.to_string())?;
+        store.delete_setting(SETTING_DEVICE_KEY).map_err(|e| e.to_string())?;
         if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
             let capped: String = name.chars().take(64).collect();
             store
@@ -339,6 +342,7 @@ impl SpokeEngine {
             SETTING_HUB_URL,
             SETTING_TRUSTED_HUB,
             SETTING_SYNC_TOKEN,
+            SETTING_DEVICE_KEY,
             SETTING_BOUND_USERNAME,
             SETTING_LAST_SYNC_AT,
         ] {
@@ -522,9 +526,11 @@ impl SpokeEngine {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "spoke is not paired with a Hub".to_string())?;
             let sync_token = store
-                .get_setting(SETTING_SYNC_TOKEN)
+                .get_setting(SETTING_DEVICE_KEY)
                 .ok()
                 .flatten()
+                .filter(|k| k.starts_with("vsk_"))
+                .or_else(|| store.get_setting(SETTING_SYNC_TOKEN).ok().flatten())
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "spoke sync token is missing".to_string())?;
             let bound = store.get_setting(SETTING_BOUND_USERNAME).ok().flatten();
@@ -685,6 +691,12 @@ impl SpokeEngine {
         })
     }
 
+    /// Forgets the tablet's own key after the Hub refused it (HTTP 403), so the next sync uses
+    /// the key it was paired with. A removed tablet is refused that one too.
+    pub fn forget_device_key(&self) {
+        let _ = self.store.lock().expect("spoke store lock").delete_setting(SETTING_DEVICE_KEY);
+    }
+
     /// The remembered key for the Hub this tablet is paired with now.
     fn trusted_hub(&self) -> Option<TrustedHub> {
         let store = self.store.lock().expect("spoke store lock");
@@ -700,6 +712,12 @@ impl SpokeEngine {
     ) -> Result<HeartbeatApplyResult, String> {
         let mut resp: SyncHeartbeatResponse = serde_json::from_str(resp_json)
             .map_err(|e| format!("invalid heartbeat response JSON: {e}"))?;
+        // The Hub sends a key only over an encrypted connection; keep it only if ours was.
+        let encrypted = self.trusted_hub().is_some()
+            || self.store.lock().expect("spoke store lock").get_setting(SETTING_HUB_URL).ok().flatten().is_some_and(|u| u.starts_with("https://"));
+        if let Some(key) = resp.device_sync_key.take().filter(|k| k.starts_with("vsk_") && encrypted) {
+            let _ = self.store.lock().expect("spoke store lock").set_setting(SETTING_DEVICE_KEY, &key);
+        }
         resp.children.iter_mut().for_each(ChildPolicyBundle::unpack_fun_time);
         let now = Utc::now();
         let now_local = Local::now();
@@ -1984,9 +2002,18 @@ mod tests {
         let hb = engine.build_heartbeat_payload(&[], true, None).unwrap();
         assert_eq!((hb.endpoint_url.as_str(), hb.hub_pin), ("http://192.168.1.20:8480/api/sync/heartbeat", None));
         let reply = serde_json::json!({ "hub_time": Utc::now(), "parent_pin_hash": null, "children": [], "hub_pin": pin }).to_string();
+        let own_key = format!("vsk_{}", "ab".repeat(24));
+        let key_reply = serde_json::json!({ "hub_time": Utc::now(), "parent_pin_hash": null, "children": [], "device_sync_key": own_key }).to_string();
+        let bearer = || engine.build_heartbeat_payload(&[], true, None).unwrap().bearer_token;
+        engine.apply_heartbeat_response_json(&key_reply, &[]).unwrap();
+        assert_eq!(bearer(), "sync-secret-token-abcdef123456", "a key from a plain connection is not kept");
         let offered = engine.apply_heartbeat_response_json(&reply, &[]).unwrap().offered_hub.unwrap();
         engine.trust_hub_pin(&offered.hub_url, &offered.pin).unwrap();
         assert_eq!(engine.build_heartbeat_payload(&[], true, None).unwrap().hub_pin, Some(pin));
+        engine.apply_heartbeat_response_json(&key_reply, &[]).unwrap();
+        assert_eq!(bearer(), own_key, "the tablet syncs with its own key from then on");
+        engine.forget_device_key();
+        assert_eq!(bearer(), "sync-secret-token-abcdef123456");
         assert_eq!(engine.apply_heartbeat_response_json(&reply, &[]).unwrap().offered_hub, None);
         assert_eq!(state.device_name, "Maya Tablet");
     }

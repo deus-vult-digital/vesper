@@ -1519,8 +1519,11 @@ fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState
     let invalid = || (403, json!({ "error": "invalid sync bearer token" }));
     if provided.starts_with("vsk_") {
         let hash = vesper_common::crypto::hash_sync_device_key(provided);
+        let now = chrono::Utc::now();
         return match state.lock_store().find_device_key(&hash) {
-            Ok(Some(key)) if key.revoked_at.is_none() => Ok(SyncCaller::DeviceKey(key)),
+            Ok(Some(key)) if key.revoked_at.is_none() && (key.confirmed_at.is_some() || key.expires_at.is_none_or(|t| t > now)) => {
+                Ok(SyncCaller::DeviceKey(key))
+            }
             Ok(_) => Err(invalid()),
             Err(e) => Err((500, json!({ "error": e.to_string() }))),
         };
@@ -1554,9 +1557,11 @@ fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &s
     }
 }
 
-/// A laptop still on the household key gets its own key in the reply, but only over an
-/// encrypted connection, bound to the children it reports enforcing. Tablets move once their
-/// app can fall back when a key is refused.
+/// Over an encrypted connection, the reply can carry the device's own key, which it uses from
+/// its next sync on. A device syncing with a printed key gets one every time until it uses one,
+/// bound to the printed key's children, so the printed key is worthless afterwards. A laptop
+/// still on the household key gets one bound to the children it reports enforcing. Tablets on
+/// the household key move once their app can fall back when a key is refused.
 fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller, encrypted: bool) -> (u16, Value) {
     let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
@@ -1566,13 +1571,19 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller,
     if let Err(refusal) = authorize_sync_device(state, caller, &device_id) {
         return refusal;
     }
-    let offer_key = matches!(caller, SyncCaller::SharedKey) && encrypted && hb.platform == DevicePlatform::Linux;
     let device_name = hb.device_name.trim().to_string();
-    let children: Vec<String> = hb.usage_today.iter().map(|u| u.username.clone()).collect();
+    let own_key_children = match caller {
+        _ if !encrypted => None,
+        SyncCaller::DeviceKey(key) if key.expires_at.is_some() => Some(key.children.clone()),
+        SyncCaller::SharedKey if hb.platform == DevicePlatform::Linux => {
+            Some(hb.usage_today.iter().map(|u| u.username.clone()).collect::<Vec<_>>())
+        }
+        _ => None,
+    };
     match handle_hub_heartbeat(state, hb) {
         Ok(mut resp) => {
-            if offer_key {
-                resp.device_sync_key = state.issue_device_key(Some(&device_id), &device_name, &children).ok();
+            if let Some(children) = own_key_children {
+                resp.device_sync_key = state.issue_device_key(Some(&device_id), &device_name, &children, None).ok();
             }
             match serde_json::to_value(resp) {
                 Ok(v) => (200, v),
@@ -1777,13 +1788,13 @@ mod tests {
             Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
             other => panic!("unexpected: {other:?}"),
         };
-        let sync = |key: &str, device: &str| -> u16 {
+        let beat = |key: &str, device: &str, platform: &str, encrypted: bool| -> (u16, Option<String>) {
             let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
             let caller = match authorize_sync_headers(&headers, &hub) {
                 Ok(caller) => caller,
-                Err((status, _)) => return status,
+                Err((status, _)) => return (status, None),
             };
-            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "usage_today": [] });
+            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "platform": platform, "usage_today": [] });
             let req = HttpRequest {
                 method: "POST".into(),
                 path: "/api/sync/heartbeat".into(),
@@ -1791,10 +1802,12 @@ mod tests {
                 headers,
                 body: body.to_string().into_bytes(),
             };
-            handle_sync_http(&req, &hub, &caller, false).0
+            let (status, reply) = handle_sync_http(&req, &hub, &caller, encrypted);
+            (status, reply.get("device_sync_key").and_then(Value::as_str).map(str::to_string))
         };
+        let sync = |key: &str, device: &str| beat(key, device, "linux", false).0;
 
-        let first = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()]).unwrap();
+        let first = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()], None).unwrap();
         assert!(first.starts_with("vsk_") && first.len() == 52, "{first}");
         assert_eq!(sync(&shared, "laptop-a"), 200, "before its own key is used, the shared key still works");
         assert_eq!(sync(&first, "laptop-b"), 403, "another device cannot use this device's key");
@@ -1803,11 +1816,11 @@ mod tests {
         assert_eq!(sync(&shared, "laptop-b"), 200, "devices still on the shared key keep working");
         assert_eq!(sync("vsk_0000", "laptop-a"), 403);
 
-        let printed = hub.issue_device_key(None, "Laptop C", &[]).unwrap();
+        let printed = hub.issue_device_key(None, "Laptop C", &[], None).unwrap();
         assert_eq!(sync(&printed, "laptop-c"), 200, "a printed key binds to the first device that uses it");
         assert_eq!(sync(&printed, "laptop-d"), 403);
 
-        let second = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()]).unwrap();
+        let second = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()], None).unwrap();
         assert_eq!(sync(&first, "laptop-a"), 200, "the old key works until the new one is used");
         assert_eq!(sync(&second, "laptop-a"), 200);
         assert_eq!(sync(&first, "laptop-a"), 403, "using the new key retires the old one");
@@ -1819,17 +1832,30 @@ mod tests {
 
         // A device on the shared key is offered its own only over an encrypted connection, and
         // tablets not yet, since their app cannot fall back when a key is refused.
-        let offered = |device: &str, platform: &str, encrypted: bool| {
-            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "platform": platform, "usage_today": [] });
-            let req = HttpRequest { method: "POST".into(), path: "/api/sync/heartbeat".into(), query: HashMap::new(), headers: HashMap::new(), body: body.to_string().into_bytes() };
-            let (status, reply) = handle_sync_http(&req, &hub, &SyncCaller::SharedKey, encrypted);
-            assert_eq!(status, 200);
-            reply.get("device_sync_key").and_then(Value::as_str).map(str::to_string)
-        };
-        assert_eq!(offered("laptop-e", "linux", false), None);
-        assert_eq!(offered("tablet-f", "android", true), None);
-        let key = offered("laptop-e", "linux", true).expect("a key over an encrypted connection");
+        assert_eq!(beat(&shared, "laptop-e", "linux", false), (200, None));
+        assert_eq!(beat(&shared, "tablet-f", "android", true), (200, None));
+        let key = beat(&shared, "laptop-e", "linux", true).1.expect("a key over an encrypted connection");
         assert_eq!(sync(&key, "laptop-e"), 200);
+
+        // A printed key must be used in time, and its first sync replaces it, so a photo of it
+        // is worthless once the device has synced.
+        let expired = hub.issue_device_key(None, "Tablet", &[], Some(chrono::Duration::seconds(-1))).unwrap();
+        assert_eq!(sync(&expired, "tablet-g"), 403, "an unused printed key past its time is refused");
+        let code = hub.issue_device_key(None, "Tablet", &["maya".into()], Some(chrono::Duration::minutes(15))).unwrap();
+        assert_eq!(beat(&code, "tablet-g", "android", false), (200, None), "no key crosses a plain connection");
+        let lost = beat(&code, "tablet-g", "android", true).1.expect("the printed key's first sync replaces it");
+        let own = beat(&code, "tablet-g", "android", true).1.expect("a replacement is offered until one is used");
+        assert_eq!(beat(&own, "tablet-g", "android", true), (200, None), "a device's own key is not replaced");
+        assert_eq!(sync(&code, "tablet-g"), 403, "the printed key stops working once its replacement is used");
+        assert_eq!(sync(&lost, "tablet-g"), 403, "so does a replacement the device never used");
+        let record = hub.lock_store().find_device_key(&vesper_common::crypto::hash_sync_device_key(&own)).unwrap().unwrap();
+        assert_eq!((record.device_id.as_deref(), record.children.as_slice(), record.expires_at), (Some("tablet-g"), &["maya".to_string()][..], None));
+
+        // Once used, a printed key keeps working past its time until the replacement is used.
+        let brief = hub.issue_device_key(None, "Laptop H", &[], Some(chrono::Duration::milliseconds(200))).unwrap();
+        assert_eq!(sync(&brief, "laptop-h"), 200);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(sync(&brief, "laptop-h"), 200);
     }
 
     /// The console restarted its listener whenever Home Wi-Fi changed, which reset or refused the next request.

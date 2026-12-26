@@ -1577,6 +1577,8 @@ pub struct DeviceKeyRecord {
     /// When the device first synced with this key. Until then it may still use the shared key.
     pub confirmed_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Set for a printed key, which must be used before then. Its first sync replaces it.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
