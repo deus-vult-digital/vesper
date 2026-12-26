@@ -288,14 +288,6 @@ Item {
     return runAction("deny_request", ["requests", "deny", String(requestId).trim()])
   }
 
-  function refreshPendingRequestsFallback() {
-    if (requestsProc.running) return false
-    requestsProc.command = ctlArgs(["requests", "list"])
-    requestsTimeout.restart()
-    requestsProc.running = true
-    return true
-  }
-
   function pauseFamily(minutes, reason) {
     var args = ["pause"]
     var mins = Math.round(Number(minutes) || 0)
@@ -473,7 +465,7 @@ Item {
 
   Component.onCompleted: { refresh(); startWatch(); probeLocalAiHarnesses() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, requestsProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc, aiLaunchProc]) {
+    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHarnessProc, aiLaunchProc]) {
       if (p.running) p.running = false
     }
   }
@@ -511,9 +503,6 @@ Item {
               "update"
             )
           }
-          if (next.pendingRequests > 0 && next.pendingRequestItems.length === 0) {
-            root.refreshPendingRequestsFallback()
-          }
           if (next.daemonReachable && !root.setupState.loaded) root.refreshSetup()
         } else {
           if (wasBlocked && next.managed && next.allowed) {
@@ -546,28 +535,6 @@ Item {
 
   // Longer than the 15s vesperctl gives a remote Hub.
   Timer { id: statusTimeout; interval: 16000; onTriggered: { if (statusProc.running) statusProc.signal(9) } }
-
-  Process {
-    id: requestsProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        requestsTimeout.stop()
-        if (!root.familyState || !Model.isParentView(root.familyState)) return
-        let items = Model.parseRequestsResponse(this.text, root.familyState.children)
-        if (items.length > 0 || root.familyState.pendingRequestItems.length > 0) {
-          let updated = Object.assign({}, root.familyState, {
-            pendingRequestItems: items,
-            pendingRequests: Math.max(root.familyState.pendingRequests, items.length)
-          })
-          root.familyState = updated
-          root.statusUpdated(updated)
-        }
-      }
-    }
-    onExited: { requestsTimeout.stop() }
-  }
-
-  Timer { id: requestsTimeout; interval: 2500; onTriggered: { if (requestsProc.running) requestsProc.signal(9) } }
 
   Process {
     id: watchProc

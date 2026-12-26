@@ -393,24 +393,6 @@ TestCase {
     compare(st.pendingRequestItems[0].requestedMins, 30)
     compare(st.pendingRequestItems[0].note, "bFinishing level/b")
 
-    var rawList = JSON.stringify({
-      type: "ok",
-      data: {
-        kind: "requests",
-        payload: {
-          requests: [
-            { id: "req-456", username: "alex", kind: "unlock_app", target: "Minecraft", requested_mins: 20, status: "pending" }
-          ]
-        }
-      }
-    })
-    var list = Model.parseRequestsResponse(rawList, st.children)
-    compare(list.length, 1)
-    compare(list[0].id, "req-456")
-    compare(list[0].displayName, "Alex")
-    compare(list[0].kind, "unlock_app")
-    compare(list[0].target, "Minecraft")
-
     var evt = Model.parseEventLine(JSON.stringify({
       event: "request_created",
       request: { id: "req-789", username: "alex", kind: "more_time", requested_mins: 15, note: "Please!" }
