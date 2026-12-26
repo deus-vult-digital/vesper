@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tracing::debug;
 use vesper_common::protocol::{WebDomainUsageDay, WebVisitRecord};
 
-use crate::apps::open_regular;
+use crate::apps::open_owned;
 
 /// Chrome/Brave/Chromium epoch offset: seconds between 1601-01-01 and 1970-01-01.
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
@@ -276,12 +276,12 @@ fn find_profile_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     found
 }
 
-pub(crate) fn copy_sqlite_snapshot(src: &Path, tag: &str) -> Result<PathBuf, String> {
+pub(crate) fn copy_sqlite_snapshot(src: &Path, uid: u32, tag: &str) -> Result<PathBuf, String> {
     let copy = |src: File, dst: &Path| {
         let mut dst = File::options().write(true).create_new(true).mode(0o600).open(dst)?;
         std::io::copy(&mut src.take(MAX_DB_COPY_BYTES), &mut dst)
     };
-    let file = open_regular(src).map_err(|e| format!("open failed: {e}"))?;
+    let file = open_owned(src, uid).map_err(|e| format!("open failed: {e}"))?;
     let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_DB_COPY_BYTES {
         return Err("history db empty or too large".to_string());
@@ -292,7 +292,7 @@ pub(crate) fn copy_sqlite_snapshot(src: &Path, tag: &str) -> Result<PathBuf, Str
     // Copy WAL if present so uncommitted browser visits are included cleanly;
     // skip copying the live browser's -shm so SQLite rebuilds a consistent index on our temp copy.
     let wal_src = PathBuf::from(format!("{}-wal", src.display()));
-    if let Ok(wal) = open_regular(&wal_src) {
+    if let Ok(wal) = open_owned(&wal_src, uid) {
         let _ = copy(wal, &PathBuf::from(format!("{}-wal", tmp.display())));
     }
     Ok(tmp)
@@ -360,7 +360,7 @@ fn read_chromium_history(
     {
         return Ok(rows.clone());
     }
-    let tmp = copy_sqlite_snapshot(src, &format!("{uid}-{idx}"))?;
+    let tmp = copy_sqlite_snapshot(src, uid, &format!("{uid}-{idx}"))?;
     let res = (|| -> Result<Vec<ChromiumVisitRow>, String> {
         let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open chromium db: {e}"))?;
@@ -427,7 +427,7 @@ fn read_firefox_history(
     {
         return Ok(rows.iter().map(|(u, t, dt, _)| (u.clone(), t.clone(), *dt)).collect());
     }
-    let tmp = copy_sqlite_snapshot(src, &format!("{uid}-{idx}"))?;
+    let tmp = copy_sqlite_snapshot(src, uid, &format!("{uid}-{idx}"))?;
     let res = (|| -> Result<Vec<(String, String, DateTime<Utc>)>, String> {
         let conn = open_snapshot_connection(&tmp)
             .map_err(|e| format!("open firefox db: {e}"))?;
@@ -555,6 +555,10 @@ fn sanitize_title(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    fn me() -> u32 {
+        unsafe { libc::getuid() }
+    }
+
     #[test]
     fn an_endless_browser_database_does_not_stall_vesperd() {
         let dir = tempfile::tempdir().unwrap();
@@ -570,11 +574,52 @@ mod tests {
         )).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_chromium_history(&chromium, 4242, 0, Utc::now(), "day").map_or(0, |rows| rows.len()));
-            let _ = tx.send(read_firefox_history(&firefox, 4242, 1, Utc::now(), "day").map_or(0, |rows| rows.len()));
+            let _ = tx.send(read_chromium_history(&chromium, me(), 0, Utc::now(), "day").map_or(0, |rows| rows.len()));
+            let _ = tx.send(read_firefox_history(&firefox, me(), 1, Utc::now(), "day").map_or(0, |rows| rows.len()));
         });
         for browser in ["chromium", "firefox"] {
             assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(6)).expect(browser), 0, "{browser}");
+        }
+    }
+
+    #[test]
+    fn only_the_childs_own_files_are_read() {
+        let home = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let unix_us = now.timestamp() * 1_000_000;
+        let chrome_us = unix_us + CHROME_EPOCH_OFFSET_SECS * 1_000_000;
+        let (chromium, firefox) = (home.path().join("chromium.db"), home.path().join("firefox.db"));
+        Connection::open(&chromium).unwrap().execute_batch(&format!(
+            "CREATE TABLE urls (id, url, title); INSERT INTO urls VALUES (1, 'https://example.com', '');
+             CREATE TABLE visits (url, visit_time, visit_duration); INSERT INTO visits VALUES (1, {chrome_us}, 0);"
+        )).unwrap();
+        Connection::open(&firefox).unwrap().execute_batch(&format!(
+            "CREATE TABLE moz_places (id, url, title); INSERT INTO moz_places VALUES (1, 'https://example.org', '');
+             CREATE TABLE moz_historyvisits (place_id, visit_date); INSERT INTO moz_historyvisits VALUES (1, {unix_us});"
+        )).unwrap();
+        for (file, link) in [(&chromium, ".config/chromium/Default/History"), (&firefox, ".mozilla/firefox/kid.default/places.sqlite")] {
+            let link = home.path().join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(file, link).unwrap();
+        }
+        assert!(scan_user_browser_history(home.path(), me() + 1, now).recent_visits.is_empty());
+        assert_eq!(scan_user_browser_history(home.path(), me(), now).recent_visits.len(), 2);
+
+        // The same goes for the file with the newest visits, which is found by its name.
+        for db in [&chromium, &firefox] {
+            let snapshot = || {
+                let tmp = copy_sqlite_snapshot(db, me(), "test-owner").unwrap();
+                let wal = PathBuf::from(format!("{}-wal", tmp.display())).exists();
+                cleanup_snapshot(&tmp);
+                wal
+            };
+            let wal = PathBuf::from(format!("{}-wal", db.display()));
+            fs::write(&wal, "").unwrap();
+            assert!(snapshot());
+            fs::remove_file(&wal).unwrap();
+            // A file of another user that this one can open.
+            std::os::unix::fs::symlink("/etc/passwd", &wal).unwrap();
+            assert_eq!(snapshot(), me() == 0);
         }
     }
 
@@ -612,7 +657,7 @@ mod tests {
         conn.execute("INSERT INTO urls VALUES (1, 'https://www.youtube.com/watch?v=xyz', 'Cool Video')", []).unwrap();
         conn.execute("INSERT INTO visits VALUES (1, 1, ?1, ?2)", rusqlite::params![chrome_now_us, 120_000_000i64]).unwrap();
 
-        let scanned = scan_user_browser_history(tmp_home.path(), 1001, now_local);
+        let scanned = scan_user_browser_history(tmp_home.path(), me(), now_local);
         assert_eq!(scanned.domains_today.len(), 1);
         assert_eq!(scanned.domains_today[0].domain, "youtube.com");
         assert_eq!(scanned.domains_today[0].active_secs, 120);
@@ -673,7 +718,7 @@ mod tests {
             false,
         );
 
-        let scanned = scan_user_browser_history(tmp_home.path(), 1002, now_local);
+        let scanned = scan_user_browser_history(tmp_home.path(), me(), now_local);
         let urls: Vec<&str> = scanned.recent_visits.iter().map(|v| v.url.as_str()).collect();
         assert_eq!(urls.len(), 3, "expected all 3 Brave Origin visits, got {urls:?}");
         assert!(urls.contains(&"https://www.khanacademy.org/math/algebra"));

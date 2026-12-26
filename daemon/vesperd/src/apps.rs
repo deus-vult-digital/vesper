@@ -2,7 +2,7 @@ use vesper_common::protocol::{AppMatchType, AppRule, InstalledApp};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -2317,7 +2317,7 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
             let db_path = home.join(db_rel);
             if db_path.is_file() {
                 let cfg_dir = home.join(cfg_rel);
-                for (app, aliases) in scan_lutris_db(&db_path, &cfg_dir) {
+                for (app, aliases) in scan_lutris_db(&db_path, &cfg_dir, fs::metadata(home).map_or(u32::MAX, |m| m.uid())) {
                     let meta = DesktopAppMeta {
                         desktop_id: None,
                         label: app.label.clone(),
@@ -2432,6 +2432,15 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Opens a file in a child's folders for reading. The file that was opened has to belong to the child.
+pub(crate) fn open_owned(path: &Path, uid: u32) -> std::io::Result<File> {
+    let file = open_regular(path)?;
+    if file.metadata()?.uid() != uid {
+        return Err(std::io::Error::other("belongs to another user"));
     }
     Ok(file)
 }
@@ -2601,9 +2610,9 @@ fn scan_heroic_dir(cfg_dir: &Path) -> Vec<(InstalledApp, Vec<String>)> {
     out
 }
 
-fn scan_lutris_db(db_path: &Path, cfg_dir: &Path) -> Vec<(InstalledApp, Vec<String>)> {
+fn scan_lutris_db(db_path: &Path, cfg_dir: &Path, uid: u32) -> Vec<(InstalledApp, Vec<String>)> {
     let tag = format!("lutris-{}", vesper_common::crypto::generate_random_hex(4));
-    let Ok(tmp) = copy_sqlite_snapshot(db_path, &tag) else {
+    let Ok(tmp) = copy_sqlite_snapshot(db_path, uid, &tag) else {
         return Vec::new();
     };
     let conn = open_snapshot_connection(&tmp);
@@ -3068,13 +3077,13 @@ mod tests {
         let path = pipe.clone();
         assert_eq!(within_5s(move || read_bounded_utf8(&path)), None);
         let cfg = dir.path().to_path_buf();
-        assert!(within_5s(move || scan_lutris_db(&pipe, &cfg)).is_empty());
+        assert!(within_5s(move || scan_lutris_db(&pipe, &cfg, unsafe { libc::getuid() })).is_empty());
 
         let (db, cfg) = (dir.path().join("pga.db"), dir.path().to_path_buf());
         rusqlite::Connection::open(&db).unwrap().execute_batch(
             "CREATE VIEW games AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT '' AS slug, NULL AS name, '' AS configpath, 1 AS installed FROM r;",
         ).unwrap();
-        assert!(within_5s(move || scan_lutris_db(&db, &cfg)).is_empty());
+        assert!(within_5s(move || scan_lutris_db(&db, &cfg, unsafe { libc::getuid() })).is_empty());
     }
 
     #[test]

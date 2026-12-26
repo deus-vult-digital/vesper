@@ -13,6 +13,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Security
 - **Home Wi-Fi (`vesperctl`, Omarchy bar)**: a parent's own computer now encrypts its connection to the Hub at a home address and connects only to that Hub. Computers that are already signed in switch by themselves. The Guardian Console in a browser is still not covered.
+- **Reading browser history and Lutris games on laptops (`vesperd`)**: stricter checks on the files Vesper reads from a child's account.
 
 ### Changed
 - **Installing a Hub on a server (`packaging/install-linux.sh`, `vesperctl setup hub`)**: `--hub` now needs no other options. It asks for a Parent PIN, then prints the address to open on a phone.
