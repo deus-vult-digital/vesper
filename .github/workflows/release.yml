@@ -128,6 +128,8 @@ jobs:
           install -m 0755 packaging/vesper-remote-gliff "${STAGE_DIR}/packaging/vesper-remote-gliff"
           install -m 0755 packaging/vesper-maint-runner "${STAGE_DIR}/packaging/vesper-maint-runner"
           install -m 0755 packaging/vesper-self-update "${STAGE_DIR}/packaging/vesper-self-update"
+          install -m 0644 packaging/dev.deusvult.vesper.policy "${STAGE_DIR}/packaging/dev.deusvult.vesper.policy"
+          install -m 0644 packaging/50-vesper-self-update.rules "${STAGE_DIR}/packaging/50-vesper-self-update.rules"
           install -m 0644 packaging/vesper.desktop "${STAGE_DIR}/packaging/vesper.desktop"
           install -m 0644 packaging/vesperd.service "${STAGE_DIR}/packaging/vesperd.service"
           install -m 0644 packaging/vesper-maint@.service "${STAGE_DIR}/packaging/vesper-maint@.service"
