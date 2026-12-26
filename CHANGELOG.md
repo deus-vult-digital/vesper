@@ -4,6 +4,14 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.6] — 2026-12-27
+
+Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
+
+**Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** signing in a parent's computer over a real Tailscale network. It was tested on home Wi-Fi.
+
 ### Added
 - **Signing in a parent's computer (`vesperctl login`, `vesperd`, `web/app.js`)**: run `vesperctl login`, or install with `--parent`, then click **Allow** in Vesper. No address or token to copy.
   - The computer finds the Hub and shows a 6-digit code. **Overview** shows the same code and the computer's name. Requests last 5 minutes and are limited, and an enrolled child's account can't ask.

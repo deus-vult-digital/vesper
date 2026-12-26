@@ -1714,7 +1714,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vesper-common"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "argon2",
  "blake2",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-core"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "argon2",
  "blake2",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-pam-check"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "clap",
  "serde_json",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "vesperctl"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "chrono",
  "clap",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "vesperd"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "argon2",
  "aws-lc-rs",
