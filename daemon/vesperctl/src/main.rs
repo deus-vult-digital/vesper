@@ -2615,7 +2615,7 @@ mod tests {
             resolve_transport_with(&cli_ai_apply, Some(loaded.clone()), None, None),
             Transport::Local(_)
         ));
-        let cli_ai_launch = Cli::try_parse_from(["vesperctl", "ai", "launch", "athanasius/qwen3.8-27b-gufo"]).unwrap();
+        let cli_ai_launch = Cli::try_parse_from(["vesperctl", "ai", "launch", "study-pc/qwen3.8-27b-gufo"]).unwrap();
         assert!(matches!(
             resolve_transport_with(&cli_ai_launch, Some(loaded.clone()), None, None),
             Transport::Local(_)

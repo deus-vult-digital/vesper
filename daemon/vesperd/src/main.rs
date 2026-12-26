@@ -3227,8 +3227,8 @@ mod tests {
         // without ever echoing the host key back, while GetMyLocalAiGrant stays strictly Unix-socket-only.
         let ai_secret = "remote_parent_gpu_key_9876543210";
         let pub_ai_body = serde_json::to_string(&Request::PublishLocalAiHost {
-            host: "athanasius".into(),
-            dns: "athanasius.tail1234.ts.net".into(),
+            host: "study-pc".into(),
+            dns: "study-pc.tail1234.ts.net".into(),
             key: ai_secret.into(),
             models: vec![vesper_common::protocol::LocalAiModelInfo {
                 recipe: "qwen3.8-27b-gufo".into(),
@@ -3248,7 +3248,7 @@ mod tests {
         match serde_json::from_slice::<Response>(pub_ai_bytes).unwrap() {
             Response::Ok { data: ResponseData::LocalAiAdminStatus(st) } => {
                 let h = st.host.expect("published host");
-                assert_eq!(h.host, "athanasius");
+                assert_eq!(h.host, "study-pc");
                 assert_eq!(h.models.len(), 1);
             }
             other => panic!("unexpected remote Local AI publish response: {other:?}"),
