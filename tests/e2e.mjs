@@ -652,7 +652,7 @@ while [ "$1" != -D ]; do shift; done
 printf 'HTTP/1.1 %s X\\r\\n\\r\\n' "$(cat /etc/model-answer)" > "$2"
 `;
 
-test("turning a child on shares the parent computer's model, and the console says what each laptop found", async () => {
+test("turning a child on shares the parent computer's model, and the console says what each laptop found", { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions have no Local AI switch' }, async () => {
   fs.writeFileSync(path.join(hub.dir, 'bin/omarchy-local-ai'), FAKE_ENGINE, { mode: 0o755 });
   fs.writeFileSync(path.join(hub.dir, 'bin/tailscale'), '#!/bin/sh\n[ "$1" = ip ] && echo 100.64.0.7\n', { mode: 0o755 });
   fs.writeFileSync(path.join(kid.dir, 'bin/curl'), FAKE_CURL, { mode: 0o755 });
