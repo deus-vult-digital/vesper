@@ -3386,7 +3386,7 @@
           sync.role === "hub"
             ? confirmBtn("confirmRotateToken", true, "Rotate Sync Token", "sm", "Confirm Rotate Token", () => {
                 state.confirmRotateToken = false;
-                act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; state.showManualPairing = true; } });
+                act("POST", "/api/sync/rotate-token", {}, "Hub sync token rotated");
               })
             : null
         ),
@@ -3396,7 +3396,8 @@
               e.preventDefault();
               state.pairingMachineName = pairName.value.trim() || "kids-pc";
               state.pairingKidName = pairKid.value.trim();
-              act("POST", "/api/sync/pairing", {}, "Hub pairing command ready", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; } });
+              const kids = state.pairingKidName.split(/[\s,]+/).map((k) => k.trim()).filter((k) => /^[a-z_][a-z0-9_-]{0,31}$/.test(k));
+              act("POST", "/api/sync/pairing", { device_name: state.pairingMachineName, kids }, "Hub pairing command ready", { onSuccess: (res) => { state.hubPairing = res.data?.payload || null; } });
             },
           },
             el("div", { class: "form-grid two" }, field("Kid's machine name", pairName), field("Child Linux username", pairKid)),

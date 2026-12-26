@@ -1273,6 +1273,10 @@ async function main() {
     assert.match(computers, /1 older device still uses the shared household key: leo-tablet \(v0\.11\.1, last seen /);
     assert.match(computers, /Waiting for your OK: Maya\./);
     assert.deepEqual(await submit('#sec-settings-computers', 'Allow Maya here'), [['POST /api/sync/devices/alex-laptop/children', { username: 'maya' }]]);
+    await submit('#sec-settings-computers', 'Manual 1-Line Command (Advanced)');
+    await fill('#sec-settings-computers form', { "Kid's machine name": 'study-pc', 'Child Linux username': 'alex, sam' });
+    assert.deepEqual(await submit('#sec-settings-computers', 'Generate Manual Spoke Command'), [['POST /api/sync/pairing', { device_name: 'study-pc', kids: ['alex', 'sam'] }]]);
+    await submit('#sec-settings-computers', 'Hide Manual 1-Line Command');
     for (const [scope, label, confirm, request] of [
       ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
       ['#sec-settings-computers', 'Rotate Sync Token', 'Confirm Rotate Token', ['POST /api/sync/rotate-token', {}]],

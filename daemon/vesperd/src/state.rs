@@ -417,10 +417,15 @@ impl DaemonState {
 
     /// The key this laptop syncs with: its own once it has one, else the household key.
     pub fn spoke_sync_key(&self) -> Option<String> {
-        self.get_setting_str(SETTING_SPOKE_DEVICE_KEY).filter(|k| k.starts_with("vsk_")).or_else(|| self.effective_sync_token())
+        self.get_spoke_device_key().or_else(|| self.effective_sync_token())
     }
 
-    /// Saves the key the Hub gave this laptop, or forgets it after the Hub refused it.
+    /// This laptop's own key, once the Hub gave it one.
+    pub fn get_spoke_device_key(&self) -> Option<String> {
+        self.get_setting_str(SETTING_SPOKE_DEVICE_KEY).filter(|k| k.starts_with("vsk_"))
+    }
+
+    /// Saves the key the Hub gave this laptop, or forgets it once the Hub no longer knows it.
     pub fn set_spoke_device_key(&self, key: Option<&str>) {
         let store = self.lock_store();
         let _ = match key {
@@ -1445,7 +1450,7 @@ impl DaemonState {
                 Response::ok(ResponseData::WebTicket { ticket, url })
             }
             Request::SetLanWeb { enabled, port } => self.handle_set_lan_web(peer, enabled, port),
-            Request::PrepareHubPairing => self.handle_prepare_hub_pairing(peer),
+            Request::PrepareHubPairing { device_name, kids } => self.handle_prepare_hub_pairing(peer, device_name.as_deref(), &kids),
             Request::RemoveSyncDevice { device_id } => self.handle_remove_sync_device(peer, &device_id),
             Request::ConfirmDeviceChild { device_id, username } => self.handle_confirm_device_child(peer, &device_id, &username),
             Request::RotateSyncToken => self.handle_rotate_sync_token(peer),
@@ -3845,11 +3850,17 @@ impl DaemonState {
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
 
-    fn handle_prepare_hub_pairing(&self, peer: &PeerIdentity) -> Response {
+    fn handle_prepare_hub_pairing(&self, peer: &PeerIdentity, device_name: Option<&str>, kids: &[String]) -> Response {
         if self.effective_sync_role() == SyncRole::Spoke {
             return Response::err(ErrorCode::BadRequest, "This machine is configured as a Spoke. Generate pairing commands on your Hub machine.");
         }
-        let sync_token = match self.ensure_hub_token_and_enable() { Ok(t) => t, Err(r) => return r };
+        if let Err(r) = self.ensure_hub_token_and_enable() { return r; }
+        let name = device_name.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or("kids-pc");
+        let kids: Vec<String> = kids.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.len() <= 32).collect();
+        let sync_token = match self.issue_device_key(None, name, &kids, Some(ChronoDuration::hours(24))) {
+            Ok(key) => key,
+            Err(e) => return Response::err(ErrorCode::Internal, format!("failed to create a setup key: {e}")),
+        };
         let _ = self.lock_store().append_audit(AuditSeverity::Info, &peer.username, "hub_pairing_prepared", "enabled Sync Hub mode and generated kid machine pairing command");
         let (hub_url, lan_hub_url) = self.probe_hub_urls();
         Response::ok(ResponseData::HubPairing { hub_url, lan_hub_url, sync_token })

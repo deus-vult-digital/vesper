@@ -691,12 +691,6 @@ impl SpokeEngine {
         })
     }
 
-    /// Forgets the tablet's own key after the Hub refused it (HTTP 403), so the next sync uses
-    /// the key it was paired with. A removed tablet is refused that one too.
-    pub fn forget_device_key(&self) {
-        let _ = self.store.lock().expect("spoke store lock").delete_setting(SETTING_DEVICE_KEY);
-    }
-
     /// The remembered key for the Hub this tablet is paired with now.
     fn trusted_hub(&self) -> Option<TrustedHub> {
         let store = self.store.lock().expect("spoke store lock");
@@ -2012,8 +2006,6 @@ mod tests {
         assert_eq!(engine.build_heartbeat_payload(&[], true, None).unwrap().hub_pin, Some(pin));
         engine.apply_heartbeat_response_json(&key_reply, &[]).unwrap();
         assert_eq!(bearer(), own_key, "the tablet syncs with its own key from then on");
-        engine.forget_device_key();
-        assert_eq!(bearer(), "sync-secret-token-abcdef123456");
         assert_eq!(engine.apply_heartbeat_response_json(&reply, &[]).unwrap().offered_hub, None);
         assert_eq!(state.device_name, "Maya Tablet");
     }

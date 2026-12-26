@@ -261,7 +261,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::GetMaintJobLog { .. }
         | Request::IssueWebTicket
         | Request::SetLanWeb { .. }
-        | Request::PrepareHubPairing
+        | Request::PrepareHubPairing { .. }
         | Request::RemoveSyncDevice { .. }
         | Request::ConfirmDeviceChild { .. }
         | Request::RotateSyncToken

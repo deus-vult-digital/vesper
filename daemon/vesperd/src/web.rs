@@ -1228,7 +1228,10 @@ async fn route_api(
             run(Request::UpdateAllDevices { only_outdated: def!(v, "only_outdated", true) })
         }
         ("GET", ["api", "maint", "jobs", id]) => run(Request::GetMaintJobLog { job_id: (*id).to_string() }),
-        ("POST", ["api", "sync", "pairing"]) => run(Request::PrepareHubPairing),
+        ("POST", ["api", "sync", "pairing"]) => {
+            let v = json_body!();
+            run(Request::PrepareHubPairing { device_name: opt!(v, "device_name"), kids: def!(v, "kids", Vec::new()) })
+        }
         ("POST", ["api", "sync", "rotate-token"]) => run(Request::RotateSyncToken),
         ("POST", ["api", "sync", "redirect"]) => {
             let v = json_body!();
@@ -1543,7 +1546,8 @@ fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState
 
 /// Checks the key against the device that sent the heartbeat. A device key works only for the
 /// device it belongs to, and binds on first use when it was printed before the device existed.
-/// The shared key stops working for a device once it has synced with its own key or was removed.
+/// The shared key works only for devices the Hub already lists, and stops working for one once
+/// it has synced with its own key or was removed; new devices always arrive with their own key.
 fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &str) -> Result<(), (u16, Value)> {
     let store = state.lock_store();
     let refused = |msg: &str| (403, json!({ "error": msg }));
@@ -1553,10 +1557,11 @@ fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &s
             Ok(false) => Err(refused("this sync key belongs to another device")),
             Err(e) => Err((500, json!({ "error": e.to_string() }))),
         },
-        SyncCaller::SharedKey => match store.device_left_shared_key(device_id) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(refused("this device has its own sync key; the household key no longer works for it")),
-            Err(e) => Err((500, json!({ "error": e.to_string() }))),
+        SyncCaller::SharedKey => match (store.is_sync_device(device_id), store.device_left_shared_key(device_id)) {
+            (Ok(true), Ok(false)) => Ok(()),
+            (Ok(false), _) => Err(refused("pair this device with a code or setup command; the household key only works for devices already paired")),
+            (_, Ok(true)) => Err(refused("this device has its own sync key; the household key no longer works for it")),
+            (Err(e), _) | (_, Err(e)) => Err((500, json!({ "error": e.to_string() }))),
         },
     }
 }
@@ -1792,10 +1797,8 @@ mod tests {
     fn a_device_sync_key_works_only_for_its_own_device() {
         let hub = DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30);
         let admin = PeerIdentity::synthetic(0, "parent", true);
-        let shared = match hub.handle_request(&admin, Request::PrepareHubPairing) {
-            Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
-            other => panic!("unexpected: {other:?}"),
-        };
+        assert!(matches!(hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }), Response::Ok { .. }));
+        let shared = hub.effective_sync_token().expect("the household key");
         let beat = |key: &str, device: &str, platform: &str, encrypted: bool| -> (u16, Option<String>) {
             let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
             let caller = match authorize_sync_headers(&headers, &hub) {
@@ -1815,6 +1818,10 @@ mod tests {
         };
         let sync = |key: &str, device: &str| beat(key, device, "linux", false).0;
 
+        assert_eq!(sync(&shared, "laptop-z"), 403, "a device the Hub has never seen cannot join with the household key");
+        for paired_before in ["laptop-a", "laptop-b", "laptop-e", "tablet-f"] {
+            hub.lock_store().upsert_sync_device(paired_before, paired_before, SyncRole::Spoke, "0.18.4", chrono::Utc::now()).unwrap();
+        }
         let first = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()], None).unwrap();
         assert!(first.starts_with("vsk_") && first.len() == 52, "{first}");
         assert_eq!(sync(&shared, "laptop-a"), 200, "before its own key is used, the shared key still works");

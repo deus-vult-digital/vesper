@@ -2426,6 +2426,11 @@ impl Store {
         )
     }
 
+    /// True for a device on the Hub's list of synced devices.
+    pub fn is_sync_device(&self, device_id: &str) -> DbResult<bool> {
+        Ok(self.query_opt("SELECT 1 FROM sync_devices WHERE device_id = ?1", params![device_id], |r| r.get::<_, i64>(0))?.is_some())
+    }
+
     /// True once a device has synced with its own key or been removed, after which the
     /// household's shared key no longer works for it.
     pub fn device_left_shared_key(&self, device_id: &str) -> DbResult<bool> {

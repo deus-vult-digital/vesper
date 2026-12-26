@@ -1795,8 +1795,14 @@ pub enum Request {
         enabled: bool,
         port: Option<u16>,
     },
-    /// Admin prepares this machine as a Sync Hub (generating a sync token if needed) and returns Spoke pairing details.
-    PrepareHubPairing,
+    /// Admin prepares this machine as a Sync Hub and returns details for a setup command, with a
+    /// key for one new computer that enforces `kids`. The key must be used within a day.
+    PrepareHubPairing {
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        kids: Vec<String>,
+    },
     /// Admin removes/unpairs a Spoke device record from the Hub.
     RemoveSyncDevice {
         device_id: String,

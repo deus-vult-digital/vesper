@@ -584,7 +584,7 @@ mod tests {
         let hub = Arc::new(hub_state);
         let (admin, kid) = (PeerIdentity::synthetic(1000, "guardian", true), PeerIdentity::synthetic(1001, "alex", false));
 
-        for req in [Request::IssueWebTicket, Request::SetLanWeb { enabled: true, port: None }, Request::PrepareHubPairing] {
+        for req in [Request::IssueWebTicket, Request::SetLanWeb { enabled: true, port: None }, Request::PrepareHubPairing { device_name: None, kids: vec![] }] {
             assert!(matches!(hub.handle_request(&kid, req), Response::Error { code: ErrorCode::Forbidden, .. }));
         }
         assert!(matches!(hub.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }), Response::Error { code: ErrorCode::PinNotConfigured, .. }));
@@ -614,11 +614,12 @@ mod tests {
         assert!(raw_tcp_http(addr, &post_json_req("/api/auth/login", "", "{\"pin\":\"000000\"}")).await.starts_with("HTTP/1.1 401 Unauthorized"));
         assert!(raw_tcp_http(addr, &post_json_req("/api/auth/login", "", "{\"pin\":\"482910\"}")).await.starts_with("HTTP/1.1 200 OK"));
 
-        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }) {
             Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => { assert!(sync_token.len() >= 32); sync_token }
             other => panic!("unexpected: {other:?}"),
         };
-        assert_eq!((hub.effective_sync_role(), hub.effective_sync_token().as_deref()), (SyncRole::Hub, Some(sync_token.as_str())));
+        assert!(sync_token.starts_with("vsk_"), "a setup command carries a key for one new computer");
+        assert!(hub.effective_sync_role() == SyncRole::Hub && hub.effective_sync_token().is_some());
 
         enroll(&hub, &admin, "alex", 1001, "Alex");
         assert!(matches!(hub.handle_request(&admin, Request::AddRemoteKey { label: "Dad".into(), public_key: DUMMY_SSH_KEY.into() }), Response::Ok { .. }));
@@ -638,7 +639,7 @@ mod tests {
         let hub = Arc::new(make_state(15));
         let admin = PeerIdentity::synthetic(1000, "guardian", true);
         enroll(&hub, &admin, "alex", 1001, "Alex");
-        let token1 = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+        let token1 = match hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }) {
             Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
             other => panic!("unexpected: {other:?}"),
         };
@@ -2594,7 +2595,7 @@ mod tests {
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         state.lock_store().set_setting("sync_spoke_enabled", "true").unwrap();
         assert_eq!(state.effective_sync_role(), SyncRole::Spoke);
-        for request in [Request::RotateSyncToken, Request::PrepareHubPairing] {
+        for request in [Request::RotateSyncToken, Request::PrepareHubPairing { device_name: None, kids: vec![] }] {
             assert!(matches!(state.handle_request(&admin, request), Response::Error { code: ErrorCode::BadRequest, .. }));
             assert_eq!(state.effective_sync_role(), SyncRole::Spoke);
         }
@@ -2730,6 +2731,7 @@ mod tests {
             sync_token: Some("sync-secret-token-123456".into()),
             interval_secs: 15,
         };
+        hub.lock_store().upsert_sync_device("spoke-big", "Kids PC", SyncRole::Spoke, "0.13.0", chrono::Utc::now()).unwrap();
         let state = Arc::new(hub);
         let dir = tempdir().unwrap();
         let sock = dir.path().join("web-sync-size.sock");
@@ -3570,7 +3572,7 @@ mod tests {
         ));
 
         // Provision Hub sync token (as used by kid Spokes) and a separate Guardian API token.
-        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+        let sync_token = match hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }) {
             Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
             other => panic!("expected HubPairing, got {other:?}"),
         };
@@ -3732,7 +3734,7 @@ mod tests {
         });
         enroll(&old_hub, &admin, "alex", 1001, "Alex");
         set_daily_limit(&old_hub, &admin, "alex", 90);
-        let sync_token = match old_hub.handle_request(&admin, Request::PrepareHubPairing) {
+        let sync_token = match old_hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }) {
             Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
             other => panic!("expected HubPairing, got {other:?}"),
         };
@@ -3809,7 +3811,7 @@ mod tests {
             raw_tcp_http(new_addr, &post_json_req("/api/rpc", &guard_hdr, &ping_body)).await.starts_with("HTTP/1.1 200 OK"),
             "migrated Hub must accept original Guardian API token"
         );
-        assert_eq!(new_hub.effective_sync_token().as_deref(), Some(sync_token.as_str()));
+        assert_eq!(new_hub.effective_sync_token(), old_hub.effective_sync_token(), "the household key moves with the Hub");
 
         // 3. Dynamically paired Spoke connected to Old Hub verifies redirect before switching.
         let spoke = Arc::new(make_state(15));

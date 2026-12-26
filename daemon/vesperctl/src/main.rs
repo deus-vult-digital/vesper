@@ -850,8 +850,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::PairSpoke { name, kids, lan } => {
                 let clean_name = validate_spoke_name(&name)?;
                 let clean_kids: Result<Vec<_>, _> = kids.iter().map(|k| validate_spoke_kid(k)).collect();
-                pair_spoke_opts = Some((clean_name, clean_kids?, lan));
-                Request::PrepareHubPairing
+                let clean_kids = clean_kids?;
+                pair_spoke_opts = Some((clean_name.clone(), clean_kids.clone(), lan));
+                Request::PrepareHubPairing { device_name: Some(clean_name), kids: clean_kids }
             }
             SetupCliAction::Guardian { action } => match action {
                 GuardianCliAction::Add { login } => Request::AddCoGuardian { login },

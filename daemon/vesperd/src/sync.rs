@@ -991,10 +991,16 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 }
                 Err(e) => {
                     warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
-                    // A key the Hub never confirmed can be refused; the household key then
-                    // works again, unless this laptop was removed.
-                    if e.contains("returned error: 403") && token.as_deref().is_some_and(|t| t.starts_with("vsk_")) {
+                    // The Hub refused this laptop's own key. It drops the key only if the Hub takes
+                    // the key it was paired with instead, as after a restore from a backup older
+                    // than the key. Any other refusal, such as a Hub being set up again, keeps it.
+                    if e.contains("returned error: 403")
+                        && state.get_spoke_device_key().is_some_and(|own| token.as_deref() == Some(own.as_str()))
+                        && let Some(paired) = state.effective_sync_token()
+                        && post_heartbeat(&hub_url, trusted.as_ref(), Some(&paired), &payload).await.is_ok()
+                    {
                         state.set_spoke_device_key(None);
+                        continue;
                     }
                 }
             }
@@ -1114,6 +1120,7 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef";
         let (hub, url, sent) = hub_on_recorded_wifi(token).await;
         let spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        hub.lock_store().upsert_sync_device(&spoke.sync.device_id, "laptop", SyncRole::Spoke, "0.18.4", Utc::now()).unwrap();
         let saw_token = || { let mut b = sent.lock().unwrap(); let seen = String::from_utf8_lossy(&b).contains(token); b.clear(); seen };
         let sync = async |trusted: Option<&TrustedHub>, at: &str| post_heartbeat(at, trusted, Some(token), &build_spoke_heartbeat(&spoke)).await;
 
@@ -1151,6 +1158,7 @@ mod tests {
             store.set_setting("sync_spoke_token", token).unwrap();
         }
         let device = spoke.sync.device_id.clone();
+        hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.18.4", Utc::now()).unwrap();
         let own_key = || spoke.spoke_sync_key().filter(|k| k.starts_with("vsk_"));
         let until = async |what: &str, done: &dyn Fn() -> bool| {
             for _ in 0..100 {
@@ -1178,9 +1186,9 @@ mod tests {
         until("the laptop has a new key", &|| own_key().is_some_and(|k| k != first)).await;
         until("the Hub saw the new key used", &|| hub.lock_store().active_device_key(&device).unwrap().is_some_and(|k| k.confirmed_at.is_some())).await;
 
-        // A removed laptop loses its key and cannot come back on the household key.
+        // A removed laptop cannot come back on the household key, and a refusal alone never
+        // makes a laptop drop its own key.
         hub.lock_store().revoke_device_keys(&device, "laptop", Utc::now()).unwrap();
-        until("the laptop drops its refused key", &|| own_key().is_none()).await;
         let seen = |h: &DaemonState| h.lock_store().list_sync_devices(Utc::now()).unwrap().iter().find(|d| d.device_id == device).map(|d| d.last_seen);
         let before = seen(&hub);
         for _ in 0..5 {
@@ -1188,6 +1196,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert_eq!(seen(&hub), before, "a removed laptop still synced");
+        assert!(own_key().is_some(), "the laptop dropped its key after a refusal");
         assert!(hub.lock_store().active_device_key(&device).unwrap().is_none());
     }
 
