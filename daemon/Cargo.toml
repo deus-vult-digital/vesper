@@ -21,6 +21,7 @@ blake2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode", "std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }

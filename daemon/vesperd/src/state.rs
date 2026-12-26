@@ -2,10 +2,11 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone, Ut
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
@@ -48,6 +49,7 @@ use crate::maint::{
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
+use crate::openpages::{Look, Seen};
 use crate::sign_in::{Polled, SignIns};
 use crate::pair::{
     ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
@@ -64,8 +66,7 @@ use crate::setup::{
 use crate::tls::HubTls;
 use crate::sync::SyncConfig;
 use crate::theme::load_active_omarchy_theme;
-use crate::webfilter::{apply_web_policies, normalize_rule_domain, validate_web_policy};
-use crate::webhistory::scan_user_browser_history;
+use crate::webfilter::{apply_web_policies, blocks, domain_in, normalize_rule_domain, validate_web_policy};
 
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
 const SETTING_LOCAL_AI_HOST_REPORT: &str = "local_ai_host_report";
@@ -156,6 +157,16 @@ enum TermStage {
     KillSent(Instant),
 }
 
+/// What a child's browsers are on, and the thread that is looking.
+#[derive(Default)]
+struct WebReading {
+    job: Option<JoinHandle<Seen>>,
+    in_use: BTreeSet<String>,
+    scanned_signed_out: bool,
+    /// Today, and for how many seconds not everything could be read.
+    unread: (chrono::NaiveDate, u64),
+}
+
 pub struct DaemonState {
     store: Mutex<Store>,
     started_at: Instant,
@@ -192,7 +203,7 @@ pub struct DaemonState {
     release_cache: Mutex<Option<CachedRelease>>,
     release_wakeup: watch::Sender<u64>,
     last_web_scan: Mutex<Option<Instant>>,
-    web_scan_seen: Mutex<HashMap<u32, bool>>,
+    web_readings: Mutex<HashMap<u32, WebReading>>,
     last_web_blocked_fingerprint: Mutex<String>,
     /// Hub: each laptop's last Local AI check, with the children enrolled on it. Laptops resend it every sync.
     local_ai_checks: Mutex<HashMap<String, (Vec<String>, LocalAiCheck)>>,
@@ -258,7 +269,7 @@ impl DaemonState {
             release_cache: Mutex::new(None),
             release_wakeup,
             last_web_scan: Mutex::new(None),
-            web_scan_seen: Mutex::new(HashMap::new()),
+            web_readings: Mutex::new(HashMap::new()),
             last_web_blocked_fingerprint: Mutex::new(String::new()),
             #[cfg(test)]
             local_pkg_manager_override: None,
@@ -4465,49 +4476,100 @@ impl DaemonState {
         }
 
         self.tick_apps(&children, &by_uid, &allowed_active_uids, proc_provider, delta_secs, today, now_local, now_mono);
-        self.maybe_tick_web_history(&children, &by_uid, now_mono);
     }
 
-    fn maybe_tick_web_history(&self, children: &[ChildRecord], sessions_by_uid: &HashMap<u32, SessionInfo>, now_mono: Instant) {
-        {
-            let mut last = self.last_web_scan.lock().expect("web scan lock");
-            if let Some(prev) = *last && now_mono.duration_since(prev) < Duration::from_secs(30) {
-                return;
-            }
-            *last = Some(now_mono);
-        }
-        let now_local = Local::now();
-        for child in children {
-            if child.uid >= REMOTE_UID_BASE {
-                continue;
-            }
-            let has_session = sessions_by_uid.contains_key(&child.uid);
-            let prev_had_session = self
-                .web_scan_seen
-                .lock()
-                .expect("web scan seen lock")
-                .insert(child.uid, has_session);
-            // Scan while active, once on first observation (e.g. daemon restart while logged out),
-            // and once after a session ends so visits made right before logout are not missed.
-            if !has_session && prev_had_session == Some(false) {
-                continue;
-            }
-            if let Some(home) = home_dir_for_uid(child.uid) {
-                let scanned = scan_user_browser_history(std::path::Path::new(&home), child.uid, now_local);
-                let store = self.lock_store();
-                for dom in &scanned.domains_today {
-                    let _ = store.upsert_web_domain_usage(child.uid, dom);
-                }
-                for vis in &scanned.recent_visits {
-                    let _ = store.record_web_visit(child.uid, vis);
-                }
-            }
-        }
-        // Check if any website Pause expired or daily Limit was crossed and refresh managed browser policies if changed.
-        let next_fp = self.current_web_policies().1;
-        let changed = *self.last_web_blocked_fingerprint.lock().expect("web fp lock") != next_fp;
-        if changed {
+    /// Counts the websites each child is on or playing, and stops the ones that are blocked.
+    /// Returns the children whose Fun time a website used.
+    #[allow(clippy::too_many_arguments)]
+    fn tick_websites(&self, children: &[ChildRecord], running: &[RunningApp], sessions_by_uid: &HashMap<u32, SessionInfo>, allowed_active_uids: &HashSet<u32>, delta_secs: u64, today: chrono::NaiveDate, now_mono: Instant) -> HashSet<u32> {
+        // A Limit may have been reached, a Pause may have ended, or a request may have been approved.
+        let (policies, fingerprint) = self.current_web_policies();
+        if *self.last_web_blocked_fingerprint.lock().expect("web fp lock") != fingerprint {
             self.sync_web_policies();
+        }
+        let scan_due = {
+            let mut last = self.last_web_scan.lock().expect("web scan lock");
+            let due = last.is_none_or(|prev| now_mono.duration_since(prev) >= Duration::from_secs(30));
+            if due {
+                *last = Some(now_mono);
+            }
+            due
+        };
+        let mut fun_time_counted = HashSet::new();
+        let mut readings = self.web_readings.lock().expect("web readings lock");
+        for uid in children.iter().map(|c| c.uid).filter(|uid| *uid < REMOTE_UID_BASE) {
+            let session = sessions_by_uid.get(&uid);
+            let visible = session.is_some_and(|s| s.active && !s.locked);
+            let policy = policies.iter().find(|(u, _)| *u == uid).map(|(_, p)| p);
+            let reading = readings.entry(uid).or_default();
+
+            // Each check uses what the reading started by the one before it found. While a reading takes
+            // longer, the last websites keep counting, so holding it up gains a child nothing.
+            if reading.job.as_ref().is_some_and(JoinHandle::is_finished)
+                && let Some(Ok(seen)) = reading.job.take().map(JoinHandle::join)
+            {
+                reading.in_use = seen.in_use;
+                let store = self.lock_store();
+                if seen.incomplete {
+                    let before = if reading.unread.0 == today { reading.unread.1 } else { 0 };
+                    reading.unread = (today, before + delta_secs);
+                    if before < 60 && before + delta_secs >= 60 {
+                        let name = children.iter().find(|c| c.uid == uid).map_or("", |c| c.username.as_str());
+                        let _ = store.append_audit(AuditSeverity::Warn, "vesperd", "website_time_incomplete", &format!("could not read all of {name}'s open websites, so today's website time may be too low"));
+                    }
+                }
+                for dom in seen.history.iter().flat_map(|h| &h.domains_today) {
+                    let _ = store.upsert_web_domain_usage(uid, dom);
+                }
+                for vis in seen.history.iter().flat_map(|h| &h.recent_visits) {
+                    let _ = store.record_web_visit(uid, vis);
+                }
+            }
+            if !visible {
+                reading.in_use.clear();
+            }
+            if reading.job.is_none() {
+                // Scan while signed in, and once after, so visits made right before logout are not missed.
+                let scan = scan_due && (session.is_some() || !reading.scanned_signed_out);
+                if scan {
+                    reading.scanned_signed_out = session.is_none();
+                }
+                if visible || scan {
+                    let look = Look {
+                        uid,
+                        pids: running.iter().filter(|a| visible && a.uid == uid).map(|a| a.pid).collect(),
+                        pause: policy.filter(|_| !self.dry_run).cloned(),
+                        history_in: home_dir_for_uid(uid).filter(|_| scan).map(PathBuf::from),
+                    };
+                    reading.job = std::thread::Builder::new().name("websites".into()).spawn(|| look.run()).ok();
+                }
+            }
+
+            if !visible || delta_secs == 0 || session.is_some_and(|s| s.idle) || !allowed_active_uids.contains(&uid) {
+                continue;
+            }
+            let store = self.lock_store();
+            let rules = store.list_web_rules(uid).unwrap_or_default();
+            let mut counted = HashSet::new();
+            for domain in reading.in_use.iter().filter(|d| !policy.is_some_and(|p| blocks(p, d))) {
+                // Time on a subdomain counts toward the rule that covers it.
+                let rule = rules.iter().filter(|r| domain_in(domain, &r.domain)).max_by_key(|r| r.domain.len());
+                let name = rule.map_or(domain.as_str(), |r| r.domain.as_str());
+                if !counted.insert(name) || rule.is_some_and(WebRule::in_fun_time) && !fun_time_counted.insert(uid) {
+                    continue;
+                }
+                if let Err(e) = store.add_web_domain_secs(uid, today, name, delta_secs) {
+                    warn!("failed to record website time: {e}");
+                }
+            }
+        }
+        fun_time_counted
+    }
+
+    #[cfg(test)]
+    pub fn finish_web_readings(&self) {
+        while self.web_readings.lock().unwrap().values().any(|r| r.job.as_ref().is_some_and(|j| !j.is_finished())) {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -4529,6 +4591,8 @@ impl DaemonState {
         let child_by_uid: HashMap<u32, &ChildRecord> = children.iter().map(|c| (c.uid, c)).collect();
         let uids: Vec<u32> = children.iter().map(|c| c.uid).collect();
         let mut running = proc_provider.list_user_apps(&uids);
+        // Fun time runs once per child however many of its websites and apps are open.
+        let mut fun_time_counted = self.tick_websites(children, &running, sessions_by_uid, allowed_active_uids, delta_secs, today, now_mono);
         let mut catalog = self.cached_local_installed_catalog();
         if let Ok(synced) = self.lock_store().list_synced_installed_apps()
             && !synced.is_empty()
@@ -4547,8 +4611,6 @@ impl DaemonState {
             grouped.entry((app.uid, app.app_key.clone())).or_default().push(app);
         }
 
-        // Fun time runs once per child however many of its apps are open.
-        let mut fun_time_counted: HashSet<u32> = HashSet::new();
         for ((uid, app_key), instances) in grouped {
             let Some(child) = child_by_uid.get(&uid) else { continue };
             let rep = instances

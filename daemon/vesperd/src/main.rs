@@ -2,6 +2,7 @@ mod apps;
 mod local_ai;
 mod maint;
 mod notify;
+mod openpages;
 mod pair;
 mod remote;
 mod server;
@@ -2873,6 +2874,87 @@ mod tests {
         assert_eq!((fun[0].label.as_str(), &fun[0].members[..]), ("Fun time", &["All Games".to_string(), "Krita".into(), "youtube.com".into()][..]));
         assert_eq!(children[0].active_app_limits.len(), 2);
         assert!(children[0].app_usage_today.iter().all(|u| u.app_label != "Fun time"));
+    }
+
+    #[test]
+    fn website_time_counts_while_the_page_is_open_and_stops_at_the_limit() {
+        let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        let admin = PeerIdentity::synthetic(5000, "parent", true);
+        // The files have to belong to the child, so the child is whoever runs this test.
+        let kid = unsafe { libc::getuid() };
+        enroll(&state, &admin, "alex", kid, "Alex");
+        set_daily_limit(&state, &admin, "alex", 600);
+        for (domain, daily_limit_mins) in [("youtube.com", Some(2)), ("twitch.tv", None)] {
+            let site = Request::UpsertWebRule { username: "alex".into(), domain: domain.into(), action: WebRuleAction::Limit, daily_limit_mins, pause_mins: None };
+            assert!(matches!(state.handle_request(&admin, site), Response::Ok { .. }));
+        }
+        assert!(matches!(state.handle_request(&admin, Request::AddAppRule {
+            username: "alex".into(), label: "Krita".into(), match_type: AppMatchType::Flatpak, match_value: "org.kde.krita".into(), action: AppAction::Limit,
+            daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
+        }), Response::Ok { .. }));
+
+        // This process stands in for the browser: it keeps its history open, as Chromium does. The first visit
+        // is left over from a crash, and the second only redirected.
+        let dir = tempfile::tempdir().unwrap();
+        let history = rusqlite::Connection::open(dir.path().join("History")).unwrap();
+        history.execute_batch(
+            "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+             CREATE TABLE visits (url INTEGER, visit_time INTEGER, visit_duration INTEGER, transition INTEGER);
+             INSERT INTO urls VALUES (1, 'https://m.youtube.com/watch?v=1', ''), (2, 'https://school.example.com/', ''), (3, 'https://www.twitch.tv/trains', '');",
+        ).unwrap();
+        let clock = std::cell::Cell::new((Local::now().timestamp() + 60 + 11_644_473_600) * 1_000_000);
+        let visit = |url: i32, ago_secs: i64, transition: i64| {
+            clock.set(clock.get() + 1000);
+            history.execute("INSERT INTO visits VALUES (?1, ?2, 0, ?3)", (url, clock.get() - ago_secs * 1_000_000, transition)).unwrap();
+        };
+        visit(3, 3600, 0x2000_0000);
+        visit(3, 0, 0);
+
+        let app = |pid, name: &str, flatpak: Option<&str>| RunningApp::from_metadata(pid, kid, name.into(), name.into(), flatpak.map(Into::into), None, None);
+        let procs = FakeProcessProvider::new(vec![app(std::process::id(), "brave", None), app(4_000_001, "krita", Some("org.kde.krita"))]);
+        let now = Local::now();
+        // A check counts what the one before it started to look at.
+        let tick = |session: SessionInfo| {
+            for secs in [0, 50] {
+                state.tick(&FakeProvider::new(vec![session.clone()]), &procs, Duration::from_secs(secs), now);
+                state.finish_web_readings();
+            }
+        };
+        let used = |domain: &str| {
+            let store = state.lock_store();
+            store.pooled_web_usage_today_for_domain(&store.get_child_by_uid(kid).unwrap().unwrap(), now.date_naive(), domain, "")
+        };
+        let fun = || {
+            let store = state.lock_store();
+            store.fun_time_used_secs(&store.get_child_by_uid(kid).unwrap().unwrap(), now.date_naive(), "")
+        };
+
+        let active = || active_session("s1", kid, "alex");
+        // Closing or leaving a page fills in how long it was open.
+        let leave = |url: i32| { history.execute("UPDATE visits SET visit_duration = 9 WHERE url = ?1 AND visit_time > ?2", (url, clock.get() - 1_000_000_000)).unwrap(); };
+
+        // The mobile site counts toward the youtube.com rule, but not while the child is away.
+        visit(1, 0, 0x2000_0000);
+        tick(active());
+        tick(SessionInfo { idle: true, ..active() });
+        assert_eq!((used("youtube.com"), used("m.youtube.com"), used("twitch.tv"), fun()), (50, 0, 0, 50));
+        // Krita had Fun time to itself. Twitch and Krita together use it once.
+        visit(3, 0, 0x2000_0000);
+        tick(active());
+        assert_eq!((used("youtube.com"), used("twitch.tv"), fun()), (50, 50, 100));
+        // The child opens a school page, then closes it and is back on Twitch, then on YouTube.
+        visit(2, 0, 0x2000_0000);
+        tick(active());
+        leave(2);
+        tick(active());
+        assert_eq!((used("school.example.com"), used("twitch.tv")), (50, 100));
+        leave(3);
+
+        // Two more checks reach the 2 minutes. After that the site is blocked and its time stands still.
+        for _ in 0..4 {
+            tick(active());
+        }
+        assert_eq!(used("youtube.com"), 150);
     }
 
     #[test]

@@ -2615,7 +2615,7 @@ fn scan_lutris_db(db_path: &Path, cfg_dir: &Path, uid: u32) -> Vec<(InstalledApp
     let Ok(tmp) = copy_sqlite_snapshot(db_path, uid, &tag) else {
         return Vec::new();
     };
-    let conn = open_snapshot_connection(&tmp);
+    let conn = open_snapshot_connection(&tmp, std::time::Instant::now() + std::time::Duration::from_secs(1));
     cleanup_snapshot(&tmp); // The open connection keeps the files.
     let Ok(conn) = conn else { return Vec::new() };
     let Ok(mut stmt) = conn.prepare(

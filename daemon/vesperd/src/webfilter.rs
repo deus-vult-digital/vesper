@@ -70,6 +70,17 @@ pub fn normalize_rule_domain(raw: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// Whether `domain` is `rule` or one of its subdomains, as browsers match their block lists.
+pub fn domain_in(domain: &str, rule: &str) -> bool {
+    domain.strip_suffix(rule).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Whether this policy blocks a website. As in browsers, an allowed one wins.
+pub fn blocks(policy: &WebFilterPolicy, domain: &str) -> bool {
+    let listed = |list: &[String]| list.iter().any(|d| domain_in(domain, d));
+    listed(&policy.blocked_domains) && !listed(&policy.allowed_domains)
+}
+
 fn validate_domain(raw: &str) -> Result<(), String> {
     let d = raw.trim();
     if d.is_empty() || d.len() > MAX_DOMAIN_LEN {

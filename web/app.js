@@ -73,6 +73,7 @@
     web_rule_updated: "Website Rule Updated",
     fun_time_updated: "Fun Time Updated",
     web_rule_removed: "Website Rule Removed",
+    website_time_incomplete: "Website Time Incomplete",
     pin_unlock_granted: "Parent PIN Unlock",
     pin_unlock_failed: "Failed Parent PIN",
     web_pin_login: "Console PIN Login",

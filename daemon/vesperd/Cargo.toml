@@ -17,9 +17,10 @@ chrono.workspace = true
 clap.workspace = true
 vesper-common = { path = "../common" }
 libc.workspace = true
+lz4_flex.workspace = true
 rand_core.workspace = true
 rcgen.workspace = true
-rusqlite = { workspace = true, features = ["hooks"] }
+rusqlite = { workspace = true, features = ["hooks", "limits"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1064,6 +1064,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn add_web_domain_secs(&self, child_uid: u32, date: NaiveDate, domain: &str, secs: u64) -> DbResult<()> {
+        self.conn.execute(
+            "INSERT INTO usage_web_daily (child_uid, date, domain, active_secs) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(child_uid, date, domain) DO UPDATE SET active_secs = active_secs + excluded.active_secs",
+            params![child_uid, date.format("%Y-%m-%d").to_string(), domain, secs as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn record_web_visit(&self, child_uid: u32, v: &WebVisitRecord) -> DbResult<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO web_visits (child_uid, date, domain, url, title, browser, visited_at)
@@ -1748,7 +1757,7 @@ impl Store {
              UNION
              SELECT id, timestamp, severity, actor, action, details FROM (
                 SELECT id, timestamp, severity, actor, action, details FROM audit_log
-                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted')
+                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted', 'website_time_incomplete')
                 ORDER BY id DESC LIMIT ?2
              )
              ORDER BY id DESC",

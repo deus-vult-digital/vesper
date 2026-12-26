@@ -4,6 +4,15 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Website time on laptops (`vesperd`)**: a website now counts while its page is open. Before, one long video could run past its limit, because browsers record a visit only when it ends.
+  - At the limit, Vesper also pauses a video that is already open. Browsers apply a block only to the next page.
+  - This works in Brave, Chromium, Chrome, Vivaldi, Firefox, Zen and LibreWolf, and in website app windows, without an extension. Vesper keeps no new browsing details.
+  - A tab left open while the child reads other pages no longer adds time, unless it is playing. Subdomains count toward the site's limit.
+  - Games, apps and websites open at the same time use Fun time once.
+  - A page without sound, such as a web game, still works until it is reloaded or left.
+  - If Vesper could not read a child's open websites for a minute or more in a day, **Activity → Audit Trail** says so.
+
 ## [0.18.6] — 2026-12-27
 
 Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
