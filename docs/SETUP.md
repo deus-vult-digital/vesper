@@ -237,21 +237,19 @@ From a source or release tarball, pass `--headless` to `sudo ./packaging/install
 
 Parent management is completely separate from machine-level Spoke sync. A kid's Spoke `sync_token` can **only** call `/api/sync/heartbeat` and is rejected (`401`) on all guardian endpoints, so a child on a Spoke can never gain parent access.
 
-1. On your **Hub** (or in the Guardian Console under **Setup → 03 · Access & Security → Parent Desktop Access**), create a revocable per-device Guardian API token (or rely on Tailscale Serve SSO if your parent desktop runs under your authorized Tailscale account):
+1. On your **parent Omarchy desktop**, install Vesper in `--parent` mode. It installs the Omarchy bar plugin, `vesperctl` and `vesper-console`, and leaves the local `vesperd.service` off so this computer isn't offered as a kid's computer:
    ```bash
-   vesperctl token create "Parent Laptop"
+   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
    ```
-2. On your **parent Omarchy desktop**, install Vesper in `--parent` mode (installs the Omarchy bar plugin, `vesperctl`, and `vesper-console`, and leaves local `vesperd.service` disabled so the parent PC does not announce itself as an unclaimed kid machine):
-   ```bash
-   curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- \
-     --parent --hub https://vesper-hub.your-tailnet.ts.net:8443
-   ```
-3. Sign in from your parent user account (saves `~/.config/vesper/client.json` with mode `0600`):
-   ```bash
-   vesperctl login https://vesper-hub.your-tailnet.ts.net:8443
-   # Or with Tailscale Serve SSO (no token stored locally):
-   vesperctl login https://vesper-hub.your-tailnet.ts.net:8443 --tailscale
-   ```
+2. The installer finds your Hub and shows a 6-digit code. Open Vesper where you are already signed in, such as on your phone. **Overview** shows this computer's name and a code. If the codes match, click **Allow**. If they don't, or you didn't start this, click **Refuse**.
+
+To sign in later, or on another Linux desktop, run `vesperctl login`. If it doesn't find the Hub, add the address: `vesperctl login https://vesper-hub.your-tailnet.ts.net:8443`. A request lasts 5 minutes, and an enrolled child's account can't ask.
+
+Each computer gets its own access, saved in `~/.config/vesper/client.json` with mode `0600`. To take it away, click **Sign Out** next to its name in **Setup → 03 · Access & Security → Parents' Computers**.
+
+On home Wi-Fi, the computer also remembers the Hub's key. `vesperctl` and the Omarchy bar then connect encrypted, and only to that Hub. After you set up a Hub again from scratch, run `vesperctl login` again. A computer that signed in before v0.18.6 starts doing this by itself once the Hub and the computer are updated and its bar is running. The Guardian Console in a browser is still not encrypted on home Wi-Fi, so prefer Tailscale for it.
+
+To sign in without anyone clicking **Allow**, such as from a script, create a token with `vesperctl token create "Workstation"` and pass it with `vesperctl login <hub-url> --token-file <file>`. With Tailscale, `vesperctl login <hub-url> --tailscale` stores no token.
 
 Once logged in, **everything on your parent desktop targets the remote Hub automatically**:
 - The **Omarchy bar widget and popout** stream live Hub updates over SSE (`GET /api/events`) and show all children, pending unlock requests, quick time grants, family pause, and Focus controls.
@@ -262,7 +260,7 @@ Once logged in, **everything on your parent desktop targets the remote Hub autom
 
 *(Shared parent+kid PC: install as a normal Spoke so the local daemon enforces child accounts, then run `vesperctl login <hub-url>` **only** from the parent's Linux account. Credentials stay in the parent's `0600` `~/.config/vesper/client.json`, inaccessible to child accounts.)*
 
-Manage parent tokens anytime:
+Manage signed-in computers and tokens in a terminal:
 
 ```bash
 vesperctl token list
@@ -407,7 +405,7 @@ vesperctl ai harnesses [--json]
 | **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
 | **Rules** | **01 · Games, Apps & Websites** (one search box for limits and the shared Fun time, for one child or all of them), **02 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **03 · Scheduled Focus Windows**, **04 · DNS & Browser Safety** (including tablet Private DNS), and **Copy Rules to Siblings**. |
 | **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
-| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, Guardian API tokens), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI** (one switch per child to use the model on a parent's computer). |
+| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, parents' computers), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI** (one switch per child to use the model on a parent's computer). |
 
 ### CLI Reference (`vesperctl`)
 
@@ -420,7 +418,7 @@ vesperctl setup tailscale --https-port 8443
 vesperctl setup guardian add <tailscale-login>
 sudo vesperctl setup pam --enable | --disable
 vesperctl token create "<label>" | list | revoke <token-id>
-vesperctl login <hub-url> [--tailscale] / vesperctl logout / vesperctl console-url
+vesperctl login [<hub-url>] [--tailscale] / vesperctl logout / vesperctl console-url
 vesperctl hub export <file.vesper> | import <file.vesper>
 vesperctl setup pair-code [--refresh] | pair-accept | pair-reject | join <hub-url> | set-hub <hub-url> | unpair [--keep-children]
 vesperctl sync status | unclaimed | approve <id> <code> [--kid <kid>] | remove <id> | rotate-token | migrate-spokes <new-hub-url>

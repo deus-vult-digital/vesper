@@ -1014,6 +1014,25 @@ async function main() {
     await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Tick at least one model'));
     assert.deepEqual(alexEntry.policy, { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false });
 
+    // A computer asking to sign in as a parent shows its code on Overview, and each button sends that decision.
+    overview.sign_ins = [
+      { request_id: 'si-1', computer: 'robin-desktop (robin)', address: '192.168.1.50', code: '048291' },
+      { request_id: 'si-2', computer: 'old-laptop (robin)', address: '192.168.1.51', code: '771204' },
+    ];
+    await cdp.eval(`window.location.hash = '#overview'; document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelectorAll('.sign-in').length === 2);
+    assert.match(await cdp.eval(`document.querySelector('.sign-in').innerText`), /robin-desktop \(robin\) wants to manage Vesper[\s\S]*048 291/);
+    for (const [index, label] of [[0, 'Allow'], [1, 'Refuse']]) {
+      await cdp.eval(`Array.from(document.querySelectorAll('.sign-in')[${index}].querySelectorAll('button')).find((b) => b.textContent === '${label}').click()`);
+    }
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Refused old-laptop'));
+    assert.deepEqual(sent.filter(([p]) => p.includes('/sign-ins/')), [['POST /api/sign-ins/si-1', { approve: true }], ['POST /api/sign-ins/si-2', { approve: false }]]);
+    delete overview.sign_ins;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.sign-in') === null);
+    await cdp.eval(`window.location.hash = '#settings'`);
+    await cdp.waitFor(() => document.querySelector('#sec-settings-access') !== null);
+
     // Expand 03 Access & Security -> create & revoke Parent Desktop token
     await cdp.eval(`(() => {
       if (!document.getElementById('sec-parent-tokens')) {
@@ -1022,6 +1041,7 @@ async function main() {
     })()`);
     await cdp.waitFor(() => document.getElementById('sec-parent-tokens') !== null);
     await cdp.eval(`(() => {
+      Array.from(document.querySelectorAll('#sec-parent-tokens button')).find((b) => b.textContent.startsWith('Use a Token')).click();
       const form = document.querySelector('#sec-parent-tokens form');
       const input = form.querySelector('input[type="text"]');
       input.value = 'Parent Laptop';
@@ -1031,7 +1051,7 @@ async function main() {
     assert.equal(overview.guardian_tokens.some((t) => t.label === 'Parent Laptop'), true, 'Creating Parent Desktop token must add it to overview');
     await cdp.eval(`(() => {
       const row = Array.from(document.querySelectorAll('#sec-parent-tokens .list-row')).find((r) => r.textContent.includes('Parent Laptop'));
-      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'Revoke')?.click();
+      Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'Sign Out')?.click();
     })()`);
     await cdp.waitFor(() => !Array.from(document.querySelectorAll('#sec-parent-tokens .list-row')).some((r) => r.textContent.includes('Parent Laptop')));
     assert.equal(overview.guardian_tokens.some((t) => t.label === 'Parent Laptop'), false, 'Revoking Parent Desktop token must remove it');

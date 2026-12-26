@@ -108,6 +108,13 @@ fn build_secret_cfg(
     }
 }
 
+/// With `pin`, the server must hold exactly that key (`sha256//<base64>`), whatever its certificate says.
+fn pin_server_key(cmd: &mut Command, pin: Option<&str>) {
+    if let Some(pin) = pin {
+        cmd.args(["--proto", "=https", "--insecure", "--pinnedpubkey", pin]);
+    }
+}
+
 /// Runs an outbound HTTP request via `curl`, keeping secrets out of argv/`ps` via a 0600 `-K` file.
 pub async fn curl_request(
     method: &str,
@@ -120,7 +127,6 @@ pub async fn curl_request(
     curl_request_ext(method, url, timeout_secs, headers, bearer_token, None, None, body).await
 }
 
-/// With `pin`, the server must hold exactly that key (`sha256//<base64>`), whatever its certificate says.
 #[allow(clippy::too_many_arguments)]
 pub async fn curl_request_ext(
     method: &str,
@@ -134,9 +140,7 @@ pub async fn curl_request_ext(
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsS", "--max-time", &timeout_secs.to_string(), "-X", method]);
-    if let Some(pin) = pin {
-        cmd.args(["--proto", "=https", "--insecure", "--pinnedpubkey", pin]);
-    }
+    pin_server_key(&mut cmd, pin);
     for (k, v) in headers {
         cmd.args(["-H", &format!("{k}: {v}")]);
     }
@@ -180,6 +184,8 @@ pub async fn curl_request_ext(
 
 /// Runs an HTTP request returning `(http_status, body_bytes, response_headers_raw)` without `-f`,
 /// so callers can inspect structured JSON errors (`401`/`403`/`400`) and `Set-Cookie` headers.
+/// `pin` works as in `curl_request_ext`.
+#[allow(clippy::too_many_arguments)]
 pub async fn curl_request_raw(
     method: &str,
     url: &str,
@@ -187,6 +193,7 @@ pub async fn curl_request_raw(
     headers: &[(&str, String)],
     bearer_token: Option<&str>,
     cookie: Option<&str>,
+    pin: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>, String), String> {
     let hdr_file = CurlSecretFile::create_empty("hdr")?;
@@ -200,6 +207,7 @@ pub async fn curl_request_raw(
         "-D",
     ]);
     cmd.arg(hdr_file.path());
+    pin_server_key(&mut cmd, pin);
     for (k, v) in headers {
         cmd.args(["-H", &format!("{k}: {v}")]);
     }
@@ -257,6 +265,7 @@ pub async fn curl_request_raw(
 pub fn spawn_sse_stream(
     url: &str,
     bearer_token: Option<&str>,
+    pin: Option<&str>,
 ) -> Result<(Child, Option<CurlSecretFile>), String> {
     let secret_cfg = build_secret_cfg(bearer_token, None)?;
     let mut cmd = Command::new("curl");
@@ -266,6 +275,7 @@ pub fn spawn_sse_stream(
         "-H",
         "Accept: text/event-stream",
     ]);
+    pin_server_key(&mut cmd, pin);
     if let Some(ref cfg) = secret_cfg {
         cmd.arg("-K").arg(cfg.path());
     }

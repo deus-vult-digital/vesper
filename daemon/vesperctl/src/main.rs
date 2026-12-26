@@ -1,5 +1,6 @@
 mod hub_setup;
 mod local_ai;
+mod sign_in;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, GrantKind,
     LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
-    RequestKind, Response, ResponseData, SyncRole, TimeWindow, VesperReleaseInfo, WEEKDAY_MASK,
+    RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, has_login_gate, login_gate_files};
@@ -28,12 +29,21 @@ struct ClientConfig {
     hub_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
+    /// The Hub's own key on Home Wi-Fi. With it, this computer connects encrypted, and only to that Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum Transport {
     Local(PathBuf),
-    Remote { hub_url: String, token: Option<String> },
+    Remote { hub_url: String, token: Option<String>, hub_key: Option<String> },
+}
+
+/// Where to connect: the saved address, encrypted when the Hub's key is known.
+fn hub_address(hub_url: &str, hub_key: Option<&str>) -> String {
+    let trusted = hub_key.and_then(|key| TrustedHub::new(hub_url, key));
+    trusted.map_or_else(|| hub_url.trim_end_matches('/').to_string(), |hub| hub.https_url())
 }
 
 #[derive(Debug, Parser)]
@@ -110,12 +120,12 @@ enum Commands {
     Token { #[command(subcommand)] action: TokenCliAction },
     /// Connect this parent desktop/CLI to a remote Vesper Hub (used by vesperctl, vesper-console, and Omarchy bar).
     Login {
-        /// Remote Hub URL (e.g. https://vesper.your-tailnet.ts.net:8443 or http://192.168.1.50:8480).
-        hub_url: String,
+        /// Hub address (e.g. https://vesper.your-tailnet.ts.net:8443 or http://192.168.1.50:8480). Found automatically when omitted.
+        hub_url: Option<String>,
         /// Use Tailscale Serve SSO without storing a Guardian API token.
         #[arg(long)]
         tailscale: bool,
-        /// Read Guardian API token from a file (mode 0600) instead of prompting stdin.
+        /// Read a Guardian API token from a file (mode 0600) instead of asking a parent to allow this computer.
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
@@ -539,6 +549,7 @@ fn load_client_config_from(path: &Path) -> Option<ClientConfig> {
     Some(ClientConfig {
         hub_url: clean,
         token: cfg.token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+        hub_key: cfg.hub_key,
     })
 }
 
@@ -623,12 +634,10 @@ fn resolve_transport_with(
     }
 
     if let Some(hub_url) = cli.hub.as_deref().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).or(env_hub) {
-        let token = cli
-            .token
-            .clone()
-            .or(env_token)
-            .or_else(|| saved.filter(|c| c.hub_url == hub_url).and_then(|c| c.token));
-        return Transport::Remote { hub_url, token };
+        let saved = saved.filter(|c| c.hub_url == hub_url);
+        let hub_key = saved.as_ref().and_then(|c| c.hub_key.clone());
+        let token = cli.token.clone().or(env_token).or_else(|| saved.and_then(|c| c.token));
+        return Transport::Remote { hub_url, token, hub_key };
     }
 
     if is_strictly_local_command(&cli.command) {
@@ -640,6 +649,7 @@ fn resolve_transport_with(
         return Transport::Remote {
             hub_url: cfg.hub_url,
             token,
+            hub_key: cfg.hub_key,
         };
     }
 
@@ -662,7 +672,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let transport = resolve_transport(&cli);
     match cli.command {
         Commands::Login { hub_url, tailscale, token_file } => {
-            return run_login(&hub_url, tailscale, token_file.as_deref(), cli.token.as_deref(), cli.json).await;
+            return run_login(hub_url.as_deref(), tailscale, token_file.as_deref(), cli.token.as_deref(), cli.json).await;
         }
         Commands::Logout => return run_logout(cli.json),
         Commands::ConsoleUrl { route } => {
@@ -1101,11 +1111,11 @@ async fn send_request_local(socket: &Path, req: &Request) -> Result<Response, St
     serde_json::from_str(&resp_line).map_err(|e| format!("invalid response JSON: {e}"))
 }
 
-async fn send_request_remote(hub_url: &str, token: Option<&str>, req: &Request) -> Result<Response, String> {
-    let endpoint = format!("{}/api/rpc", hub_url.trim_end_matches('/'));
+async fn send_request_remote(hub_url: &str, token: Option<&str>, hub_key: Option<&str>, req: &Request) -> Result<Response, String> {
+    let endpoint = format!("{}/api/rpc", hub_address(hub_url, hub_key));
     let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let hdrs = [("Content-Type", "application/json".to_string())];
-    let (status, resp_bytes, _) = curl_request_raw("POST", &endpoint, 15, &hdrs, token, None, Some(&body)).await?;
+    let (status, resp_bytes, _) = curl_request_raw("POST", &endpoint, 15, &hdrs, token, None, hub_key, Some(&body)).await.map_err(explain_changed_key)?;
     if status == 200 {
         return serde_json::from_slice(&resp_bytes).map_err(|e| format!("invalid Hub RPC response: {e}"));
     }
@@ -1119,10 +1129,18 @@ async fn send_request_remote(hub_url: &str, token: Option<&str>, req: &Request) 
     Err(format!("Hub RPC failed ({status}): {detail}"))
 }
 
+fn explain_changed_key(e: String) -> String {
+    if e.contains("pinned public key") {
+        "this Hub's key is not the one this computer remembers, so nothing was sent. If you set the Hub up again, sign in again with: vesperctl login".to_string()
+    } else {
+        e
+    }
+}
+
 async fn send_request(transport: &Transport, req: &Request) -> Result<Response, String> {
     match transport {
         Transport::Local(sock) => send_request_local(sock, req).await,
-        Transport::Remote { hub_url, token } => send_request_remote(hub_url, token.as_deref(), req).await,
+        Transport::Remote { hub_url, token, hub_key } => send_request_remote(hub_url, token.as_deref(), hub_key.as_deref(), req).await,
     }
 }
 
@@ -1216,9 +1234,14 @@ async fn run_watch(transport: &Transport) -> Result<(), String> {
             }
             Ok(())
         }
-        Transport::Remote { hub_url, token } => {
-            let endpoint = format!("{}/api/events", hub_url.trim_end_matches('/'));
-            let (mut child, _secret_guard) = spawn_sse_stream(&endpoint, token.as_deref())?;
+        Transport::Remote { hub_url, token, hub_key } => {
+            // Computers signed in before v0.18.6 learn the Hub's key here, as paired laptops do from their next sync.
+            let hub_key = match hub_key.clone() {
+                None => remember_hub_key(hub_url, token.as_deref()).await,
+                known => known,
+            };
+            let endpoint = format!("{}/api/events", hub_address(hub_url, hub_key.as_deref()));
+            let (mut child, _secret_guard) = spawn_sse_stream(&endpoint, token.as_deref(), hub_key.as_deref())?;
             let stdout = child.stdout.take().ok_or_else(|| "missing SSE stdout".to_string())?;
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
@@ -1242,20 +1265,41 @@ async fn run_watch(transport: &Transport) -> Result<(), String> {
     }
 }
 
+/// Saves the Hub's key once an encrypted connection with it works.
+async fn remember_hub_key(hub_url: &str, token: Option<&str>) -> Option<String> {
+    let mut saved = load_client_config().filter(|c| c.hub_url == hub_url)?;
+    let key = TrustedHub::new(hub_url, &sign_in::offered_key(hub_url).await?)?.pin;
+    let ping = send_request_remote(hub_url, token, Some(&key), &Request::Ping).await;
+    if !matches!(ping, Ok(Response::Ok { .. })) {
+        return None;
+    }
+    saved.hub_key = Some(key.clone());
+    save_client_config(&saved).ok()?;
+    Some(key)
+}
+
 async fn run_login(
-    raw_hub_url: &str,
+    raw_hub_url: Option<&str>,
     tailscale_only: bool,
     token_file: Option<&Path>,
     cli_token: Option<&str>,
     as_json: bool,
 ) -> Result<(), String> {
-    let hub_url = raw_hub_url.trim().trim_end_matches('/').to_string();
+    // Without an address there is nothing a token on stdin could belong to.
+    let ask_parent = raw_hub_url.is_none() || std::io::IsTerminal::is_terminal(&io::stdin());
+    let hub_url = match raw_hub_url {
+        Some(url) => url.trim().trim_end_matches('/').to_string(),
+        None => sign_in::find_hub().await?,
+    };
     if !(hub_url.starts_with("https://") || hub_url.starts_with("http://"))
         || hub_url.len() > 256
         || hub_url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err("invalid Hub URL (expected https://<hub>.ts.net:8443 or http://<lan-ip>:8480)".to_string());
     }
+
+    let offered = sign_in::offered_key(&hub_url).await;
+    let hub_key = offered.as_deref().and_then(|key| TrustedHub::new(&hub_url, key)).map(|hub| hub.pin);
 
     let token = if tailscale_only {
         None
@@ -1273,6 +1317,8 @@ async fn run_login(
         && !env_t.trim().is_empty()
     {
         Some(env_t.trim().to_string())
+    } else if ask_parent && offered.is_some() {
+        Some(sign_in::ask(&hub_url, hub_key.as_deref()).await?)
     } else {
         let entered = read_secret_from_stdin(
             "Enter Guardian API token (or press Enter to use Tailscale SSO): ",
@@ -1282,13 +1328,13 @@ async fn run_login(
     };
 
     // Verify Guardian access against the Hub before saving credentials.
-    let ping = send_request_remote(&hub_url, token.as_deref(), &Request::Ping).await?;
+    let ping = send_request_remote(&hub_url, token.as_deref(), hub_key.as_deref(), &Request::Ping).await?;
     let hub_version = match ping {
         Response::Ok { data: ResponseData::Pong { version, .. } } => version,
         Response::Error { message, .. } => return Err(message),
         _ => "unknown".to_string(),
     };
-    let status = send_request_remote(&hub_url, token.as_deref(), &Request::GetStatus { username: None }).await?;
+    let status = send_request_remote(&hub_url, token.as_deref(), hub_key.as_deref(), &Request::GetStatus { username: None }).await?;
     let child_count = match status {
         Response::Ok { data: ResponseData::Status { is_admin, children, .. } } => {
             if !is_admin {
@@ -1303,6 +1349,7 @@ async fn run_login(
     let cfg = ClientConfig {
         hub_url: hub_url.clone(),
         token: token.clone(),
+        hub_key,
     };
     let saved_path = save_client_config(&cfg)?;
     let auth_mode = if token.is_some() { "guardian-token" } else { "tailscale-sso" };
@@ -1415,11 +1462,23 @@ async fn run_console_url(transport: &Transport, route: Option<&str>, as_json: bo
     Ok(())
 }
 
-/// Resolves an authenticated HTTP `(base_url, bearer_token, session_cookie)` tuple for binary
+struct SnapshotHttp {
+    base: String,
+    bearer: Option<String>,
+    cookie: Option<String>,
+    hub_key: Option<String>,
+}
+
+/// Resolves an authenticated HTTP connection for binary
 /// snapshot upload/download on either a remote Hub or a local daemon.
-async fn resolve_snapshot_http(transport: &Transport) -> Result<(String, Option<String>, Option<String>), String> {
+async fn resolve_snapshot_http(transport: &Transport) -> Result<SnapshotHttp, String> {
     match transport {
-        Transport::Remote { hub_url, token } => Ok((hub_url.clone(), token.clone(), None)),
+        Transport::Remote { hub_url, token, hub_key } => Ok(SnapshotHttp {
+            base: hub_address(hub_url, hub_key.as_deref()),
+            bearer: token.clone(),
+            cookie: None,
+            hub_key: hub_key.clone(),
+        }),
         Transport::Local(sock) => {
             let (ticket, url) = match send_request_local(sock, &Request::IssueWebTicket).await? {
                 Response::Ok { data: ResponseData::WebTicket { ticket, url } } => (ticket, url),
@@ -1430,7 +1489,7 @@ async fn resolve_snapshot_http(transport: &Transport) -> Result<(String, Option<
             let body = serde_json::to_vec(&json!({ "ticket": ticket })).map_err(|e| e.to_string())?;
             let hdrs = [("Content-Type", "application/json".to_string())];
             let (status, resp_bytes, raw_hdrs) =
-                curl_request_raw("POST", &format!("{base}/api/auth/ticket"), 10, &hdrs, None, None, Some(&body)).await?;
+                curl_request_raw("POST", &format!("{base}/api/auth/ticket"), 10, &hdrs, None, None, None, Some(&body)).await?;
             if status != 200 {
                 let detail = String::from_utf8_lossy(&resp_bytes);
                 return Err(format!("local web ticket exchange failed ({status}): {detail}"));
@@ -1448,7 +1507,7 @@ async fn resolve_snapshot_http(transport: &Transport) -> Result<(String, Option<
                     None
                 })
                 .ok_or_else(|| "daemon did not return a session cookie".to_string())?;
-            Ok((base, None, Some(cookie)))
+            Ok(SnapshotHttp { base, bearer: None, cookie: Some(cookie), hub_key: None })
         }
     }
 }
@@ -1460,7 +1519,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 passphrase_file.as_deref(),
                 "Enter passphrase to encrypt Hub migration archive (min 8 chars): ",
             )?;
-            let (base, bearer, cookie) = resolve_snapshot_http(transport).await?;
+            let SnapshotHttp { base, bearer, cookie, hub_key } = resolve_snapshot_http(transport).await?;
             let (status, raw_db, _) = curl_request_raw(
                 "GET",
                 &format!("{base}/api/hub/snapshot"),
@@ -1468,6 +1527,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 &[],
                 bearer.as_deref(),
                 cookie.as_deref(),
+                hub_key.as_deref(),
                 None,
             )
             .await?;
@@ -1505,7 +1565,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 "Enter passphrase to decrypt Hub migration archive: ",
             )?;
             let raw_db = open_hub_migration(&passphrase, &sealed)?;
-            let (base, bearer, cookie) = resolve_snapshot_http(transport).await?;
+            let SnapshotHttp { base, bearer, cookie, hub_key } = resolve_snapshot_http(transport).await?;
             let hdrs = [("Content-Type", "application/vnd.sqlite3".to_string())];
             let (status, resp_bytes, _) = curl_request_raw(
                 "POST",
@@ -1514,6 +1574,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 &hdrs,
                 bearer.as_deref(),
                 cookie.as_deref(),
+                hub_key.as_deref(),
                 Some(&raw_db),
             )
             .await?;
@@ -1587,7 +1648,7 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
         Transport::Local(socket) => {
             checks.push(json!({ "name": "vesperd_socket", "ok": daemon_ok, "detail": format!("{} at {}", if daemon_ok { "reachable" } else { "not reachable" }, socket.display()) }));
         }
-        Transport::Remote { hub_url, token } => {
+        Transport::Remote { hub_url, token, .. } => {
             checks.push(json!({ "name": "remote_hub", "ok": daemon_ok, "detail": format!("{} at {hub_url} (auth={})", if daemon_ok { "reachable" } else { "not reachable" }, if token.is_some() { "guardian-token" } else { "tailscale-sso" }) }));
         }
     }
@@ -2066,6 +2127,9 @@ fn print_human(data: &ResponseData) {
                 }
             }
         }
+        ResponseData::SignInResolved { computer, approved } => {
+            println!("{} {computer}.", if *approved { "Allowed" } else { "Refused" });
+        }
         ResponseData::GuardianTokenRevoked { token_id } => {
             println!("Revoked Guardian API token '{token_id}'.");
         }
@@ -2260,7 +2324,7 @@ async fn host_local_ai(transport: &Transport) -> Result<local_ai::HostOutcome, S
 
     // The key must not cross home Wi-Fi unencrypted unless a parent already chose that with `ai publish`.
     let mut outcome = local_ai::HostOutcome { hosting: true, ..nothing };
-    if status.host.is_none() && matches!(transport, Transport::Remote { hub_url, .. } if !hub_url.starts_with("https://")) {
+    if status.host.is_none() && matches!(transport, Transport::Remote { hub_url, hub_key: None, .. } if !hub_url.starts_with("https://")) {
         outcome.problem = Some(format!(
             "{} signs in to Vesper over home Wi-Fi, which is not encrypted. Sign it in with the Hub's Tailscale address.",
             exported.host
@@ -2668,6 +2732,7 @@ mod tests {
         let saved_cfg = ClientConfig {
             hub_url: "https://hub.example.ts.net:8443/".into(),
             token: Some("vsp_tok_secret_1234567890".into()),
+            hub_key: Some("sha256//key".into()),
         };
         save_client_config_to(&cfg_path, &saved_cfg).unwrap();
         #[cfg(unix)]
@@ -2683,8 +2748,9 @@ mod tests {
         // Default status uses saved remote Hub.
         let cli_status = Cli::try_parse_from(["vesperctl", "status"]).unwrap();
         match resolve_transport_with(&cli_status, Some(loaded.clone()), None, None) {
-            Transport::Remote { hub_url, token } => {
+            Transport::Remote { hub_url, token, hub_key } => {
                 assert_eq!(hub_url, "https://hub.example.ts.net:8443");
+                assert_eq!(hub_key.as_deref(), Some("sha256//key"));
                 assert_eq!(token.as_deref(), Some("vsp_tok_secret_1234567890"));
             }
             other => panic!("expected Remote transport, got {other:?}"),
@@ -2731,7 +2797,7 @@ mod tests {
         // Explicit --hub to a different host does NOT leak saved token from the other Hub!
         let cli_other_hub = Cli::try_parse_from(["vesperctl", "--hub", "https://other.ts.net:8443", "status"]).unwrap();
         match resolve_transport_with(&cli_other_hub, Some(loaded), None, None) {
-            Transport::Remote { hub_url, token } => {
+            Transport::Remote { hub_url, token, .. } => {
                 assert_eq!(hub_url, "https://other.ts.net:8443");
                 assert!(token.is_none(), "saved token for Hub A must never be sent to Hub B");
             }
@@ -2924,6 +2990,7 @@ mod tests {
         let transport = Transport::Remote {
             hub_url: format!("http://{addr}"),
             token: None,
+            hub_key: None,
         };
         let mut status_resp = Response::ok(ResponseData::Status {
             managed: false,

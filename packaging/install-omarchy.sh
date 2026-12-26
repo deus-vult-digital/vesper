@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Single-command Omarchy / Arch installer for Vesper (Deus Vult Digital).
 # Standard:       curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-# Parent Desktop: curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent --hub https://<hub>.ts.net:8443 [--tailscale]
+# Parent Desktop: curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
 # Kid Spoke:      curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
 
 REPO_NAME="deusvult"
@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
     --name) DEVICE_NAME="${2:-}"; shift 2 ;;
     --kid) KIDS+=("${2:-}"); shift 2 ;;
     -h|--help)
-      printf 'Usage:\n  install-omarchy.sh\n  install-omarchy.sh --parent --hub <hub-url> [--tailscale]\n  install-omarchy.sh --spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...\n'
+      printf 'Usage:\n  install-omarchy.sh\n  install-omarchy.sh --parent [--hub <hub-url> [--tailscale]]\n  install-omarchy.sh --spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...\n'
       exit 0 ;;
     *) fail "Unknown option: $1" ;;
   esac
@@ -37,7 +37,8 @@ if (( PARENT_MODE == 1 && SPOKE_MODE == 1 )); then
 fi
 
 if (( PARENT_MODE == 1 )); then
-  [[ -n "$HUB_URL" && "$HUB_URL" =~ ^https?://[^[:space:]\"\'\\\`\$]+$ ]] || fail "--parent requires valid --hub URL"
+  [[ -z "$HUB_URL" || "$HUB_URL" =~ ^https?://[^[:space:]\"\'\\\`\$]+$ ]] || fail "Invalid --hub URL: $HUB_URL"
+  (( PARENT_TAILSCALE == 0 )) || [[ -n "$HUB_URL" ]] || fail "--tailscale requires --hub"
 fi
 
 if (( SPOKE_MODE == 1 )); then
@@ -89,7 +90,7 @@ fi
 # 4. Enable & start vesperd (or keep local daemon stopped on pure parent desktop clients)
 $SUDO systemctl daemon-reload
 if (( PARENT_MODE == 1 )); then
-  log "Disabling local vesperd.service (this parent desktop connects directly to $HUB_URL)..."
+  log "Disabling local vesperd.service (this parent desktop connects directly to your Hub)..."
   $SUDO systemctl disable --now vesperd.service 2>/dev/null || true
 else
   log "Enabling and starting vesperd.service..."
@@ -175,18 +176,13 @@ if [[ -d "$PLUGIN_SRC" ]]; then
 fi
 
 if (( PARENT_MODE == 1 )); then
-  if (( PARENT_TAILSCALE == 1 )); then
-    log "Connecting parent desktop to remote Hub ($HUB_URL) via Tailscale SSO..."
-    vesperctl login "$HUB_URL" --tailscale || log "Note: Tailscale SSO login failed; run 'vesperctl login $HUB_URL' with a Guardian API token from your Hub."
-  else
-    printf '\n==> Vesper Parent Desktop installed!\n'
-    printf 'Connect your Omarchy bar, vesper-console, and vesperctl to your Hub:\n'
-    printf '  1. On your Hub (or Guardian Console -> Setup -> Access & Security), create a Guardian token:\n'
-    printf '       vesperctl token create "%s"\n' "$(hostname 2>/dev/null || echo Parent-Desktop)"
-    printf '  2. Run on this desktop:\n'
-    printf '       vesperctl login %s\n' "$HUB_URL"
-    printf '     (Or if using Tailscale SSO: vesperctl login %s --tailscale)\n' "$HUB_URL"
-  fi
+  log "Vesper is installed. Signing in to your Hub..."
+  LOGIN_ARGS=()
+  [[ -z "$HUB_URL" ]] || LOGIN_ARGS+=("$HUB_URL")
+  (( PARENT_TAILSCALE == 0 )) || LOGIN_ARGS+=(--tailscale)
+  TERMINAL=/dev/null
+  if { : </dev/tty; } 2>/dev/null; then TERMINAL=/dev/tty; fi
+  vesperctl login "${LOGIN_ARGS[@]}" <"$TERMINAL" || log "Vesper is installed but not signed in. To try again, run: vesperctl login"
 elif (( SPOKE_MODE == 1 )); then
   printf '\n==> Kid'\''s machine '\''%s'\'' is installed and paired to Hub (%s)!\n' "$DEVICE_NAME" "$HUB_URL"
 else

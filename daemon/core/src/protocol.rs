@@ -1508,6 +1508,45 @@ pub struct SetupStatus {
     pub pair_code: Option<SpokePairCodeInfo>,
 }
 
+/// A computer that wants to sign in as a parent, asking `POST /api/sign-in/start`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignInStart {
+    pub commitment: String,
+    /// Shown to the parent, such as "robin-desktop (robin)".
+    pub computer: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignInStarted {
+    pub request_id: String,
+    pub hub_nonce: String,
+}
+
+/// Sent to `/api/sign-in/confirm` once, then to `/api/sign-in/poll` until a parent decides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignInProof {
+    pub request_id: String,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SignInPoll {
+    Waiting,
+    Refused,
+    Approved { token: String },
+}
+
+/// A sign-in waiting for a parent, as the console shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSignIn {
+    pub request_id: String,
+    pub computer: String,
+    pub address: String,
+    pub code: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianTokenRecord {
     pub id: String,
@@ -1862,6 +1901,11 @@ pub enum Request {
     RevokeGuardianToken {
         token_id: String,
     },
+    /// Admin allows or refuses a computer that asked to sign in as a parent, after comparing the code on both screens.
+    ResolveSignIn {
+        request_id: String,
+        approve: bool,
+    },
     /// Hub admin sets or clears a migration redirect URL sent to connected Spokes.
     SetSpokeRedirect {
         new_hub_url: Option<String>,
@@ -2096,6 +2140,10 @@ pub enum ResponseData {
     GuardianTokenRevoked {
         token_id: String,
     },
+    SignInResolved {
+        computer: String,
+        approved: bool,
+    },
     SpokeRedirectUpdated {
         redirect_hub_url: Option<String>,
     },
@@ -2177,6 +2225,10 @@ pub enum Event {
     },
     UnclaimedDevicesChanged {
         count: usize,
+    },
+    SignInsChanged {
+        /// A computer now waiting for a parent. `None` when one was decided on or finished signing in.
+        computer: Option<String>,
     },
     PairCodeRequested {
         code: String,

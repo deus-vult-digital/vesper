@@ -734,6 +734,62 @@ test("a parent's own computer signs in to the Hub, runs commands there and signs
   assert.ok(!(await web('GET', '/api/tokens')).tokens.some((t) => t.id === made.record.id));
 });
 
+test("a parent's own computer signs in without a token once a parent allows the code it shows", { skip: process.env.VESPER_HUB_BIN && 'older Hubs ask for a token' }, async () => {
+  // `vesperctl login` as someone types it in a terminal.
+  const login = (user) => {
+    const [bin, args] = kid.wrap(user, ['script', '-qec', `vesperctl login ${HUB_URL}`, '/dev/null']);
+    const run = { out: '' };
+    const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+    child.stdout.on('data', (d) => { run.out += d; });
+    run.exited = new Promise((r) => child.once('exit', r));
+    return run;
+  };
+  const waiting = async () => (await web('GET', '/api/overview')).sign_ins;
+  const tokens = async () => (await web('GET', '/api/tokens')).tokens;
+  const before = (await tokens()).length;
+
+  const child = login('alex');
+  assert.notEqual(await child.exited, 0);
+  assert.match(child.out, /child's account/);
+  assert.deepEqual(await waiting(), []);
+
+  const sam = login('sam');
+  const [asked] = await until('sign-in request', async () => { const w = await waiting(); return w.length && w; });
+  await until('code on the computer', () => /\d{3} \d{3}/.test(sam.out));
+  assert.equal(sam.out.match(/(\d{3}) (\d{3})/).slice(1).join(''), asked.code, 'both screens show the same code');
+  assert.equal(asked.computer, 'kid-pc (sam)');
+  const anonymous = await request('POST', `${HUB_URL}/api/sign-ins/${asked.request_id}`, { body: { approve: true } });
+  assert.equal(anonymous.status, 401, 'only a signed-in parent can allow it');
+  assert.equal((await tokens()).length, before, 'nothing is granted before that');
+  await web('POST', `/api/sign-ins/${asked.request_id}`, { approve: true });
+  assert.equal(await sam.exited, 0, sam.out);
+  assert.equal(kid.json('sam', ['sync', 'status']).role, 'hub');
+
+  // It remembers the Hub's key: a different one is refused, and a sign-in from before that learns it.
+  const saved = path.join(kid.dir, 'home/sam/.config/vesper/client.json');
+  const config = JSON.parse(fs.readFileSync(saved, 'utf8'));
+  const write = (c) => fs.writeFileSync(saved, JSON.stringify(c));
+  assert.match(config.hub_key, /^sha256\/\//);
+  write({ ...config, hub_key: `sha256//${'A'.repeat(43)}=` });
+  kid.refused('sam', ['status'], /key is not the one/);
+  write({ hub_url: config.hub_url, token: config.token });
+  kid.run('sam', ['timeout', '3', 'vesperctl', 'watch']);
+  assert.equal(JSON.parse(fs.readFileSync(saved, 'utf8')).hub_key, config.hub_key);
+
+  const mine = (await tokens()).find((t) => t.label === 'kid-pc (sam)');
+  await web('DELETE', `/api/tokens/${mine.id}`);
+  kid.refused('sam', ['status'], /token|revoked|sign/i);
+  kid.ctl('sam', ['logout']);
+
+  const refused = login('sam');
+  const [again] = await until('second request', async () => { const w = await waiting(); return w.length && w; });
+  await web('POST', `/api/sign-ins/${again.request_id}`, { approve: false });
+  assert.notEqual(await refused.exited, 0);
+  assert.match(refused.out, /a parent refused/);
+  assert.equal((await tokens()).length, before);
+  assert.ok(!fs.existsSync(saved));
+});
+
 test('settings back up to a file without secrets and restore', async () => {
   hub.ctl('pat', ['backup', 'export', '--output', '/home/pat/backup.json']);
   const raw = fs.readFileSync(path.join(hub.dir, 'home/pat/backup.json'), 'utf8');

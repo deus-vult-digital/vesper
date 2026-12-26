@@ -272,7 +272,7 @@ pub async fn check_local_ai_if_due(state: &DaemonState) -> bool {
 
 /// `Err` when the host can't be reached at all.
 async fn ask_model(url: &str, key: &str) -> Result<LocalAiCheckResult, ()> {
-    match curl_request_raw("GET", url, 8, &[], Some(key), None, None).await {
+    match curl_request_raw("GET", url, 8, &[], Some(key), None, None, None).await {
         Ok((200, ..)) => Ok(LocalAiCheckResult::Ok),
         Ok((401 | 403, ..)) => Ok(LocalAiCheckResult::Refused),
         Ok(_) => Ok(LocalAiCheckResult::ModelOff),

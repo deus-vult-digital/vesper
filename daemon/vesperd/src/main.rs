@@ -7,6 +7,7 @@ mod remote;
 mod server;
 mod sessions;
 mod setup;
+mod sign_in;
 mod state;
 mod sync;
 mod tls;

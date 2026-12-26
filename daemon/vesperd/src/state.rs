@@ -26,7 +26,7 @@ use vesper_common::protocol::{
     InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
-    Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
+    PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
     TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
     WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
@@ -48,6 +48,7 @@ use crate::maint::{
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
+use crate::sign_in::{Polled, SignIns};
 use crate::pair::{
     ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
     PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
@@ -184,6 +185,7 @@ pub struct DaemonState {
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
     local_ssh_host: Mutex<Option<String>>,
     hub_pairing: Mutex<HubPairingRegistry>,
+    sign_ins: Mutex<SignIns>,
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
     spoke_sync_wakeup: watch::Sender<u64>,
@@ -249,6 +251,7 @@ impl DaemonState {
             installed_apps_cache: Mutex::new(None),
             local_ssh_host: Mutex::new(None),
             hub_pairing: Mutex::new(HubPairingRegistry::default()),
+            sign_ins: Mutex::default(),
             local_pair: Mutex::new(LocalPairSession::fresh()),
             pair_wakeup,
             spoke_sync_wakeup,
@@ -604,6 +607,61 @@ impl DaemonState {
             return self.local_pair.lock().expect("local pair lock").to_info(true, None);
         }
         g.to_info(true, None)
+    }
+
+    fn sign_ins(&self) -> std::sync::MutexGuard<'_, SignIns> {
+        self.sign_ins.lock().expect("sign-ins lock")
+    }
+
+    /// `hub_key` is this Hub's own key on Home Wi-Fi, and empty over Tailscale.
+    pub fn start_sign_in(&self, body: SignInStart, address: &str, hub_key: &str) -> Result<SignInStarted, (u16, &'static str)> {
+        if !self.can_accept_spoke_pairing() {
+            return Err((403, "this computer is not a Vesper Hub"));
+        }
+        if self.lock_store().get_child_by_username(body.username.trim()).ok().flatten().is_some() {
+            return Err((403, "this is a child's account. Sign in from a parent's account"));
+        }
+        self.sign_ins().start(body, address, hub_key, Instant::now())
+    }
+
+    pub fn confirm_sign_in(&self, proof: &SignInProof) -> Result<(), (u16, &'static str)> {
+        let computer = self.sign_ins().confirm(&proof.request_id, &proof.nonce, Instant::now())?;
+        self.emit(Event::SignInsChanged { computer: Some(computer) });
+        Ok(())
+    }
+
+    pub fn poll_sign_in(&self, proof: &SignInProof) -> Result<SignInPoll, (u16, &'static str)> {
+        let polled = self.sign_ins().poll(&proof.request_id, &proof.nonce, Instant::now())?;
+        Ok(match polled {
+            Polled::Waiting => SignInPoll::Waiting,
+            Polled::Refused => SignInPoll::Refused,
+            Polled::Approved { computer, by } => {
+                let created = self.handle_create_guardian_token(&PeerIdentity::synthetic(0, by, true), &computer);
+                self.emit(Event::SignInsChanged { computer: None });
+                match created {
+                    Response::Ok { data: ResponseData::GuardianTokenCreated { token, .. } } => SignInPoll::Approved { token },
+                    _ => return Err((500, "the Hub could not save this sign-in. Start it again")),
+                }
+            }
+        })
+    }
+
+    pub fn list_sign_ins(&self) -> Vec<PendingSignIn> {
+        self.sign_ins().waiting(Instant::now())
+    }
+
+    fn handle_resolve_sign_in(&self, peer: &PeerIdentity, request_id: &str, approve: bool) -> Response {
+        let Some(computer) = self.sign_ins().resolve(request_id, approve, &peer.username, Instant::now()) else {
+            return Response::err(ErrorCode::NotFound, "This sign-in expired. Start it again on that computer.");
+        };
+        let (severity, action, verb) = if approve {
+            (AuditSeverity::Info, "sign_in_allowed", "allowed")
+        } else {
+            (AuditSeverity::Warn, "sign_in_refused", "refused")
+        };
+        let _ = self.lock_store().append_audit(severity, &peer.username, action, &format!("{verb} a parent sign-in from '{computer}'"));
+        self.emit(Event::SignInsChanged { computer: None });
+        Response::ok(ResponseData::SignInResolved { computer, approved: approve })
     }
 
     pub fn record_unclaimed_announcement(&self, body: PairAnnounceBody) -> Result<(), String> {
@@ -1395,6 +1453,7 @@ impl DaemonState {
                 |tokens| Response::ok(ResponseData::GuardianTokens { tokens }),
             ),
             Request::RevokeGuardianToken { token_id } => self.handle_revoke_guardian_token(peer, &token_id),
+            Request::ResolveSignIn { request_id, approve } => self.handle_resolve_sign_in(peer, &request_id, approve),
             Request::SetSpokeRedirect { new_hub_url } => self.handle_set_spoke_redirect(peer, new_hub_url.as_deref()),
             Request::SetSpokeHubUrl { hub_url } => self.handle_set_spoke_hub_url(peer, &hub_url),
             Request::PublishLocalAiHost { host, dns, key, models } => {

@@ -4,6 +4,16 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Signing in a parent's computer (`vesperctl login`, `vesperd`, `web/app.js`)**: run `vesperctl login`, or install with `--parent`, then click **Allow** in Vesper. No address or token to copy.
+  - The computer finds the Hub and shows a 6-digit code. **Overview** shows the same code and the computer's name. Requests last 5 minutes and are limited, and an enrolled child's account can't ask.
+  - Each computer gets its own access. **Sign Out** in **Setup → 03 · Access & Security → Parents' Computers** takes it away.
+  - Creating a token by hand still works, under **Use a Token Instead (Advanced)**.
+  - Update the Hub first. With an older Hub, `vesperctl login <hub-url>` asks for a token as before.
+
+### Security
+- **Home Wi-Fi (`vesperctl`, Omarchy bar)**: a parent's own computer now encrypts its connection to the Hub at a home address and connects only to that Hub. Computers that are already signed in switch by themselves. The Guardian Console in a browser is still not covered.
+
 ### Changed
 - **Installing a Hub on a server (`packaging/install-linux.sh`, `vesperctl setup hub`)**: `--hub` now needs no other options. It asks for a Parent PIN, then prints the address to open on a phone.
   - It uses Tailscale when the server is signed in to it, and home Wi-Fi otherwise. `--tailscale` never falls back to home Wi-Fi.

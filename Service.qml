@@ -419,6 +419,8 @@ Item {
         sendNotification("Vesper Security Alert", evt.message, "critical", "security")
       }
       refresh()
+    } else if (evt.event === "sign_ins_changed") {
+      if (isParent && evt.computer) sendNotification("Vesper Parent Sign-In", evt.computer + " wants to manage Vesper. Open Vesper to compare the code and allow it.", "normal", "security")
     } else if (evt.event === "request_created") {
       if (isParent) {
         let who = evt.username || "Child"

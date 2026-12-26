@@ -153,6 +153,7 @@ pub(crate) fn event_visible_to(event: &Event, peer: &PeerIdentity) -> bool {
         Event::SecurityAlert { .. }
         | Event::MaintJobUpdated { .. }
         | Event::UnclaimedDevicesChanged { .. }
+        | Event::SignInsChanged { .. }
         | Event::ReleaseChecked { .. } => false,
         Event::ThemeChanged { .. } | Event::PairCodeRequested { .. } => true,
     }

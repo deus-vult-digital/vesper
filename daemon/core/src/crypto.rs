@@ -56,6 +56,21 @@ pub fn hash_guardian_token(raw_token: &str) -> String {
     blake2b_hex(b"vesper-guardian-token-v1", raw_token.trim().as_bytes())
 }
 
+/// What a parent's computer sends before it learns the Hub's number, so neither side can pick numbers
+/// that make two different connections show the same code.
+pub fn sign_in_commitment(nonce: &str) -> String {
+    blake2b_hex(b"vesper-parent-sign-in-commit-v1", nonce.as_bytes())
+}
+
+/// The six digits a parent compares on both screens. They match only when both sides see the same Hub key
+/// (empty over Tailscale, whose certificate is checked instead), numbers and computer.
+pub fn sign_in_code(hub_key: &str, nonce: &str, hub_nonce: &str, computer: &str) -> String {
+    let data = [hub_key, nonce, hub_nonce, computer].map(|part| format!("{}:{part}", part.len())).concat();
+    let hash = blake2b_hex(b"vesper-parent-sign-in-code-v1", data.as_bytes());
+    let number = u64::from_str_radix(&hash[..16], 16).expect("hash is hex");
+    format!("{:06}", number % 1_000_000)
+}
+
 /// Encrypts and authenticates a Hub migration snapshot using Argon2id + Blake2b-256
 /// (CTR keystream + Encrypt-then-MAC). Format:
 /// `VSPM0001` (8B) || salt (16B) || nonce (16B) || mac (32B) || ciphertext.

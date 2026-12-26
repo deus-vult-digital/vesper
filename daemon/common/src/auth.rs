@@ -352,6 +352,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::CreateGuardianToken { .. }
         | Request::ListGuardianTokens
         | Request::RevokeGuardianToken { .. }
+        | Request::ResolveSignIn { .. }
         | Request::SetSpokeRedirect { .. }
         | Request::SetSpokeHubUrl { .. }
         | Request::PublishLocalAiHost { .. }

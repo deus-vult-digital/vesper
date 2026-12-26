@@ -103,8 +103,10 @@
     child_added: "Child Enrolled",
     config_exported: "Backup Exported",
     config_imported: "Backup Restored",
-    guardian_token_created: "Parent Token Created",
-    guardian_token_revoked: "Parent Token Revoked",
+    guardian_token_created: "Parent's Computer Signed In",
+    guardian_token_revoked: "Parent's Computer Signed Out",
+    sign_in_allowed: "Sign-In Allowed",
+    sign_in_refused: "Sign-In Refused",
     hub_snapshot_restored: "Hub Restored / Migrated",
     spoke_redirect_set: "Spoke Migration Started",
     spoke_redirect_cleared: "Spoke Migration Cleared",
@@ -1032,6 +1034,17 @@
         : kpi("Tailscale", tailscaleReady ? `:${setup.tailscale.serve_port || 8443}` : "Setup", "mono",
             `font-size:16px;padding-top:4px;color:${tailscaleReady ? "var(--ok)" : "var(--o1)"};`, "clickable", () => navigate("settings/access"))
     ));
+
+    for (const s of state.overview.sign_ins || []) {
+      const decide = (approve) => act("POST", `/api/sign-ins/${enc(s.request_id)}`, { approve }, approve ? `${s.computer} can now manage Vesper` : `Refused ${s.computer}`);
+      out.push(el("div", { class: "card hotp sign-in" },
+        makeEyebrow("Parent Sign-In", "Is this you?"),
+        el("div", { class: "row-title" }, `${s.computer} wants to manage Vesper as a parent`),
+        el("div", { class: "kid-sub" }, "Allow it only if you started this and that computer shows the same code:"),
+        el("div", { class: "sign-in-code mono" }, `${s.code.slice(0, 3)} ${s.code.slice(3)}`),
+        el("div", { class: "btn-row" }, btn("Allow", "hot", () => decide(true)), btn("Refuse", "", () => decide(false)))
+      ));
+    }
 
     if (unclaimed.length > 0) {
       out.push(el("div", { class: "card hotp" },
@@ -3315,7 +3328,7 @@
     const tokenLabelInput = el("input", { type: "text", placeholder: "e.g. Parent Laptop", maxlength: "64" });
     const hubConnectUrl = (ts.serve_active && pwaUrl) ? pwaUrl : (webAccess.lan_urls?.[0] || "https://<hub-host>.ts.net:8443");
     const accessNeedsAttention = !owner || !setup.pin_configured || (!ts.serve_active && !webAccess.lan_enabled);
-    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale · Parent Tokens",
+    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale · Parents' Computers",
       owner ? `${owner.display_name} (@${owner.username})` : "Unclaimed Household",
       el("div", { class: "btn-row gap-6" },
         makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),
@@ -3362,8 +3375,9 @@
         ts.serve_active && state.showPhoneGuide ? el("div", { class: "hint" }, "On iPhone/Android (connected to Tailscale): open ", el("span", { class: "mono", style: "color:var(--fg);" }, pwaUrl), " in Safari/Chrome → Share / Menu → Add to Home Screen.") : null
       ),
       sync.role !== "spoke" ? el("div", { class: "divider", id: "sec-parent-tokens" },
-        el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Parent Desktop Access (Guardian API Tokens)"),
-        el("div", { class: "kid-sub mb-8" }, "Connect a parent Omarchy bar, vesper-console, or vesperctl on another computer to this Hub. Separate from kid Spoke sync tokens and revocable anytime."),
+        el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Parents' Computers"),
+        el("div", { class: "kid-sub mb-8" }, "To manage Vesper from another computer, install Vesper there and run this. It shows a code, and Overview asks you to allow it."),
+        codeLine("vesperctl login", "Sign-in command copied", "Copy Command", "mb-8"),
         ...(state.createdGuardianToken ? [
           el("div", { class: "card subtle-notice mb-10", style: "padding:12px 14px;" },
             el("div", { class: "card-head", style: "margin-bottom:6px;" },
@@ -3375,15 +3389,16 @@
           )
         ] : []),
         ...(guardianTokens.length === 0
-          ? [el("div", { class: "kid-sub mb-8" }, "No parent desktop tokens created yet.")]
+          ? [el("div", { class: "kid-sub mb-8" }, "No other computers are signed in.")]
           : guardianTokens.map((t) => el("div", { class: "list-row" },
               el("div", null,
                 el("div", { class: "row-title" }, t.label),
                 el("div", { class: "kid-sub mono" }, `created ${fmtAuditTime(t.created_at)} · ${t.last_used_at ? `last used ${fmtAuditTime(t.last_used_at)}` : "never used"}`)
               ),
-              btn("Revoke", "danger sm", () => act("DELETE", `/api/tokens/${enc(t.id)}`, undefined, `Revoked token '${t.label}'`))
+              btn("Sign Out", "danger sm", () => act("DELETE", `/api/tokens/${enc(t.id)}`, undefined, `Signed out ${t.label}`))
             ))),
-        el("form", {
+        btn(state.showManualToken ? "Hide Token" : "Use a Token Instead (Advanced)", "sm mt-8", () => { state.showManualToken = !state.showManualToken; renderSettings(); }),
+        state.showManualToken ? el("form", {
           class: "mt-8",
           onSubmit: (e) => {
             e.preventDefault();
@@ -3397,7 +3412,7 @@
               },
             });
           },
-        }, el("div", { class: "btn-row" }, el("div", { style: "flex:1;min-width:200px;" }, tokenLabelInput), submitBtn("+ Create Parent Token", "hot sm")))
+        }, el("div", { class: "btn-row" }, el("div", { style: "flex:1;min-width:200px;" }, tokenLabelInput), submitBtn("+ Create Parent Token", "hot sm"))) : null
       ) : null
     ));
 
@@ -3930,6 +3945,7 @@
         else if (p.event === "security_alert") showToast(`Security alert: ${p.message}`);
         else if (p.event === "remote_session_changed") showToast(`${p.guardian_name || "Guardian"} ${p.active ? "started" : "stopped"} viewing ${p.username}`);
         else if (p.event === "maint_job_updated" && p.job && (p.job.status === "succeeded" || p.job.status === "failed")) showToast(`${p.job.device_name}: ${p.job.summary || p.job.status}`);
+        else if (p.event === "sign_ins_changed" && p.computer) showToast(`${p.computer} wants to sign in as a parent — see Overview`);
         else if (p.event === "unclaimed_devices_changed" && p.count > 0) showToast("New unclaimed Vesper computer found — open Setup to connect");
         else if (p.event === "release_checked" && p.update_available && p.latest_version) showToast(`Vesper v${p.latest_version} is available!`);
       } catch (_) {}

@@ -513,3 +513,4 @@ input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 
   padding: 24px; background: rgba(var(--bg-rgb), 0.92); backdrop-filter: blur(18px);
 }
 .auth-card { width: 100%; max-width: 400px; margin: 0; }
+.sign-in-code { font-size: 30px; font-weight: 600; letter-spacing: 3px; margin: 10px 0 12px; }

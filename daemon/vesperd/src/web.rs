@@ -328,6 +328,17 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
+    // A parent's computer asking to sign in. It has no credentials yet, and web pages may not ask.
+    if head.method == "POST" && head.path.starts_with("/api/sign-in/") {
+        let from_page = head.headers.contains_key("origin") || head.headers.contains_key("sec-fetch-site");
+        let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_HTTP_HEADER_BYTES).await else {
+            return;
+        };
+        let (status, payload) = if from_page { (403, json!({ "error": "not available to web pages" })) } else { handle_sign_in_http(&req, address, &state) };
+        let _ = write_json(&mut write_half, status, &payload, None).await;
+        return;
+    }
+
     // On TCP transport, serve static PWA assets before auth so the Sign-In gate renders cleanly.
     if transport == WebTransport::Tcp
         && matches!(head.method.as_str(), "GET" | "HEAD")
@@ -1197,6 +1208,10 @@ async fn route_api(
             let v = json_body!();
             run(Request::CreateGuardianToken { label: field!(v, "label") })
         }
+        ("POST", ["api", "sign-ins", id]) => {
+            let v = json_body!();
+            run(Request::ResolveSignIn { request_id: (*id).to_string(), approve: field!(v, "approve") })
+        }
         ("DELETE", ["api", "tokens", id]) => run(Request::RevokeGuardianToken { token_id: (*id).to_string() }),
         ("POST", ["api", "family", "pause"]) => {
             let v = json_body!();
@@ -1376,9 +1391,31 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "local_ai": state.build_local_ai_admin_status(),
             "maint": state.build_maint_overview(),
             "guardian_tokens": state.list_guardian_tokens(),
+            "sign_ins": state.list_sign_ins(),
             "theme": state.get_theme(),
         }),
     )
+}
+
+/// `address` is `None` over Tailscale, where the proxy names the caller.
+fn handle_sign_in_http(req: &HttpRequest, address: Option<IpAddr>, state: &DaemonState) -> (u16, Value) {
+    let reply = match req.path.as_str() {
+        "/api/sign-in/start" => parse_json(&req.body).map(|body| {
+            let (caller, hub_key) = match address {
+                Some(ip) => (ip.to_string(), state.hub_pin().ok_or((503, "this Hub has no key for encrypted connections"))?),
+                None => (req.headers.get("x-forwarded-for").cloned().unwrap_or_else(|| "Tailscale".to_string()), String::new()),
+            };
+            state.start_sign_in(body, &caller, &hub_key).map(|r| json!(r))
+        }),
+        "/api/sign-in/confirm" => parse_json(&req.body).map(|proof| state.confirm_sign_in(&proof).map(|()| json!({ "ok": true }))),
+        "/api/sign-in/poll" => parse_json(&req.body).map(|proof| state.poll_sign_in(&proof).map(|r| json!(r))),
+        _ => return (404, json!({ "error": "not found" })),
+    };
+    match reply {
+        Ok(Ok(v)) => (200, v),
+        Ok(Err((status, msg))) => (status, json!({ "error": msg })),
+        Err(e) => (400, json!({ "error": e })),
+    }
 }
 
 fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
@@ -1391,7 +1428,7 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
             let web = state.get_web_access_status();
             let lan_url = web.lan_enabled.then(|| web.lan_urls.first().cloned()).flatten();
             let hub_url = ts.serve_url.or_else(|| lan_url.clone());
-            (200, json!({ "vesper_hub": true, "device_name": state.effective_device_name(), "hub_url": hub_url, "lan_url": lan_url }))
+            (200, json!({ "vesper_hub": true, "device_name": state.effective_device_name(), "hub_url": hub_url, "lan_url": lan_url, "hub_pin": state.hub_pin() }))
         }
         ("POST", "/api/pair/announce") => {
             if !state.can_accept_spoke_pairing() {

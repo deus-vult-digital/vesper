@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod auth;
+pub mod discovery;
 pub mod http_client;
 
 pub use vesper_core::crypto;
