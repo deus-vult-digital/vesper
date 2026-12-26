@@ -678,11 +678,6 @@ pub fn apply_spoke_bundle(state: &DaemonState, mut resp: SyncHeartbeatResponse) 
                 resolved_events.push(updated);
             }
         }
-        let unsynced_pin_unlocks = store.list_unsynced_spoke_pin_unlocks().unwrap_or_default();
-        let unsynced_bank_redemptions = store
-            .list_unsynced_bank_redemptions_with_grants()
-            .unwrap_or_default();
-
         for bundle in &resp.children {
             let local_child = match store.get_child_by_username(&bundle.username).ok().flatten() {
                 Some(c) => c,
@@ -711,67 +706,14 @@ pub fn apply_spoke_bundle(state: &DaemonState, mut resp: SyncHeartbeatResponse) 
                 }
             };
 
-            // Preserve any local Parent PIN unlock or Time Bank redemption that hasn't been
-            // acknowledged by the Hub yet (e.g. triggered while a heartbeat was in flight).
-            let mut effective_manual_lock_until = bundle.manual_lock_until;
-            let mut merged_grants = bundle.active_grants.clone();
-            let mut seen_grant_ids: HashSet<String> =
-                merged_grants.iter().map(|g| g.id.clone()).collect();
-            for u in unsynced_pin_unlocks.iter().filter(|u| u.username == bundle.username) {
-                if effective_manual_lock_until.is_some()
-                    && u.cleared_manual_lock_until == effective_manual_lock_until
-                {
-                    effective_manual_lock_until = None;
-                }
-                for g in &u.grants {
-                    if g.expires_at > now && seen_grant_ids.insert(g.id.clone()) {
-                        merged_grants.push(g.clone());
-                    }
-                }
-            }
-            let child_unsynced_banks: Vec<_> = unsynced_bank_redemptions
-                .iter()
-                .filter(|(r, _)| r.username == bundle.username)
-                .collect();
-            let mut pending_bank_mins: u32 = 0;
-            if !child_unsynced_banks.is_empty() {
-                let need_local_fallback = child_unsynced_banks.iter().any(|(_, gs)| gs.is_empty());
-                let existing_local_grants = if need_local_fallback {
-                    store.active_grants(local_child.uid, now).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                for (red, local_grants) in child_unsynced_banks {
-                    pending_bank_mins = pending_bank_mins.saturating_add(red.minutes);
-                    if !local_grants.is_empty() {
-                        for g in local_grants {
-                            if g.expires_at > now && seen_grant_ids.insert(g.id.clone()) {
-                                merged_grants.push(g.clone());
-                            }
-                        }
-                    } else if let Some(g) = existing_local_grants.iter().find(|g| g.id == red.id)
-                        && g.expires_at > now
-                        && seen_grant_ids.insert(g.id.clone())
-                    {
-                        merged_grants.push(g.clone());
-                    }
-                }
-            }
-
-            let _ = store.apply_synced_child_fields(
-                local_child.uid,
-                &bundle.display_name,
-                bundle.enabled,
-                effective_manual_lock_until,
-                &bundle.app_rules,
-                &merged_grants,
-            );
-            if !bundle.schedules.is_empty() {
-                let _ = store.set_schedules(local_child.uid, &bundle.schedules);
-            }
-            let _ = store.set_web_policy(local_child.uid, &bundle.web_policy);
-            let _ = store.replace_synced_web_rules(local_child.uid, &bundle.web_rules);
-            let _ = store.set_fun_time(local_child.uid, bundle.fun_time);
+            let prev_has_pending = store
+                .get_child_synced_has_pending_request(local_child.uid)
+                .unwrap_or(false);
+            let prev_cooldown = store
+                .get_child_request_cooldown(local_child.uid)
+                .ok()
+                .flatten();
+            store.apply_child_policy(local_child.uid, bundle, now, &today_s);
             let _ = store.set_child_remote_enabled(local_child.uid, bundle.remote_enabled);
             if store
                 .set_child_local_ai(local_child.uid, &bundle.local_ai)
@@ -784,41 +726,6 @@ pub fn apply_spoke_bundle(state: &DaemonState, mut resp: SyncHeartbeatResponse) 
                     revision: synced_ai_rev,
                 });
             }
-            let _ = store.set_child_focus(
-                local_child.uid,
-                bundle.focus_until,
-                bundle.focus_pause_budget,
-                bundle.focus_reason.as_deref(),
-            );
-            let _ = store.set_child_holiday_date(local_child.uid, bundle.holiday_date.as_deref());
-            let _ = store.replace_focus_windows(local_child.uid, &bundle.focus_windows);
-            let effective_time_bank_mins = bundle.time_bank_mins.saturating_sub(pending_bank_mins);
-            let _ = store.set_time_bank_mins(local_child.uid, effective_time_bank_mins);
-            let prev_has_pending = store
-                .get_child_synced_has_pending_request(local_child.uid)
-                .unwrap_or(false);
-            let prev_cooldown = store
-                .get_child_request_cooldown(local_child.uid)
-                .ok()
-                .flatten();
-            let _ = store.set_child_request_sync_state(
-                local_child.uid,
-                bundle.has_pending_request,
-                bundle.request_cooldown.as_ref(),
-            );
-            let _ = store.upsert_remote_usage(
-                &bundle.username,
-                "hub-pool",
-                &today_s,
-                bundle.other_devices_active_secs,
-                0,
-            );
-            let _ = store.replace_remote_app_usage_for_device(
-                &bundle.username,
-                "hub-pool",
-                &today_s,
-                &bundle.other_devices_app_usage,
-            );
             if (prev_has_pending != bundle.has_pending_request
                 || prev_cooldown != bundle.request_cooldown)
                 && let Some(ev) = state.build_child_status_event(&store, &local_child)

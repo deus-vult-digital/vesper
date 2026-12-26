@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::policy::{default_schedules, validate_schedules};
 use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
-    AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildRecord,
+    AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildPolicyBundle, ChildRecord,
     DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
     FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
     LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
@@ -1556,6 +1556,50 @@ impl Store {
             params![req.id, child_uid, serde_json::to_string(&req.kind)?, req.target, i64::from(req.requested_mins), req.note, serde_json::to_string(&RequestStatus::Pending)?, req.created_at.to_rfc3339()],
         )?;
         Ok(n > 0)
+    }
+
+    /// Applies what the Hub sent for one child on this laptop or tablet.
+    pub fn apply_child_policy(&self, child_uid: u32, b: &ChildPolicyBundle, now: DateTime<Utc>, today: &str) {
+        // Keep any Parent PIN unlock or Time Bank redemption the Hub has not acknowledged yet
+        // (e.g. triggered while a heartbeat was in flight).
+        let mut manual_lock_until = b.manual_lock_until;
+        let mut unsynced_grants = Vec::new();
+        for u in self.list_unsynced_spoke_pin_unlocks().unwrap_or_default().into_iter().filter(|u| u.username == b.username) {
+            if u.cleared_manual_lock_until == manual_lock_until {
+                manual_lock_until = None;
+            }
+            unsynced_grants.extend(u.grants);
+        }
+        let mut unsynced_bank_mins: u32 = 0;
+        for (r, grants) in self.list_unsynced_bank_redemptions_with_grants().unwrap_or_default().into_iter().filter(|(r, _)| r.username == b.username) {
+            unsynced_bank_mins = unsynced_bank_mins.saturating_add(r.minutes);
+            if grants.is_empty() {
+                unsynced_grants.extend(self.active_grants(child_uid, now).unwrap_or_default().into_iter().filter(|g| g.id == r.id));
+            } else {
+                unsynced_grants.extend(grants);
+            }
+        }
+        let mut grants = b.active_grants.clone();
+        for g in unsynced_grants {
+            if g.expires_at > now && grants.iter().all(|known| known.id != g.id) {
+                grants.push(g);
+            }
+        }
+
+        let _ = self.apply_synced_child_fields(child_uid, &b.display_name, b.enabled, manual_lock_until, &b.app_rules, &grants);
+        if !b.schedules.is_empty() {
+            let _ = self.set_schedules(child_uid, &b.schedules);
+        }
+        let _ = self.set_web_policy(child_uid, &b.web_policy);
+        let _ = self.replace_synced_web_rules(child_uid, &b.web_rules);
+        let _ = self.set_fun_time(child_uid, b.fun_time);
+        let _ = self.set_child_focus(child_uid, b.focus_until, b.focus_pause_budget, b.focus_reason.as_deref());
+        let _ = self.set_child_holiday_date(child_uid, b.holiday_date.as_deref());
+        let _ = self.replace_focus_windows(child_uid, &b.focus_windows);
+        let _ = self.set_time_bank_mins(child_uid, b.time_bank_mins.saturating_sub(unsynced_bank_mins));
+        let _ = self.set_child_request_sync_state(child_uid, b.has_pending_request, b.request_cooldown.as_ref());
+        let _ = self.upsert_remote_usage(&b.username, "hub-pool", today, b.other_devices_active_secs, 0);
+        let _ = self.replace_remote_app_usage_for_device(&b.username, "hub-pool", today, &b.other_devices_app_usage);
     }
 
     pub fn apply_synced_child_fields(&self, child_uid: u32, display_name: &str, enabled: bool, manual_lock_until: Option<DateTime<Utc>>, app_rules: &[AppRule], active_grants: &[Grant]) -> DbResult<()> {

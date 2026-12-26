@@ -1729,7 +1729,14 @@ mod tests {
         assert!(matches!(status_ev, Event::StatusChanged { ref access, .. } if access.allowed));
 
         // Applying a stale/older-Hub response MUST preserve the unsynced PIN unlock & cleared manual lock!
+        let grant_ids = || {
+            let mut ids: Vec<_> = spoke.lock_store().active_grants(1001, chrono::Utc::now()).unwrap().into_iter().map(|g| g.id).collect();
+            ids.sort();
+            ids
+        };
+        let unlocked = grant_ids();
         apply_spoke_bundle(&spoke, stale_hub_resp).unwrap();
+        assert_eq!(grant_ids(), unlocked, "a stale sync must keep the minutes just unlocked");
         match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
                 assert!(children[0].access.allowed, "stale/older-hub sync must not wipe unsynced PIN unlock");
