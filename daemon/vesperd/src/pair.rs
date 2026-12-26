@@ -633,6 +633,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                                 &format!("{hub_url}/api/pair/local-accept"),
                                 5,
                                 None,
+                                None,
                                 &body,
                             )
                             .await
@@ -642,9 +643,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                                         match open_pairing_grant(&nonce, &code_digits, &sealed) {
                                             Ok(grant) => {
                                                 info!(hub = %grant.hub_url, name = %grant.device_name, "locally accepted Hub pairing; activating Spoke mode");
-                                                if let Err(e) = state.activate_paired_spoke(
-                                                    &grant.hub_url, &grant.sync_token, &grant.device_name, &grant.kids,
-                                                ) {
+                                                if let Err(e) = state.activate_paired_spoke(&grant) {
                                                     warn!("failed to activate paired Spoke: {e}");
                                                 } else {
                                                     state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
@@ -822,12 +821,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                                         kids = ?grant.kids,
                                         "received authenticated pairing grant from Hub; activating Spoke mode"
                                     );
-                                    if let Err(e) = state.activate_paired_spoke(
-                                        &grant.hub_url,
-                                        &grant.sync_token,
-                                        &grant.device_name,
-                                        &grant.kids,
-                                    ) {
+                                    if let Err(e) = state.activate_paired_spoke(&grant) {
                                         warn!("failed to activate paired Spoke: {e}");
                                     } else {
                                         state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
@@ -1152,6 +1146,7 @@ mod tests {
             sync_token: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6".to_string(),
             device_name: "alex-laptop".to_string(),
             kids: vec!["alex".to_string()],
+            hub_pin: None,
         };
 
         let sealed = seal_pairing_grant(nonce, hub_nonce, code, &grant).expect("seal");
@@ -1207,6 +1202,7 @@ mod tests {
             sync_token: "super-secret-token-1234567890".to_string(),
             device_name: "alex-laptop".to_string(),
             kids: vec!["alex".to_string()],
+            hub_pin: None,
         };
 
         // Wrong code decrements attempts_remaining.
@@ -1256,6 +1252,7 @@ mod tests {
             sync_token: "secret-hub-sync-token-0123456789".to_string(),
             device_name: "Alex Laptop".to_string(),
             kids: vec!["alex".to_string()],
+            hub_pin: None,
         };
 
         // 1. Idle announce (empty commitment) + Hub challenge: accept_local MUST fail until committed.
@@ -1302,6 +1299,7 @@ mod tests {
             sync_token: "secret-hub-sync-token-abcdef".to_string(),
             device_name: "Sam PC".to_string(),
             kids: vec!["sam".to_string()],
+            hub_pin: None,
         };
         reg.record_announcement(PairAnnounceBody {
             device_id: "kid-pc-rl".to_string(),

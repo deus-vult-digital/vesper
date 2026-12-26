@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use vesper_common::protocol::{
     AppMatchType, AuditSeverity, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
     ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, MaintJobStatus, RequestStatus,
-    SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole,
+    SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
     SyncedRequestResolution, is_newer_semver,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -640,6 +640,7 @@ pub fn handle_hub_heartbeat(
         acked_maint_job_ids,
         redirect_hub_url,
         local_ai_host,
+        hub_pin: state.hub_pin(),
     })
 }
 
@@ -1052,7 +1053,8 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             let payload = build_spoke_heartbeat(&state);
             let token = state.effective_sync_token();
             let sent_redemption_ids: Vec<String> = payload.bank_redemptions.iter().map(|r| r.id.clone()).collect();
-            match post_heartbeat(&hub_url, token.as_deref(), &payload).await {
+            let trusted = state.trusted_hub(&hub_url);
+            match post_heartbeat(&hub_url, trusted.as_ref(), token.as_deref(), &payload).await {
                 Ok(resp) => {
                     if !sent_redemption_ids.is_empty() {
                         let _ = state.lock_store().mark_bank_redemptions_synced(&sent_redemption_ids);
@@ -1065,10 +1067,14 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                             (u.starts_with("https://") || u.starts_with("http://"))
                                 && u != hub_url.trim_end_matches('/')
                         });
+                    let offered = resp.hub_pin.as_deref().filter(|_| trusted.is_none()).and_then(|pin| TrustedHub::new(&hub_url, pin));
                     if let Err(e) = apply_spoke_bundle(&state, resp) {
                         warn!("failed to apply hub sync bundle: {e}");
                     } else {
                         debug!("applied hub sync bundle");
+                    }
+                    if let Some(hub) = offered {
+                        encrypt_hub_connection(&state, &hub).await;
                     }
                     if let Some(new_hub_url) = redirect_target {
                         try_cutover_spoke_hub(&state, &hub_url, &new_hub_url, token.as_deref()).await;
@@ -1109,7 +1115,7 @@ async fn try_cutover_spoke_hub(
         return;
     }
     let probe_payload = build_spoke_heartbeat(state);
-    match post_heartbeat(new_hub_url, token, &probe_payload).await {
+    match post_heartbeat(new_hub_url, state.trusted_hub(new_hub_url).as_ref(), token, &probe_payload).await {
         Ok(new_resp) => {
             if let Err(e) = state.persist_spoke_hub_url(new_hub_url, "sync-redirect", old_hub_url) {
                 warn!(new_hub = %new_hub_url, "verified new Hub but failed to persist URL: {e}");
@@ -1129,13 +1135,28 @@ async fn try_cutover_spoke_hub(
     }
 }
 
+/// Remembers the Hub's key once an encrypted connection with it works. Until then, for example behind
+/// a proxy that speaks only HTTP, the laptop keeps syncing as before.
+async fn encrypt_hub_connection(state: &DaemonState, hub: &TrustedHub) {
+    let url = format!("{}/api/pair/hub", hub.https_url());
+    match vesper_common::http_client::curl_request_ext("GET", &url, 5, &[], None, None, Some(&hub.pin), None).await {
+        Ok(_) => match state.trust_hub(hub) {
+            Ok(()) => info!(hub = %hub.hub_url, "the connection to the Hub is now encrypted"),
+            Err(e) => warn!("failed to save the Hub's key: {e}"),
+        },
+        Err(e) => debug!("the Hub offered encryption, but it does not work yet: {e}"),
+    }
+}
+
 async fn post_heartbeat(
     hub_url: &str,
+    trusted: Option<&TrustedHub>,
     token: Option<&str>,
     payload: &SyncHeartbeatRequest,
 ) -> Result<SyncHeartbeatResponse, String> {
-    let endpoint = format!("{}/api/sync/heartbeat", hub_url.trim_end_matches('/'));
-    vesper_common::http_client::http_post_json(&endpoint, 10, token, payload).await
+    let base = trusted.map_or_else(|| hub_url.trim_end_matches('/').to_string(), TrustedHub::https_url);
+    let pin = trusted.map(|t| t.pin.as_str());
+    vesper_common::http_client::http_post_json(&format!("{base}/api/sync/heartbeat"), 10, token, pin, payload).await
 }
 
 #[cfg(test)]
@@ -1144,6 +1165,77 @@ mod tests {
     use vesper_common::auth::PeerIdentity;
     use vesper_common::db::{NewAppRule, Store};
     use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, Request, Response, ResponseData};
+
+    /// A Hub on a real port, behind a relay that records every byte a laptop sends to it.
+    async fn hub_on_recorded_wifi(token: &str) -> (Arc<DaemonState>, String, Arc<std::sync::Mutex<Vec<u8>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.sync_token = Some(token.into());
+        let hub = Arc::new(hub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::web::serve_tcp_listener(listener, Arc::clone(&hub), Arc::new(crate::web::WebConfig { allowed_parents: vec![], allow_dev_unauth: false })));
+        let wifi = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", wifi.local_addr().unwrap());
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        tokio::spawn(async move {
+            while let Ok((laptop, _)) = wifi.accept().await {
+                let (mut from_laptop, mut to_laptop) = laptop.into_split();
+                let (mut from_hub, mut to_hub) = tokio::net::TcpStream::connect(hub_addr).await.unwrap().into_split();
+                let log = Arc::clone(&log);
+                tokio::spawn(async move { tokio::io::copy(&mut from_hub, &mut to_laptop).await });
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = from_laptop.read(&mut buf).await {
+                        log.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if to_hub.write_all(&buf[..n]).await.is_err() { break; }
+                    }
+                });
+            }
+        });
+        (hub, url, sent)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_laptop_encrypts_home_wifi_once_it_knows_the_hubs_key() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (hub, url, sent) = hub_on_recorded_wifi(token).await;
+        let spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        let saw_token = || { let mut b = sent.lock().unwrap(); let seen = String::from_utf8_lossy(&b).contains(token); b.clear(); seen };
+        let sync = async |trusted: Option<&TrustedHub>, at: &str| post_heartbeat(at, trusted, Some(token), &build_spoke_heartbeat(&spoke)).await;
+
+        // A laptop from an older version, or before its first sync, still connects as it always did.
+        let resp = sync(None, &url).await.expect("plain sync");
+        assert!(saw_token());
+
+        encrypt_hub_connection(&spoke, &TrustedHub::new(&url, &resp.hub_pin.unwrap()).unwrap()).await;
+        let trusted = spoke.trusted_hub(&url).expect("the key is remembered");
+        assert_eq!(trusted.pin, hub.hub_pin().unwrap());
+        assert!(!saw_token());
+        sync(Some(&trusted), &url).await.expect("encrypted sync");
+        assert!(!saw_token(), "the household token crossed the Wi-Fi readable");
+
+        // Another machine at the Hub's address gets nothing, and the laptop does not fall back to HTTP.
+        let (_other, other_url, other_sent) = hub_on_recorded_wifi(token).await;
+        let moved = TrustedHub { hub_url: other_url.clone(), ..trusted.clone() };
+        assert!(sync(Some(&moved), &other_url).await.is_err());
+        assert!(!String::from_utf8_lossy(&other_sent.lock().unwrap()).contains(token));
+        assert_eq!(spoke.trusted_hub(&other_url), None, "a key belongs to one address");
+        encrypt_hub_connection(&spoke, &moved).await;
+        assert_eq!(spoke.trusted_hub(&url), Some(trusted), "a key that does not work is not remembered");
+    }
+
+    #[test]
+    fn hub_key_survives_a_restart_and_only_plain_addresses_use_it() {
+        let store = Store::open_in_memory().unwrap();
+        let pin = crate::tls::load_or_create(&store).unwrap().pin;
+        assert_eq!(crate::tls::load_or_create(&store).unwrap().pin, pin);
+        assert_eq!(TrustedHub::new("http://192.168.1.10:8480/", &pin).unwrap().https_url(), "https://192.168.1.10:8480");
+        assert_eq!(TrustedHub::new("https://hub.example.ts.net:8443", &pin), None);
+        assert_eq!(TrustedHub::new("http://192.168.1.10:8480", "/etc/passwd"), None);
+    }
 
     #[test]
     fn hub_and_spoke_pool_screen_time_without_double_counting() {

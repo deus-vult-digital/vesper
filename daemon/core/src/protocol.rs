@@ -484,6 +484,9 @@ pub struct PairingGrantPayload {
     pub device_name: String,
     #[serde(default)]
     pub kids: Vec<String>,
+    /// See `SyncHeartbeatResponse::hub_pin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,6 +751,34 @@ pub struct SyncHeartbeatResponse {
     /// `None` clears any cached host key on Spokes.
     #[serde(default)]
     pub local_ai_host: Option<LocalAiHostBundle>,
+    /// The Hub's own key (`sha256//<base64>`). A device that reaches the Hub over `http://` switches
+    /// to an encrypted connection with exactly this key, and never goes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_pin: Option<String>,
+}
+
+/// The Hub key a device remembers, for one Hub address only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedHub {
+    pub hub_url: String,
+    pub pin: String,
+}
+
+impl TrustedHub {
+    /// `None` unless `hub_url` is a plain `http://` address and `pin` is a SHA-256 key hash.
+    pub fn new(hub_url: &str, pin: &str) -> Option<Self> {
+        let hub_url = hub_url.trim().trim_end_matches('/');
+        let hash = pin.strip_prefix("sha256//")?;
+        let is_hash = hash.len() == 44
+            && hash.ends_with('=')
+            && hash[..43].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'));
+        (hub_url.starts_with("http://") && is_hash).then(|| Self { hub_url: hub_url.to_string(), pin: pin.to_string() })
+    }
+
+    /// The same Hub address, encrypted.
+    pub fn https_url(&self) -> String {
+        self.hub_url.replacen("http://", "https://", 1)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

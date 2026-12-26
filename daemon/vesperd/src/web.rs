@@ -99,9 +99,27 @@ impl TcpSlots {
         };
         let (st, cfg) = (Arc::clone(state), Arc::clone(config));
         tokio::spawn(async move {
-            handle_http_connection(stream, WebTransport::Tcp, Some(addr), st, cfg).await;
+            serve_tcp_connection(stream, addr, st, cfg).await;
             drop(slot);
         });
+    }
+}
+
+/// Serves HTTP and HTTPS on the same port. A TLS connection always starts with byte 0x16, which HTTP never does.
+async fn serve_tcp_connection(stream: TcpStream, addr: IpAddr, state: Arc<DaemonState>, config: Arc<WebConfig>) {
+    let wait = std::time::Duration::from_secs(10);
+    let mut first = [0u8];
+    if !matches!(tokio::time::timeout(wait, stream.peek(&mut first)).await, Ok(Ok(1))) {
+        return;
+    }
+    if first[0] != 0x16 {
+        return handle_http_connection(stream, WebTransport::Tcp, Some(addr), state, config).await;
+    }
+    let Some(tls) = state.hub_tls() else { return };
+    match tokio::time::timeout(wait, tls.acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => handle_http_connection(stream, WebTransport::Tcp, Some(addr), Arc::clone(&state), config).await,
+        Ok(Err(e)) => debug!(%addr, "TLS connection failed: {e}"),
+        Err(_) => debug!(%addr, "TLS connection timed out"),
     }
 }
 

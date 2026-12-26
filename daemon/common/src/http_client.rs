@@ -117,9 +117,11 @@ pub async fn curl_request(
     bearer_token: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    curl_request_ext(method, url, timeout_secs, headers, bearer_token, None, body).await
+    curl_request_ext(method, url, timeout_secs, headers, bearer_token, None, None, body).await
 }
 
+/// With `pin`, the server must hold exactly that key (`sha256//<base64>`), whatever its certificate says.
+#[allow(clippy::too_many_arguments)]
 pub async fn curl_request_ext(
     method: &str,
     url: &str,
@@ -127,10 +129,14 @@ pub async fn curl_request_ext(
     headers: &[(&str, String)],
     bearer_token: Option<&str>,
     cookie: Option<&str>,
+    pin: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsS", "--max-time", &timeout_secs.to_string(), "-X", method]);
+    if let Some(pin) = pin {
+        cmd.args(["--proto", "=https", "--insecure", "--pinnedpubkey", pin]);
+    }
     for (k, v) in headers {
         cmd.args(["-H", &format!("{k}: {v}")]);
     }
@@ -282,11 +288,12 @@ pub async fn http_post_json<B: Serialize, R: DeserializeOwned>(
     url: &str,
     timeout_secs: u64,
     bearer_token: Option<&str>,
+    pin: Option<&str>,
     body: &B,
 ) -> Result<R, String> {
     let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let hdrs = [("Content-Type", "application/json".to_string())];
-    let bytes = curl_request("POST", url, timeout_secs, &hdrs, bearer_token, Some(&payload)).await?;
+    let bytes = curl_request_ext("POST", url, timeout_secs, &hdrs, bearer_token, None, pin, Some(&payload)).await?;
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid response JSON: {e}"))
 }
 

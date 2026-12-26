@@ -9,6 +9,7 @@ mod sessions;
 mod setup;
 mod state;
 mod sync;
+mod tls;
 mod theme;
 mod web;
 mod webfilter;
@@ -254,6 +255,10 @@ mod tests {
             if let Some(s) = self.sessions.lock().unwrap().iter_mut().find(|s| s.id == session_id) { s.locked = true; }
             Ok(())
         }
+    }
+
+    fn test_grant(hub_url: &str, device_name: &str) -> vesper_common::protocol::PairingGrantPayload {
+        vesper_common::protocol::PairingGrantPayload { hub_url: hub_url.into(), sync_token: "0123456789abcdef0123456789abcdef".into(), device_name: device_name.into(), kids: vec![], hub_pin: None }
     }
 
     fn make_state(grace_secs: u64) -> DaemonState {
@@ -827,7 +832,7 @@ mod tests {
         let grant = open_pairing_grant(&nonce, &code_digits, &poll_resp.grant.unwrap()).expect("decrypt grant");
         assert_eq!((grant.device_name.as_str(), grant.sync_token.as_str()), ("Alex Laptop", hub.effective_sync_token().unwrap().as_str()));
 
-        spoke.activate_paired_spoke(&grant.hub_url, &grant.sync_token, &grant.device_name, &grant.kids).expect("activate spoke");
+        spoke.activate_paired_spoke(&grant).expect("activate spoke");
         assert_eq!((spoke.effective_sync_role(), spoke.effective_device_name().as_str()), (SyncRole::Spoke, "Alex Laptop"));
         assert!(!spoke.is_unclaimed_for_pairing() && !spoke.get_pair_code_info(true).eligible);
 
@@ -875,7 +880,7 @@ mod tests {
         spoke.maint_dir = spoke_tmp.path().to_path_buf();
         spoke.sync.device_id = "kid-laptop".into(); spoke.sync.device_name = "Kid Laptop".into();
         // Activate dynamically (like 6-digit pairing under ProtectSystem=strict) so effective_sync_role() reads SQLite.
-        spoke.activate_paired_spoke("http://127.0.0.1:8480", "0123456789abcdef0123456789abcdef", "Kid Laptop", &[]).unwrap();
+        spoke.activate_paired_spoke(&test_grant("http://127.0.0.1:8480", "Kid Laptop")).unwrap();
         let (admin, kid, other_kid) = (
             PeerIdentity::synthetic(1000, "parent", true),
             PeerIdentity::synthetic(1001, "alex", false),
@@ -1206,12 +1211,7 @@ mod tests {
 
         assert!(spoke.is_unclaimed_for_pairing());
         spoke
-            .activate_paired_spoke(
-                "http://192.168.1.10:8480",
-                "0123456789abcdef0123456789abcdef",
-                "alex-laptop",
-                &[],
-            )
+            .activate_paired_spoke(&test_grant("http://192.168.1.10:8480", "alex-laptop"))
             .expect("pair spoke");
         enroll(&spoke, &admin, "alex", 1001, "Alex");
         assert_eq!(spoke.effective_sync_role(), vesper_common::protocol::SyncRole::Spoke);
@@ -1282,12 +1282,7 @@ mod tests {
         let wheel_kid = PeerIdentity::synthetic(1000, "alex", true);
 
         spoke
-            .activate_paired_spoke(
-                "http://192.168.1.10:8480",
-                "0123456789abcdef0123456789abcdef",
-                "alex-laptop",
-                &[],
-            )
+            .activate_paired_spoke(&test_grant("http://192.168.1.10:8480", "alex-laptop"))
             .expect("pair spoke");
         enroll(&spoke, &root, "alex", 1000, "Alex");
 

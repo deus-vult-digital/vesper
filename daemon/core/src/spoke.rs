@@ -1910,6 +1910,7 @@ mod tests {
             acked_bank_redemption_ids: vec![],
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
+            hub_pin: None,
             local_ai_host: None,
         };
 
@@ -2000,6 +2001,7 @@ mod tests {
                 sync_token: "sync-secret-token-abcdef123456".into(),
                 device_name: "Maya Tablet".into(),
                 kids: vec!["maya".into()],
+                hub_pin: None,
             },
         )
         .unwrap();
@@ -2104,6 +2106,7 @@ mod tests {
             acked_bank_redemption_ids: vec![],
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
+            hub_pin: None,
             local_ai_host: None,
         };
         let res = engine

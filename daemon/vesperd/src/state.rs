@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
@@ -27,7 +27,7 @@ use vesper_common::protocol::{
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     Response, ResponseData, RewardPreset, SetupStatus, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
-    TimeRequest, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
+    TimeRequest, TrustedHub, TimeWindow, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
     WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -60,6 +60,7 @@ use crate::sessions::{SessionInfo, SessionProvider};
 use crate::setup::{
     configure_tailscale_serve, discover_candidate_accounts, probe_pam_status, probe_tailscale,
 };
+use crate::tls::HubTls;
 use crate::sync::SyncConfig;
 use crate::theme::load_active_omarchy_theme;
 use crate::webfilter::{apply_web_policies, normalize_rule_domain, validate_web_policy};
@@ -76,6 +77,7 @@ const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
 const SETTING_HUB_REDIRECT_URL: &str = "sync_hub_redirect_url";
 const SETTING_SPOKE_ENABLED: &str = "sync_spoke_enabled";
 const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
+const SETTING_SPOKE_TRUSTED_HUB: &str = "sync_spoke_trusted_hub";
 const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
 const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
@@ -176,6 +178,7 @@ pub struct DaemonState {
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     web_pin_lock: Mutex<()>,
+    hub_tls: OnceLock<Option<HubTls>>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
@@ -240,6 +243,7 @@ impl DaemonState {
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
             web_pin_lock: Mutex::new(()),
+            hub_tls: OnceLock::new(),
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
@@ -359,6 +363,32 @@ impl DaemonState {
         self.sync.hub_url.clone().or_else(|| {
             self.get_setting_str(SETTING_SPOKE_HUB_URL).filter(|s| !s.trim().is_empty())
         })
+    }
+
+    /// The remembered key for the Hub at `hub_url`; with it, this laptop connects only encrypted.
+    pub fn trusted_hub(&self, hub_url: &str) -> Option<TrustedHub> {
+        self.get_json_setting::<TrustedHub>(SETTING_SPOKE_TRUSTED_HUB)
+            .filter(|t| t.hub_url == hub_url.trim().trim_end_matches('/'))
+    }
+
+    pub fn trust_hub(&self, hub: &TrustedHub) -> Result<(), String> {
+        let store = self.lock_store();
+        store.set_setting(SETTING_SPOKE_TRUSTED_HUB, &serde_json::json!(hub).to_string()).map_err(|e| e.to_string())?;
+        let _ = store.append_audit(AuditSeverity::Info, "sync", "hub_connection_encrypted", &format!("now encrypts its connection to the Hub at {}", hub.hub_url));
+        Ok(())
+    }
+
+    /// This Hub's own TLS key, made on first use. `None` when it can't be read or saved.
+    pub fn hub_tls(&self) -> Option<&HubTls> {
+        self.hub_tls.get_or_init(|| {
+            crate::tls::load_or_create(&self.lock_store())
+                .map_err(|e| warn!("encrypted Home Wi-Fi connections are off: {e}"))
+                .ok()
+        }).as_ref()
+    }
+
+    pub fn hub_pin(&self) -> Option<String> {
+        self.hub_tls().map(|t| t.pin.clone())
     }
 
     pub fn effective_redirect_hub_url(&self) -> Option<String> {
@@ -616,7 +646,7 @@ impl DaemonState {
         } else {
             dev.candidate_users.iter().map(|c| c.username.clone()).collect()
         };
-        let payload = PairingGrantPayload { hub_url, sync_token, device_name, kids: kids.clone() };
+        let payload = PairingGrantPayload { hub_url, sync_token, device_name, kids: kids.clone(), hub_pin: self.hub_pin() };
         let (sealed, approved_name, remaining) = self
             .hub_pairing
             .lock()
@@ -661,13 +691,8 @@ impl DaemonState {
         self.hub_pairing.lock().expect("hub pairing lock").list_unclaimed()
     }
 
-    pub fn activate_paired_spoke(
-        &self,
-        hub_url: &str,
-        sync_token: &str,
-        device_name: &str,
-        kids: &[String],
-    ) -> Result<(), String> {
+    pub fn activate_paired_spoke(&self, grant: &PairingGrantPayload) -> Result<(), String> {
+        let PairingGrantPayload { hub_url, sync_token, device_name, kids, hub_pin } = grant;
         if !self.is_unclaimed_for_pairing() {
             return Err("machine is no longer unclaimed".to_string());
         }
@@ -693,6 +718,9 @@ impl DaemonState {
                 (SETTING_SPOKE_ENABLED, "true"),
             ] {
                 store.set_setting(k, v).map_err(|e| e.to_string())?;
+            }
+            if let Some(hub) = hub_pin.as_deref().and_then(|pin| TrustedHub::new(clean_url, pin)) {
+                store.set_setting(SETTING_SPOKE_TRUSTED_HUB, &serde_json::json!(hub).to_string()).map_err(|e| e.to_string())?;
             }
             for kid in kids {
                 let k = kid.trim();
@@ -2909,6 +2937,7 @@ impl DaemonState {
             for k in [
                 SETTING_SPOKE_ENABLED,
                 SETTING_SPOKE_HUB_URL,
+                SETTING_SPOKE_TRUSTED_HUB,
                 SETTING_SPOKE_TOKEN,
                 SETTING_SPOKE_DEVICE_NAME,
             ] {
@@ -4189,7 +4218,7 @@ impl DaemonState {
         if clean_kids.is_empty() {
             clean_kids = dev_candidates.iter().map(|c| c.username.clone()).collect();
         }
-        let payload = PairingGrantPayload { hub_url, sync_token, device_name: final_name, kids: clean_kids.clone() };
+        let payload = PairingGrantPayload { hub_url, sync_token, device_name: final_name, kids: clean_kids.clone(), hub_pin: self.hub_pin() };
 
         match self.hub_pairing.lock().expect("hub pairing lock").approve(device_id, code, payload) {
             Ok((approved_name, remaining)) => {
