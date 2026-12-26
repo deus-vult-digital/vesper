@@ -3404,23 +3404,7 @@
             el("div", { class: "btn-row mt-10" }, submitBtn(state.hubPairing ? "Refresh Pairing Command" : "Generate Manual Spoke Command", "hot sm"))
           ),
           state.hubPairing ? el("div", { class: "mt-10" },
-            el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied"))),
-            el("div", { class: "kid-sub mt-10" }, "Android Tablet Spoke (paste JSON in Vesper Android app, and run ADB once for Device Owner lock):"),
-            (() => {
-              const tabUrl = state.hubPairing.hub_url || state.hubPairing.lan_hub_url || "";
-              const tabJson = JSON.stringify({
-                vesper_pair: true,
-                hub_url: tabUrl,
-                sync_token: state.hubPairing.sync_token || "",
-                device_name: state.pairingMachineName || "kids-tablet",
-                child_username: state.pairingKidName || undefined,
-              });
-              const adbCmd = "adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver";
-              return el("div", { class: "form-grid" },
-                codeLine(tabJson, "Tablet pairing JSON copied", "Copy Tablet JSON"),
-                codeLine(adbCmd, "ADB Device Owner command copied", "Copy ADB DPC")
-              );
-            })()
+            el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied")))
           ) : null
         ) : null
       ) : null
