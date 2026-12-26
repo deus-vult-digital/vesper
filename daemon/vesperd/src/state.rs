@@ -81,6 +81,8 @@ const SETTING_SPOKE_ENABLED: &str = "sync_spoke_enabled";
 const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
 const SETTING_SPOKE_TRUSTED_HUB: &str = "sync_spoke_trusted_hub";
 const SETTING_SPOKE_TOKEN: &str = "sync_spoke_token";
+/// This laptop's own sync key, once the Hub gave it one; it replaces the household key.
+const SETTING_SPOKE_DEVICE_KEY: &str = "sync_spoke_device_key";
 const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
 const APP_BLOCKED_EVENT_COOLDOWN_SECS: u64 = 60;
@@ -401,6 +403,20 @@ impl DaemonState {
     pub fn trusted_hub(&self, hub_url: &str) -> Option<TrustedHub> {
         self.get_json_setting::<TrustedHub>(SETTING_SPOKE_TRUSTED_HUB)
             .filter(|t| t.hub_url == hub_url.trim().trim_end_matches('/'))
+    }
+
+    /// The key this laptop syncs with: its own once it has one, else the household key.
+    pub fn spoke_sync_key(&self) -> Option<String> {
+        self.get_setting_str(SETTING_SPOKE_DEVICE_KEY).filter(|k| k.starts_with("vsk_")).or_else(|| self.effective_sync_token())
+    }
+
+    /// Saves the key the Hub gave this laptop, or forgets it after the Hub refused it.
+    pub fn set_spoke_device_key(&self, key: Option<&str>) {
+        let store = self.lock_store();
+        let _ = match key {
+            Some(k) => store.set_setting(SETTING_SPOKE_DEVICE_KEY, k.trim()),
+            None => store.delete_setting(SETTING_SPOKE_DEVICE_KEY),
+        };
     }
 
     pub fn trust_hub(&self, hub: &TrustedHub) -> Result<(), String> {
@@ -809,6 +825,7 @@ impl DaemonState {
             ] {
                 store.set_setting(k, v).map_err(|e| e.to_string())?;
             }
+            store.delete_setting(SETTING_SPOKE_DEVICE_KEY).map_err(|e| e.to_string())?;
             if let Some(hub) = hub_pin.as_deref().and_then(|pin| TrustedHub::new(clean_url, pin)) {
                 store.set_setting(SETTING_SPOKE_TRUSTED_HUB, &serde_json::json!(hub).to_string()).map_err(|e| e.to_string())?;
             }
@@ -3071,6 +3088,7 @@ impl DaemonState {
                 SETTING_SPOKE_HUB_URL,
                 SETTING_SPOKE_TRUSTED_HUB,
                 SETTING_SPOKE_TOKEN,
+                SETTING_SPOKE_DEVICE_KEY,
                 SETTING_SPOKE_DEVICE_NAME,
             ] {
                 if let Err(e) = store.delete_setting(k) {

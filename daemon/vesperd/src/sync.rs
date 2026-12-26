@@ -627,6 +627,7 @@ pub fn handle_hub_heartbeat(
         redirect_hub_url,
         local_ai_host,
         hub_pin: state.hub_pin(),
+        device_sync_key: None,
     })
 }
 
@@ -922,11 +923,16 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 announced = true;
             }
             let payload = build_spoke_heartbeat(&state);
-            let token = state.effective_sync_token();
+            let token = state.spoke_sync_key();
             let sent_redemption_ids: Vec<String> = payload.bank_redemptions.iter().map(|r| r.id.clone()).collect();
             let trusted = state.trusted_hub(&hub_url);
             match post_heartbeat(&hub_url, trusted.as_ref(), token.as_deref(), &payload).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    if let Some(key) = resp.device_sync_key.take().filter(|k| k.starts_with("vsk_"))
+                        && (trusted.is_some() || hub_url.starts_with("https://"))
+                    {
+                        state.set_spoke_device_key(Some(&key));
+                    }
                     if !sent_redemption_ids.is_empty() {
                         let _ = state.lock_store().mark_bank_redemptions_synced(&sent_redemption_ids);
                     }
@@ -956,6 +962,11 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 }
                 Err(e) => {
                     warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
+                    // A key the Hub never confirmed can be refused; the household key then
+                    // works again, unless this laptop was removed.
+                    if e.contains("returned error: 403") && token.as_deref().is_some_and(|t| t.starts_with("vsk_")) {
+                        state.set_spoke_device_key(None);
+                    }
                 }
             }
             tokio::select! {
@@ -1096,6 +1107,59 @@ mod tests {
         assert_eq!(spoke.trusted_hub(&other_url), None, "a key belongs to one address");
         encrypt_hub_connection(&spoke, &moved).await;
         assert_eq!(spoke.trusted_hub(&url), Some(trusted), "a key that does not work is not remembered");
+    }
+
+    /// A laptop paired before devices had their own keys moves to one by itself, without re-pairing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_laptop_on_the_household_key_moves_to_its_own_key() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (hub, url, sent) = hub_on_recorded_wifi(token).await;
+        let spoke = Arc::new(DaemonState::new(Store::open_in_memory().unwrap(), 15, 15));
+        {
+            let store = spoke.lock_store();
+            store.set_setting("sync_spoke_enabled", "true").unwrap();
+            store.set_setting("sync_spoke_hub_url", &url).unwrap();
+            store.set_setting("sync_spoke_token", token).unwrap();
+        }
+        let device = spoke.sync.device_id.clone();
+        let own_key = || spoke.spoke_sync_key().filter(|k| k.starts_with("vsk_"));
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..100 {
+                if done() { return; }
+                spoke.wake_spoke_sync();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("timed out waiting until {what}");
+        };
+        hub.hub_tls().expect("the Hub's TLS key");
+        let backup = tempfile::tempdir().unwrap();
+        let backup = backup.path().join("hub.sqlite");
+        hub.lock_store().export_sqlite_snapshot(&backup).unwrap();
+        spawn_spoke_sync_loop(Arc::clone(&spoke));
+
+        until("the connection is encrypted", &|| spoke.trusted_hub(&url).is_some()).await;
+        until("the laptop has its own key", &|| own_key().is_some()).await;
+        let first = own_key().unwrap();
+        until("the Hub saw it used", &|| hub.lock_store().active_device_key(&device).unwrap().is_some_and(|k| k.confirmed_at.is_some())).await;
+        assert!(hub.lock_store().device_left_shared_key(&device).unwrap());
+        assert!(!String::from_utf8_lossy(&sent.lock().unwrap()).contains("vsk_"), "a key crossed the Wi-Fi readable");
+
+        // The Hub restored from a backup older than the key: the laptop falls back and gets a new one.
+        hub.lock_store().restore_sqlite_snapshot(&backup).unwrap();
+        until("the laptop has a new key", &|| own_key().is_some_and(|k| k != first)).await;
+        until("the Hub saw the new key used", &|| hub.lock_store().active_device_key(&device).unwrap().is_some_and(|k| k.confirmed_at.is_some())).await;
+
+        // A removed laptop loses its key and cannot come back on the household key.
+        hub.lock_store().revoke_device_keys(&device, "laptop", Utc::now()).unwrap();
+        until("the laptop drops its refused key", &|| own_key().is_none()).await;
+        let seen = |h: &DaemonState| h.lock_store().list_sync_devices(Utc::now()).unwrap().iter().find(|d| d.device_id == device).map(|d| d.last_seen);
+        let before = seen(&hub);
+        for _ in 0..5 {
+            spoke.wake_spoke_sync();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(seen(&hub), before, "a removed laptop still synced");
+        assert!(hub.lock_store().active_device_key(&device).unwrap().is_none());
     }
 
     #[test]

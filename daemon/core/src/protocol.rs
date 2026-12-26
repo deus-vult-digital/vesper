@@ -776,6 +776,10 @@ pub struct SyncHeartbeatResponse {
     /// to an encrypted connection with exactly this key, and never goes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_pin: Option<String>,
+    /// This laptop's own sync key, offered to a laptop still on the household key once its
+    /// connection is encrypted. The laptop uses it from its next sync on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_sync_key: Option<String>,
 }
 
 /// The Hub key a device remembers, for one Hub address only.

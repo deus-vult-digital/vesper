@@ -14,7 +14,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, ErrorCode, FocusWindow, GrantKind,
+    ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, DevicePlatform, ErrorCode, FocusWindow, GrantKind,
     LocalAiHarness, Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, TimeWindow,
     WebFilterPolicy,
 };
@@ -79,7 +79,9 @@ fn spawn_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     config: &Arc<WebConfig>,
 ) {
     let (st, cfg) = (Arc::clone(state), Arc::clone(config));
-    tokio::spawn(async move { handle_http_connection(stream, transport, None, st, cfg).await });
+    // The Unix socket is reached only through `tailscale serve`, which arrives encrypted.
+    let encrypted = transport == WebTransport::UnixSocket;
+    tokio::spawn(async move { handle_http_connection(stream, transport, encrypted, None, st, cfg).await });
 }
 
 /// Open TCP connections per address. An address is dropped once its last connection closes.
@@ -114,11 +116,11 @@ async fn serve_tcp_connection(stream: TcpStream, addr: IpAddr, state: Arc<Daemon
         return;
     }
     if first[0] != 0x16 {
-        return handle_http_connection(stream, WebTransport::Tcp, Some(addr), state, config).await;
+        return handle_http_connection(stream, WebTransport::Tcp, false, Some(addr), state, config).await;
     }
     let Some(tls) = state.hub_tls() else { return };
     match tokio::time::timeout(wait, tls.acceptor.accept(stream)).await {
-        Ok(Ok(stream)) => handle_http_connection(stream, WebTransport::Tcp, Some(addr), Arc::clone(&state), config).await,
+        Ok(Ok(stream)) => handle_http_connection(stream, WebTransport::Tcp, true, Some(addr), Arc::clone(&state), config).await,
         Ok(Err(e)) => debug!(%addr, "TLS connection failed: {e}"),
         Err(_) => debug!(%addr, "TLS connection timed out"),
     }
@@ -273,6 +275,7 @@ async fn finish_body<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
 async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     transport: WebTransport,
+    encrypted: bool,
     address: Option<IpAddr>,
     state: Arc<DaemonState>,
     config: Arc<WebConfig>,
@@ -310,7 +313,7 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_SYNC_HTTP_BODY_BYTES).await else {
             return;
         };
-        let (status, payload) = handle_sync_http(&req, &state, &caller);
+        let (status, payload) = handle_sync_http(&req, &state, &caller, encrypted);
         let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
@@ -1551,19 +1554,31 @@ fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &s
     }
 }
 
-fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller) -> (u16, Value) {
+/// A laptop still on the household key gets its own key in the reply, but only over an
+/// encrypted connection, bound to the children it reports enforcing. Tablets move once their
+/// app can fall back when a key is refused.
+fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller, encrypted: bool) -> (u16, Value) {
     let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
         Err(e) => return (400, json!({ "error": e })),
     };
-    if let Err(refusal) = authorize_sync_device(state, caller, hb.device_id.trim()) {
+    let device_id = hb.device_id.trim().to_string();
+    if let Err(refusal) = authorize_sync_device(state, caller, &device_id) {
         return refusal;
     }
+    let offer_key = matches!(caller, SyncCaller::SharedKey) && encrypted && hb.platform == DevicePlatform::Linux;
+    let device_name = hb.device_name.trim().to_string();
+    let children: Vec<String> = hb.usage_today.iter().map(|u| u.username.clone()).collect();
     match handle_hub_heartbeat(state, hb) {
-        Ok(resp) => match serde_json::to_value(resp) {
-            Ok(v) => (200, v),
-            Err(e) => (500, json!({ "error": e.to_string() })),
-        },
+        Ok(mut resp) => {
+            if offer_key {
+                resp.device_sync_key = state.issue_device_key(Some(&device_id), &device_name, &children).ok();
+            }
+            match serde_json::to_value(resp) {
+                Ok(v) => (200, v),
+                Err(e) => (500, json!({ "error": e.to_string() })),
+            }
+        }
         Err(e) => (400, json!({ "error": e })),
     }
 }
@@ -1776,7 +1791,7 @@ mod tests {
                 headers,
                 body: body.to_string().into_bytes(),
             };
-            handle_sync_http(&req, &hub, &caller).0
+            handle_sync_http(&req, &hub, &caller, false).0
         };
 
         let first = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()]).unwrap();
@@ -1801,6 +1816,20 @@ mod tests {
         assert_eq!(sync(&second, "laptop-a"), 403, "a removed device's key stops working");
         hub.lock_store().revoke_device_keys("laptop-b", "Laptop B", chrono::Utc::now()).unwrap();
         assert_eq!(sync(&shared, "laptop-b"), 403, "a removed device cannot come back on the shared key");
+
+        // A device on the shared key is offered its own only over an encrypted connection, and
+        // tablets not yet, since their app cannot fall back when a key is refused.
+        let offered = |device: &str, platform: &str, encrypted: bool| {
+            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "platform": platform, "usage_today": [] });
+            let req = HttpRequest { method: "POST".into(), path: "/api/sync/heartbeat".into(), query: HashMap::new(), headers: HashMap::new(), body: body.to_string().into_bytes() };
+            let (status, reply) = handle_sync_http(&req, &hub, &SyncCaller::SharedKey, encrypted);
+            assert_eq!(status, 200);
+            reply.get("device_sync_key").and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(offered("laptop-e", "linux", false), None);
+        assert_eq!(offered("tablet-f", "android", true), None);
+        let key = offered("laptop-e", "linux", true).expect("a key over an encrypted connection");
+        assert_eq!(sync(&key, "laptop-e"), 200);
     }
 
     /// The console restarted its listener whenever Home Wi-Fi changed, which reset or refused the next request.

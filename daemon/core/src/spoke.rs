@@ -1856,6 +1856,7 @@ mod tests {
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
             hub_pin: None,
+            device_sync_key: None,
             local_ai_host: None,
         };
 
@@ -2070,6 +2071,7 @@ mod tests {
             acked_maint_job_ids: vec![],
             redirect_hub_url: None,
             hub_pin: None,
+            device_sync_key: None,
             local_ai_host: None,
         };
         let res = engine

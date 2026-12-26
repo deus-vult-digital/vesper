@@ -2351,8 +2351,8 @@ impl Store {
         }))
     }
 
-    /// Stores a new device key by its hash and returns the record. Any unconfirmed key the same
-    /// device was given earlier is deleted, since a device uses only its newest key.
+    /// Stores a new device key by its hash and returns the record. Of the keys the same device
+    /// was given but never used, only the newest stays, in case two replies crossed.
     pub fn insert_device_key(
         &self,
         key_hash: &str,
@@ -2363,7 +2363,9 @@ impl Store {
     ) -> DbResult<DeviceKeyRecord> {
         if let Some(dev) = device_id {
             self.conn.execute(
-                "DELETE FROM sync_device_keys WHERE device_id = ?1 AND confirmed_at IS NULL AND revoked_at IS NULL",
+                "DELETE FROM sync_device_keys WHERE device_id = ?1 AND confirmed_at IS NULL AND revoked_at IS NULL
+                 AND id NOT IN (SELECT id FROM sync_device_keys WHERE device_id = ?1 AND confirmed_at IS NULL
+                                AND revoked_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1)",
                 params![dev],
             )?;
         }
