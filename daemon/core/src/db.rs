@@ -13,7 +13,7 @@ use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildPolicyBundle, ChildRecord,
     DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
-    FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
+    DeviceKeyRecord, FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
     LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
     RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
     UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
@@ -309,6 +309,16 @@ impl Store {
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 last_used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sync_device_keys (
+                id TEXT PRIMARY KEY,
+                key_hash TEXT UNIQUE,
+                device_id TEXT,
+                device_name TEXT NOT NULL,
+                children_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                confirmed_at TEXT,
+                revoked_at TEXT
             );
             CREATE TABLE IF NOT EXISTS local_ai_host (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2241,6 +2251,20 @@ fn row_to_guardian_token(r: &Row<'_>) -> rusqlite::Result<GuardianTokenRecord> {
     })
 }
 
+const DEVICE_KEY_COLS: &str = "id, device_id, device_name, children_json, created_at, confirmed_at, revoked_at";
+
+fn row_to_device_key(r: &Row<'_>) -> rusqlite::Result<DeviceKeyRecord> {
+    Ok(DeviceKeyRecord {
+        id: r.get(0)?,
+        device_id: r.get(1)?,
+        device_name: r.get(2)?,
+        children: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+        created_at: parse_dt(&r.get::<_, String>(4)?),
+        confirmed_at: r.get::<_, Option<String>>(5)?.map(|s| parse_dt(&s)),
+        revoked_at: r.get::<_, Option<String>>(6)?.map(|s| parse_dt(&s)),
+    })
+}
+
 fn row_to_maint_job(row: &Row<'_>) -> rusqlite::Result<MaintJob> {
     Ok(MaintJob {
         id: row.get(0)?,
@@ -2325,6 +2349,129 @@ impl Store {
             let _ = self.conn.execute("UPDATE guardian_tokens SET last_used_at = ?2 WHERE id = ?1", params![rec.id, now.to_rfc3339()]);
             GuardianTokenRecord { last_used_at: Some(now), ..rec }
         }))
+    }
+
+    /// Stores a new device key by its hash and returns the record. Any unconfirmed key the same
+    /// device was given earlier is deleted, since a device uses only its newest key.
+    pub fn insert_device_key(
+        &self,
+        key_hash: &str,
+        device_id: Option<&str>,
+        device_name: &str,
+        children: &[String],
+        now: DateTime<Utc>,
+    ) -> DbResult<DeviceKeyRecord> {
+        if let Some(dev) = device_id {
+            self.conn.execute(
+                "DELETE FROM sync_device_keys WHERE device_id = ?1 AND confirmed_at IS NULL AND revoked_at IS NULL",
+                params![dev],
+            )?;
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO sync_device_keys (id, key_hash, device_id, device_name, children_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, key_hash, device_id, device_name, serde_json::to_string(children)?, now.to_rfc3339()],
+        )?;
+        Ok(DeviceKeyRecord {
+            id,
+            device_id: device_id.map(str::to_string),
+            device_name: device_name.to_string(),
+            children: children.to_vec(),
+            created_at: now,
+            confirmed_at: None,
+            revoked_at: None,
+        })
+    }
+
+    /// Finds the device key with this hash, whatever its state.
+    pub fn find_device_key(&self, key_hash: &str) -> DbResult<Option<DeviceKeyRecord>> {
+        self.query_opt(
+            &format!("SELECT {DEVICE_KEY_COLS} FROM sync_device_keys WHERE key_hash = ?1"),
+            params![key_hash],
+            row_to_device_key,
+        )
+    }
+
+    /// The key a device syncs with now: its newest key that is not revoked.
+    pub fn active_device_key(&self, device_id: &str) -> DbResult<Option<DeviceKeyRecord>> {
+        self.query_opt(
+            &format!(
+                "SELECT {DEVICE_KEY_COLS} FROM sync_device_keys WHERE device_id = ?1 AND revoked_at IS NULL
+                 ORDER BY confirmed_at IS NULL, created_at DESC LIMIT 1"
+            ),
+            params![device_id],
+            row_to_device_key,
+        )
+    }
+
+    /// True once a device has synced with its own key or been removed, after which the
+    /// household's shared key no longer works for it.
+    pub fn device_left_shared_key(&self, device_id: &str) -> DbResult<bool> {
+        Ok(self
+            .query_opt(
+                "SELECT 1 FROM sync_device_keys WHERE device_id = ?1 AND (confirmed_at IS NOT NULL OR revoked_at IS NOT NULL) LIMIT 1",
+                params![device_id],
+                |r| r.get::<_, i64>(0),
+            )?
+            .is_some())
+    }
+
+    /// Records a sync with this key from `device_id`. A key not yet tied to a device is tied to
+    /// this one. Its first use revokes the device's other keys, since a device uses only its
+    /// newest key. Returns false when the key is revoked or belongs to another device.
+    pub fn confirm_device_key(&self, key_id: &str, device_id: &str, now: DateTime<Utc>) -> DbResult<bool> {
+        let now = now.to_rfc3339();
+        let first_use = self.conn.execute(
+            "UPDATE sync_device_keys SET device_id = ?2, confirmed_at = ?3
+             WHERE id = ?1 AND revoked_at IS NULL AND confirmed_at IS NULL AND (device_id IS NULL OR device_id = ?2)",
+            params![key_id, device_id, now],
+        )? > 0;
+        if first_use {
+            self.conn.execute(
+                "UPDATE sync_device_keys SET revoked_at = ?3 WHERE device_id = ?2 AND id <> ?1 AND revoked_at IS NULL",
+                params![key_id, device_id, now],
+            )?;
+            return Ok(true);
+        }
+        Ok(self
+            .query_opt(
+                "SELECT 1 FROM sync_device_keys WHERE id = ?1 AND device_id = ?2 AND revoked_at IS NULL",
+                params![key_id, device_id],
+                |r| r.get::<_, i64>(0),
+            )?
+            .is_some())
+    }
+
+    pub fn set_device_key_children(&self, key_id: &str, children: &[String]) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE sync_device_keys SET children_json = ?2 WHERE id = ?1",
+            params![key_id, serde_json::to_string(children)?],
+        )?;
+        Ok(())
+    }
+
+    /// Revokes every key a device has. A device that never had its own key gets a revoked
+    /// marker, so the shared key stops working for it too.
+    pub fn revoke_device_keys(&self, device_id: &str, device_name: &str, now: DateTime<Utc>) -> DbResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE sync_device_keys SET revoked_at = ?2 WHERE device_id = ?1 AND revoked_at IS NULL",
+            params![device_id, now.to_rfc3339()],
+        )?;
+        if changed == 0 && !self.device_left_shared_key(device_id)? {
+            self.conn.execute(
+                "INSERT INTO sync_device_keys (id, key_hash, device_id, device_name, created_at, revoked_at) VALUES (?1, NULL, ?2, ?3, ?4, ?4)",
+                params![Uuid::new_v4().to_string(), device_id, device_name, now.to_rfc3339()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Deletes keys printed for a manual install that no device used before `cutoff`.
+    pub fn expire_unused_device_keys(&self, cutoff: DateTime<Utc>) -> DbResult<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM sync_device_keys WHERE device_id IS NULL AND confirmed_at IS NULL AND revoked_at IS NULL AND created_at < ?1",
+            params![cutoff.to_rfc3339()],
+        )?)
     }
 
     /// Writes a WAL-consistent, self-contained SQLite snapshot of the live store to `dest_path`.

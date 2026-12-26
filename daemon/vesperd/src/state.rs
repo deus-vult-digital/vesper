@@ -359,6 +359,17 @@ impl DaemonState {
         Ok(token)
     }
 
+    /// Creates a sync key for one laptop or tablet that enforces `children`, and returns it.
+    /// The Hub stores only its hash. `device_id` is `None` for a key printed before the device
+    /// exists; such a key binds to the first device that syncs with it.
+    pub fn issue_device_key(&self, device_id: Option<&str>, device_name: &str, children: &[String]) -> Result<String, String> {
+        let raw = format!("vsk_{}", generate_random_hex(24));
+        let hash = vesper_common::crypto::hash_sync_device_key(&raw);
+        let store = self.lock_store();
+        store.insert_device_key(&hash, device_id, device_name, children, Utc::now()).map_err(|e| e.to_string())?;
+        Ok(raw)
+    }
+
     pub fn effective_sync_role(&self) -> SyncRole {
         if self.sync.role != SyncRole::Standalone {
             return self.sync.role;
@@ -704,10 +715,9 @@ impl DaemonState {
         let Some((dev, opts)) = self.hub_pairing.lock().expect("hub pairing lock").challenge_options_for(&body.device_id) else {
             return Err((404, "no active pairing request for this computer".to_string()));
         };
-        let sync_token = match self.ensure_hub_token_and_enable() {
-            Ok(t) => t,
-            Err(_) => return Err((500, "failed to prepare Hub sync token".to_string())),
-        };
+        if self.ensure_hub_token_and_enable().is_err() {
+            return Err((500, "failed to prepare Hub sync token".to_string()));
+        }
         let (ts_url, lan_url) = self.probe_hub_urls();
         let hub_url = if opts.prefer_lan || dev.transport == "lan" { lan_url.or(ts_url) } else { ts_url.or(lan_url) }
             .ok_or_else(|| (400, "Hub has no active LAN or Tailscale URL".to_string()))?;
@@ -723,6 +733,9 @@ impl DaemonState {
         } else {
             dev.candidate_users.iter().map(|c| c.username.clone()).collect()
         };
+        let sync_token = self
+            .issue_device_key(Some(body.device_id.trim()), &device_name, &kids)
+            .map_err(|e| (500, format!("failed to create this computer's sync key: {e}")))?;
         let payload = PairingGrantPayload { hub_url, sync_token, device_name, kids: kids.clone(), hub_pin: self.hub_pin() };
         let (sealed, approved_name, remaining) = self
             .hub_pairing
@@ -4317,7 +4330,7 @@ impl DaemonState {
         if self.effective_sync_role() == SyncRole::Spoke {
             return Response::err(ErrorCode::BadRequest, "This machine is a Spoke. Approve kid computers from your Hub.");
         }
-        let sync_token = match self.ensure_hub_token_and_enable() { Ok(t) => t, Err(r) => return r };
+        if let Err(r) = self.ensure_hub_token_and_enable() { return r; }
         let (ts_url, lan_url) = self.probe_hub_urls();
 
         let dev_opt = self
@@ -4339,6 +4352,10 @@ impl DaemonState {
         if clean_kids.is_empty() {
             clean_kids = dev_candidates.iter().map(|c| c.username.clone()).collect();
         }
+        let sync_token = match self.issue_device_key(Some(device_id.trim()), &final_name, &clean_kids) {
+            Ok(key) => key,
+            Err(e) => return Response::err(ErrorCode::Internal, format!("failed to create this computer's sync key: {e}")),
+        };
         let payload = PairingGrantPayload { hub_url, sync_token, device_name: final_name, kids: clean_kids.clone(), hub_pin: self.hub_pin() };
 
         match self.hub_pairing.lock().expect("hub pairing lock").approve(device_id, code, payload) {

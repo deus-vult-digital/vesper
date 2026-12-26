@@ -854,7 +854,16 @@ mod tests {
         let poll_resp: PairPollResponse = serde_json::from_str(r_poll.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(poll_resp.status, "approved");
         let grant = open_pairing_grant(&nonce, &code_digits, &poll_resp.grant.unwrap()).expect("decrypt grant");
-        assert_eq!((grant.device_name.as_str(), grant.sync_token.as_str()), ("Alex Laptop", hub.effective_sync_token().unwrap().as_str()));
+        assert_eq!(grant.device_name, "Alex Laptop");
+        assert!(grant.sync_token.starts_with("vsk_"), "the grant carries this laptop's own key, not the household's");
+        let key = hub.lock_store().find_device_key(&vesper_common::crypto::hash_sync_device_key(&grant.sync_token)).unwrap().unwrap();
+        assert_eq!((key.device_id.as_deref(), key.children.as_slice()), (Some("alex-laptop-id"), &["alex".to_string()][..]));
+        let beat = |device: &str| format!("{{\"device_id\":\"{device}\",\"device_name\":\"x\",\"version\":\"0.18.6\",\"usage_today\":[]}}");
+        let key_hdr = format!("Authorization: Bearer {}\r\n", grant.sync_token);
+        assert!(raw_tcp_http(addr, &post_json_req("/api/sync/heartbeat", &key_hdr, &beat("alex-laptop-id"))).await.starts_with("HTTP/1.1 200"));
+        assert!(raw_tcp_http(addr, &post_json_req("/api/sync/heartbeat", &key_hdr, &beat("sam-pc-id"))).await.starts_with("HTTP/1.1 403"));
+        let rpc_body = serde_json::to_string(&Request::GetStatus { username: None }).unwrap();
+        assert!(raw_tcp_http(addr, &post_json_req("/api/rpc", &key_hdr, &rpc_body)).await.starts_with("HTTP/1.1 401"), "a device key is not a parent sign-in");
 
         spoke.activate_paired_spoke(&grant).expect("activate spoke");
         assert_eq!((spoke.effective_sync_role(), spoke.effective_device_name().as_str()), (SyncRole::Spoke, "Alex Laptop"));
@@ -892,6 +901,8 @@ mod tests {
         let acc_resp: PairPollResponse = serde_json::from_str(r_acc.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let grant2 = open_pairing_grant(&nonce2, &code2, &acc_resp.grant.unwrap()).expect("open local-accept grant");
         assert_eq!((grant2.device_name.as_str(), grant2.kids.as_slice()), ("Sam Desktop", &["sam".to_string()][..]));
+        let key2 = hub.lock_store().find_device_key(&vesper_common::crypto::hash_sync_device_key(&grant2.sync_token)).unwrap().unwrap();
+        assert_eq!((key2.device_id.as_deref(), key2.children.as_slice()), (Some("sam-pc-id"), &["sam".to_string()][..]));
         srv.abort();
     }
 

@@ -71,6 +71,11 @@ pub fn sign_in_code(hub_key: &str, nonce: &str, hub_nonce: &str, computer: &str)
     format!("{:06}", number % 1_000_000)
 }
 
+/// The Hub keeps only this hash of a device's own sync key (`vsk_…`).
+pub fn hash_sync_device_key(raw_key: &str) -> String {
+    blake2b_hex(b"vesper-sync-key-v1", raw_key.trim().as_bytes())
+}
+
 /// Encrypts and authenticates a Hub migration snapshot using Argon2id + Blake2b-256
 /// (CTR keystream + Encrypt-then-MAC). Format:
 /// `VSPM0001` (8B) || salt (16B) || nonce (16B) || mac (32B) || ciphertext.

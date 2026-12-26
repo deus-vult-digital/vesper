@@ -14,7 +14,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    ChildLocalAiPolicy, ConfigBackup, DaySchedule, ErrorCode, FocusWindow, GrantKind,
+    ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, ErrorCode, FocusWindow, GrantKind,
     LocalAiHarness, Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, TimeWindow,
     WebFilterPolicy,
 };
@@ -300,14 +300,17 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     // Machine-to-machine spoke sync heartbeat: verify Bearer token BEFORE reading up to 2 MiB body.
     if head.method == "POST" && head.path == "/api/sync/heartbeat" {
-        if let Err((status, payload)) = authorize_sync_headers(&head.headers, &state) {
-            let _ = write_json(&mut write_half, status, &payload, None).await;
-            return;
-        }
+        let caller = match authorize_sync_headers(&head.headers, &state) {
+            Ok(caller) => caller,
+            Err((status, payload)) => {
+                let _ = write_json(&mut write_half, status, &payload, None).await;
+                return;
+            }
+        };
         let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_SYNC_HTTP_BODY_BYTES).await else {
             return;
         };
-        let (status, payload) = handle_sync_http(&req, &state);
+        let (status, payload) = handle_sync_http(&req, &state, &caller);
         let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
@@ -1497,25 +1500,65 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
     }
 }
 
-fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState) -> Result<(), (u16, Value)> {
+/// Which key a sync request carried.
+#[derive(Debug)]
+enum SyncCaller {
+    /// The household's shared key, which every device used before devices had their own.
+    SharedKey,
+    DeviceKey(DeviceKeyRecord),
+}
+
+fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState) -> Result<SyncCaller, (u16, Value)> {
     if state.effective_sync_role() != SyncRole::Hub {
         return Err((403, json!({ "error": "this vesperd instance is not configured as a sync hub" })));
+    }
+    let provided = headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
+    let invalid = || (403, json!({ "error": "invalid sync bearer token" }));
+    if provided.starts_with("vsk_") {
+        let hash = vesper_common::crypto::hash_sync_device_key(provided);
+        return match state.lock_store().find_device_key(&hash) {
+            Ok(Some(key)) if key.revoked_at.is_none() => Ok(SyncCaller::DeviceKey(key)),
+            Ok(_) => Err(invalid()),
+            Err(e) => Err((500, json!({ "error": e.to_string() }))),
+        };
     }
     let Some(expected) = state.effective_sync_token() else {
         return Err((403, json!({ "error": "hub sync token is not configured" })));
     };
-    let provided = headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
     if !constant_time_eq(provided, &expected) {
-        return Err((403, json!({ "error": "invalid sync bearer token" })));
+        return Err(invalid());
     }
-    Ok(())
+    Ok(SyncCaller::SharedKey)
 }
 
-fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
+/// Checks the key against the device that sent the heartbeat. A device key works only for the
+/// device it belongs to, and binds on first use when it was printed before the device existed.
+/// The shared key stops working for a device once it has synced with its own key or was removed.
+fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &str) -> Result<(), (u16, Value)> {
+    let store = state.lock_store();
+    let refused = |msg: &str| (403, json!({ "error": msg }));
+    match caller {
+        SyncCaller::DeviceKey(key) => match store.confirm_device_key(&key.id, device_id, chrono::Utc::now()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(refused("this sync key belongs to another device")),
+            Err(e) => Err((500, json!({ "error": e.to_string() }))),
+        },
+        SyncCaller::SharedKey => match store.device_left_shared_key(device_id) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(refused("this device has its own sync key; the household key no longer works for it")),
+            Err(e) => Err((500, json!({ "error": e.to_string() }))),
+        },
+    }
+}
+
+fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller) -> (u16, Value) {
     let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
         Err(e) => return (400, json!({ "error": e })),
     };
+    if let Err(refusal) = authorize_sync_device(state, caller, hb.device_id.trim()) {
+        return refusal;
+    }
     match handle_hub_heartbeat(state, hb) {
         Ok(resp) => match serde_json::to_value(resp) {
             Ok(v) => (200, v),
@@ -1709,6 +1752,56 @@ async fn write_json<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every laptop used the household's one sync key, so any of them could sync as another.
+    #[test]
+    fn a_device_sync_key_works_only_for_its_own_device() {
+        let hub = DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let shared = match hub.handle_request(&admin, Request::PrepareHubPairing) {
+            Response::Ok { data: ResponseData::HubPairing { sync_token, .. } } => sync_token,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let sync = |key: &str, device: &str| -> u16 {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            let caller = match authorize_sync_headers(&headers, &hub) {
+                Ok(caller) => caller,
+                Err((status, _)) => return status,
+            };
+            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "usage_today": [] });
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/sync/heartbeat".into(),
+                query: HashMap::new(),
+                headers,
+                body: body.to_string().into_bytes(),
+            };
+            handle_sync_http(&req, &hub, &caller).0
+        };
+
+        let first = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()]).unwrap();
+        assert!(first.starts_with("vsk_") && first.len() == 52, "{first}");
+        assert_eq!(sync(&shared, "laptop-a"), 200, "before its own key is used, the shared key still works");
+        assert_eq!(sync(&first, "laptop-b"), 403, "another device cannot use this device's key");
+        assert_eq!(sync(&first, "laptop-a"), 200);
+        assert_eq!(sync(&shared, "laptop-a"), 403, "once a device used its own key, the shared key is refused for it");
+        assert_eq!(sync(&shared, "laptop-b"), 200, "devices still on the shared key keep working");
+        assert_eq!(sync("vsk_0000", "laptop-a"), 403);
+
+        let printed = hub.issue_device_key(None, "Laptop C", &[]).unwrap();
+        assert_eq!(sync(&printed, "laptop-c"), 200, "a printed key binds to the first device that uses it");
+        assert_eq!(sync(&printed, "laptop-d"), 403);
+
+        let second = hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()]).unwrap();
+        assert_eq!(sync(&first, "laptop-a"), 200, "the old key works until the new one is used");
+        assert_eq!(sync(&second, "laptop-a"), 200);
+        assert_eq!(sync(&first, "laptop-a"), 403, "using the new key retires the old one");
+
+        hub.lock_store().revoke_device_keys("laptop-a", "Laptop A", chrono::Utc::now()).unwrap();
+        assert_eq!(sync(&second, "laptop-a"), 403, "a removed device's key stops working");
+        hub.lock_store().revoke_device_keys("laptop-b", "Laptop B", chrono::Utc::now()).unwrap();
+        assert_eq!(sync(&shared, "laptop-b"), 403, "a removed device cannot come back on the shared key");
+    }
 
     /// The console restarted its listener whenever Home Wi-Fi changed, which reset or refused the next request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

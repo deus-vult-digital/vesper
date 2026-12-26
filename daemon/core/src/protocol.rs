@@ -1560,6 +1560,21 @@ pub struct GuardianTokenRecord {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
+/// A laptop's or tablet's own sync key, as the Hub records it. The key itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceKeyRecord {
+    pub id: String,
+    /// `None` until the key's first sync, for keys printed for a manual install.
+    pub device_id: Option<String>,
+    pub device_name: String,
+    /// Usernames of the children this device enforces; it receives only their rules.
+    pub children: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    /// When the device first synced with this key. Until then it may still use the shared key.
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginDecision {
     pub managed: bool,
