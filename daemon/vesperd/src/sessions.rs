@@ -1,5 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::Command;
 use tracing::{debug, warn};
 
@@ -58,29 +61,14 @@ impl SessionProvider for LogindProvider {
             }
         };
 
-        let mut sessions = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(props) = show_session_props(&entry.session) {
-                let state = props.get("State").map(String::as_str).unwrap_or("");
-                let active_prop = props.get("Active").map(String::as_str).unwrap_or("no");
-                let locked_prop = props.get("LockedHint").map(String::as_str).unwrap_or("no");
-                let idle_prop = props.get("IdleHint").map(String::as_str).unwrap_or("no");
-                let session_type = props.get("Type").map(String::as_str).unwrap_or("");
-
-                // Track graphical and tty interactive sessions; ignore background user managers.
-                if matches!(session_type, "wayland" | "x11" | "tty") {
-                    sessions.push(SessionInfo {
-                        id: entry.session,
-                        uid: entry.uid,
-                        username: entry.user,
-                        active: active_prop == "yes" || state == "active",
-                        locked: locked_prop == "yes",
-                        idle: idle_prop == "yes",
-                    });
-                }
-            }
-        }
-        sessions
+        let proc_root = Path::new("/proc");
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let props = show_session_props(&entry.session)?;
+                session_from_props(entry, &props, |uid| trusted_locker_running(proc_root, uid, 0))
+            })
+            .collect()
     }
 
     fn lock_session(&self, session_id: &str) -> Result<(), String> {
@@ -117,6 +105,10 @@ fn show_session_props(session_id: &str) -> Option<HashMap<String, String>> {
             "IdleHint",
             "-p",
             "Type",
+            "-p",
+            "Seat",
+            "-p",
+            "Class",
         ])
         .output()
         .ok()?;
@@ -131,4 +123,159 @@ fn show_session_props(session_id: &str) -> Option<HashMap<String, String>> {
         }
     }
     Some(map)
+}
+
+/// Lock screens that run as their own program only while the screen is locked.
+const DEDICATED_LOCKERS: &[&str] = &[
+    "hyprlock",
+    "swaylock",
+    "gtklock",
+    "waylock",
+    "i3lock",
+    "xsecurelock",
+    "slock",
+    "kscreenlocker_greet",
+];
+
+/// Lock screens that are part of a program that keeps running after unlock. While one of these
+/// runs, logind's lock flag is used as reported.
+const SHELL_LOCKERS: &[&str] = &["gnome-shell", "cinnamon", "xfce4-screensaver", "light-locker", "mate-screensaver"];
+
+/// Builds a session from `loginctl show-session` properties, or `None` for sessions Vesper ignores.
+///
+/// A session counts as locked when logind's lock flag is backed by a known lock screen running as
+/// that user (`locker_running`). Idle is taken from logind only for text consoles, where logind
+/// derives it from terminal input.
+fn session_from_props(
+    entry: LoginctlListEntry,
+    props: &HashMap<String, String>,
+    locker_running: impl Fn(u32) -> bool,
+) -> Option<SessionInfo> {
+    let prop = |key: &str| props.get(key).map(String::as_str).unwrap_or("");
+    let session_type = prop("Type");
+    // Track graphical and tty sessions, plus any user session on a physical seat whatever its
+    // type. Background user managers have no seat.
+    let on_user_seat = !prop("Seat").is_empty() && prop("Class").starts_with("user");
+    if !(matches!(session_type, "wayland" | "x11" | "tty") || on_user_seat) {
+        return None;
+    }
+    Some(SessionInfo {
+        active: prop("Active") == "yes" || prop("State") == "active",
+        locked: prop("LockedHint") == "yes" && locker_running(entry.uid),
+        idle: prop("IdleHint") == "yes" && session_type == "tty",
+        id: entry.session,
+        uid: entry.uid,
+        username: entry.user,
+    })
+}
+
+/// True when a known lock screen runs as `uid` from a binary owned by `trusted_owner` (root in
+/// production) that nobody else can write.
+fn trusted_locker_running(proc_root: &Path, uid: u32, trusted_owner: u32) -> bool {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let is_pid = e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        is_pid && runs_trusted_binary(&e.path(), uid, trusted_owner, &[DEDICATED_LOCKERS, SHELL_LOCKERS])
+    })
+}
+
+/// True when the process at `proc_dir` runs as `uid` from one of `names`, in a binary owned by
+/// `trusted_owner` that nobody else can write.
+fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&[&str]]) -> bool {
+    let real_uid = fs::read_to_string(proc_dir.join("status")).ok().and_then(|status| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().next())
+            .and_then(|id| id.parse::<u32>().ok())
+    });
+    if real_uid != Some(uid) {
+        return false;
+    }
+    let Ok(target) = fs::read_link(proc_dir.join("exe")) else {
+        return false;
+    };
+    let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // A binary upgraded while it runs shows " (deleted)"; the owner check below still applies.
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    if !names.iter().any(|list| list.contains(&name)) {
+        return false;
+    }
+    // Following the exe link reaches the running binary itself, not whatever its path holds now.
+    fs::metadata(proc_dir.join("exe")).is_ok_and(|m| m.is_file() && m.uid() == trusted_owner && m.mode() & 0o022 == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn entry(uid: u32) -> LoginctlListEntry {
+        LoginctlListEntry { session: "3".into(), uid, user: "alex".into() }
+    }
+
+    fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    /// Adds `<root>/<pid>` with a status file for `uid` and an exe link to `bin` (mode `mode`).
+    fn stand_in_process(root: &Path, pid: u32, uid: u32, bin: &Path, mode: u32) {
+        let dir = root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("status"), format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(bin, b"bin").unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(mode)).unwrap();
+        symlink(bin, dir.join("exe")).unwrap();
+    }
+
+    #[test]
+    fn lock_and_idle_flags_count_only_when_confirmed() {
+        let desktop = props(&[("Active", "yes"), ("Type", "wayland"), ("LockedHint", "yes"), ("IdleHint", "yes")]);
+        let s = session_from_props(entry(1001), &desktop, |_| false).unwrap();
+        assert!(s.active);
+        assert!(!s.locked, "logind's lock flag alone is not a lock");
+        assert!(!s.idle, "a graphical session's idle flag alone is not idle");
+
+        let with_locker = session_from_props(entry(1001), &desktop, |uid| uid == 1001).unwrap();
+        assert!(with_locker.locked, "a running lock screen confirms the lock flag");
+
+        let console = props(&[("Active", "yes"), ("Type", "tty"), ("IdleHint", "yes")]);
+        assert!(session_from_props(entry(1001), &console, |_| false).unwrap().idle, "logind works out tty idleness itself");
+    }
+
+    #[test]
+    fn a_user_session_on_a_seat_is_tracked_whatever_its_type() {
+        let retyped = props(&[("Active", "yes"), ("Type", "unspecified"), ("Seat", "seat0"), ("Class", "user")]);
+        assert!(session_from_props(entry(1001), &retyped, |_| false).is_some());
+        let background = props(&[("Active", "yes"), ("Type", "unspecified"), ("Class", "background")]);
+        assert!(session_from_props(entry(1001), &background, |_| false).is_none());
+        let greeter = props(&[("Active", "yes"), ("Type", "unspecified"), ("Seat", "seat0"), ("Class", "greeter")]);
+        assert!(session_from_props(entry(1001), &greeter, |_| false).is_none());
+    }
+
+    #[test]
+    fn only_a_trusted_lock_screen_binary_confirms_a_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Files the test creates are owned by the test's user, which stands in for root here.
+        let me = fs::metadata(tmp.path()).unwrap().uid();
+        let other_owner = me.wrapping_add(1);
+        let proc_root = tmp.path().join("proc");
+        let sys = tmp.path().join("usr/bin");
+
+        stand_in_process(&proc_root, 10, 1001, &sys.join("hyprlock"), 0o755);
+        assert!(trusted_locker_running(&proc_root, 1001, me));
+        assert!(!trusted_locker_running(&proc_root, 1002, me), "another user's lock screen");
+        assert!(!trusted_locker_running(&proc_root, 1001, other_owner), "a binary with the wrong owner");
+
+        let others = tmp.path().join("fakes");
+        let proc2 = tmp.path().join("proc2");
+        stand_in_process(&proc2, 20, 1001, &others.join("a/swaylock"), 0o777);
+        stand_in_process(&proc2, 21, 1001, &others.join("b/sleep"), 0o755);
+        assert!(!trusted_locker_running(&proc2, 1001, me), "a writable binary or an unknown program");
+    }
 }
