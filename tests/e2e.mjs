@@ -578,6 +578,51 @@ test('Local AI access is granted per child and revoked on the laptop', async () 
   await web('POST', '/api/local-ai/clear');
 });
 
+test('a parent checks the laptop for leftover AI keys from the Hub', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no health check' }, async () => {
+  const device = hub.json('pat', ['sync', 'status']).devices[0].device_id;
+  const healthCheck = async () => {
+    const { id } = hub.json('pat', ['maint', 'health-check', '--device', device]);
+    return until('health check result', () => { const j = hub.json('pat', ['maint', 'log', id]); return j.status === 'succeeded' && j; }, 60000);
+  };
+  const setAi = async (on) => {
+    hub.ctl('pat', ['ai', on ? 'enable' : 'disable', 'alex']);
+    await until(`AI access ${on ? 'on' : 'off'} on laptop`, () => kid.json('sam', ['status']).children.find((c) => c.child.username === 'alex').local_ai.enabled === on, 60000);
+  };
+  const key = 'h'.repeat(40);
+  const { token } = hub.json('pat', ['token', 'create', 'Health check GPU host']);
+  const pub = await request('POST', `${HUB_URL}/api/rpc`, { headers: { Authorization: `Bearer ${token}` }, body: { cmd: 'publish_local_ai_host', host: 'gpu-box', dns: 'gpu-box.example.ts.net', key, models: [{ recipe: 'qwen-coder', name: 'Qwen Coder', model: 'qwen-coder', port: 8000 }] } });
+  assert.equal(pub.json?.type, 'ok', pub.text);
+
+  const [major, minor, patch] = kid.json('sam', ['ping']).version.split('.').map(Number);
+  if (major === 0 && (minor < 18 || (minor === 18 && patch <= 3))) {
+    // These laptops can't read the job. The Hub must refuse it, and new rules must still arrive.
+    hub.refused('pat', ['maint', 'health-check', '--device', device], /newer Vesper/);
+    await setAi(true);
+    await setAi(false);
+  } else {
+    kid.refused('alex', ['maint', 'health-check'], /./);
+    const clean = await healthCheck();
+    assert.match(clean.summary, /no problems/, clean.log_tail);
+    assert.ok(clean.log_tail.includes(HUB_URL), clean.log_tail);
+
+    await setAi(true);
+    const remotes = path.join(kid.dir, 'home/alex/.config/omarchy/agent-local/remotes');
+    fs.mkdirSync(remotes, { recursive: true });
+    fs.writeFileSync(path.join(remotes, 'gpu-box.json'), '{"vesper_managed":true}');
+    fs.writeFileSync(path.join(remotes, 'gpu-box.key'), key);
+    const allowed = await healthCheck();
+    assert.match(allowed.summary, /no problems/, allowed.log_tail);
+
+    await setAi(false);
+    const leftover = await healthCheck();
+    assert.match(leftover.summary, /1 problem/, leftover.log_tail);
+    assert.match(leftover.log_tail, /WARN\] alex: shared AI key still in the home folder for gpu-box/);
+    for (const { log_tail } of [allowed, leftover]) assert.ok(!log_tail.includes(key), 'the report never contains the key');
+    fs.rmSync(path.join(kid.dir, 'home/alex/.config'), { recursive: true });
+  }
+  hub.ctl('pat', ['ai', 'clear']);
+});
+
 // --- Other parent computers, backups and moving house -------------------------------------------
 
 test("a parent's own computer signs in to the Hub, runs commands there and signs out", async () => {

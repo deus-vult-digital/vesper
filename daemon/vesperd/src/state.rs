@@ -44,7 +44,7 @@ use crate::local_ai::{
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
-    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, poll_local_maint_jobs, probe_local_maint_status,
+    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
@@ -2922,7 +2922,7 @@ impl DaemonState {
         }
         if let Some(ref st) = target_maint
             && is_declarative_pkg_manager(&st.pkg_manager)
-            && !matches!(action, MaintAction::Reboot)
+            && !matches!(action, MaintAction::Reboot | MaintAction::HealthCheck)
             && !(matches!(action, MaintAction::InstallPackage | MaintAction::RemovePackage)
                 && clean_source == Some(PackageSource::Flatpak)
                 && st.has_flatpak)
@@ -2942,6 +2942,13 @@ impl DaemonState {
             return Response::err(
                 ErrorCode::BadRequest,
                 format!("'{target_name}' (v{target_version}) needs one full system update first. After that, Update Now works."),
+            );
+        }
+
+        if action == MaintAction::HealthCheck && !is_local && !supports_health_check(&target_version) {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("'{target_name}' (v{target_version}) needs a newer Vesper to run health checks. Use Update Now first."),
             );
         }
 

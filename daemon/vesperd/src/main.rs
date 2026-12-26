@@ -516,6 +516,26 @@ mod tests {
         assert!(resp3.pending_maint_jobs.is_empty());
         assert!(matches!(hub.handle_request(&admin, Request::GetMaintJobLog { job_id: spoke_job_id }), Response::Ok { data: ResponseData::MaintJob(j) } if j.status == MaintJobStatus::Succeeded && j.exit_code == Some(0)));
 
+        // Laptops up to 0.18.3 can't parse a health check, so the Hub must never queue one for them.
+        let health_check = || hub.handle_request(&admin, Request::RunMaintJob { device_id: Some("kids-laptop".into()), action: MaintAction::HealthCheck, source: None, package_name: None });
+        let sync_as = |version: &str| {
+            let mut hb = build_spoke_heartbeat(&spoke);
+            hb.version = version.into();
+            handle_hub_heartbeat(&hub, hb).unwrap()
+        };
+        sync_as("0.18.3");
+        assert!(matches!(health_check(), Response::Error { code: ErrorCode::BadRequest, .. }));
+        assert!(sync_as("0.18.3").pending_maint_jobs.is_empty());
+        sync_as("0.19.0");
+        let check_id = match health_check() {
+            Response::Ok { data: ResponseData::MaintJob(j) } => j.id,
+            other => panic!("unexpected: {other:?}"),
+        };
+        apply_spoke_bundle(&spoke, sync_as("0.19.0")).unwrap();
+        crate::maint::poll_local_maint_jobs(&spoke);
+        sync_as("0.19.0");
+        assert!(matches!(hub.handle_request(&admin, Request::GetMaintJobLog { job_id: check_id }), Response::Ok { data: ResponseData::MaintJob(j) } if j.status == MaintJobStatus::Succeeded && j.log_tail.contains("Shared AI key: not saved in Vesper")));
+
         // A second laptop with the same name makes the name ambiguous, so only the ID may pick a target.
         let reboot = |target: &str| hub.handle_request(&admin, Request::RunMaintJob { device_id: Some(target.into()), action: MaintAction::Reboot, source: None, package_name: None });
         assert!(matches!(reboot("Kids Laptop"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "kids-laptop"));

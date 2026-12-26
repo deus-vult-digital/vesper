@@ -9,6 +9,10 @@ All notable changes to **Vesper** are documented in this file.
   - It finds apps on the kids' devices, groups such as all games or social media sites, well-known games before they are installed, and any web address.
   - **All kids** sets the same limit for every child. Each child keeps their own time.
   - **Change** on a limit sets any number of minutes, allowed days and hours, or a pause for a website. It replaces the separate app and website forms.
+- **Health Check for Any Laptop (`vesperctl maint health-check`)**:
+  - A parent can check a child's laptop from the Hub without signing in to it. The report covers its Vesper version, its Hub address, whether each child has admin rights, and whether a shared AI key is still on the laptop after access was turned off. It never shows the key.
+  - Laptops on 0.18.3 or older need a Vesper update first. The Hub refuses to send them the check, because they can't read it.
+  - Update parents' own computers too. On an older one, `vesperctl maint status` shows an error once a health check has run.
 
 ### Security
 - **Parent PIN**: a new PIN needs at least 6 characters. A shorter PIN you already use keeps working, but changing it to a longer one is recommended.

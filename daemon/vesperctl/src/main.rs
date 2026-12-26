@@ -271,6 +271,8 @@ enum MaintCliAction {
     Install { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Remove { package: String, #[arg(long, value_enum, default_value_t = CliPackageSource::System)] source: CliPackageSource, #[arg(long)] device: Option<String> },
     Reboot { #[arg(long)] device: Option<String> },
+    /// Run Vesper's read-only health check on one machine. Read the result with `maint log <job-id>`.
+    HealthCheck { #[arg(long)] device: Option<String> },
     Log { job_id: String },
 }
 
@@ -880,6 +882,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Install { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::InstallPackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Remove { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::RemovePackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Reboot { device } => Request::RunMaintJob { device_id: device, action: MaintAction::Reboot, source: None, package_name: None },
+            MaintCliAction::HealthCheck { device } => Request::RunMaintJob { device_id: device, action: MaintAction::HealthCheck, source: None, package_name: None },
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
         Commands::Doctor

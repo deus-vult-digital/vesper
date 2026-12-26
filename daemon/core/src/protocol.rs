@@ -1007,6 +1007,8 @@ pub enum MaintAction {
     InstallPackage,
     RemovePackage,
     Reboot,
+    /// Fixed read-only health check. Send it only to devices where `supports_health_check` is true.
+    HealthCheck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1117,6 +1119,12 @@ pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
 /// package in apt or dnf, which doesn't exist; there, only a full system update brings a newer Vesper.
 pub fn needs_system_update_for_vesper(pkg_manager: &str, device_version: &str) -> bool {
     matches!(pkg_manager, "apt" | "dnf") && !is_newer_semver(device_version, "0.17.1")
+}
+
+/// True when a laptop knows the `HealthCheck` job. Releases up to 0.18.3 can't parse it, and one
+/// queued job would make them reject every sync from the Hub, including new limits.
+pub fn supports_health_check(device_version: &str) -> bool {
+    is_newer_semver(device_version, "0.18.3")
 }
 
 /// True when a fleet machine's installed Vesper version is strictly behind the target version.

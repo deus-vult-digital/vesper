@@ -311,6 +311,7 @@ Guardians can update only Vesper (**Update Now**), check for updates, run unatte
 
 - **Privilege isolation**: `vesperd.service` stays locked down with `ProtectSystem=strict` and `NoNewPrivileges=yes`. Maintenance runs in an isolated PID 1 unit (`vesper-maint@<job-id>.service` → `/usr/bin/vesper-maint-runner`, `KillMode=process`) so upgrades survive daemon restarts.
 - **App-only updates**: **Update Now**, `update-all`, and auto-update install only the signed Vesper package (or the checksum-verified release on other distros). They don't refresh package lists or touch other packages. Debian and Fedora machines on Vesper 0.17.1 or older need one **Full System Update** first.
+- **Health check**: `vesperctl maint health-check` runs a fixed set of read-only checks on a machine: its Vesper version and Hub address, whether each child has admin rights, and whether a shared AI key is where it should be. It never shows the key. The laptop needs a Vesper newer than 0.18.3.
 - **Strict validation**: Package names and Flatpak reverse-DNS IDs are validated against strict allowlists; arbitrary shell commands are never accepted.
 
 ```bash
@@ -324,6 +325,7 @@ vesperctl maint install blender [--device alex-laptop]
 vesperctl maint install org.gimp.GIMP --source flatpak [--device alex-laptop]
 vesperctl maint remove blender [--device alex-laptop]
 vesperctl maint reboot [--device alex-laptop]
+vesperctl maint health-check [--device alex-laptop]  # read the result with maint log
 vesperctl maint log <job-id>
 ```
 
@@ -433,6 +435,6 @@ vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
 vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
 vesperctl ai status | publish | clear | enable <kid> [--recipes r1,r2] [--harness auto|pi|omp] [--omp-auto-approve] | disable <kid>
 vesperctl ai apply | launch <host>/<recipe> [--harness auto|pi|omp] | harnesses
-vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot [--device <machine>]
+vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot | health-check [--device <machine>]
 vesperctl doctor [--json]
 ```

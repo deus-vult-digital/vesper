@@ -7,16 +7,19 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
+use vesper_common::auth::{home_dir_for_uid, username_is_admin};
 use vesper_common::protocol::{
     AuditSeverity, DeviceMaintStatus, DevicePlatform, Event, MaintAction, MaintJob, MaintJobStatus,
     PackageSource, SyncRole,
 };
 
+use crate::apps::read_bounded_utf8;
 use crate::state::DaemonState;
 
 pub const DEFAULT_MAINT_DIR: &str = "/var/lib/vesper/maint/jobs";
 const MAX_LOG_TAIL_BYTES: usize = 8192;
 const MAX_PENDING_SAMPLE: usize = 30;
+const MAX_REMOTE_ENTRIES: usize = 256;
 
 /// Strict validation for package / Flatpak app identifiers before persistence or execution.
 pub fn validate_package_name(source: PackageSource, raw: &str) -> Result<String, String> {
@@ -79,7 +82,7 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple};
+pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, supports_health_check};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -186,6 +189,7 @@ pub fn write_job_spec(dir: &Path, job: &MaintJob) -> Result<(), String> {
         MaintAction::InstallPackage => "install_package",
         MaintAction::RemovePackage => "remove_package",
         MaintAction::Reboot => "reboot",
+        MaintAction::HealthCheck => return Err("health checks run inside vesperd".to_string()),
     };
     let source_s = match job.source {
         Some(PackageSource::System) => "system",
@@ -355,6 +359,7 @@ pub fn describe_job_action(job: &MaintJob) -> String {
             source_label(job.source)
         ),
         MaintAction::Reboot => "Reboot machine".to_string(),
+        MaintAction::HealthCheck => "Health check".to_string(),
     }
 }
 
@@ -363,6 +368,93 @@ fn source_label(src: Option<PackageSource>) -> &'static str {
         Some(PackageSource::Flatpak) => "Flatpak",
         _ => "System",
     }
+}
+
+/// Lists shared-model keys Vesper wrote into a child's home folder. The child controls this folder,
+/// so only names are reported, and manually paired hosts are left out.
+fn synced_ai_key_names(home: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(home.join(".config/omarchy/agent-local/remotes")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names: Vec<String> = entries
+        .take(MAX_REMOTE_ENTRIES)
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "key"))
+        .filter(|p| {
+            read_bounded_utf8(&p.with_extension("json"))
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_none_or(|v| v["vesper_managed"] == true)
+        })
+        .filter_map(|p| Some(strip_ansi_and_controls(&p.file_stem()?.to_string_lossy()).replace(['\n', '\t'], " ")))
+        .collect();
+    names.sort();
+    names.truncate(10);
+    Ok(names)
+}
+
+/// Read-only checks a guardian can run on any machine. Returns the number of warnings and a report.
+/// The report goes to the Hub, so it must never contain a key, token or PIN.
+fn run_health_check(state: &DaemonState, home_of: impl Fn(u32) -> Option<String>) -> (usize, String) {
+    let is_spoke = state.effective_sync_role() == SyncRole::Spoke;
+    let hub_url = state.effective_sync_hub_url();
+    let (children, has_saved_key) = {
+        let store = state.lock_store();
+        let children: Vec<_> = store
+            .list_children()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let ai_enabled = store.get_child_local_ai(c.uid).unwrap_or_default().enabled;
+                (c, ai_enabled)
+            })
+            .collect();
+        (children, store.get_local_ai_host().map(|h| h.is_some()))
+    };
+    let any_ai_enabled = children.iter().any(|(_, ai)| *ai);
+
+    let mut checks = vec![(true, format!("Vesper {}", env!("CARGO_PKG_VERSION")))];
+    if is_spoke {
+        checks.push((hub_url.is_some(), format!("Hub address: {}", hub_url.as_deref().unwrap_or("not set"))));
+        checks.push(match (has_saved_key, any_ai_enabled) {
+            (Ok(true), true) => (true, "Shared AI key: saved in Vesper, and a child here may use it".to_string()),
+            (Ok(true), false) => (false, "Shared AI key: still saved in Vesper, but no child here may use it".to_string()),
+            (Ok(false), true) => (false, "Shared AI key: missing from Vesper, but a child here may use it".to_string()),
+            (Ok(false), false) => (true, "Shared AI key: not saved in Vesper".to_string()),
+            (Err(e), _) => (false, format!("Shared AI key: could not read Vesper's database ({e})")),
+        });
+    }
+    for (child, ai_enabled) in &children {
+        let Some(home) = home_of(child.uid) else { continue };
+        let name = &child.username;
+        if username_is_admin(name).unwrap_or(false) {
+            checks.push((false, format!("{name}: has admin rights, so limits can be bypassed")));
+        } else {
+            checks.push((true, format!("{name}: no admin rights")));
+        }
+        let keys = match synced_ai_key_names(Path::new(&home)) {
+            Ok(keys) => keys,
+            Err(e) => {
+                checks.push((false, format!("{name}: could not check the home folder for a shared AI key ({e})")));
+                continue;
+            }
+        };
+        checks.push(match (keys.is_empty(), ai_enabled) {
+            (true, true) => (true, format!("{name}: no shared AI key in the home folder yet; it arrives when the child signs in")),
+            (true, false) => (true, format!("{name}: no shared AI key in the home folder")),
+            (false, true) => (true, format!("{name}: shared AI key in the home folder for {}", keys.join(", "))),
+            (false, false) => (false, format!("{name}: shared AI key still in the home folder for {}", keys.join(", "))),
+        });
+    }
+
+    let warnings = checks.iter().filter(|(ok, _)| !ok).count();
+    let report = checks
+        .iter()
+        .map(|(ok, line)| format!("[{}] {line}\n", if *ok { "OK  " } else { "WARN" }))
+        .collect();
+    (warnings, report)
 }
 
 /// Polls running local maintenance jobs, finalizes completed ones, and starts queued local jobs.
@@ -532,6 +624,24 @@ pub fn poll_local_maint_jobs(state: &DaemonState) {
     };
 
     let now = Utc::now();
+    if job.action == MaintAction::HealthCheck {
+        let (warnings, report) = run_health_check(state, home_dir_for_uid);
+        let summary = match warnings {
+            0 => "Health check found no problems".to_string(),
+            1 => "Health check found 1 problem".to_string(),
+            n => format!("Health check found {n} problems"),
+        };
+        let updated = {
+            let store = state.lock_store();
+            let res = store.update_maint_job(&job.id, MaintJobStatus::Succeeded, Some(0), Some(&summary), &report, Some(now), Some(now));
+            let _ = store.append_audit(AuditSeverity::Info, &job.requested_by, "maint_job_succeeded", &format!("Health check on {local_name}: {summary}"));
+            res
+        };
+        if let Ok(done_job) = updated {
+            state.emit_event(Event::MaintJobUpdated { job: Box::new(done_job) });
+        }
+        return;
+    }
     if state.dry_run {
         let summary = format!("[dry-run] {} completed", describe_job_action(&job));
         let updated = {
@@ -797,6 +907,8 @@ pub fn spawn_release_check_loop(state: Arc<DaemonState>) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use vesper_common::db::Store;
+    use vesper_common::protocol::ChildLocalAiPolicy;
 
     #[test]
     fn validates_system_and_flatpak_package_names() {
@@ -862,6 +974,49 @@ mod tests {
         assert!(text.contains("ACTION=install_package\n"));
         assert!(text.contains("SOURCE=system\n"));
         assert!(text.contains("PACKAGE=blender\n"));
+    }
+
+    #[test]
+    fn health_check_finds_leftover_ai_keys_without_revealing_them() {
+        let secret = "host_key_1234567890";
+        let home = tempdir().unwrap();
+        let remotes = home.path().join(".config/omarchy/agent-local/remotes");
+        fs::create_dir_all(&remotes).unwrap();
+        fs::write(remotes.join("manual-box.json"), r#"{"host":"manual-box"}"#).unwrap();
+        fs::write(remotes.join("manual-box.key"), secret).unwrap();
+
+        let mut state = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        state.sync.role = SyncRole::Spoke;
+        state.sync.hub_url = Some("https://hub.example.ts.net:8443".into());
+        state.lock_store().add_child(4_000_001, "alex", "Alex").unwrap();
+        let check = || run_health_check(&state, |_| Some(home.path().display().to_string()));
+
+        let (warnings, report) = check();
+        assert_eq!(warnings, 0, "{report}");
+        assert!(report.contains("https://hub.example.ts.net:8443"));
+        assert!(!report.contains("manual-box"));
+
+        // Access is off, but both copies are still on the laptop.
+        fs::write(remotes.join("dad-spark.json"), r#"{"vesper_managed":true}"#).unwrap();
+        fs::write(remotes.join("dad-spark.key"), secret).unwrap();
+        state.lock_store().upsert_local_ai_host("dad-spark", "dad-spark.example.ts.net", secret, &[]).unwrap();
+        let (warnings, report) = check();
+        assert_eq!(warnings, 2, "{report}");
+        assert!(report.contains("dad-spark") && !report.contains("manual-box") && !report.contains(secret));
+
+        // With access on, the same copies are expected.
+        let allowed = ChildLocalAiPolicy { enabled: true, ..Default::default() };
+        state.lock_store().set_child_local_ai(4_000_001, &allowed).unwrap();
+        assert_eq!(check().0, 0);
+        state.lock_store().clear_local_ai_host().unwrap();
+        assert_eq!(check().0, 1);
+
+        // A folder that can't be listed must not pass as "no key".
+        state.lock_store().set_child_local_ai(4_000_001, &ChildLocalAiPolicy::default()).unwrap();
+        fs::remove_dir_all(&remotes).unwrap();
+        fs::write(&remotes, "").unwrap();
+        let (warnings, report) = check();
+        assert!(warnings == 1 && report.contains("could not check"), "{report}");
     }
 
     #[test]

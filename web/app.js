@@ -3345,7 +3345,7 @@
     const srcSelect = el("select", null, el("option", { value: "system" }, "System package (pacman / apt / dnf)"), el("option", { value: "flatpak" }, "Flatpak (Flathub App ID)"));
     const pkgInput = el("input", { type: "text", class: "mono", placeholder: "e.g. blender, vlc, or org.gimp.GIMP", required: "true" });
     const triggerMaint = (payload, msg) => act("POST", "/api/maint/jobs", payload, msg);
-    const fmtMaint = (j) => j.action === "install_package" && j.source !== "flatpak" && j.package_name === "vesper" ? "Update Vesper" : ({ check_updates: "Check Updates", system_update: "System & Omarchy Update", reboot: "Reboot Machine",
+    const fmtMaint = (j) => j.action === "install_package" && j.source !== "flatpak" && j.package_name === "vesper" ? "Update Vesper" : ({ check_updates: "Check Updates", system_update: "System & Omarchy Update", reboot: "Reboot Machine", health_check: "Health Check",
       install_package: `Install ${j.package_name || "app"} (${j.source || "system"})`, remove_package: `Remove ${j.package_name || "app"} (${j.source || "system"})` }[j.action] || j.action);
     const maintPill = (s) => makePill({ succeeded: "ok", failed: "danger", running: "warn" }[s] || "", { succeeded: "Succeeded", failed: "Failed", running: "Running" }[s] || "Queued");
     const runPkgAction = async (action, verb) => {
