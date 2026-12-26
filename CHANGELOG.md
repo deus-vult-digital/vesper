@@ -36,6 +36,7 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
   - If Tailscale needs an administrator's permission, the popout asks once with **Allow Sharing**.
   - Model, app and `--auto-approve` choices moved under **Advanced**.
   - **Stop Sharing with Family** and `vesperctl ai clear` now turn Local AI off for every child.
+  - This was tested with a stand-in AI engine and a stand-in Tailscale, not yet with a real model on a family's network.
 - **Updates on Arch and Omarchy (`packaging/vesper-self-update`, `packaging/PKGBUILD`)**: **Update Now** no longer asks a parent administrator at the computer for a password. It still installs only a newer Vesper signed with the Deus Vult key. An enrolled child can't start an update, even with an administrator account. The update that brings this change asks for the password one last time.
 
 ## [0.18.4] — 2026-12-26
