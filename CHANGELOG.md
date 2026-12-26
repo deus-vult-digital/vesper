@@ -22,7 +22,11 @@ All notable changes to **Vesper** are documented in this file.
   - Factory-reset QR setup includes the steps Android 12 and later require.
   - **Block all browsers** respects a rule that allows one browser.
   - Parent settings lock again when the app is left.
-- **Screen assist (`packaging/vesper-remote-gliff`)**: a session that is cut off is recorded as ended once.
+  - A website paused with no end time is now blocked on tablets too.
+- **Screen assist (`packaging/vesper-remote-gliff`, `vesperd`)**:
+  - A session that is cut off is recorded as ended once.
+  - Computers set up with the Linux installer now find the screen assist helper, which it puts in `/usr/local/bin`.
+- **Hub (`vesperd`)**: signing out or revoking a parent token ends live updates that are already open.
 
 ## [0.18.2] — 2026-12-25
 

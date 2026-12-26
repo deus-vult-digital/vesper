@@ -3278,7 +3278,7 @@ mod tests {
         assert!(tokens[0].last_used_at.is_some(), "last_used_at should be updated on use");
 
         // Guardian Bearer token can stream live SSE events over GET /api/events.
-        {
+        let mut live = {
             let mut s = TcpStream::connect(addr).await.unwrap();
             let req = format!("GET /api/events HTTP/1.1\r\nHost: localhost\r\n{guard_hdr}\r\n");
             s.write_all(req.as_bytes()).await.unwrap();
@@ -3294,6 +3294,14 @@ mod tests {
             }
             assert!(header_block.starts_with("HTTP/1.1 200 OK"), "SSE headers: {header_block}");
             assert!(header_block.to_ascii_lowercase().contains("text/event-stream"));
+            reader
+        };
+        hub.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: Some(5) });
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), live.read_line(&mut line)).await.expect("a signed-in stream gets events").unwrap();
+            assert!(!line.is_empty(), "the stream must stay open while signed in");
+            if line.starts_with("data: ") { break; }
         }
 
         // Revoking the token via DELETE /api/tokens/:id immediately invalidates further Bearer calls.
@@ -3304,6 +3312,13 @@ mod tests {
             raw_tcp_http(addr, &post_json_req("/api/rpc", &guard_hdr, &rpc_status_body)).await.starts_with("HTTP/1.1 401 Unauthorized"),
             "revoked Guardian token must be rejected immediately"
         );
+
+        // A stream opened before the token was revoked ends at the next event without sending it.
+        enroll(&hub, &admin, "sam", 1002, "Sam");
+        assert!(matches!(hub.handle_request(&admin, Request::LockChild { username: "sam".into(), minutes: Some(5) }), Response::Ok { .. }));
+        let mut rest = String::new();
+        tokio::time::timeout(Duration::from_secs(5), live.read_to_string(&mut rest)).await.expect("the stream must end").unwrap();
+        assert!(!rest.contains("sam"), "event sent after revoking: {rest}");
 
         srv.abort();
     }

@@ -52,7 +52,7 @@ use crate::pair::{
     PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
 };
 use crate::remote::{
-    DEFAULT_REMOTE_KEYS_DIR, REMOTE_GLIFF_HELPER, probe_remote_environment,
+    DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
 use crate::sessions::{SessionInfo, SessionProvider};
@@ -1052,7 +1052,8 @@ impl DaemonState {
                 .collect();
             (entries, store.list_remote_keys().unwrap_or_default())
         };
-        if let Err(e) = sync_authorized_keys_dir(&self.remote_keys_dir, &entries, &keys, REMOTE_GLIFF_HELPER) {
+        let helper = remote_gliff_helper(&std::env::current_exe().unwrap_or_default());
+        if let Err(e) = sync_authorized_keys_dir(&self.remote_keys_dir, &entries, &keys, &helper) {
             warn!("failed to sync remote authorized_keys: {e}");
         }
     }

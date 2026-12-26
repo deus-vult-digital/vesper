@@ -204,7 +204,11 @@ test('parent signs in to the console with a PIN, or from the desktop with a one-
   assert.equal((await request('GET', `${base}/api/auth/status`, { headers: { Cookie: cookie } })).json.authenticated, true);
 
   const signedOut = pinCookie.split(';')[0];
+  let streamEnded = false;
+  const stream = http.get(`${base}/api/events`, { headers: { Cookie: signedOut } }, (res) => { res.resume(); res.on('end', () => { streamEnded = true; }); });
+  await new Promise((resolve) => stream.on('response', resolve));
   await request('POST', `${base}/api/auth/logout`, { headers: { Cookie: signedOut } });
+  await until('live updates end after sign out', () => streamEnded, 30_000);
   assert.equal((await request('GET', `${base}/api/overview`, { headers: { Cookie: signedOut } })).status, 401, 'sign out ends the session');
   assert.match(hub.ctl('pat', ['console-url', '--route', 'rules']), /^http:\/\/127\.0\.0\.1:8480\/.*ticket=.*rules/s);
 });

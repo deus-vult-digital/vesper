@@ -7,7 +7,12 @@ use vesper_common::protocol::RemoteKey;
 
 pub const DEFAULT_REMOTE_KEYS_DIR: &str = "/etc/vesper/authorized_keys";
 pub const SSHD_REMOTE_CONF_PATH: &str = "/etc/ssh/sshd_config.d/90-vesper-remote.conf";
-pub const REMOTE_GLIFF_HELPER: &str = "/usr/bin/vesper-remote-gliff";
+
+/// The assist helper installed next to `vesperd`, such as in /usr/local/bin, or else the packaged one.
+pub fn remote_gliff_helper(vesperd: &Path) -> String {
+    let beside = vesperd.with_file_name("vesper-remote-gliff");
+    if beside.is_file() { beside.display().to_string() } else { "/usr/bin/vesper-remote-gliff".to_string() }
+}
 
 const ALLOWED_KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
@@ -88,7 +93,7 @@ pub fn validate_ssh_public_key(raw: &str) -> Result<String, String> {
 }
 
 /// Renders a root-owned OpenSSH authorized_keys file where every guardian key is forced
-/// through `/usr/bin/vesper-remote-gliff` with `restrict` (no shell, PTY, or forwarding).
+/// through `helper_bin` with `restrict` (no shell, PTY, or forwarding).
 pub fn render_authorized_keys(keys: &[RemoteKey], helper_bin: &str) -> String {
     let mut out = String::from(
         "# Managed by vesperd for Gliff parent screen assist — do not edit manually.\n",
@@ -242,11 +247,17 @@ mod tests {
             public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForVesperUnitTests0000000000001".to_string(),
             created_at: Utc::now(),
         }];
+        let bin = tempfile::tempdir().unwrap();
+        let helper = remote_gliff_helper(&bin.path().join("vesperd"));
+        assert_eq!(helper, "/usr/bin/vesper-remote-gliff");
+        fs::write(bin.path().join("vesper-remote-gliff"), "").unwrap();
+        assert_eq!(remote_gliff_helper(&bin.path().join("vesperd")), bin.path().join("vesper-remote-gliff").display().to_string());
+
         sync_authorized_keys_dir(
             dir.path(),
             &[("alex".to_string(), true), ("sam".to_string(), false)],
             &keys,
-            REMOTE_GLIFF_HELPER,
+            &helper,
         )
         .unwrap();
 
@@ -259,7 +270,7 @@ mod tests {
             dir.path(),
             &[("alex".to_string(), false)],
             &keys,
-            REMOTE_GLIFF_HELPER,
+            &helper,
         )
         .unwrap();
         assert!(!dir.path().join("alex").exists());

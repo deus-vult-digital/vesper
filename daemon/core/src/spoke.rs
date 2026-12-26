@@ -1172,7 +1172,7 @@ impl SpokeEngine {
         for wr in &web_rules {
             let blocked_now = match wr.action {
                 WebRuleAction::Block => true,
-                WebRuleAction::Pause => wr.paused_until.is_some_and(|u| u > now_utc),
+                WebRuleAction::Pause => wr.paused_until.is_none_or(|u| u > now_utc),
                 WebRuleAction::Limit => false,
             };
             if blocked_now && seen_blocked.insert(wr.domain.to_ascii_lowercase()) {
@@ -1880,15 +1880,23 @@ mod tests {
                 holiday_date: None,
                 focus_windows: vec![],
                 time_bank_mins: 30,
-                web_rules: vec![WebRule {
-                    id: "wr-1".into(),
+                web_rules: [
+                    ("tiktok.com", WebRuleAction::Block, None),
+                    ("no-end.example", WebRuleAction::Pause, None),
+                    ("later.example", WebRuleAction::Pause, Some(now + ChronoDuration::hours(1))),
+                    ("over.example", WebRuleAction::Pause, Some(now - ChronoDuration::hours(1))),
+                ]
+                .into_iter()
+                .map(|(domain, action, paused_until)| WebRule {
+                    id: domain.into(),
                     child_uid: 1001,
-                    domain: "tiktok.com".into(),
-                    action: WebRuleAction::Block,
+                    domain: domain.into(),
+                    action,
                     daily_limit_mins: None,
-                    paused_until: None,
+                    paused_until,
                     created_at: now,
-                }],
+                })
+                .collect(),
                 other_devices_app_usage: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
@@ -1916,10 +1924,9 @@ mod tests {
             applied.state.web_policy.dns_hostname.as_deref(),
             Some("family.cloudflare-dns.com")
         );
-        assert!(applied
-            .state
-            .effective_blocked_domains
-            .contains(&"tiktok.com".to_string()));
+        for (domain, blocked) in [("tiktok.com", true), ("no-end.example", true), ("later.example", true), ("over.example", false)] {
+            assert_eq!(applied.state.effective_blocked_domains.iter().any(|d| d == domain), blocked, "{domain}");
+        }
 
         // Tick 30s in Mattermost -> active_secs_today increases from 1200 to 1230.
         let ticked = engine.record_tick(

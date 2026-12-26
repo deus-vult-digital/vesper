@@ -232,7 +232,8 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     debug!(method = %req.method, path = %req.path, actor = %parent_actor, "web request");
 
     if req.method == "GET" && req.path == "/api/events" {
-        handle_sse(&mut write_half, state).await;
+        let signed_in = || authenticate_request(&req, transport, &state, &config).is_ok();
+        handle_sse(&mut write_half, &state, signed_in).await;
         return;
     }
 
@@ -722,7 +723,8 @@ fn authenticate_tailscale_parent(
     }
 }
 
-async fn handle_sse<W: AsyncWrite + Unpin>(w: &mut W, state: Arc<DaemonState>) {
+/// Streams events until the client leaves or `signed_in` turns false, which is checked before each write.
+async fn handle_sse<W: AsyncWrite + Unpin>(w: &mut W, state: &DaemonState, signed_in: impl Fn() -> bool) {
     let headers = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n",
         "Connection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
@@ -738,6 +740,7 @@ async fn handle_sse<W: AsyncWrite + Unpin>(w: &mut W, state: Arc<DaemonState>) {
         tokio::select! {
             recv = rx.recv() => match recv {
                 Ok(evt) => if let Ok(s) = serde_json::to_string(&evt) {
+                    if !signed_in() { break; }
                     if w.write_all(format!("event: vesper\ndata: {s}\n\n").as_bytes()).await.is_err() { break; }
                     let _ = w.flush().await;
                 },
@@ -745,6 +748,7 @@ async fn handle_sse<W: AsyncWrite + Unpin>(w: &mut W, state: Arc<DaemonState>) {
                 Err(RecvError::Closed) => break,
             },
             _ = keepalive.tick() => {
+                if !signed_in() { break; }
                 if w.write_all(b": ping\n\n").await.is_err() { break; }
                 let _ = w.flush().await;
             }
