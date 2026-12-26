@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::auth::{home_dir_for_uid, username_is_admin};
+use vesper_common::db::{DbResult, Store};
 use vesper_common::protocol::{
     AuditSeverity, DeviceMaintStatus, DevicePlatform, Event, MaintAction, MaintJob, MaintJobStatus,
     PackageSource, SyncRole,
@@ -457,171 +458,97 @@ fn run_health_check(state: &DaemonState, home_of: impl Fn(u32) -> Option<String>
     (warnings, report)
 }
 
+/// Saves a change to a job, with anything else `save` writes under the same lock, and tells open consoles.
+fn save_job(state: &DaemonState, save: impl FnOnce(&Store) -> DbResult<MaintJob>) {
+    let saved = save(&state.lock_store());
+    if let Ok(job) = saved {
+        state.emit_event(Event::MaintJobUpdated { job: Box::new(job) });
+    }
+}
+
+/// Probes this computer's maintenance status again and saves it with `change` applied.
+fn refresh_maint_status(state: &DaemonState, store: &Store, running_job: Option<String>, change: impl FnOnce(&mut DeviceMaintStatus)) {
+    let (id, name) = (&state.sync.device_id, &state.sync.device_name);
+    let prev = store.get_device_maint_status(id).ok().flatten();
+    let mut dev = probe_local_maint_status(id, name, prev.as_ref(), running_job);
+    change(&mut dev);
+    let _ = store.upsert_device_maint_status(&dev);
+}
+
 /// Polls running local maintenance jobs, finalizes completed ones, and starts queued local jobs.
 pub fn poll_local_maint_jobs(state: &DaemonState) {
-    let local_id = state.sync.device_id.clone();
-    let local_name = state.sync.device_name.clone();
-    let maint_dir = state.maint_dir.clone();
+    let local_id = &state.sync.device_id;
+    let local_name = &state.sync.device_name;
+    let maint_dir = &state.maint_dir;
 
-    let running_jobs = {
-        let store = state.lock_store();
-        store
-            .list_running_maint_jobs_for_device(&local_id)
-            .unwrap_or_default()
-    };
-
+    let running_jobs = state.lock_store().list_running_maint_jobs_for_device(local_id).unwrap_or_default();
     let mut still_running = false;
     for job in running_jobs {
-        let log_tail = read_log_tail(&maint_dir, &job.id);
-        if let Some((exit_code, summary_opt)) = parse_exit_file(&maint_dir, &job.id) {
+        let log_tail = read_log_tail(maint_dir, &job.id);
+        let now = Utc::now();
+        if let Some((exit_code, summary_opt)) = parse_exit_file(maint_dir, &job.id) {
             let succeeded = exit_code == 0;
-            let status = if succeeded {
-                MaintJobStatus::Succeeded
+            let action = describe_job_action(&job);
+            let (status, severity, event) = if succeeded {
+                (MaintJobStatus::Succeeded, AuditSeverity::Info, "maint_job_succeeded")
             } else {
-                MaintJobStatus::Failed
+                (MaintJobStatus::Failed, AuditSeverity::Warn, "maint_job_failed")
             };
             let summary = summary_opt.unwrap_or_else(|| {
-                if succeeded {
-                    format!("{} succeeded", describe_job_action(&job))
-                } else {
-                    format!("{} failed (exit {exit_code})", describe_job_action(&job))
-                }
+                if succeeded { format!("{action} succeeded") } else { format!("{action} failed (exit {exit_code})") }
             });
-            let now = Utc::now();
-            let updated = {
-                let store = state.lock_store();
-                let res = store.update_maint_job(
-                    &job.id,
-                    status,
-                    Some(exit_code),
-                    Some(&summary),
-                    &log_tail,
-                    None,
-                    Some(now),
-                );
-                let prev = store.get_device_maint_status(&local_id).ok().flatten();
-                let mut dev = probe_local_maint_status(&local_id, &local_name, prev.as_ref(), None);
-                if succeeded {
-                    match job.action {
-                        MaintAction::CheckUpdates => {
-                            if let Some(rep) = parse_updates_file(&maint_dir, &job.id) {
-                                dev.pending_system_updates = rep.system_count;
-                                dev.pending_flatpak_updates = rep.flatpak_count;
-                                dev.pending_packages_sample = rep.sample;
-                            }
-                            dev.last_checked_at = Some(now);
+            save_job(state, |store| {
+                let res = store.update_maint_job(&job.id, status, Some(exit_code), Some(&summary), &log_tail, None, Some(now));
+                refresh_maint_status(state, store, None, |dev| match job.action {
+                    MaintAction::CheckUpdates if succeeded => {
+                        if let Some(rep) = parse_updates_file(maint_dir, &job.id) {
+                            dev.pending_system_updates = rep.system_count;
+                            dev.pending_flatpak_updates = rep.flatpak_count;
+                            dev.pending_packages_sample = rep.sample;
                         }
-                        MaintAction::SystemUpdate => {
-                            dev.pending_system_updates = 0;
-                            dev.pending_flatpak_updates = 0;
-                            dev.pending_packages_sample.clear();
-                            dev.last_checked_at = Some(now);
-                            dev.last_updated_at = Some(now);
-                        }
-                        _ => {}
+                        dev.last_checked_at = Some(now);
                     }
-                }
-                let _ = store.upsert_device_maint_status(&dev);
-                let _ = store.append_audit(
-                    if succeeded {
-                        AuditSeverity::Info
-                    } else {
-                        AuditSeverity::Warn
-                    },
-                    &job.requested_by,
-                    if succeeded {
-                        "maint_job_succeeded"
-                    } else {
-                        "maint_job_failed"
-                    },
-                    &format!("{} on {}: {summary}", describe_job_action(&job), local_name),
-                );
-                res
-            };
-            if let Ok(done_job) = updated {
-                info!(job_id = %done_job.id, status = ?done_job.status, "maintenance job finished");
-                state.emit_event(Event::MaintJobUpdated {
-                    job: Box::new(done_job),
+                    MaintAction::SystemUpdate if succeeded => {
+                        dev.pending_system_updates = 0;
+                        dev.pending_flatpak_updates = 0;
+                        dev.pending_packages_sample.clear();
+                        dev.last_checked_at = Some(now);
+                        dev.last_updated_at = Some(now);
+                    }
+                    _ => {}
                 });
-            }
-        } else {
-            // If unit is no longer active AND job has been running > 5s without an exit file,
-            // mark it failed (e.g. systemd failed to start the unit or crashed unexpectedly).
-            let started_age = job
-                .started_at
-                .map(|s| (Utc::now() - s).num_seconds())
-                .unwrap_or(0);
-            if started_age > 5 && !maint_unit_is_active(&job.id) && !state.dry_run {
-                // Re-check exit file once in case the runner finished right between the two checks.
-                if parse_exit_file(&maint_dir, &job.id).is_some() {
-                    still_running = true;
-                    continue;
-                }
-                let now = Utc::now();
-                let summary = "Maintenance unit exited unexpectedly without writing status";
-                let updated = {
-                    let store = state.lock_store();
-                    let res = store.update_maint_job(
-                        &job.id,
-                        MaintJobStatus::Failed,
-                        Some(1),
-                        Some(summary),
-                        &log_tail,
-                        None,
-                        Some(now),
-                    );
-                    let prev = store.get_device_maint_status(&local_id).ok().flatten();
-                    let dev = probe_local_maint_status(&local_id, &local_name, prev.as_ref(), None);
-                    let _ = store.upsert_device_maint_status(&dev);
-                    res
-                };
-                if let Ok(failed_job) = updated {
-                    state.emit_event(Event::MaintJobUpdated {
-                        job: Box::new(failed_job),
-                    });
-                }
-            } else {
-                still_running = true;
-                if log_tail != job.log_tail {
-                    let updated = {
-                        let store = state.lock_store();
-                        store.update_maint_job(
-                            &job.id,
-                            MaintJobStatus::Running,
-                            None,
-                            None,
-                            &log_tail,
-                            None,
-                            None,
-                        )
-                    };
-                    if let Ok(live_job) = updated {
-                        state.emit_event(Event::MaintJobUpdated {
-                            job: Box::new(live_job),
-                        });
-                    }
-                }
-            }
+                let _ = store.append_audit(severity, &job.requested_by, event, &format!("{action} on {local_name}: {summary}"));
+                res
+            });
+            info!(job_id = %job.id, ?status, "maintenance job finished");
+            continue;
+        }
+        // If the unit is no longer active and the job has been running > 5s without an exit file,
+        // mark it failed (e.g. systemd failed to start the unit or crashed unexpectedly).
+        let started_age = job.started_at.map_or(0, |s| (now - s).num_seconds());
+        let unit_gone = started_age > 5 && !maint_unit_is_active(&job.id) && !state.dry_run;
+        // Look for the exit file once more, in case the runner finished between the two checks.
+        if unit_gone && parse_exit_file(maint_dir, &job.id).is_none() {
+            let summary = "Maintenance unit exited unexpectedly without writing status";
+            save_job(state, |store| {
+                let res = store.update_maint_job(&job.id, MaintJobStatus::Failed, Some(1), Some(summary), &log_tail, None, Some(now));
+                refresh_maint_status(state, store, None, |_| {});
+                res
+            });
+            continue;
+        }
+        still_running = true;
+        if !unit_gone && log_tail != job.log_tail {
+            save_job(state, |store| store.update_maint_job(&job.id, MaintJobStatus::Running, None, None, &log_tail, None, None));
         }
     }
-
     if still_running {
         return;
     }
 
     // Start the next queued job for this local host, if any.
-    let next_job = {
-        let store = state.lock_store();
-        store
-            .list_queued_maint_jobs_for_device(&local_id)
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-    };
-
-    let Some(job) = next_job else {
-        return;
-    };
+    let next_job = state.lock_store().list_queued_maint_jobs_for_device(local_id).unwrap_or_default().into_iter().next();
+    let Some(job) = next_job else { return };
 
     let now = Utc::now();
     if job.action == MaintAction::HealthCheck {
@@ -631,100 +558,43 @@ pub fn poll_local_maint_jobs(state: &DaemonState) {
             1 => "Health check found 1 problem".to_string(),
             n => format!("Health check found {n} problems"),
         };
-        let updated = {
-            let store = state.lock_store();
+        save_job(state, |store| {
             let res = store.update_maint_job(&job.id, MaintJobStatus::Succeeded, Some(0), Some(&summary), &report, Some(now), Some(now));
             let _ = store.append_audit(AuditSeverity::Info, &job.requested_by, "maint_job_succeeded", &format!("Health check on {local_name}: {summary}"));
             res
-        };
-        if let Ok(done_job) = updated {
-            state.emit_event(Event::MaintJobUpdated { job: Box::new(done_job) });
-        }
+        });
         return;
     }
     if state.dry_run {
         let summary = format!("[dry-run] {} completed", describe_job_action(&job));
-        let updated = {
-            let store = state.lock_store();
-            let res = store.update_maint_job(
-                &job.id,
-                MaintJobStatus::Succeeded,
-                Some(0),
-                Some(&summary),
-                &format!("{summary}\n"),
-                Some(now),
-                Some(now),
-            );
-            let prev = store.get_device_maint_status(&local_id).ok().flatten();
-            let mut dev = probe_local_maint_status(&local_id, &local_name, prev.as_ref(), None);
-            if job.action == MaintAction::CheckUpdates {
-                dev.last_checked_at = Some(now);
-            } else if job.action == MaintAction::SystemUpdate {
-                dev.last_updated_at = Some(now);
-            }
-            let _ = store.upsert_device_maint_status(&dev);
-            res
-        };
-        if let Ok(done_job) = updated {
-            state.emit_event(Event::MaintJobUpdated {
-                job: Box::new(done_job),
+        save_job(state, |store| {
+            let res = store.update_maint_job(&job.id, MaintJobStatus::Succeeded, Some(0), Some(&summary), &format!("{summary}\n"), Some(now), Some(now));
+            refresh_maint_status(state, store, None, |dev| match job.action {
+                MaintAction::CheckUpdates => dev.last_checked_at = Some(now),
+                MaintAction::SystemUpdate => dev.last_updated_at = Some(now),
+                _ => {}
             });
-        }
-        return;
-    }
-
-    if let Err(err) = write_job_spec(&maint_dir, &job).and_then(|()| launch_maint_unit(&job.id)) {
-        warn!(job_id = %job.id, "failed to launch maintenance job: {err}");
-        let updated = {
-            let store = state.lock_store();
-            let res = store.update_maint_job(
-                &job.id,
-                MaintJobStatus::Failed,
-                Some(1),
-                Some(&err),
-                &format!("Error: {err}\n"),
-                Some(now),
-                Some(now),
-            );
-            let _ = store.append_audit(
-                AuditSeverity::Warn,
-                &job.requested_by,
-                "maint_job_failed",
-                &format!("{} on {}: {err}", describe_job_action(&job), local_name),
-            );
             res
-        };
-        if let Ok(failed_job) = updated {
-            state.emit_event(Event::MaintJobUpdated {
-                job: Box::new(failed_job),
-            });
-        }
-        return;
-    }
-
-    let started = {
-        let store = state.lock_store();
-        let res = store.update_maint_job(
-            &job.id,
-            MaintJobStatus::Running,
-            None,
-            Some("Running..."),
-            "",
-            Some(now),
-            None,
-        );
-        let prev = store.get_device_maint_status(&local_id).ok().flatten();
-        let dev =
-            probe_local_maint_status(&local_id, &local_name, prev.as_ref(), Some(job.id.clone()));
-        let _ = store.upsert_device_maint_status(&dev);
-        res
-    };
-    if let Ok(running_job) = started {
-        info!(job_id = %running_job.id, action = ?running_job.action, "started local maintenance unit");
-        state.emit_event(Event::MaintJobUpdated {
-            job: Box::new(running_job),
         });
+        return;
     }
+
+    if let Err(err) = write_job_spec(maint_dir, &job).and_then(|()| launch_maint_unit(&job.id)) {
+        warn!(job_id = %job.id, "failed to launch maintenance job: {err}");
+        save_job(state, |store| {
+            let res = store.update_maint_job(&job.id, MaintJobStatus::Failed, Some(1), Some(&err), &format!("Error: {err}\n"), Some(now), Some(now));
+            let _ = store.append_audit(AuditSeverity::Warn, &job.requested_by, "maint_job_failed", &format!("{} on {local_name}: {err}", describe_job_action(&job)));
+            res
+        });
+        return;
+    }
+
+    save_job(state, |store| {
+        let res = store.update_maint_job(&job.id, MaintJobStatus::Running, None, Some("Running..."), "", Some(now), None);
+        refresh_maint_status(state, store, Some(job.id.clone()), |_| {});
+        res
+    });
+    info!(job_id = %job.id, action = ?job.action, "started local maintenance unit");
 }
 
 /// Spawns the background maintenance monitor loop (polls local jobs every 2s).
@@ -732,21 +602,11 @@ pub fn spawn_maint_monitor(state: Arc<DaemonState>) {
     // Refresh local device maintenance capability snapshot on startup.
     {
         let store = state.lock_store();
-        let prev = store
-            .get_device_maint_status(&state.sync.device_id)
-            .ok()
-            .flatten();
         let running_id = store
             .list_running_maint_jobs_for_device(&state.sync.device_id)
             .ok()
             .and_then(|v| v.into_iter().next().map(|j| j.id));
-        let dev = probe_local_maint_status(
-            &state.sync.device_id,
-            &state.sync.device_name,
-            prev.as_ref(),
-            running_id,
-        );
-        let _ = store.upsert_device_maint_status(&dev);
+        refresh_maint_status(&state, &store, running_id, |_| {});
     }
 
     tokio::spawn(async move {
@@ -907,7 +767,6 @@ pub fn spawn_release_check_loop(state: Arc<DaemonState>) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use vesper_common::db::Store;
     use vesper_common::protocol::ChildLocalAiPolicy;
 
     #[test]
