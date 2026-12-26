@@ -529,19 +529,19 @@ mod tests {
         };
         assert!(matches!(hub.handle_request(&admin, Request::GetMaintJobLog { job_id: local_job_id }), Response::Ok { data: ResponseData::MaintJob(j) } if j.status == MaintJobStatus::Succeeded));
 
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         let spoke_job_id = match hub.handle_request(&admin, Request::RunMaintJob { device_id: Some("kids-laptop".into()), action: MaintAction::InstallPackage, source: Some(PackageSource::Flatpak), package_name: Some("org.gimp.GIMP".into()) }) {
             Response::Ok { data: ResponseData::MaintJob(j) } => { assert_eq!((j.status, j.device_id.as_str()), (MaintJobStatus::Queued, "kids-laptop")); j.id }
             other => panic!("unexpected: {other:?}"),
         };
 
-        let resp2 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+        let resp2 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
         assert_eq!(resp2.pending_maint_jobs.len(), 1);
         assert_eq!(resp2.pending_maint_jobs[0].id, spoke_job_id);
         apply_spoke_bundle(&spoke, resp2).unwrap();
 
         crate::maint::poll_local_maint_jobs(&spoke);
-        let resp3 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+        let resp3 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
         assert!(resp3.pending_maint_jobs.is_empty());
         assert!(matches!(hub.handle_request(&admin, Request::GetMaintJobLog { job_id: spoke_job_id }), Response::Ok { data: ResponseData::MaintJob(j) } if j.status == MaintJobStatus::Succeeded && j.exit_code == Some(0)));
 
@@ -550,7 +550,7 @@ mod tests {
         let sync_as = |version: &str| {
             let mut hb = build_spoke_heartbeat(&spoke);
             hb.version = version.into();
-            handle_hub_heartbeat(&hub, hb).unwrap()
+            handle_hub_heartbeat(&hub, hb, None).unwrap()
         };
         sync_as("0.18.3");
         assert!(matches!(health_check(), Response::Error { code: ErrorCode::BadRequest, .. }));
@@ -571,7 +571,7 @@ mod tests {
         assert!(matches!(reboot("Parent Desktop"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "hub-host"));
         let mut twin = make_state(15);
         twin.sync.role = SyncRole::Spoke; twin.sync.device_id = "kids-laptop-2".into(); twin.sync.device_name = "Kids Laptop".into();
-        handle_hub_heartbeat(&hub, build_spoke_heartbeat(&twin)).unwrap();
+        handle_hub_heartbeat(&hub, build_spoke_heartbeat(&twin), None).unwrap();
         assert!(matches!(reboot("Kids Laptop"), Response::Error { code: ErrorCode::BadRequest, .. }));
         assert!(matches!(reboot("kids-laptop-2"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "kids-laptop-2"));
     }
@@ -628,7 +628,7 @@ mod tests {
         spoke.remote_keys_dir = spoke_tmp.path().to_path_buf();
         spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "alex-laptop".into(); spoke.sync.device_name = "Alex Laptop".into();
         enroll(&spoke, &admin, "alex", 1001, "Alex");
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         assert!(std::fs::read_to_string(spoke_tmp.path().join("alex")).unwrap().contains("vesper-remote-gliff --label 'Dad'"));
         srv.abort();
     }
@@ -657,7 +657,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
@@ -681,6 +681,7 @@ mod tests {
         };
         assert_ne!(token1, token2);
         assert!(matches!(hub.handle_request(&admin, Request::RemoveSyncDevice { device_id: "alex-laptop".into() }), Response::Ok { data: ResponseData::SyncDeviceRemoved { .. } }));
+        assert!(hub.lock_store().device_left_shared_key("alex-laptop").unwrap(), "a removed device cannot sync back in without pairing again");
         assert!(matches!(hub.handle_request(&admin, Request::SyncStatus), Response::Ok { data: ResponseData::SyncStatus { devices, .. } } if devices.is_empty()));
         apply_spoke_bundle(&make_state(15), resp).unwrap();
     }
@@ -775,7 +776,7 @@ mod tests {
         let mut spoke = make_state(15);
         spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kid-pc".into();
         enroll(&spoke, &admin, "alex", 2001, "Alex");
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         assert!(matches!(spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }), Response::Ok { data: ResponseData::Status { children, .. } } if children[0].holiday_today));
 
         let backup = match hub.handle_request(&admin, Request::ExportConfig) {
@@ -975,7 +976,7 @@ mod tests {
         assert!(matches!(hub.handle_request(&admin, Request::AdjustTimeBank { username: "alex".into(), delta_mins: 45, reason: Some("Mowed lawn".into()) }), Response::Ok { data: ResponseData::TimeBank { balance_mins: 45, grant: None, .. } }));
 
         // Sync Hub -> Spoke: focus_windows & 45m time_bank_mins arrive on Spoke
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         assert!(matches!(spoke.handle_request(&kid, Request::ListFocusWindows { username: "alex".into() }), Response::Ok { data: ResponseData::FocusWindows { windows, .. } } if windows.len() == 1 && windows[0].id == fw_id));
         assert!(matches!(spoke.handle_request(&other_kid, Request::RedeemTimeBank { minutes: 15, username: Some("alex".into()) }), Response::Error { code: ErrorCode::Forbidden, .. }));
 
@@ -986,14 +987,14 @@ mod tests {
         // Spoke heartbeat syncs redemption back to Hub idempotently -> Hub balance drops 45 -> 30
         let hb = build_spoke_heartbeat(&spoke);
         assert_eq!(hb.bank_redemptions.len(), 1);
-        let resp_after = handle_hub_heartbeat(&hub, hb).unwrap();
+        let resp_after = handle_hub_heartbeat(&hub, hb, None).unwrap();
         assert_eq!(resp_after.children[0].time_bank_mins, 30);
 
         // 4. Fleet Update All Outdated Devices: mark spoke as running an older version "0.6.0" -> UpdateAllDevices queues update for it
         let mut old_hb = build_spoke_heartbeat(&spoke);
         old_hb.version = "0.6.0".into();
         old_hb.maint_status.as_mut().expect("spoke reports maintenance status").pkg_manager = "pacman".into();
-        let _ = handle_hub_heartbeat(&hub, old_hb).unwrap();
+        let _ = handle_hub_heartbeat(&hub, old_hb, None).unwrap();
         match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
             Response::Ok { data: ResponseData::MaintBatch { jobs } } => {
                 assert!(jobs.iter().any(|j| j.device_id == "kid-laptop" && j.action == MaintAction::InstallPackage && j.package_name.as_deref() == Some("vesper")));
@@ -1128,7 +1129,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-        })
+        }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
 
@@ -1171,7 +1172,7 @@ mod tests {
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
             installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
 
         // Upstream publishes v99.0.0.
         let rel = hub.record_release_check(Some("99.0.0".into()), Some("https://example.invalid/v99".into()), Some("pkg.deusvult.dev".into()));
@@ -1213,7 +1214,7 @@ mod tests {
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
             installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].device_id, "kid-pc", "Spoke should be queued before Hub");
@@ -1226,7 +1227,7 @@ mod tests {
         // A laptop that was off is updated when it comes back, once, even with the Hub up to date.
         let check_in = |id: &str| handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
             device_id: id.into(), device_name: id.into(), version: "0.9.0".into(), maint_status: None, ..build_spoke_heartbeat(&make_state(15))
-        }).unwrap();
+        }, None).unwrap();
         check_in("late-pc");
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["late-pc"]);
@@ -1553,9 +1554,9 @@ mod tests {
         spoke.sync.device_id = "kid-laptop".into();
         enroll(&spoke, &admin, "alex", 2001, "Alex");
         enroll(&spoke, &admin, "maya", 2002, "Maya");
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         assert!(matches!(hub.handle_request(&admin, Request::RemoveChild { username: "maya".into() }), Response::Ok { .. }));
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         match spoke.handle_request(&admin, Request::ListChildren) {
             Response::Ok { data: ResponseData::Children { children } } => {
                 assert_eq!(children.len(), 1);
@@ -1598,8 +1599,8 @@ mod tests {
         enroll(&spoke_b, &admin, "alex", 1001, "Alex");
 
         // Sync rules to both Spokes.
-        apply_spoke_bundle(&spoke_a, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap()).unwrap();
-        apply_spoke_bundle(&spoke_b, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke_a, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke_b, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b), None).unwrap()).unwrap();
 
         // Play 40s of Game A on Spoke A using today's local date.
         let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
@@ -1613,8 +1614,8 @@ mod tests {
         assert!(game_a.signals.lock().unwrap().is_empty());
 
         // Spoke A heartbeats usage to Hub -> Hub pools and delivers to Spoke B.
-        let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
-        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap();
+        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b), None).unwrap();
         assert!(resp_b.children[0].other_devices_app_usage.iter().any(|u| u.app_key == "steam:100" && u.active_secs == 40));
         apply_spoke_bundle(&spoke_b, resp_b).unwrap();
 
@@ -1650,7 +1651,7 @@ mod tests {
         set_daily_limit(&hub, &admin, "alex", 60);
 
         // Initial Hub -> Spoke sync delivers parent_pin_hash and 60m daily limit.
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
 
         // 1. Exhaust 60m daily limit on Spoke -> tick locks session and emits LockOverlay.
         let today = Local::now().date_naive();
@@ -1680,19 +1681,19 @@ mod tests {
         let hb1 = build_spoke_heartbeat(&spoke);
         assert_eq!(hb1.pin_unlocks.len(), 1);
         let unlock_id = hb1.pin_unlocks[0].id.clone();
-        let resp1 = handle_hub_heartbeat(&hub, hb1.clone()).unwrap();
+        let resp1 = handle_hub_heartbeat(&hub, hb1.clone(), None).unwrap();
         assert_eq!(resp1.acked_pin_unlock_ids, vec![unlock_id.clone()]);
         apply_spoke_bundle(&spoke, resp1).unwrap();
 
         // Replaying the exact same heartbeat to Hub must be idempotent (no duplicate grants).
-        let resp_replay = handle_hub_heartbeat(&hub, hb1).unwrap();
+        let resp_replay = handle_hub_heartbeat(&hub, hb1, None).unwrap();
         assert_eq!(resp_replay.acked_pin_unlock_ids, vec![unlock_id]);
         apply_spoke_bundle(&spoke, resp_replay).unwrap();
 
         // Next heartbeat must have cleared the synced PIN unlock queue.
         let hb2 = build_spoke_heartbeat(&spoke);
         assert!(hb2.pin_unlocks.is_empty());
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, hb2).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, hb2, None).unwrap()).unwrap();
 
         // Both Hub and Spoke must show Alex allowed with 30m remaining (no duplicate bonus!).
         for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
@@ -1722,7 +1723,7 @@ mod tests {
             hub.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: Some(60) }),
             Response::Ok { .. }
         ));
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
                 assert!(!children[0].access.allowed);
@@ -1732,7 +1733,7 @@ mod tests {
         }
 
         // Capture a stale Hub response (as if an in-flight heartbeat or older Hub lacked pin_unlocks support).
-        let stale_hub_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+        let stale_hub_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
 
         while spoke_rx.try_recv().is_ok() {}
         assert!(matches!(
@@ -1765,7 +1766,7 @@ mod tests {
         }
 
         // Now complete real sync to Hub -> Hub clears manual_lock_until and persists grants.
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
             match node.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
                 Response::Ok { data: ResponseData::Status { children, .. } } => {
@@ -1781,7 +1782,7 @@ mod tests {
             hub.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: Some(45) }),
             Response::Ok { .. }
         ));
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
                 assert!(!children[0].access.allowed, "newer Hub manual lock must take effect on Spoke");
@@ -1852,7 +1853,7 @@ mod tests {
         ));
 
         // Sync to Spoke -> Alex is locked out for bedtime.
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         match spoke.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
                 assert!(!children[0].access.allowed);
@@ -1872,7 +1873,7 @@ mod tests {
             Response::Ok { data: ResponseData::PinUnlocked { .. } }
         ));
         for _ in 0..2 {
-            apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+            apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         }
         for (label, node) in [("hub", &hub), ("spoke", &spoke)] {
             match node.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1896,7 +1897,7 @@ mod tests {
             Response::Ok { data: ResponseData::PinUnlocked { grant } }
                 if grant.kind == GrantKind::AppUnlock && grant.target.as_deref() == Some("steam:440")
         ));
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
 
         let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
         let games = FakeProcessProvider::new(vec![
@@ -2014,7 +2015,7 @@ mod tests {
             enroll(s, &admin, "alex", 1001, "Alex");
         }
         let on = |s: &DaemonState| s.lock_store().get_bedtime_logout(1001);
-        let resp = || handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+        let resp = || handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
         assert!(!on(&hub));
         assert!(matches!(hub.handle_request(&admin, Request::SetBedtimeLogout { username: "alex".into(), enabled: true }), Response::Ok { .. }));
         apply_spoke_bundle(&spoke, resp()).unwrap();
@@ -2104,7 +2105,7 @@ mod tests {
         }
 
         // Sync Hub -> Spoke and verify unlimited daytime + bedtime + app & web rules survive sync.
-        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
 
         match spoke.handle_request(&kid, Request::GetStatus { username: None }) {
             Response::Ok { data: ResponseData::Status { children, .. } } => {
@@ -3196,7 +3197,7 @@ mod tests {
             pin_unlocks: vec![],
             local_ai_check: None,
         };
-        let _ = crate::sync::handle_hub_heartbeat(&hub, hb).unwrap();
+        let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
         let child = store.get_child_by_username("alex").unwrap().unwrap();
         let pooled = store.pooled_app_usage_on_date(&child, Local::now().date_naive(), &hub.sync.device_id).unwrap();
@@ -4060,7 +4061,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
         match hub.handle_request(&admin, Request::SyncStatus) {
@@ -4158,7 +4159,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
         let _ = handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
@@ -4183,7 +4184,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-        }).unwrap();
+        }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).
         let _ = hub.record_release_check(

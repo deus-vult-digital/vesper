@@ -3862,6 +3862,10 @@ impl DaemonState {
         let store = self.lock_store();
         match store.remove_sync_device(clean) {
             Ok(true) => {
+                // It must be paired again to come back, with its own key or the household one.
+                if let Err(e) = store.revoke_device_keys(clean, clean, Utc::now()) {
+                    return db_err(e);
+                }
                 let _ = store.append_audit(AuditSeverity::Info, &peer.username, "sync_device_removed", &format!("removed synced spoke device '{clean}'"));
                 Response::ok(ResponseData::SyncDeviceRemoved { device_id: clean.to_string() })
             }

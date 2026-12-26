@@ -1580,7 +1580,11 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller,
         }
         _ => None,
     };
-    match handle_hub_heartbeat(state, hb) {
+    let bound = match caller {
+        SyncCaller::DeviceKey(key) => Some(key.children.as_slice()),
+        SyncCaller::SharedKey => None,
+    };
+    match handle_hub_heartbeat(state, hb, bound) {
         Ok(mut resp) => {
             if let Some(children) = own_key_children {
                 resp.device_sync_key = state.issue_device_key(Some(&device_id), &device_name, &children, None).ok();

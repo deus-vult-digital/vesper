@@ -82,13 +82,33 @@ fn is_pin_unlock_relevant(u: &SpokePinUnlock, now: DateTime<Utc>) -> bool {
 
 /// Processes a spoke's heartbeat on the Hub: stores spoke device metadata,
 /// merges spoke usage and pending requests, and returns the authoritative policy bundle.
+/// Takes in what a device reports and builds its reply. `bound` lists the children a device with
+/// its own key enforces; `None` means the household key, which sees every child. A child the
+/// device reports but a parent has not confirmed for it gets its limits only, and what the device
+/// reports for that child (usage, requests, unlocks) is held back until then.
 pub fn handle_hub_heartbeat(
     state: &DaemonState,
-    req: SyncHeartbeatRequest,
+    mut req: SyncHeartbeatRequest,
+    bound: Option<&[String]>,
 ) -> Result<SyncHeartbeatResponse, String> {
     if req.device_id.trim().is_empty() || req.device_id.len() > 96 {
         return Err("invalid device_id".to_string());
     }
+    let reported: HashSet<String> = req
+        .usage_today
+        .iter()
+        .map(|u| u.username.clone())
+        .chain(req.local_users.iter().map(|u| u.username.clone()))
+        .chain(req.active_users.iter().cloned())
+        .collect();
+    let confirmed = |username: &str| bound.is_none_or(|b| b.iter().any(|c| c == username));
+    req.usage_today.retain(|u| confirmed(&u.username));
+    req.app_usage_today.retain(|u| confirmed(&u.username));
+    req.web_usage_today.retain(|u| confirmed(&u.username));
+    req.recent_web_visits.retain(|v| confirmed(&v.username));
+    req.pending_requests.retain(|r| confirmed(&r.username));
+    req.pin_unlocks.retain(|u| confirmed(&u.username));
+    req.bank_redemptions.retain(|r| confirmed(&r.username));
     let now = Utc::now();
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
@@ -507,6 +527,10 @@ pub fn handle_hub_heartbeat(
     let children = store.list_children().map_err(|e| e.to_string())?;
     let mut bundles = Vec::with_capacity(children.len());
     for child in children {
+        let full = confirmed(&child.username);
+        if !full && !reported.contains(&child.username) {
+            continue;
+        }
         if status_changed_uids.contains(&child.uid)
             && let Some(ev) = state.build_child_status_event(&store, &child)
         {
@@ -573,6 +597,11 @@ pub fn handle_hub_heartbeat(
             fun_time: store.get_fun_time(child.uid),
             fun_time_rule_ids: Vec::new(),
         };
+        if !full {
+            bundle.local_ai = Default::default();
+            bundle.has_pending_request = false;
+            bundle.request_cooldown = None;
+        }
         bundle.pack_fun_time(day);
         bundles.push(bundle);
     }
@@ -1237,9 +1266,9 @@ mod tests {
             .unwrap();
 
         let hb = build_spoke_heartbeat(&spoke);
-        let resp = handle_hub_heartbeat(&hub, hb.clone()).expect("hub heartbeat");
+        let resp = handle_hub_heartbeat(&hub, hb.clone(), None).expect("hub heartbeat");
         // Re-sending the same heartbeat is idempotent (no duplicate audit rows).
-        let _ = handle_hub_heartbeat(&hub, hb).expect("hub heartbeat replay");
+        let _ = handle_hub_heartbeat(&hub, hb, None).expect("hub heartbeat replay");
         apply_spoke_bundle(&spoke, resp).expect("apply spoke bundle");
 
         // Both Hub and Spoke now see 45m active today -> 15m remaining!
@@ -1330,7 +1359,7 @@ mod tests {
             .unwrap();
 
         let hb2 = build_spoke_heartbeat(&spoke);
-        let resp2 = handle_hub_heartbeat(&hub, hb2).expect("hub heartbeat 2");
+        let resp2 = handle_hub_heartbeat(&hub, hb2, None).expect("hub heartbeat 2");
         apply_spoke_bundle(&spoke, resp2).expect("apply spoke bundle 2");
 
         // Spoke received the normalized website rule from Hub
@@ -1429,7 +1458,7 @@ mod tests {
         let hb = build_spoke_heartbeat(&spoke);
         assert_eq!(hb.web_usage_today.len(), 125);
         assert_eq!(hb.recent_web_visits.len(), 200);
-        let _ = handle_hub_heartbeat(&hub, hb).expect("hub multi-kid heartbeat");
+        let _ = handle_hub_heartbeat(&hub, hb, None).expect("hub multi-kid heartbeat");
 
         for i in 1..=5u32 {
             let uname = format!("kid{i}");
@@ -1442,6 +1471,43 @@ mod tests {
                 other => panic!("unexpected web activity for {uname}: {other:?}"),
             }
         }
+    }
+
+    /// Every device saw every child's rules, usage and Local AI access.
+    #[test]
+    fn a_device_with_its_own_key_sees_only_its_own_children() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        spoke.sync.device_id = "laptop-a".into();
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let ai = vesper_common::protocol::ChildLocalAiPolicy { enabled: true, ..Default::default() };
+        for (i, name) in ["alex", "sam", "kim"].into_iter().enumerate() {
+            let uid = 2001 + i as u32;
+            hub.lock_store().add_child(uid, name, name).unwrap();
+            hub.lock_store().set_child_local_ai(uid, &ai).unwrap();
+            if name == "kim" { continue; }
+            spoke.lock_store().add_child(uid, name, name).unwrap();
+            let usage = vesper_common::protocol::WebDomainUsageDay {
+                date: today.clone(), domain: format!("{name}.example.org"), visits: 1, active_secs: 60,
+                last_url: format!("https://{name}.example.org/"), last_title: String::new(), last_visited_at: Some(Utc::now()),
+            };
+            spoke.lock_store().upsert_web_domain_usage(uid, &usage).unwrap();
+        }
+        let domains = |name: &str| match hub.handle_request(&admin, Request::GetWebActivity { username: name.into(), days: 7 }) {
+            Response::Ok { data: ResponseData::WebActivity { domains, .. } } => domains.len(),
+            other => panic!("{other:?}"),
+        };
+
+        let reply = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), Some(&["alex".to_string()])).unwrap();
+        let seen: Vec<(&str, bool)> = reply.children.iter().map(|b| (b.username.as_str(), b.local_ai.enabled)).collect();
+        assert_eq!(seen, [("alex", true), ("sam", false)], "a child the device reports gets limits only; others nothing");
+        assert_eq!((domains("alex"), domains("sam")), (1, 0), "what the device reports for an unconfirmed child is held back");
+
+        let reply = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
+        assert_eq!(reply.children.len(), 3, "the household key still sees every child");
+        assert_eq!(domains("sam"), 1);
     }
 
     #[test]
@@ -1502,7 +1568,7 @@ mod tests {
         // Heartbeat 1: requests sync to Hub and remain Pending on both sides.
         let hb1 = build_spoke_heartbeat(&spoke);
         assert_eq!(hb1.pending_requests.len(), 2);
-        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        let resp1 = handle_hub_heartbeat(&hub, hb1, None).unwrap();
         assert!(resp1.resolved_requests.is_empty());
         apply_spoke_bundle(&spoke, resp1).unwrap();
         assert_eq!(spoke.lock_store().pending_request_count(2001).unwrap(), 1);
@@ -1522,7 +1588,7 @@ mod tests {
         let mut rx = spoke.subscribe();
         let hb2 = build_spoke_heartbeat(&spoke);
         assert_eq!(hb2.pending_requests.len(), 2);
-        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        let resp2 = handle_hub_heartbeat(&hub, hb2, None).unwrap();
         assert_eq!(resp2.resolved_requests.len(), 2);
         apply_spoke_bundle(&spoke, resp2).unwrap();
 
@@ -1604,14 +1670,14 @@ mod tests {
         // First heartbeat caps at 5 jobs and Hub acks all 5 terminal jobs.
         let hb1 = build_spoke_heartbeat(&spoke);
         assert_eq!(hb1.maint_job_updates.len(), 5);
-        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        let resp1 = handle_hub_heartbeat(&hub, hb1, None).unwrap();
         assert_eq!(resp1.acked_maint_job_ids.len(), 5);
         apply_spoke_bundle(&spoke, resp1).unwrap();
 
         // Second heartbeat sends only the remaining 2 unacked jobs.
         let hb2 = build_spoke_heartbeat(&spoke);
         assert_eq!(hb2.maint_job_updates.len(), 2);
-        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        let resp2 = handle_hub_heartbeat(&hub, hb2, None).unwrap();
         assert_eq!(resp2.acked_maint_job_ids.len(), 2);
         apply_spoke_bundle(&spoke, resp2).unwrap();
 
@@ -1658,13 +1724,13 @@ mod tests {
 
         // Initial sync gives all three Spokes the 30m balance and schedule.
         for s in [&spoke_a, &spoke_b, &spoke_c] {
-            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s), None).unwrap();
             apply_spoke_bundle(s, resp).unwrap();
             assert_eq!(s.lock_store().get_time_bank_mins(2001).unwrap(), 30);
         }
 
         // 1. In-flight heartbeat race on Spoke A: capture stale response before kid redeems 15m.
-        let inflight_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        let inflight_resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap();
         assert!(matches!(
             spoke_a.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 15 }),
             Response::Ok { data: ResponseData::TimeBank { balance_mins: 15, .. } }
@@ -1678,7 +1744,7 @@ mod tests {
         // verifying Hub applies effective_screen_time_grant_mins (15 + 10 = 25m).
         let today = Local::now().date_naive();
         hub.lock_store().record_usage(1001, today, 70 * 60, 0).unwrap();
-        let resp_a2 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        let resp_a2 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap();
         assert_eq!(resp_a2.acked_bank_redemption_ids.len(), 1);
         apply_spoke_bundle(&spoke_a, resp_a2).unwrap();
         assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 15);
@@ -1692,7 +1758,7 @@ mod tests {
             spoke_b.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 30 }),
             Response::Ok { data: ResponseData::TimeBank { balance_mins: 0, .. } }
         ));
-        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        let resp_b = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b), None).unwrap();
         assert_eq!(resp_b.acked_bank_redemption_ids.len(), 1);
         apply_spoke_bundle(&spoke_b, resp_b).unwrap();
         assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 0);
@@ -1707,7 +1773,7 @@ mod tests {
             spoke_c.handle_request(&kid_peer, Request::RedeemTimeBank { username: None, minutes: 15 }),
             Response::Ok { data: ResponseData::TimeBank { balance_mins: 15, .. } }
         ));
-        let resp_c = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_c)).unwrap();
+        let resp_c = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_c), None).unwrap();
         assert_eq!(resp_c.acked_bank_redemption_ids.len(), 1);
         apply_spoke_bundle(&spoke_c, resp_c).unwrap();
         assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 0);
@@ -1729,7 +1795,7 @@ mod tests {
         assert!(matches!(spoke.handle_request(&parent, Request::SetParentPin { pin: "246810".into() }), Response::Ok { .. }));
         let mut events = hub.subscribe();
         let mut alerts = || {
-            handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+            handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
             std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|e| match e { Event::SecurityAlert { message, .. } => Some(message), _ => None })
                 .collect::<Vec<_>>()
@@ -1768,7 +1834,7 @@ mod tests {
             hub.lock_store().upsert_web_rule(1001, domain, WebRuleAction::Limit, mins, None).unwrap();
         }
         let sync = |spoke: &DaemonState| {
-            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke)).unwrap();
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke), None).unwrap();
             apply_spoke_bundle(spoke, resp).unwrap();
         };
         let today = Local::now().date_naive();
@@ -1794,7 +1860,7 @@ mod tests {
         drop(store);
 
         // An older laptop does not know the Fun time fields, and an older Hub does not send them.
-        let mut reply = serde_json::to_value(handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old)).unwrap()).unwrap();
+        let mut reply = serde_json::to_value(handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old), None).unwrap()).unwrap();
         let child = reply["children"][0].as_object_mut().unwrap();
         assert!(child.remove("fun_time").is_some() && child.remove("fun_time_rule_ids").is_some());
         apply_spoke_bundle(&old, serde_json::from_value(reply).unwrap()).unwrap();
@@ -1821,7 +1887,7 @@ mod tests {
         for (version, rules) in [("0.15.2", 1), ("0.16.0", 3), (env!("CARGO_PKG_VERSION"), 3)] {
             let mut beat = build_spoke_heartbeat(&spoke);
             beat.version = version.into();
-            assert_eq!(handle_hub_heartbeat(&hub, beat).unwrap().children[0].app_rules.len(), rules, "{version}");
+            assert_eq!(handle_hub_heartbeat(&hub, beat, None).unwrap().children[0].app_rules.len(), rules, "{version}");
         }
     }
 
@@ -1840,7 +1906,7 @@ mod tests {
         hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
         hub.lock_store().set_schedules(1001, &sched).unwrap();
         hub.lock_store().set_time_bank_mins(1001, 30).unwrap();
-        let sync = || apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap()).unwrap();
+        let sync = || apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
         sync();
 
         // Offline: use the 60 minute limit, redeem 30 minutes and play 25 of them.
@@ -1904,7 +1970,7 @@ mod tests {
 
         // Initial sync so both Spokes have the 60m schedule and pooled 60m usage.
         for s in [&spoke_a, &spoke_b] {
-            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s), None).unwrap();
             apply_spoke_bundle(s, resp).unwrap();
         }
 
@@ -1949,7 +2015,7 @@ mod tests {
         };
 
         // 3. Spoke A syncs first -> Hub accepts req1.
-        let resp_a1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        let resp_a1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap();
         assert!(resp_a1.children[0].has_pending_request);
         apply_spoke_bundle(&spoke_a, resp_a1).unwrap();
 
@@ -1969,7 +2035,7 @@ mod tests {
 
         // 4. Spoke B syncs next -> Hub REJECTS duplicate req2, returns Expired resolution, and
         //    sets has_pending_request=true on Spoke B so Spoke B also blocks further requests!
-        let resp_b1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        let resp_b1 = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b), None).unwrap();
         assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
         assert!(hub.lock_store().get_request(&req2_id).unwrap().is_none());
         assert!(resp_b1.resolved_requests.iter().any(|r| {
@@ -2007,7 +2073,7 @@ mod tests {
             Response::Ok { .. }
         ));
         for s in [&spoke_a, &spoke_b] {
-            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s)).unwrap();
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(s), None).unwrap();
             assert!(!resp.children[0].has_pending_request);
             assert!(resp.children[0].request_cooldown.is_some());
             apply_spoke_bundle(s, resp).unwrap();
@@ -2053,7 +2119,7 @@ mod tests {
             resolved_at: None,
             resolved_by: None,
         });
-        let forged_resp = handle_hub_heartbeat(&hub, forged_hb).unwrap();
+        let forged_resp = handle_hub_heartbeat(&hub, forged_hb, None).unwrap();
         assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 0);
         assert!(forged_resp.resolved_requests.iter().any(|r| {
             r.id == "forged-during-cooldown" && r.status == RequestStatus::Expired
@@ -2073,7 +2139,7 @@ mod tests {
             Response::Ok { data: ResponseData::Request(r) } => r.id,
             other => panic!("expected request at 10m remaining on Spoke A, got {other:?}"),
         };
-        let resp_a_after = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a)).unwrap();
+        let resp_a_after = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_a), None).unwrap();
         assert!(resp_a_after.resolved_requests.is_empty());
         assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
         assert!(hub.lock_store().get_request(&req3_id).unwrap().is_some());
@@ -2090,7 +2156,7 @@ mod tests {
             ),
             Response::Ok { .. }
         ));
-        let resp_b_unlock = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b)).unwrap();
+        let resp_b_unlock = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke_b), None).unwrap();
         let synced_cd = resp_b_unlock.children[0]
             .request_cooldown
             .as_ref()
@@ -2145,7 +2211,7 @@ mod tests {
                 resolved_by: None,
             },
         ];
-        let multi_resp = handle_hub_heartbeat(&hub, multi_hb).unwrap();
+        let multi_resp = handle_hub_heartbeat(&hub, multi_hb, None).unwrap();
         assert_eq!(hub.lock_store().pending_request_count(1001).unwrap(), 1);
         assert!(hub.lock_store().get_request("burst-1").unwrap().is_some());
         assert!(hub.lock_store().get_request("burst-2").unwrap().is_none());
@@ -2228,7 +2294,7 @@ mod tests {
 
         // Before enabling any child, Hub heartbeat must NOT send the host key to Spokes.
         let hb0 = build_spoke_heartbeat(&spoke);
-        let resp0 = handle_hub_heartbeat(&hub, hb0).unwrap();
+        let resp0 = handle_hub_heartbeat(&hub, hb0, None).unwrap();
         assert!(resp0.local_ai_host.is_none());
 
         // Enable only Alex (restricted to qwen3.8-27b-gufo); Maya stays disabled.
@@ -2248,7 +2314,7 @@ mod tests {
 
         // Sync Hub -> Spoke: now Linux Spoke receives the host bundle + per-child policy.
         let hb1 = build_spoke_heartbeat(&spoke);
-        let resp1 = handle_hub_heartbeat(&hub, hb1).unwrap();
+        let resp1 = handle_hub_heartbeat(&hub, hb1, None).unwrap();
         assert!(resp1.local_ai_host.is_some());
 
         // Non-Linux (Android) Spokes must NEVER receive the Omarchy host API key.
@@ -2256,7 +2322,7 @@ mod tests {
         hb_android.device_id = "tablet-android-1".into();
         hb_android.device_name = "Alex Tablet".into();
         hb_android.platform = DevicePlatform::Android;
-        let resp_android = handle_hub_heartbeat(&hub, hb_android).unwrap();
+        let resp_android = handle_hub_heartbeat(&hub, hb_android, None).unwrap();
         assert!(resp_android.local_ai_host.is_none(), "Android Spokes must not receive Omarchy Local AI host key");
 
         apply_spoke_bundle(&spoke, resp1).unwrap();
@@ -2319,7 +2385,7 @@ mod tests {
             },
         );
         let hb2 = build_spoke_heartbeat(&spoke);
-        let resp2 = handle_hub_heartbeat(&hub, hb2).unwrap();
+        let resp2 = handle_hub_heartbeat(&hub, hb2, None).unwrap();
         assert!(resp2.local_ai_host.is_none());
         apply_spoke_bundle(&spoke, resp2).unwrap();
         assert!(spoke.lock_store().get_local_ai_host().unwrap().is_none());
@@ -2350,7 +2416,7 @@ mod tests {
         };
         // Neither child has any usage today, so an idle child must still count as enrolled.
         let has_key_after_sync = |spoke: &DaemonState| {
-            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke)).unwrap();
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke), None).unwrap();
             apply_spoke_bundle(spoke, resp).unwrap();
             spoke.lock_store().get_local_ai_host().unwrap().is_some()
         };
