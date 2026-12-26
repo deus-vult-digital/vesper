@@ -3,11 +3,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
@@ -26,6 +28,10 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_SYNC_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Per address, so one device on the Wi-Fi cannot shut parents and syncing laptops out.
+const MAX_TCP_CONNECTIONS_PER_ADDRESS: usize = 64;
+/// Leaves most of vesperd's file descriptors (`LimitNOFILE`) for watching sessions and programs.
+const MAX_TCP_CONNECTIONS: usize = 1024;
 const SESSION_COOKIE_NAME: &str = "vesper_session";
 
 const ASSET_INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -75,6 +81,30 @@ fn spawn_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tokio::spawn(async move { handle_http_connection(stream, transport, st, cfg).await });
 }
 
+/// Open TCP connections per address. An address is dropped once its last connection closes.
+#[derive(Default)]
+struct TcpSlots(HashMap<IpAddr, Arc<Semaphore>>);
+
+impl TcpSlots {
+    fn spawn(&mut self, stream: TcpStream, addr: IpAddr, state: &Arc<DaemonState>, config: &Arc<WebConfig>) {
+        self.0.retain(|_, s| s.available_permits() < MAX_TCP_CONNECTIONS_PER_ADDRESS);
+        let open: usize = self.0.values().map(|s| MAX_TCP_CONNECTIONS_PER_ADDRESS - s.available_permits()).sum();
+        let slots = self.0.entry(addr).or_insert_with(|| Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS_PER_ADDRESS)));
+        let slot = match Arc::clone(slots).try_acquire_owned() {
+            Ok(slot) if open < MAX_TCP_CONNECTIONS => slot,
+            _ => {
+                debug!(%addr, "too many TCP web connections");
+                return;
+            }
+        };
+        let (st, cfg) = (Arc::clone(state), Arc::clone(config));
+        tokio::spawn(async move {
+            handle_http_connection(stream, WebTransport::Tcp, st, cfg).await;
+            drop(slot);
+        });
+    }
+}
+
 pub async fn serve_web(listener: UnixListener, state: Arc<DaemonState>, config: Arc<WebConfig>) {
     loop {
         match listener.accept().await {
@@ -90,9 +120,10 @@ pub async fn serve_tcp_listener(
     state: Arc<DaemonState>,
     config: Arc<WebConfig>,
 ) {
+    let mut slots = TcpSlots::default();
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => spawn_conn(stream, WebTransport::Tcp, &state, &config),
+            Ok((stream, addr)) => slots.spawn(stream, addr.ip(), &state, &config),
             Err(e) => warn!("TCP web accept error: {e}"),
         }
     }
@@ -102,6 +133,7 @@ pub async fn serve_tcp_listener(
 /// hot-rebinding automatically whenever the parent toggles LAN access in Setup.
 pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
     let mut reload_rx = state.subscribe_tcp_web_reload();
+    let mut slots = TcpSlots::default();
     loop {
         let (lan_enabled, port) = *reload_rx.borrow_and_update();
         let bind_addr = format!("{}:{port}", if lan_enabled { "0.0.0.0" } else { "127.0.0.1" });
@@ -122,7 +154,7 @@ pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => spawn_conn(stream, WebTransport::Tcp, &state, &config),
+                    Ok((stream, addr)) => slots.spawn(stream, addr.ip(), &state, &config),
                     Err(e) => warn!("TCP web accept error: {e}"),
                 },
                 changed = reload_rx.changed() => {
@@ -137,12 +169,57 @@ pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
     }
 }
 
+struct HttpHead {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    content_len: usize,
+}
+
 struct HttpRequest {
     method: String,
     path: String,
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+impl HttpHead {
+    fn into_request(self, body: Vec<u8>) -> HttpRequest {
+        HttpRequest {
+            method: self.method,
+            path: self.path,
+            query: self.query,
+            headers: self.headers,
+            body,
+        }
+    }
+}
+
+async fn finish_body<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    write_half: &mut W,
+    head: HttpHead,
+    max_body: usize,
+) -> Option<HttpRequest> {
+    let content_len = head.content_len;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_http_body(reader, content_len, max_body),
+    )
+    .await
+    {
+        Ok(Ok(body)) => Some(head.into_request(body)),
+        Ok(Err((status, msg))) => {
+            let _ = write_json(write_half, status, &json!({ "error": msg }), None).await;
+            None
+        }
+        Err(_) => {
+            let _ = write_json(write_half, 408, &json!({ "error": "request timeout" }), None).await;
+            None
+        }
+    }
 }
 
 async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -154,13 +231,13 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let req = match tokio::time::timeout(
+    let head = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        read_http_request(&mut reader),
+        read_http_head(&mut reader),
     )
     .await
     {
-        Ok(Ok(Some(r))) => r,
+        Ok(Ok(Some(h))) => h,
         Ok(Ok(None)) => return,
         Ok(Err((status, msg))) => {
             let _ = write_json(&mut write_half, status, &json!({ "error": msg }), None).await;
@@ -172,8 +249,15 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // Machine-to-machine spoke sync heartbeat (constant-time Bearer token auth).
-    if req.method == "POST" && req.path == "/api/sync/heartbeat" {
+    // Machine-to-machine spoke sync heartbeat: verify Bearer token BEFORE reading up to 2 MiB body.
+    if head.method == "POST" && head.path == "/api/sync/heartbeat" {
+        if let Err((status, payload)) = authorize_sync_headers(&head.headers, &state) {
+            let _ = write_json(&mut write_half, status, &payload, None).await;
+            return;
+        }
+        let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_SYNC_HTTP_BODY_BYTES).await else {
+            return;
+        };
         let (status, payload) = handle_sync_http(&req, &state);
         let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
@@ -181,13 +265,16 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     // Machine-to-machine unclaimed Spoke discovery & on-demand 6-digit code pairing endpoints.
     if matches!(
-        req.path.as_str(),
+        head.path.as_str(),
         "/api/pair/hub"
             | "/api/pair/announce"
             | "/api/pair/poll"
             | "/api/pair/local-accept"
             | "/api/pair/local-reject"
     ) {
+        let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_HTTP_BODY_BYTES).await else {
+            return;
+        };
         let (status, payload) = handle_pair_public_http(&req, &state);
         let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
@@ -195,33 +282,37 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     // On TCP transport, serve static PWA assets before auth so the Sign-In gate renders cleanly.
     if transport == WebTransport::Tcp
-        && matches!(req.method.as_str(), "GET" | "HEAD")
-        && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
+        && matches!(head.method.as_str(), "GET" | "HEAD")
+        && try_serve_static(&mut write_half, &head.path, head.method == "HEAD").await
     {
         return;
     }
 
     // Reject CORS preflight requests explicitly without Access-Control-Allow-* headers.
-    if req.method == "OPTIONS" {
+    if head.method == "OPTIONS" {
         let _ = write_json(&mut write_half, 405, &json!({ "error": "method not allowed" }), None).await;
         return;
     }
 
     // Protect all state-changing Guardian Console and auth requests against cross-site CSRF
     // (critical on Tailscale Serve UnixSocket where identity comes from proxy headers, not SameSite cookies).
-    if !matches!(req.method.as_str(), "GET" | "HEAD")
-        && let Err((status, payload)) = validate_csrf(&req, transport)
+    if !matches!(head.method.as_str(), "GET" | "HEAD")
+        && let Err((status, payload)) = validate_csrf(&head.method, &head.path, &head.headers, transport)
     {
         let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
 
-    if req.path.starts_with("/api/auth/") {
+    if head.path.starts_with("/api/auth/") {
+        let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_HTTP_BODY_BYTES).await else {
+            return;
+        };
         handle_auth_endpoint(&mut write_half, &req, transport, &state, &config).await;
         return;
     }
 
-    let (parent_actor, admin_prefix, auth_mode) = match authenticate_request(&req, transport, &state, &config) {
+    // Authenticate BEFORE reading request bodies (prevents unauthenticated 64 MiB snapshot uploads).
+    let (parent_actor, admin_prefix, auth_mode) = match authenticate_headers(&head.headers, transport, &state, &config) {
         Ok(v) => v,
         Err((status, payload)) => {
             let _ = write_json(&mut write_half, status, &payload, None).await;
@@ -229,20 +320,30 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    debug!(method = %req.method, path = %req.path, actor = %parent_actor, "web request");
+    debug!(method = %head.method, path = %head.path, actor = %parent_actor, "web request");
 
-    if req.method == "GET" && req.path == "/api/events" {
-        let signed_in = || authenticate_request(&req, transport, &state, &config).is_ok();
+    if head.method == "GET" && head.path == "/api/events" {
+        let headers = head.headers;
+        let signed_in = || authenticate_headers(&headers, transport, &state, &config).is_ok();
         handle_sse(&mut write_half, &state, signed_in).await;
         return;
     }
 
     if transport == WebTransport::UnixSocket
-        && matches!(req.method.as_str(), "GET" | "HEAD")
-        && try_serve_static(&mut write_half, &req.path, req.method == "HEAD").await
+        && matches!(head.method.as_str(), "GET" | "HEAD")
+        && try_serve_static(&mut write_half, &head.path, head.method == "HEAD").await
     {
         return;
     }
+
+    let max_body = if head.method == "POST" && head.path == "/api/hub/snapshot" {
+        MAX_SNAPSHOT_HTTP_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    let Some(req) = finish_body(&mut reader, &mut write_half, head, max_body).await else {
+        return;
+    };
 
     let admin = PeerIdentity::synthetic(0, format!("{admin_prefix}:{parent_actor}"), true);
 
@@ -318,16 +419,15 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = write_json(&mut write_half, status, &payload, None).await;
 }
 
-fn authenticate_request(
-    req: &HttpRequest,
+fn authenticate_headers(
+    headers: &HashMap<String, String>,
     transport: WebTransport,
     state: &DaemonState,
     config: &WebConfig,
 ) -> Result<(String, &'static str, &'static str), (u16, Value)> {
     // Revocable per-device Guardian API token (valid on both Tailscale and LAN transports;
     // completely separate from kid Spoke `sync_token`, which is never stored in `guardian_tokens`).
-    if let Some(bearer) = req
-        .headers
+    if let Some(bearer) = headers
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
@@ -346,12 +446,12 @@ fn authenticate_request(
         WebTransport::UnixSocket => {
             let owner_login = state.get_owner().and_then(|o| o.tailscale_login);
             let co_guardians = state.get_co_guardians();
-            authenticate_tailscale_parent(&req.headers, config, owner_login.as_deref(), &co_guardians)
+            authenticate_tailscale_parent(headers, config, owner_login.as_deref(), &co_guardians)
                 .map(|actor| (actor, "tailscale", "tailscale"))
                 .map_err(|msg| (403, json!({ "error": msg })))
         }
         WebTransport::Tcp => {
-            if let Some(cookie) = extract_cookie(&req.headers, SESSION_COOKIE_NAME)
+            if let Some(cookie) = extract_cookie(headers, SESSION_COOKIE_NAME)
                 && let Some(actor) = state.validate_web_session(&cookie)
             {
                 Ok((actor, "local", "cookie"))
@@ -522,7 +622,7 @@ async fn handle_auth_endpoint<W: AsyncWrite + Unpin>(
         ("GET", "/api/auth/status") => {
             let setup = state.build_setup_status();
             let mode = if transport == WebTransport::UnixSocket { "tailscale" } else { "cookie" };
-            let actor = authenticate_request(req, transport, state, config).ok().map(|(a, _, _)| a);
+            let actor = authenticate_headers(&req.headers, transport, state, config).ok().map(|(a, _, _)| a);
             let _ = write_json(
                 w,
                 200,
@@ -608,16 +708,21 @@ fn normalize_host_port(raw: &str, scheme: &str) -> String {
     lower
 }
 
-fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16, Value)> {
+fn validate_csrf(
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    transport: WebTransport,
+) -> Result<(), (u16, Value)> {
     // 1. Fetch Metadata: reject any browser request explicitly marked non-same-origin.
-    if let Some(sfs) = req.headers.get("sec-fetch-site")
+    if let Some(sfs) = headers.get("sec-fetch-site")
         && !sfs.trim().eq_ignore_ascii_case("same-origin")
     {
         return Err((403, json!({ "error": "cross-site request blocked" })));
     }
 
     // 2. Origin header: when present, must strictly match the effective request host (and forwarded proto).
-    if let Some(raw_origin) = req.headers.get("origin") {
+    if let Some(raw_origin) = headers.get("origin") {
         let origin = raw_origin.trim();
         let Some((scheme, authority)) = origin.split_once("://") else {
             return Err((403, json!({ "error": "cross-origin request blocked" })));
@@ -630,8 +735,7 @@ fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16,
             return Err((403, json!({ "error": "cross-origin request blocked" })));
         }
         if transport == WebTransport::UnixSocket
-            && let Some(proto) = req
-                .headers
+            && let Some(proto) = headers
                 .get("x-forwarded-proto")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
@@ -642,14 +746,13 @@ fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16,
         // `tailscale serve` rewrites `Host` to `localhost` on Unix sockets and puts the external
         // Tailnet host in `X-Forwarded-Host` (`ipn/ipnlocal/serve.go`). On unproxied TCP, trust only `Host`.
         let expected_host = match transport {
-            WebTransport::UnixSocket => req
-                .headers
+            WebTransport::UnixSocket => headers
                 .get("x-forwarded-host")
                 .and_then(|v| v.split(',').next())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| req.headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty())),
-            WebTransport::Tcp => req.headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty()),
+                .or_else(|| headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty())),
+            WebTransport::Tcp => headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty()),
         };
         let Some(expected_host) = expected_host else {
             return Err((403, json!({ "error": "cross-origin request blocked: missing Host" })));
@@ -662,21 +765,20 @@ fn validate_csrf(req: &HttpRequest, transport: WebTransport) -> Result<(), (u16,
     // 3. Enforce non-simple `Content-Type: application/json` on body-bearing mutations so browsers
     //    cannot issue CORS-safelisted `text/plain`, form-encoded, or headerless `POST` requests
     //    without triggering a blocked CORS preflight.
-    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
-        let ct = req
-            .headers
+    if matches!(method, "POST" | "PUT" | "PATCH") {
+        let ct = headers
             .get("content-type")
             .and_then(|v| v.split(';').next())
             .map(str::trim)
             .unwrap_or("");
-        let allowed_ct = if req.path == "/api/hub/snapshot" {
+        let allowed_ct = if path == "/api/hub/snapshot" {
             ct.eq_ignore_ascii_case("application/octet-stream")
                 || ct.eq_ignore_ascii_case("application/vnd.sqlite3")
         } else {
             ct.eq_ignore_ascii_case("application/json")
         };
         if !allowed_ct {
-            let expected = if req.path == "/api/hub/snapshot" {
+            let expected = if path == "/api/hub/snapshot" {
                 "application/octet-stream or application/vnd.sqlite3"
             } else {
                 "application/json"
@@ -1274,17 +1376,21 @@ fn handle_pair_public_http(req: &HttpRequest, state: &DaemonState) -> (u16, Valu
     }
 }
 
-fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
+fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState) -> Result<(), (u16, Value)> {
     if state.effective_sync_role() != SyncRole::Hub {
-        return (403, json!({ "error": "this vesperd instance is not configured as a sync hub" }));
+        return Err((403, json!({ "error": "this vesperd instance is not configured as a sync hub" })));
     }
     let Some(expected) = state.effective_sync_token() else {
-        return (403, json!({ "error": "hub sync token is not configured" }));
+        return Err((403, json!({ "error": "hub sync token is not configured" })));
     };
-    let provided = req.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
+    let provided = headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
     if !constant_time_eq(provided, &expected) {
-        return (403, json!({ "error": "invalid sync bearer token" }));
+        return Err((403, json!({ "error": "invalid sync bearer token" })));
     }
+    Ok(())
+}
+
+fn handle_sync_http(req: &HttpRequest, state: &DaemonState) -> (u16, Value) {
     let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
         Err(e) => return (400, json!({ "error": e })),
@@ -1334,16 +1440,48 @@ fn response_to_http(resp: Response) -> (u16, Value) {
     }
 }
 
-async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+async fn read_bounded_http_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
-) -> Result<Option<HttpRequest>, (u16, String)> {
-    let mut request_line = String::new();
-    let mut header_bytes = reader.read_line(&mut request_line).await.map_err(|e| (400, format!("read error: {e}")))?;
+    max_bytes: usize,
+) -> Result<(usize, String), (u16, String)> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| (400, format!("read error: {e}")))?;
+        if available.is_empty() {
+            let line = String::from_utf8(buf)
+                .map_err(|_| (400, "invalid UTF-8 in HTTP headers".to_string()))?;
+            return Ok((line.len(), line));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err((431, "request headers too large".to_string()));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let len = buf.len();
+            let line = String::from_utf8(buf)
+                .map_err(|_| (400, "invalid UTF-8 in HTTP headers".to_string()))?;
+            return Ok((len, line));
+        }
+        let len = available.len();
+        if buf.len() + len > max_bytes {
+            return Err((431, "request headers too large".to_string()));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+async fn read_http_head<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<HttpHead>, (u16, String)> {
+    let (mut header_bytes, request_line) = read_bounded_http_line(reader, MAX_HTTP_HEADER_BYTES).await?;
     if header_bytes == 0 {
         return Ok(None);
-    }
-    if header_bytes > MAX_HTTP_HEADER_BYTES {
-        return Err((431, "request headers too large".to_string()));
     }
 
     let mut parts = request_line.split_whitespace();
@@ -1359,15 +1497,15 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
 
     let mut headers = HashMap::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await.map_err(|e| (400, format!("header read error: {e}")))?;
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err((431, "request headers too large".to_string()));
+        }
+        let (read, line) = read_bounded_http_line(reader, remaining).await?;
         if read == 0 {
             break;
         }
         header_bytes += read;
-        if header_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err((431, "request headers too large".to_string()));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -1378,13 +1516,14 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 
     let content_len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let max_body = if path == "/api/hub/snapshot" {
-        MAX_SNAPSHOT_HTTP_BODY_BYTES
-    } else if path == "/api/sync/heartbeat" {
-        MAX_SYNC_HTTP_BODY_BYTES
-    } else {
-        MAX_HTTP_BODY_BYTES
-    };
+    Ok(Some(HttpHead { method, path, query, headers, content_len }))
+}
+
+async fn read_http_body<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    content_len: usize,
+    max_body: usize,
+) -> Result<Vec<u8>, (u16, String)> {
     if content_len > max_body {
         return Err((413, "request body exceeds limit".to_string()));
     }
@@ -1392,7 +1531,7 @@ async fn read_http_request<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if content_len > 0 {
         reader.read_exact(&mut body).await.map_err(|e| (400, format!("body read error: {e}")))?;
     }
-    Ok(Some(HttpRequest { method, path, query, headers, body }))
+    Ok(body)
 }
 
 fn status_reason(code: u16) -> &'static str {

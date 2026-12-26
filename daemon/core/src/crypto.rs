@@ -343,7 +343,7 @@ pub fn open_pairing_grant(
 
 pub fn hex_decode(raw: &str) -> Option<Vec<u8>> {
     let s = raw.trim();
-    if !s.len().is_multiple_of(2) {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -396,5 +396,12 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        assert_eq!(hex_decode("éé"), None);
+        assert_eq!(hex_decode("0a😀"), None);
+        assert_eq!(hex_decode("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
     }
 }

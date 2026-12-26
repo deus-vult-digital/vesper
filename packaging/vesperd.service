@@ -15,6 +15,7 @@ Restart=on-failure
 RestartSec=3
 
 # Hardening (keeps root access needed for loginctl, /proc inspection, kill, nftables, and 0600 sockets)
+LimitNOFILE=4096
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

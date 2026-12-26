@@ -3899,4 +3899,185 @@ mod tests {
             other => panic!("unexpected final UpdateAllDevices response: {other:?}"),
         }
     }
+
+    #[test]
+    fn concurrent_web_pin_attempts_cannot_bypass_three_strike_lockout() {
+        let state = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetParentPin { pin: "847291".into() }),
+            Response::Ok { .. }
+        ));
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let st = Arc::clone(&state);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                st.verify_web_pin_login(&format!("00000{i}"))
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let non_rate_limited = results
+            .iter()
+            .filter(|r| matches!(r, Err((401, _))))
+            .count();
+        let rate_limited = results
+            .iter()
+            .filter(|r| matches!(r, Err((429, _))))
+            .count();
+        let recorded_failures = state
+            .lock_store()
+            .recent_audit(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.action == "web_pin_failed")
+            .count();
+        assert!(
+            non_rate_limited == 2 && rate_limited == 6 && recorded_failures == 3,
+            "only 3 guesses should be verified before cooldown blocks the rest; got 401={non_rate_limited}, 429={rate_limited}, recorded_failures={recorded_failures}"
+        );
+    }
+
+    #[test]
+    fn claim_owner_with_pin_revokes_existing_web_sessions() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        assert!(matches!(
+            state.handle_request(&admin, Request::SetParentPin { pin: "1111".into() }),
+            Response::Ok { .. }
+        ));
+        let (session, _) = state.verify_web_pin_login("1111").expect("initial pin login");
+        assert!(state.validate_web_session(&session).is_some());
+
+        assert!(matches!(
+            state.handle_request(
+                &admin,
+                Request::ClaimOwner {
+                    display_name: Some("Parent".into()),
+                    tailscale_login: None,
+                    pin: Some("2222".into()),
+                    enable_tailscale: false,
+                    https_port: 8443,
+                }
+            ),
+            Response::Ok { .. }
+        ));
+        assert!(
+            state.validate_web_session(&session).is_none(),
+            "existing web sessions must be revoked when ClaimOwner sets a new PIN"
+        );
+    }
+
+    #[test]
+    fn unenrolled_or_idle_caller_cannot_forge_remote_session_end_audit() {
+        let state = make_state(15);
+        let stranger = PeerIdentity::synthetic(2002, "stranger", false);
+        let resp = state.handle_request(
+            &stranger,
+            Request::RemoteSessionEnd {
+                guardian_name: "FakeGuardian".into(),
+                peer: Some("10.0.0.9".into()),
+            },
+        );
+        assert!(
+            matches!(resp, Response::Error { code: ErrorCode::Forbidden, .. }),
+            "unenrolled user must not record remote_session_ended: {resp:?}"
+        );
+        let audit = state.lock_store().recent_audit(20).unwrap();
+        assert!(
+            !audit.iter().any(|e| e.action == "remote_session_ended"),
+            "no fake remote_session_ended audit row should be recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_snapshot_upload_is_rejected_before_reading_large_body() {
+        let hub = Arc::new(make_state(15));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Claims 50 MB body with no auth and never sends body bytes.
+        let req = "POST /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/vnd.sqlite3\r\nContent-Length: 50000000\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_to_end(&mut resp)).await;
+        let text = match read_res {
+            Ok(Ok(_)) => String::from_utf8_lossy(&resp).into_owned(),
+            other => panic!("server blocked waiting for unauthenticated 50 MB body instead of rejecting immediately: {other:?}"),
+        };
+        assert!(
+            text.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected immediate 401 Unauthorized, got: {text}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_single_header_line_without_newline_is_rejected_immediately() {
+        let hub = Arc::new(make_state(15));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let huge = format!("GET / HTTP/1.1\r\nX-Pad: {}", "A".repeat(17 * 1024));
+        let _ = stream.write_all(huge.as_bytes()).await;
+        let mut resp = vec![0u8; 512];
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut resp)).await;
+        let text = match read_res {
+            Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&resp[..n]).into_owned(),
+            other => panic!("server kept buffering oversized header without newline: {other:?}"),
+        };
+        assert!(
+            text.starts_with("HTTP/1.1 431"),
+            "expected immediate 431 Too Large, got: {text}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn one_device_holding_connections_does_not_shut_out_others() {
+        let hub = Arc::new(make_state(15));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(
+            listener,
+            Arc::clone(&hub),
+            Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false }),
+        ));
+
+        let mut held = Vec::new();
+        for _ in 0..80 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.9:0".parse().unwrap()).unwrap();
+            held.push(socket.connect(addr).await.unwrap());
+        }
+        let resp = raw_tcp_http(addr, "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "another device must still be served, got: {resp}");
+
+        let mut closed = 0usize;
+        for c in &mut held {
+            let mut byte = [0u8; 1];
+            if tokio::time::timeout(std::time::Duration::from_millis(20), c.read(&mut byte)).await.is_ok() {
+                closed += 1;
+            }
+        }
+        assert_eq!(closed, 16, "one address may hold 64 connections");
+        srv.abort();
+    }
 }

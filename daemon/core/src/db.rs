@@ -37,7 +37,7 @@ pub enum DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
-const PIN_ESCALATION_WINDOW_SECS: i64 = 5 * 60;
+const PIN_ESCALATION_WINDOW_SECS: i64 = 15 * 60;
 const PIN_ESCALATION_THRESHOLD: usize = 3;
 
 const CHILD_COLS: &str = "uid, username, display_name, enabled, manual_lock_until, created_at";
@@ -1697,11 +1697,23 @@ impl Store {
 
     pub fn recent_spoke_activity_events(&self, device_id: &str, limit: u32) -> DbResult<Vec<SyncedAuditEvent>> {
         let dev = device_id.to_string();
+        let lim = i64::from(limit.clamp(1, 50));
+        let severe_lim = (lim / 4).max(1);
+        let rest_lim = (lim - severe_lim).max(0);
         self.query_vec(
-            "SELECT id, timestamp, severity, actor, action, details FROM audit_log
-             WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted')
-             ORDER BY id DESC LIMIT ?1",
-            params![i64::from(limit.clamp(1, 50))],
+            "SELECT id, timestamp, severity, actor, action, details FROM (
+                SELECT id, timestamp, severity, actor, action, details FROM audit_log
+                WHERE action = 'pin_unlock_failed' AND severity = '\"severe\"'
+                ORDER BY id DESC LIMIT ?1
+             )
+             UNION
+             SELECT id, timestamp, severity, actor, action, details FROM (
+                SELECT id, timestamp, severity, actor, action, details FROM audit_log
+                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted')
+                ORDER BY id DESC LIMIT ?2
+             )
+             ORDER BY id DESC",
+            params![severe_lim, rest_lim],
             |r| {
                 let id: i64 = r.get(0)?;
                 Ok(SyncedAuditEvent {
@@ -2562,5 +2574,51 @@ mod tests {
             assert_eq!(old.device_id("omarchy").unwrap(), "omarchy");
             assert_eq!(old.device_id("renamed").unwrap(), "renamed");
         }
+    }
+
+    #[test]
+    fn escalated_pin_lockout_holds_for_full_480s_cooldown() {
+        let store = Store::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        // 7 failures escalate cooldown to 480s (30 * 2^4).
+        let mut last = t0;
+        for i in 0..7 {
+            last = t0 + Duration::seconds(i * 10);
+            let o = store.record_pin_failure(1001, last).unwrap();
+            if i == 6 {
+                assert_eq!(o.cooldown_secs, 480);
+            }
+        }
+        // At +310s after the 7th failure, 170s of the 480s cooldown must still remain.
+        let rem = store.pin_cooldown_remaining_secs(1001, last + Duration::seconds(310)).unwrap();
+        assert_eq!(rem, 170, "480s lockout must not expire early at 300s");
+    }
+
+    #[test]
+    fn app_blocked_burst_does_not_evict_severe_pin_alert_from_sync() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .append_audit(
+                AuditSeverity::Severe,
+                "alex",
+                "pin_unlock_failed",
+                "Failed parent PIN attempt for alex (3 recent failures)",
+            )
+            .unwrap();
+        for i in 0..25 {
+            store
+                .append_audit(
+                    AuditSeverity::Info,
+                    "alex",
+                    "app_blocked",
+                    &format!("blocked browser link #{i}"),
+                )
+                .unwrap();
+        }
+        let events = store.recent_spoke_activity_events("tablet-1", 20).unwrap();
+        assert!(
+            events.iter().any(|e| e.action == "pin_unlock_failed" && e.severity == AuditSeverity::Severe),
+            "severe wrong-PIN alert must not be evicted by normal app_blocked entries"
+        );
     }
 }

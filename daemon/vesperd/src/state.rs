@@ -166,6 +166,7 @@ pub struct DaemonState {
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
+    web_pin_lock: Mutex<()>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
@@ -223,6 +224,7 @@ impl DaemonState {
             remote_sessions: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
+            web_pin_lock: Mutex::new(()),
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
@@ -764,6 +766,9 @@ impl DaemonState {
     }
 
     pub fn verify_web_pin_login(&self, pin: &str) -> Result<(String, String), (u16, String)> {
+        // Serialize cooldown check + Argon2id verification + failure recording so concurrent
+        // HTTP bursts cannot test more than 3 guesses before the lockout activates.
+        let _pin_guard = self.web_pin_lock.lock().expect("web pin lock");
         let now = Utc::now();
         let (stored_hash, owner_name) = {
             let store = self.lock_store();
@@ -2090,10 +2095,11 @@ impl DaemonState {
         if let Err(resp) = self.save_json_setting(SETTING_OWNER_RECORD, &owner, &peer.username, "owner_claimed", &detail) {
             return resp;
         }
-        if let Some(hashed) = hashed_pin
-            && let Err(e) = self.lock_store().set_setting(SETTING_PARENT_PIN_HASH, &hashed)
-        {
-            return db_err(e);
+        if let Some(hashed) = hashed_pin {
+            if let Err(e) = self.lock_store().set_setting(SETTING_PARENT_PIN_HASH, &hashed) {
+                return db_err(e);
+            }
+            self.clear_all_web_sessions();
         }
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
@@ -2460,14 +2466,28 @@ impl DaemonState {
     fn handle_remote_session_end(&self, peer: &PeerIdentity, guardian_name: &str, remote_peer: Option<String>) -> Response {
         let clean_guardian = validate_guardian_label(guardian_name).unwrap_or_else(|_| "Guardian".to_string());
         let clean_peer = sanitize_remote_peer(remote_peer);
-        let prev = self.remote_sessions.lock().expect("remote sessions lock").remove(&peer.uid);
         let uname = {
             let store = self.lock_store();
-            let u = store.get_child_by_uid(peer.uid).ok().flatten().map(|c| c.username).unwrap_or_else(|| peer.username.clone());
-            let dur = prev.as_ref().map(|s| format!(" ({}s)", (Utc::now() - s.started_at).num_seconds().max(0))).unwrap_or_default();
-            let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {u}{dur}"));
-            u
+            match store.get_child_by_uid(peer.uid) {
+                Ok(Some(child)) => {
+                    if !peer.is_admin && !store.is_child_remote_enabled(child.uid).unwrap_or(false) {
+                        return Response::err(ErrorCode::Forbidden, "remote Gliff screen assist is not enabled for this account");
+                    }
+                    child.username
+                }
+                Ok(None) if peer.is_admin => peer.username.clone(),
+                Ok(None) => return Response::err(ErrorCode::Forbidden, "caller is not an enrolled child account"),
+                Err(e) => return db_err(e),
+            }
         };
+        let Some(prev) = self.remote_sessions.lock().expect("remote sessions lock").remove(&peer.uid) else {
+            return Response::ok(ResponseData::RemoteSessionRecorded { active: false, guardian_name: clean_guardian });
+        };
+        {
+            let store = self.lock_store();
+            let dur = format!(" ({}s)", (Utc::now() - prev.started_at).num_seconds().max(0));
+            let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {uname}{dur}"));
+        }
         self.emit(Event::RemoteSessionChanged { child_uid: peer.uid, username: uname, active: false, guardian_name: clean_guardian.clone(), peer: clean_peer });
         Response::ok(ResponseData::RemoteSessionRecorded { active: false, guardian_name: clean_guardian })
     }

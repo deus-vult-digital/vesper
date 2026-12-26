@@ -1475,7 +1475,7 @@ impl SpokeEngine {
             },
             false,
         );
-        let _ = store.append_audit(AuditSeverity::Info, &child.username, "pin_unlock", &detail);
+        let _ = store.append_audit(AuditSeverity::Info, &child.username, "pin_unlock_granted", &detail);
         Ok(primary_grant)
     }
 
