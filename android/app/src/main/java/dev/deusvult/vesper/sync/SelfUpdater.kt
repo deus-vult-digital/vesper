@@ -93,7 +93,9 @@ object SelfUpdater {
                 shaUrl = url
             }
         }
-        if (apkUrl.isNullOrBlank() || shaUrl.isNullOrBlank()) {
+        if (apkUrl.isNullOrBlank() || shaUrl.isNullOrBlank() ||
+            !apkUrl.startsWith("https://") || !shaUrl.startsWith("https://")
+        ) {
             return UpdateCheckResult(current, latest, true, false, "v$latest found, waiting for signed APK + SHA256")
         }
 

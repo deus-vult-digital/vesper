@@ -171,9 +171,16 @@ class AndroidAppCatalog(private val context: Context) {
             return true
         }
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val homePkgs = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            .mapNotNull { it.activityInfo?.packageName }
-        return packageName in homePkgs
+        val defaultHome = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo?.packageName
+        if (packageName == defaultHome) {
+            return true
+        }
+        val systemHomePkgs = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            .mapNotNull { it.activityInfo?.applicationInfo }
+            .filter { (it.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 }
+            .map { it.packageName }
+        return packageName in systemHomePkgs
     }
 
     /**

@@ -40,7 +40,10 @@ class BrowserBlockedActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as VesperApp
-        val blockedHost = intent?.data?.host ?: intent?.dataString ?: "web link"
+        val blockedHost = (intent?.data?.host ?: intent?.dataString ?: "web link")
+            .trim()
+            .take(128)
+            .ifEmpty { "web link" }
 
         app.core.recordAuditEvent(
             severity = "info",
