@@ -1049,6 +1049,15 @@
       ));
     }
 
+    for (const { username, display_name } of kids.filter((k) => k.hub_admin).map((k) => k.status.child)) {
+      out.push(el("div", { class: "card hotp hub-admin" },
+        makeEyebrow("Administrator Account", "Needs fixing"),
+        el("div", { class: "row-title" }, `${display_name} can change Vesper's rules`),
+        el("div", { class: "kid-sub" }, "The account ", el("code", { class: "mono" }, username), ` on the Hub computer is an administrator. Vesper takes ${display_name} for a parent there, and ${display_name} can also turn Vesper off.`),
+        el("div", { class: "kid-sub mt-8" }, "To fix it, take the account out of the groups wheel, sudo and vesper-admin on the Hub. First check that a parent's account there is still an administrator. Vesper won't change accounts itself.")
+      ));
+    }
+
     if (unclaimed.length > 0) {
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:6px;" },

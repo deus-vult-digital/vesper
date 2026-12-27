@@ -817,6 +817,26 @@ test('the whole Hub exports to an encrypted file that needs its passphrase', asy
   await signIn();
 });
 
+test('the Hub warns about a child with an administrator account on it, and changes nothing', async () => {
+  const etc = (f) => path.join(hub.dir, 'etc', f);
+  const before = ['passwd', 'group'].map((f) => fs.readFileSync(etc(f), 'utf8'));
+  const checks = () => JSON.parse(hub.run('pat', ['vesperctl', '--json', 'doctor']).out).checks.filter((c) => c.name.startsWith('child_isolation:') && !c.ok).map((c) => c.name);
+  const seen = async () => (await web('GET', '/api/overview')).children.filter((c) => c.hub_admin).map((c) => c.status.child.username);
+  fs.appendFileSync(etc('passwd'), 'alex:x:3001:3001::/home/alex:/bin/bash\nleo:x:3002:3002::/home/leo:/bin/bash\n');
+  try {
+    assert.deepEqual([checks(), await seen()], [[], []], 'an ordinary account is fine');
+    for (const group of ['wheel', 'sudo']) {
+      const groups = before[1].split('\n').filter((l) => !l.startsWith(`${group}:`)).join('\n') + `${group}:x:27:pat,alex\n`;
+      fs.writeFileSync(etc('group'), groups);
+      assert.deepEqual([checks(), await seen()], [['child_isolation:alex'], ['alex']], group);
+      assert.equal(fs.readFileSync(etc('group'), 'utf8'), groups);
+    }
+  } finally {
+    ['passwd', 'group'].forEach((f, i) => fs.writeFileSync(etc(f), before[i]));
+  }
+  assert.deepEqual(await seen(), []);
+});
+
 test('the bedtime login gate blocks only a locked child, and removing it or Vesper locks nobody out', async () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const original = fs.readFileSync(pam, 'utf8');

@@ -180,7 +180,7 @@ sudo vesperctl setup pam --enable
 
 Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP clock sync, PAM login gate status, and Tailscale readiness:
 
-- Child accounts must **not** be in `wheel`, `sudo`, or `vesper-admin`.
+- Child accounts must **not** be in `wheel`, `sudo`, or `vesper-admin`. On the Hub, Vesper would take such a child for a parent. Doctor and the console's **Overview** both warn about it, and Vesper leaves the account as it is.
 - Keep `/var/lib/vesper` (`0700 root:root`), `/run/vesper/web.sock` (`0600 root:root`), and `/etc/vesper/vesperd.env` (`0600 root:root`).
 - Configure an outbound ntfy/webhook URL, quiet hours, and request alert pacing in **Setup → 06 · Alerts** for phone notifications on time requests, 3-strikes failed PIN alerts, and optional weekly summaries.
 

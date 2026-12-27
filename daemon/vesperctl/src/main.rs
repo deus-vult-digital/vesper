@@ -1653,28 +1653,33 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
         }
     }
 
-    let mut local_children = 0usize;
-    let mut remote_children = 0usize;
-    if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(transport, &Request::ListChildren).await {
-        for c in children {
-            if c.uid >= 1_000_000 {
-                remote_children += 1;
-                continue;
-            }
-            local_children += 1;
-            if matches!(transport, Transport::Local(_)) {
-                let is_admin = username_is_admin(&c.username).unwrap_or(false);
-                checks.push(json!({
-                    "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
-                    "detail": if is_admin { format!("WARNING: {} is in wheel/sudo/vesper-admin!", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
-                }));
-            }
-        }
-    }
     let sync_role = match send_request(transport, &Request::SyncStatus).await {
         Ok(Response::Ok { data: ResponseData::SyncStatus { role, .. } }) => Some(role),
         _ => None,
     };
+    let mut local_children = 0usize;
+    let mut remote_children = 0usize;
+    if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(transport, &Request::ListChildren).await {
+        for c in children {
+            // By name, because a child added from a laptop can also have an account here.
+            let is_admin = matches!(transport, Transport::Local(_)) && username_is_admin(&c.username).unwrap_or(false);
+            if c.uid >= 1_000_000 {
+                remote_children += 1;
+                if !is_admin {
+                    continue;
+                }
+            } else {
+                local_children += 1;
+            }
+            if matches!(transport, Transport::Local(_)) {
+                let can = if sync_role == Some(SyncRole::Spoke) { "they can turn Vesper off" } else { "Vesper takes them for a parent: they can change every rule and turn Vesper off" };
+                checks.push(json!({
+                    "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
+                    "detail": if is_admin { format!("WARNING: {} has an administrator account on this computer, so {can}. Take the account out of the groups wheel, sudo and vesper-admin", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
+                }));
+            }
+        }
+    }
 
     let ntp_ok = Command::new("timedatectl").args(["show", "-p", "NTPSynchronized", "--value"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
     checks.push(json!({ "name": "ntp_sync", "ok": ntp_ok, "detail": if ntp_ok { "system clock synchronized via NTP" } else { "NTP sync not confirmed" } }));

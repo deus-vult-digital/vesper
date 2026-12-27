@@ -9,6 +9,7 @@ All notable changes to **Vesper** are documented in this file.
   - The 5-minute warning says when they will be logged out. There are no extra messages.
   - It happens once each bedtime. If the child signs in again, the screen locks.
   - Daily limits and a parent's lock still lock the screen. Tablets and older laptops also lock as before.
+- **Administrator warning (`vesperctl doctor`, `web/app.js`)**: **Overview** and `vesperctl doctor` now warn when an enrolled child has an administrator account on the Hub computer. Vesper takes that child for a parent, so they could change every rule. Vesper does not change the account.
 
 ### Changed
 - **Tablet warnings**: a tablet now gives one warning, 5 minutes before screen time or bedtime runs out, as laptops do. It used to give three, at 15, 5 and 1 minutes. The Vesper notification still shows the minutes left.

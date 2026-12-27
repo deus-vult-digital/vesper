@@ -928,6 +928,8 @@ struct OverviewChild {
     web_policy: WebFilterPolicy,
     web_rules: Vec<vesper_common::protocol::WebRule>,
     focus_windows: Vec<FocusWindow>,
+    /// The child has an administrator account on this Hub, so Vesper takes them for a parent.
+    hub_admin: bool,
 }
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -1333,6 +1335,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
         Response::Ok { data: ResponseData::Status { children, .. } } => children,
         other => return response_to_http(other),
     };
+    let is_hub = state.effective_sync_role() != SyncRole::Spoke;
     let enriched: Vec<OverviewChild> = children_status
         .into_iter()
         .map(|st| {
@@ -1357,7 +1360,8 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
                 Response::Ok { data: ResponseData::FocusWindows { windows, .. } } => windows,
                 _ => Vec::new(),
             };
-            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows }
+            let hub_admin = is_hub && vesper_common::auth::username_is_admin(u) == Some(true);
+            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows, hub_admin }
         })
         .collect();
 
