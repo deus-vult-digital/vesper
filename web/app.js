@@ -1171,7 +1171,8 @@
         el("details", { class: "mt-10", ...(state.eraseProblem ? { open: "true" } : {}) },
           el("summary", null, "Has every device followed?"),
           el("div", { class: "kid-sub mt-8" }, "Then you can erase Vesper's data on this computer. It can't be your Hub again after that, and a device that hasn't followed must be paired again."),
-          here.length ? el("div", { class: "kid-sub mt-8" }, `${here.join(" and ")} ${here.length > 1 ? "have" : "has"} an account here, with no limits from when you erase it until you connect this computer in Vesper on ${moved.computer}.${moved.pinned ? " To connect it, first remove --sync-role hub from Vesper's settings on this computer." : ""}`) : null,
+          here.length ? el("div", { class: "kid-sub mt-8" }, `${here.join(" and ")} ${here.length > 1 ? "have" : "has"} an account here, with no limits from when you erase it until you connect this computer in Vesper on ${moved.computer}.`) : null,
+          moved.pinned ? el("div", { class: "kid-sub mt-8" }, "After you erase it, remove --sync-role hub from Vesper's settings on this computer. Until then it stays an empty second Hub, and you can't connect it as a child's computer.") : null,
           el("div", { class: "kid-sub mt-8" }, "Traces stay on the disk. Before you give this computer away, wipe the whole disk."),
           state.eraseProblem ? el("div", { class: "kid-sub mt-8 erase-problem", role: "alert", style: "color:var(--danger)" }, state.eraseProblem) : null,
           el("form", { class: "inline-form mt-8", onSubmit: async (e) => {

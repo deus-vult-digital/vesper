@@ -115,7 +115,9 @@ async fn move_here(socket: &Path, status: &SetupStatus, https_port: u16) -> Resu
         }
     }
     let status = send(socket, Request::GetSetupStatus).await?;
-    let urls: Vec<String> = status.tailscale.serve_url.into_iter().chain(status.web_access.lan_urls).collect();
+    // The home addresses are listed even while home Wi-Fi access is off.
+    let at_home = Some(status.web_access).filter(|w| w.lan_enabled).map_or_else(Vec::new, |w| w.lan_urls);
+    let urls: Vec<String> = status.tailscale.serve_url.into_iter().chain(at_home).collect();
     println!("\nThis computer is your Vesper Hub now. Your children's computers follow by themselves. Open it at:\n\n  {}\n\nSign in as before. Leave the old computer on until Overview no longer lists computers that still have to follow.", urls.join("\n  "));
     Ok(())
 }

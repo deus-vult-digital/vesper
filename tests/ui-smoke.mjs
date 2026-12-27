@@ -1064,11 +1064,11 @@ async function main() {
     assert.deepEqual(sent.filter(([p]) => p.includes('/api/moves/')), [['POST /api/moves/mv-1', { approve: true, pin: '482915' }]]);
     // Afterwards the old Hub points to the new one, and the new one names the devices still to follow.
     overview.moves = [];
-    overview.moved = { computer: 'new-server', lan_url: 'http://192.168.1.60:8480', tailscale_url: '', children_here: ['Alex', 'Leo'] };
+    overview.moved = { computer: 'new-server', lan_url: 'http://192.168.1.60:8480', tailscale_url: '', pinned: true, children_here: ['Alex', 'Leo'] };
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.querySelector('.hub-moved') !== null);
     assert.equal(await cdp.eval(`document.querySelector('.hub-moved a').getAttribute('href')`), 'http://192.168.1.60:8480');
-    assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it[\s\S]*wipe the whole disk/);
+    assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it[\s\S]*remove --sync-role hub[\s\S]*wipe the whole disk/);
     // When the old computer can't be erased safely, the reason stays on the page.
     await cdp.eval(`document.querySelectorAll('.hub-moved input')[1].value = '482915'; Array.from(document.querySelectorAll('.hub-moved button')).find((b) => b.textContent === 'Erase This Old Hub').click()`);
     await cdp.waitFor(() => document.querySelector('.erase-problem')?.textContent.includes('sudo tailscale serve --https=8443 off'));
