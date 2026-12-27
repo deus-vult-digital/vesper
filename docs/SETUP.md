@@ -91,7 +91,7 @@ vesperctl pin set
 
 The Parent PIN needs at least 6 characters. Shorter PINs from older versions keep working until you change them.
 
-Once a Hub has a PIN, changing it in the console or from another computer asks for the current one, and so does giving the Hub to another Tailscale account. **Forgot the PIN?** On the Hub computer, at its keyboard or over SSH, sign in as an administrator and run `vesperctl pin set`. It doesn't ask for the old PIN.
+Once a Hub has a PIN, changing it in the console or from another computer asks for the current one, and so does giving the Hub to another Tailscale account. **Forgot the PIN?** Open Vesper over Tailscale as the owner and set a new one in **Setup → 03 · Access & Security**. Or on the Hub computer, at its keyboard or over SSH, sign in as an administrator and run `vesperctl pin set`. It doesn't ask for the old PIN.
 
 Set either a **daily screen-time budget** or **Open Daytime** (unlimited general daytime with enforced bedtime/downtime windows, plus app, game, and website limits):
 

@@ -527,11 +527,14 @@ mod tests {
             for req in [set_pin("111111", None), claim(None, Some("111111"), None), claim(Some("robin@example.com"), None, None)] {
                 assert_eq!(rpc(req.clone()).await, Some(ErrorCode::InvalidPin), "{req:?}");
             }
-            for p in [&owner, &peer("local:guardian")] {
+            for p in [&other, &peer("local:guardian"), &peer("token:guardian@example.com"), &peer("local:tailscale:guardian@example.com")] {
                 assert_eq!(as_peer(p, set_pin("111111", None)), Some(ErrorCode::InvalidPin), "{p:?}");
             }
+            assert_eq!(as_peer(&owner, claim(Some("robin@example.com"), None, None)), Some(ErrorCode::InvalidPin));
+            assert_eq!(state.export_hub(&owner, &Default::default()).unwrap_err().0, 428);
         }
         assert_eq!(rpc(set_pin("111111", Some("000000"))).await, Some(ErrorCode::InvalidPin));
+        assert_eq!(as_peer(&owner, set_pin("482910", None)), None, "the owner's phone replaces a forgotten PIN over Tailscale");
         assert_eq!(rpc(claim(Some("robin@example.com"), None, Some("482910"))).await, None);
         assert_eq!(state.get_owner().unwrap().tailscale_login.as_deref(), Some("robin@example.com"));
         assert_eq!(rpc(set_pin("739201", Some("482910"))).await, None);

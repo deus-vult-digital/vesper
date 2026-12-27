@@ -1115,6 +1115,13 @@ impl DaemonState {
         self.get_owner().is_none() && !self.has_parent_pin()
     }
 
+    /// The owner's own Tailscale login, and not a co-guardian or a parent's computer that was allowed in.
+    fn is_owner_on_tailscale(&self, peer: &PeerIdentity) -> bool {
+        let owner = self.get_owner().and_then(|o| o.tailscale_login);
+        let login = peer.username.strip_prefix("tailscale:");
+        owner.as_deref().zip(login).is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login.trim()))
+    }
+
     /// Being signed in isn't enough to copy or replace this Hub, or to change its PIN or owner. That takes the
     /// Parent PIN, an administrator on this computer, or without a PIN the owner's own Tailscale sign-in.
     /// Fails with 428 when `pin` is missing, which doesn't count as a wrong one.
@@ -1126,9 +1133,7 @@ impl DaemonState {
             let pin = pin.ok_or((428, "This needs the current Parent PIN. If you aren't asked for it, update Vesper on this computer.".to_string()))?;
             return self.check_parent_pin(pin, None).map(|_| ());
         }
-        let owner = self.get_owner().and_then(|o| o.tailscale_login);
-        let login = peer.username.strip_prefix("tailscale:");
-        if owner.as_deref().zip(login).is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login.trim())) {
+        if self.is_owner_on_tailscale(peer) {
             return Ok(());
         }
         Err((403, "This Hub has no Parent PIN, so only its owner can do this, over Tailscale. Or run `vesperctl pin set` on the Hub, then use that PIN.".to_string()))
@@ -4089,7 +4094,8 @@ impl DaemonState {
     fn confirm_pin_change(&self, peer: &PeerIdentity, current_pin: Option<&str>) -> Result<(), (u16, String)> {
         // Until there is a PIN, only an administrator on this computer can open its console without Tailscale, and
         // setting up there means claiming the Hub and then choosing the PIN.
-        if self.is_new_hub() || (is_console_here(peer) && !self.has_parent_pin()) {
+        // The owner's Tailscale login replaces a forgotten PIN, for a Hub without a screen.
+        if self.is_new_hub() || (is_console_here(peer) && !self.has_parent_pin()) || self.is_owner_on_tailscale(peer) {
             return Ok(());
         }
         self.confirm_owner(peer, current_pin)

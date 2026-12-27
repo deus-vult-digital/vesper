@@ -3482,7 +3482,9 @@
     // 3. Collapsible: Access, Ownership & Parent PIN
     const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
     const pinInput = pinInputEl("New PIN, 6 or more digits");
-    const currentPin = setup.pin_configured ? pinInputEl("Current PIN") : null;
+    // The owner can replace a forgotten PIN over Tailscale. Everyone else types the current one.
+    const isOwner = state.overview.auth_mode === "tailscale" && owner?.tailscale_login?.toLowerCase() === state.overview.actor?.toLowerCase();
+    const currentPin = setup.pin_configured && !isOwner ? pinInputEl("Current PIN") : null;
     const claimPin = !owner && setup.pin_configured ? pinInputEl("Parent PIN") : null;
     const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
     const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
