@@ -1,5 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import Quickshell
+import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
@@ -18,6 +20,7 @@ Item {
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
   // A theme may leave its menus without a background. The text is then meant for the theme's own.
   readonly property color surfaceBackground: Commons.Color.menu.background.a > 0 ? Commons.Color.menu.background : Commons.Color.background
+  readonly property color lockBackground: Qt.alpha(surfaceBackground, 1)
   readonly property color surfaceForeground: Commons.Color.menu.text
   readonly property color surfaceScrim: Commons.Color.menu.scrim
   readonly property color surfaceAccent: Commons.Color.accent
@@ -46,7 +49,126 @@ Item {
   property bool enforced: false
   readonly property bool held: opened && enforced && famState.managed && !famState.allowed
   // Really on screen: the enforced lock for a blocked child, drawn by the compositor, not merely summoned.
-  readonly property bool lockOnScreen: held && overlayWindow.contentRevealed
+  readonly property bool lockOnScreen: held && deskKnown && deskActive && (proven || severalMonitors) && overlayWindow.contentRevealed
+
+  // The lock screen is reported only once it is really in use: freshly drawn on every monitor that is on, holding the
+  // keyboard, and under the pointer. prove() starts over when the lock opens, the desktop comes back to the screen, a
+  // monitor lights up or an input device appears. Until it succeeds nothing is reported. With several real monitors
+  // none of this happens yet, and a drawn lock screen on the child's desktop is enough.
+  //
+  // Hyprland hands the keyboard and the pointer to a window only when something changes, so prove() opens a clear
+  // helper window over every monitor for a moment. It takes both, and closing it gives them to the lock window under
+  // the pointer. The helper drops whatever it receives, and none of that proves anything.
+  property var desk: null          // Model.parseDesk's last answer
+  property bool deskKnown: false   // and whether it is recent
+  property bool proven: false
+  property bool helping: false     // the helper windows are open
+  property int helperFrames: 0
+  property bool hasKeyboard: false
+  property bool hasPointer: false
+  property var frames: ({})        // monitor name -> lock frames drawn since prove()
+  readonly property bool deskActive: desk !== null && desk.active
+  readonly property bool severalMonitors: desk !== null && desk.real > 1
+  readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
+  signal redraw()
+
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; readsWithoutInputs = 0; deskWatch.running = held }
+  onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
+
+  // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
+  // away, the computer has none.
+  property int readsWithoutInputs: 0
+
+  function deskSeen(now) {
+    deskTimer.restart()
+    silence = 0
+    deskKnown = true
+    readsWithoutInputs = now.active && now.inputs.length === 0 ? readsWithoutInputs + 1 : 0
+    if (readsWithoutInputs > 0 && readsWithoutInputs < 5) now.active = false
+    var was = desk
+    desk = now
+    if (!now.active || severalMonitors) { proven = false; helping = false }
+    else if (Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    else settle()
+  }
+
+  function prove() {
+    proven = false
+    hasKeyboard = false
+    hasPointer = false
+    frames = ({})
+    helperFrames = 0
+    helping = true
+    proveTimer.restart()
+    redraw()
+  }
+
+  // Both return whether that window should draw again. A second frame is drawn only after the compositor has answered
+  // the first, so two of them show it is listening.
+  function lockDrawn(name) {
+    if (proven || !deskActive || severalMonitors) return false
+    frames[name] = (frames[name] || 0) + 1
+    settle()
+    return !proven && frames[name] < 2
+  }
+
+  function helperDrawn(name) {
+    if (!helping || name !== formScreen) return false
+    helperFrames += 1
+    settle()
+    return helperFrames < 2
+  }
+
+  // Only what arrives after the helper has closed counts.
+  function keyboardChanged(on) { hasKeyboard = on && !helping; settle() }
+  function pointerEntered() { if (!helping) { hasPointer = true; settle() } }
+
+  function settle() {
+    if (!held || proven || !deskActive || severalMonitors || desk.monitors.some(function(name) { return !(frames[name] >= 2) })) return
+    if (helping && helperFrames >= 2) helping = false
+    if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
+  }
+
+  // The helper never stays longer than this, and a lock that isn't proven yet tries again.
+  Timer {
+    id: proveTimer
+    objectName: "proveTimer"
+    interval: root.helping ? 5000 : 10000
+    repeat: true
+    running: root.held && root.deskActive && !root.severalMonitors && !root.proven
+    onTriggered: { if (root.helping) root.helping = false; else root.prove() }
+  }
+
+  // Without an answer for this long, nothing is reported. A late answer that shows no change is enough to go on. The
+  // watch asks every second by itself, so it starts afresh only when it seems to hang.
+  property int silence: 0
+  Timer {
+    id: deskTimer
+    objectName: "deskTimer"
+    interval: 10000
+    repeat: true
+    running: root.held
+    onTriggered: {
+      root.deskKnown = false
+      root.silence += 1
+      if (root.silence % 3 === 0) { deskWatch.running = false; deskWatch.running = true }
+    }
+  }
+
+  // Full paths, so nothing else in the child's PATH can answer.
+  Process {
+    id: deskWatch
+    objectName: "deskWatch"
+    // The connectors come last: a monitor is connected before Hyprland lists it.
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; printf '%s\\t\\t\\t%s\\t\\t\\t%s' "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var now = Model.parseDesk(line)
+        if (now && root.held) root.deskSeen(now)
+      }
+    }
+  }
+
   onLockOnScreenChanged: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(lockOnScreen)
   Component.onDestruction: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(false)
   property int graceRemaining: 0
@@ -174,6 +296,63 @@ Item {
     }
   }
 
+  // The form is on one monitor. Unless several are real, every other output gets a plain cover.
+  Variants {
+    model: Quickshell.screens
+    Ui.OverlayWindow {
+      id: cover
+      required property var modelData
+      objectName: "cover"
+      screen: modelData
+      shown: root.held && !root.severalMonitors && (modelData.name !== root.formScreen || !overlayWindow.backingWindowVisible)
+      shownKeyboardFocus: WlrKeyboardFocus.Exclusive
+      Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-cover"
+
+      Rectangle {
+        id: sheet
+        anchors.fill: parent
+        color: root.lockBackground
+        readonly property bool active: Window.active
+        onActiveChanged: root.keyboardChanged(active)
+        HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
+        Connections {
+          target: sheet.Window.window
+          function onFrameSwapped() { if (cover.contentRevealed && root.lockDrawn(cover.modelData.name)) sheet.Window.window.requestUpdate() }
+        }
+        Connections {
+          target: root
+          function onRedraw() { sheet.Window.window?.requestUpdate() }
+        }
+      }
+    }
+  }
+
+  Variants {
+    model: Quickshell.screens
+    Ui.OverlayWindow {
+      id: helper
+      required property var modelData
+      objectName: "helper"
+      screen: modelData
+      shown: root.held && root.helping
+      shownKeyboardFocus: modelData.name === root.formScreen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+      Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-helper"
+
+      Item {
+        id: pane
+        anchors.fill: parent
+        Connections {
+          target: pane.Window.window
+          function onFrameSwapped() { if (root.helperDrawn(helper.modelData.name)) pane.Window.window.requestUpdate() }
+        }
+        Connections {
+          target: root
+          function onRedraw() { pane.Window.window?.requestUpdate() }
+        }
+      }
+    }
+  }
+
   Ui.OverlayWindow {
     id: overlayWindow
     objectName: "overlayWindow"
@@ -190,12 +369,24 @@ Item {
 
       Keys.onEscapePressed: root.dismiss()
 
+      readonly property bool active: Window.active
+      onActiveChanged: root.keyboardChanged(active)
+      HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
+      Connections {
+        target: overlayRoot.Window.window
+        function onFrameSwapped() { if (overlayWindow.contentRevealed && root.lockDrawn(root.formScreen)) overlayRoot.Window.window.requestUpdate() }
+      }
+      Connections {
+        target: root
+        function onRedraw() { overlayRoot.Window.window?.requestUpdate() }
+      }
+
       // Fullscreen backdrop; clicking outside dismisses only when not hard-enforced. The lock screen's is solid
       // in every theme, so nothing behind it can be watched.
       Rectangle {
         objectName: "backdrop"
         anchors.fill: parent
-        color: root.enforced ? Qt.alpha(root.surfaceBackground, 1) : root.surfaceScrim
+        color: root.enforced ? root.lockBackground : root.surfaceScrim
         opacity: root.opened ? 1 : 0
         Behavior on opacity {
           NumberAnimation {

@@ -209,8 +209,9 @@ Item {
 
   // Goes only to this computer's vesperd. An older vesperctl rejects it, which is harmless: vesperd never marked the child.
   function reportLockScreen() {
-    // Stop a report that hangs, so the next one gets through.
-    if (lockReportProc.running) { lockReportProc.signal(9); return }
+    // Stop a report that hangs, or that was sent before the lock screen was back, so this one gets through.
+    lockReportAgain = lockReportProc.running
+    if (lockReportAgain) { lockReportProc.signal(9); return }
     lockReportProc.command = ctlArgs(["lock-screen", "shown"])
     lockReportProc.running = true
   }
@@ -607,8 +608,13 @@ Item {
   Timer { id: reconnectTimer; interval: 2000; onTriggered: root.startWatch() }
   Timer { id: fallbackPollTimer; interval: root.configuredRefreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
   Timer { id: lockReportTimer; objectName: "lockReportTimer"; interval: 15000; repeat: true; onTriggered: root.reportLockScreen() }
-  // No handlers: the report's outcome does not matter to the tray.
-  Process { id: lockReportProc; objectName: "lockReportProc" }
+  // The report's outcome does not matter to the tray.
+  property bool lockReportAgain: false
+  Process {
+    id: lockReportProc
+    objectName: "lockReportProc"
+    onExited: if (root.lockReportAgain && root.lockScreenShowing) root.reportLockScreen()
+  }
 
   Process {
     id: actionProc

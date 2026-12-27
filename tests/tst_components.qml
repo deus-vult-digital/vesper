@@ -1,5 +1,6 @@
 import QtQuick
 import QtTest
+import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
@@ -763,6 +764,8 @@ Item {
 
       // Once drawn: report at once, then every 15 s.
       win.contentRevealed = true
+      compare(overlay.lockOnScreen, false)
+      prove(overlay, ["one"])
       compare(overlay.lockOnScreen, true)
       compare(svc.lockScreenShowing, true)
       compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
@@ -780,12 +783,13 @@ Item {
       compare(svc.lockScreenShowing, true)
       compare(timer.running, true)
 
-      // A report that hangs is stopped, so the one after it still gets through.
+      // A report that hangs is stopped, and the one it held up goes out at once.
       report.running = true
       timer.triggered()
       compare(report.lastSignal, 9)
       report.running = false
-      timer.triggered()
+      report.command = []
+      report.exited(0, 1)
       compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
 
       // When the child may continue, the lock closes and reports stop.
@@ -796,6 +800,182 @@ Item {
       compare(timer.running, false)
       overlay.destroy()
       svc.destroy()
+    }
+
+    function desk(changes) {
+      return Object.assign({ active: true, layout: ["one"], monitors: ["one"], real: 1, inputs: ["m", "k"], mice: true, keyboards: true }, changes)
+    }
+
+    function draw(overlay, monitors) { monitors.forEach(function(name) { overlay.lockDrawn(name); overlay.lockDrawn(name) }) }
+
+    // What Hyprland does after a return: draws the helper and the lock, and hands over the keyboard, then the pointer.
+    function prove(overlay, monitors) {
+      findChild(overlay, "overlayWindow").screen = { name: monitors[0] }
+      if (!overlay.desk) overlay.deskSeen(desk({ monitors: monitors }))
+      overlay.helperDrawn(monitors[0]); overlay.helperDrawn(monitors[0])
+      overlay.keyboardChanged(false)
+      draw(overlay, monitors)
+      overlay.keyboardChanged(true)
+      overlay.pointerEntered()
+    }
+
+    function lockedOverlay(monitors) {
+      Quickshell.screens = monitors.map(function(name) { return { name: name } })
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false }) } }) })
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      prove(overlay, monitors)
+      compare(overlay.lockOnScreen, true)
+      return overlay
+    }
+
+    function test_the_lock_screen_is_checked_again_whenever_the_desktop_changes_data() {
+      return [
+        { tag: "back on the screen", seen: [{ active: false }, {}] },
+        { tag: "back before anyone noticed", seen: [{ inputs: ["m2", "k2"] }] },
+        { tag: "mouse plugged in", seen: [{ inputs: ["m", "k", "m2"] }] },
+        { tag: "monitor on", seen: [{ monitors: ["one", "two"] }] }
+      ]
+    }
+
+    function test_the_lock_screen_is_checked_again_whenever_the_desktop_changes(data) {
+      var overlay = lockedOverlay(["one"])
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, true, "nothing changed")
+      data.seen.forEach(function(d) { overlay.deskSeen(desk(d)); compare(overlay.lockOnScreen, false) })
+      compare(overlay.helping, true)
+      overlay.destroy()
+    }
+
+    function test_the_lock_screen_counts_only_with_everything_in_place_data() {
+      return [
+        { tag: "all", ok: true },
+        { tag: "no real monitor", desk: { real: 0 }, pointer: false, ok: false },
+        { tag: "one monitor not drawn", drawn: ["one"], ok: false },
+        { tag: "that monitor is off", drawn: ["one"], desk: { monitors: ["one"] }, ok: true },
+        { tag: "no keyboard focus", keyboard: false, ok: false },
+        { tag: "computer without a keyboard", keyboard: false, desk: { inputs: ["m2"], keyboards: false }, ok: true },
+        { tag: "pointer elsewhere", pointer: false, ok: false },
+        { tag: "computer without a mouse", pointer: false, desk: { inputs: ["k2"], mice: false }, ok: true }
+      ]
+    }
+
+    function test_the_lock_screen_counts_only_with_everything_in_place(data) {
+      var overlay = lockedOverlay(["one", "two"])
+      overlay.deskSeen(desk({ active: false }))
+      overlay.deskSeen(desk(Object.assign({ monitors: ["one", "two"], inputs: ["m2", "k2"] }, data.desk)))
+      var drawn = data.drawn || ["one", "two"]
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      // What arrives while the helper is open doesn't count.
+      overlay.keyboardChanged(true)
+      overlay.pointerEntered()
+      draw(overlay, drawn)
+      if (overlay.helping) findChild(overlay, "proveTimer").triggered()
+      compare(overlay.helping, false)
+      compare(overlay.lockOnScreen, false, "nothing new yet")
+      if (data.keyboard !== false) overlay.keyboardChanged(true)
+      if (data.pointer !== false) overlay.pointerEntered()
+      compare(overlay.lockOnScreen, data.ok)
+      overlay.destroy()
+    }
+
+    function test_two_real_monitors_are_reported_as_before() {
+      var overlay = lockedOverlay(["one"])
+      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2, inputs: ["m2", "k2"] }))
+      compare(overlay.lockOnScreen, true, "a second monitor")
+      compare(overlay.helping, false)
+      overlay.deskSeen(desk({ active: false, monitors: ["one", "two"], real: 2 }))
+      compare(overlay.lockOnScreen, false, "on another console")
+      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
+      compare(overlay.lockOnScreen, true, "back")
+      // Down to one: nothing until everything is in place again.
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, false)
+      prove(overlay, ["one"])
+      compare(overlay.lockOnScreen, true)
+      overlay.destroy()
+    }
+
+    function test_a_desktop_without_input_devices_is_still_coming_back() {
+      var overlay = lockedOverlay(["one"])
+      var none = { inputs: [], mice: false, keyboards: false }
+      for (var i = 0; i < 4; i++) { overlay.deskSeen(desk(none)); compare(overlay.lockOnScreen, false); compare(overlay.helping, false) }
+      // They stay away: a computer that has none.
+      overlay.deskSeen(desk(none))
+      compare(overlay.helping, true)
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      draw(overlay, ["one"])
+      compare(overlay.lockOnScreen, true)
+      overlay.deskSeen(desk(none))
+      compare(overlay.lockOnScreen, true)
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, false, "plugged in")
+      overlay.destroy()
+    }
+
+    function test_nothing_is_reported_while_the_desktop_cannot_be_read() {
+      var overlay = lockedOverlay(["one"])
+      var watch = findChild(overlay, "deskWatch"), timer = findChild(overlay, "deskTimer")
+      compare([watch.running, timer.running], [true, true])
+      watch.stdout.read("hyprctl: no answer")
+      compare(overlay.lockOnScreen, true, "one failed call")
+      timer.triggered()
+      compare(overlay.lockOnScreen, false)
+      compare(watch.running, true, "goes on asking")
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, true, "late, but nothing changed")
+      timer.triggered()
+      overlay.deskSeen(desk({ inputs: ["m2", "k2"] }))
+      compare(overlay.lockOnScreen, false, "away and back meanwhile")
+      overlay.destroy()
+    }
+
+    function test_a_monitor_change_restarts_an_open_helper() {
+      var overlay = lockedOverlay(["one", "two"])
+      overlay.deskSeen(desk({ monitors: ["one", "two"], inputs: ["m2", "k2"] }))
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      overlay.deskSeen(desk({ monitors: ["one"], inputs: ["m2", "k2"] }))
+      compare(overlay.helping, true)
+      compare(overlay.helperFrames, 0)
+      // A sleeping monitor that leaves counts too.
+      overlay.helperDrawn("one")
+      overlay.deskSeen(desk({ layout: [], monitors: ["one"], inputs: ["m2", "k2"] }))
+      compare(overlay.helperFrames, 0)
+      overlay.destroy()
+    }
+
+    function test_every_other_output_is_covered() {
+      var overlay = lockedOverlay(["one", "two"])
+      var covers = Array.from(overlay.resources).find(item => item.count === 2 && item.objectAt(0).objectName === "cover")
+      var shown = () => [covers.objectAt(0).shown, covers.objectAt(1).shown]
+      compare(shown(), [false, true], "the form is on the first")
+      compare(covers.objectAt(1).shownKeyboardFocus, WlrKeyboardFocus.Exclusive, "no program can take the keyboard")
+      findChild(overlay, "overlayWindow").backingWindowVisible = false
+      compare(shown(), [true, true], "the form is moving to another monitor")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      compare(shown(), [false, false])
+      overlay.destroy()
+    }
+
+    function test_the_helper_waits_for_the_lock_and_never_stays() {
+      var overlay = lockedOverlay(["one", "two"])
+      var timer = findChild(overlay, "proveTimer")
+      overlay.deskSeen(desk({ active: false }))
+      compare(overlay.helping, false)
+      overlay.deskSeen(desk({ monitors: ["one", "two"] }))
+      compare(overlay.helping, true)
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      draw(overlay, ["one"])
+      compare(overlay.helping, true, "the lock isn't on the other monitor yet")
+
+      // It closes in any case, and a lock that isn't proven gets another try.
+      verify(timer.interval <= 5000)
+      timer.triggered()
+      compare(overlay.helping, false)
+      compare(overlay.lockOnScreen, false)
+      timer.triggered()
+      compare(overlay.helping, true)
+      overlay.destroy()
     }
 
     function test_the_tray_never_reports_the_lock_screen_for_a_parent() {
