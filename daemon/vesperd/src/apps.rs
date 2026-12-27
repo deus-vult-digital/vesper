@@ -256,6 +256,11 @@ pub struct RunningApp {
 }
 
 impl RunningApp {
+    /// The program's file name, or its process name when the file could not be read.
+    pub fn bin(&self) -> &str {
+        if self.exe_name.is_empty() { &self.comm } else { &self.exe_name }
+    }
+
     pub fn from_metadata(
         pid: u32,
         uid: u32,
@@ -443,57 +448,26 @@ fn parse_proc_environ_bytes(raw: &[u8]) -> ProcEnviron {
     let mut compat_data_appid: Option<String> = None;
 
     for entry in raw.split(|&b| b == 0) {
-        let Ok(kv) = std::str::from_utf8(entry) else {
+        let Some((key, val)) = std::str::from_utf8(entry).ok().and_then(|kv| kv.split_once('=')) else {
             continue;
         };
-        if let Some(val) = kv.strip_prefix("FLATPAK_ID=") {
-            let v = val.trim();
-            if !v.is_empty() {
-                env.flatpak_id = Some(v.to_string());
+        let val = val.trim();
+        let text = (!val.is_empty()).then(|| val.to_string());
+        // An empty or invalid value does not replace an earlier one.
+        match key {
+            "FLATPAK_ID" => env.flatpak_id = text.or(env.flatpak_id),
+            "SteamAppId" | "STEAM_COMPAT_APP_ID" | "SteamOverlayGameId" => env.steam_appid = parse_valid_steam_appid(val).or(env.steam_appid),
+            "SteamGameId" => fallback_game_id = parse_valid_steam_appid(val).or(fallback_game_id),
+            "STEAM_COMPAT_DATA_PATH" => compat_data_appid = extract_compatdata_appid(val).or(compat_data_appid),
+            "GIO_LAUNCHED_DESKTOP_FILE" => {
+                let stem = Path::new(val).file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(".desktop"));
+                env.desktop_id = stem.filter(|s| !s.is_empty()).map(str::to_string).or(env.desktop_id);
             }
-        } else if let Some(val) = kv
-            .strip_prefix("SteamAppId=")
-            .or_else(|| kv.strip_prefix("STEAM_COMPAT_APP_ID="))
-            .or_else(|| kv.strip_prefix("SteamOverlayGameId="))
-        {
-            if let Some(id) = parse_valid_steam_appid(val) {
-                env.steam_appid = Some(id);
-            }
-        } else if let Some(val) = kv.strip_prefix("SteamGameId=") {
-            if let Some(id) = parse_valid_steam_appid(val) {
-                fallback_game_id = Some(id);
-            }
-        } else if let Some(val) = kv.strip_prefix("STEAM_COMPAT_DATA_PATH=") {
-            if let Some(id) = extract_compatdata_appid(val) {
-                compat_data_appid = Some(id);
-            }
-        } else if let Some(val) = kv.strip_prefix("GIO_LAUNCHED_DESKTOP_FILE=")
-            && let Some(fname) = Path::new(val.trim()).file_name().and_then(|n| n.to_str())
-        {
-            let stripped = fname.trim_end_matches(".desktop");
-            if !stripped.is_empty() {
-                env.desktop_id = Some(stripped.to_string());
-            }
-        } else if let Some(val) = kv.strip_prefix("GIO_LAUNCHED_DESKTOP_FILE_PID=") {
-            env.desktop_file_pid = val.trim().parse::<u32>().ok();
-        } else if let Some(val) = kv.strip_prefix("LUTRIS_GAME_UUID=") {
-            let v = val.trim();
-            if !v.is_empty() {
-                env.lutris_game_uuid = Some(v.to_string());
-            }
-        } else if let Some(val) = kv
-            .strip_prefix("HEROIC_APP_NAME=")
-            .or_else(|| kv.strip_prefix("LEGENDARY_APP_NAME="))
-        {
-            let v = val.trim();
-            if !v.is_empty() {
-                env.heroic_app_name = Some(v.to_string());
-            }
-        } else if let Some(val) = kv.strip_prefix("GAMEID=") {
-            let v = val.trim();
-            if !v.is_empty() && v != "0" {
-                env.is_umu_game = true;
-            }
+            "GIO_LAUNCHED_DESKTOP_FILE_PID" => env.desktop_file_pid = val.parse().ok(),
+            "LUTRIS_GAME_UUID" => env.lutris_game_uuid = text.or(env.lutris_game_uuid),
+            "HEROIC_APP_NAME" | "LEGENDARY_APP_NAME" => env.heroic_app_name = text.or(env.heroic_app_name),
+            "GAMEID" => env.is_umu_game |= !val.is_empty() && val != "0",
+            _ => {}
         }
     }
 
@@ -604,17 +578,11 @@ pub fn parse_proc_process(
         env.steam_appid = None;
     }
 
+    let app = |bin, flatpak_id, steam_appid, desktop_id| RunningApp::from_metadata(pid, uid, comm.clone(), bin, flatpak_id, steam_appid, desktop_id);
+
     // 4. Steam games (native + Proton/Wine/reaper) always attribute to `steam:<appid>`.
     if env.steam_appid.is_some() {
-        return Some(RunningApp::from_metadata(
-            pid,
-            uid,
-            comm,
-            primary_bin,
-            env.flatpak_id,
-            env.steam_appid,
-            env.desktop_id,
-        ));
+        return Some(app(primary_bin, env.flatpak_id, env.steam_appid, env.desktop_id));
     }
 
     // 5. Flatpak apps always attribute to `flatpak:<id>` (excluding host-side sandbox plumbing).
@@ -630,31 +598,14 @@ pub fn parse_proc_process(
         ) {
             return None;
         }
-        return Some(RunningApp::from_metadata(
-            pid,
-            uid,
-            comm,
-            primary_bin,
-            env.flatpak_id,
-            None,
-            env.desktop_id,
-        ));
+        return Some(app(primary_bin, env.flatpak_id, None, env.desktop_id));
     }
 
     // 6. Non-Steam Wine / Proton game processes (Lutris, Heroic, Bottles, standalone Wine).
     if is_wine_loader_bin(&lower_bin) {
         let (norm_bin, friendly) = extract_wine_game_identity(&args, &comm)?;
-        let mut app = RunningApp::from_metadata(
-            pid,
-            uid,
-            comm,
-            norm_bin.clone(),
-            None,
-            None,
-            None,
-        );
+        let mut app = app(norm_bin, None, None, None);
         app.category = Some("games".to_string());
-        app.app_key = format!("bin:{norm_bin}");
         app.app_label = friendly;
         return Some(app);
     }
@@ -662,58 +613,22 @@ pub fn parse_proc_process(
     // 7. Native Java Minecraft processes (launched via PrismLauncher, Modrinth, ATLauncher,
     //    official Minecraft Launcher, etc., even after the launcher closes).
     if matches!(lower_bin.as_str(), "java" | "javaw") {
-        if is_minecraft_java_cmdline(&args) {
-            let mut app = RunningApp::from_metadata(
-                pid,
-                uid,
-                comm,
-                "minecraft".to_string(),
-                None,
-                None,
-                None,
-            );
-            app.category = Some("games".to_string());
-            app.app_key = "bin:minecraft".to_string();
-            app.app_label = "Minecraft".to_string();
-            return Some(app);
-        }
-        return None;
+        return is_minecraft_java_cmdline(&args).then(|| app("minecraft".to_string(), None, None, None));
     }
 
     // 8. Known user-facing Python apps on Linux/Arch (Lutris, Bottles, Anki, Calibre, Ren'Py, etc.).
     if is_python_interpreter(&lower_bin) {
-        if let Some((script_bin, forced_category)) = extract_python_user_app(&args) {
-            let mut app = RunningApp::from_metadata(
-                pid,
-                uid,
-                comm,
-                script_bin,
-                None,
-                None,
-                env.desktop_id,
-            );
-            if let Some(cat) = forced_category {
-                app.category = Some(cat.to_string());
-            }
-            return Some(app);
+        let (script_bin, forced_category) = extract_python_user_app(&args)?;
+        let mut app = app(script_bin, None, None, env.desktop_id);
+        if let Some(cat) = forced_category {
+            app.category = Some(cat.to_string());
         }
-        return None;
+        return Some(app);
     }
 
     // 9. System Electron runtime apps on Arch/Omarchy (e.g. `/usr/lib/electron32/electron /usr/lib/obsidian/app.asar`).
     if is_electron_runtime(&lower_bin) {
-        if let Some(electron_app) = extract_electron_app_name(&args) {
-            return Some(RunningApp::from_metadata(
-                pid,
-                uid,
-                comm,
-                electron_app,
-                None,
-                None,
-                env.desktop_id,
-            ));
-        }
-        return None;
+        return Some(app(extract_electron_app_name(&args)?, None, None, env.desktop_id));
     }
 
     // 10. Reject OS/Wayland/Omarchy/Steam/Wine/CLI plumbing.
@@ -721,15 +636,7 @@ pub fn parse_proc_process(
         return None;
     }
 
-    let mut app = RunningApp::from_metadata(
-        pid,
-        uid,
-        comm,
-        primary_bin,
-        None,
-        None,
-        env.desktop_id,
-    );
+    let mut app = app(primary_bin, None, None, env.desktop_id);
 
     // 11. Native Linux games launched through Lutris / Heroic / UMU inherit game env markers
     //     even when the binary itself has no `.desktop` entry.
@@ -778,14 +685,13 @@ fn is_ignored_terminal_invocation(lower_bin: &str, args: &[String], desktop_id: 
             {
                 return true;
             }
-            if matches!(low.as_str(), "--app-id" | "-a" | "--class" | "--name" | "-T" | "--title") {
+            if matches!(low.as_str(), "--app-id" | "-a" | "--class" | "--name" | "--title") {
                 expect_id_value = true;
                 continue;
             }
             if matches!(
                 low.as_str(),
                 "-c" | "--config"
-                    | "-D"
                     | "--working-directory"
                     | "-f"
                     | "--font"
@@ -793,7 +699,6 @@ fn is_ignored_terminal_invocation(lower_bin: &str, args: &[String], desktop_id: 
                     | "--term"
                     | "-w"
                     | "--window-size-pixels"
-                    | "-W"
                     | "--window-size-chars"
                     | "-o"
                     | "--override"
@@ -801,7 +706,6 @@ fn is_ignored_terminal_invocation(lower_bin: &str, args: &[String], desktop_id: 
                     | "--log-level"
                     | "-p"
                     | "--print-pid"
-                    | "-S"
                     | "--server-socket"
             ) {
                 skip_next_value = true;
@@ -862,6 +766,11 @@ fn is_wine_loader_bin(lower_bin: &str) -> bool {
     )
 }
 
+/// Lowercase letters and digits, with one dash for anything between them.
+fn dash_name(raw: &str) -> String {
+    raw.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-").to_ascii_lowercase()
+}
+
 /// Strips a trailing `.exe`. Names come from the child's processes, so they can hold any Unicode text.
 fn strip_exe_suffix(name: &str) -> Option<&str> {
     let (stem, ext) = name.split_at_checked(name.len().checked_sub(4)?)?;
@@ -869,21 +778,8 @@ fn strip_exe_suffix(name: &str) -> Option<&str> {
 }
 
 fn extract_wine_game_identity(args: &[String], comm: &str) -> Option<(String, String)> {
-    let mut candidate_exe: Option<String> = None;
-    for arg in args {
-        let base = path_basename(arg);
-        if strip_exe_suffix(base).is_some() {
-            candidate_exe = Some(base.to_string());
-            break;
-        }
-    }
-    if candidate_exe.is_none() {
-        let base = path_basename(comm);
-        if strip_exe_suffix(base).is_some() {
-            candidate_exe = Some(base.to_string());
-        }
-    }
-    let exe = candidate_exe?;
+    let mut names = args.iter().map(String::as_str).chain([comm]).map(path_basename);
+    let exe = names.find(|name| strip_exe_suffix(name).is_some())?;
     let exe_low = exe.to_ascii_lowercase();
     if WINDOWS_WINE_HELPER_EXES.iter().any(|h| *h == exe_low)
         || exe_low.ends_with("crashpad_handler.exe")
@@ -891,24 +787,9 @@ fn extract_wine_game_identity(args: &[String], comm: &str) -> Option<(String, St
     {
         return None;
     }
-    let cleaned = clean_game_exe_stem(&exe);
-    if cleaned.is_empty() {
-        return None;
-    }
-    let norm = cleaned
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect::<String>();
-    let norm = norm
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    if norm.is_empty() {
-        return None;
-    }
-    let friendly = humanize_game_name(&cleaned);
-    Some((norm, friendly))
+    let cleaned = clean_game_exe_stem(exe);
+    let norm = dash_name(&cleaned);
+    (!norm.is_empty()).then(|| (norm, humanize_game_name(&cleaned)))
 }
 
 fn clean_game_exe_stem(exe: &str) -> String {
@@ -1006,48 +887,29 @@ fn is_python_interpreter(lower_bin: &str) -> bool {
 }
 
 fn extract_python_user_app(args: &[String]) -> Option<(String, Option<&'static str>)> {
-    let mut i = 1;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-m" {
-            if let Some(mod_name) = args.get(i + 1) {
-                let low = mod_name.to_ascii_lowercase();
-                return match low.as_str() {
-                    "aqt" | "anki" => Some(("anki".to_string(), None)),
-                    "lutris" => Some(("lutris".to_string(), Some("games"))),
-                    "bottles" => Some(("bottles".to_string(), Some("games"))),
-                    "thonny" => Some(("thonny".to_string(), None)),
-                    "mu" => Some(("mu-editor".to_string(), None)),
-                    _ => None,
-                };
-            }
-            return None;
+    let (i, arg) = args.iter().enumerate().skip(1).find(|(_, a)| *a == "-m" || *a == "-c" || !a.starts_with('-'))?;
+    let low = arg.to_ascii_lowercase();
+    let name = if arg == "-c" {
+        return None;
+    } else if arg == "-m" {
+        match args.get(i + 1)?.to_ascii_lowercase().as_str() {
+            "aqt" | "anki" => "anki",
+            "lutris" => "lutris",
+            "bottles" => "bottles",
+            "thonny" => "thonny",
+            "mu" => "mu-editor",
+            _ => return None,
         }
-        if arg == "-c" {
-            return None;
+    } else {
+        let base = path_basename(&low);
+        let scripts = ["lutris", "bottles", "anki", "calibre", "thonny", "mu-editor", "kodi", "renpy"];
+        match scripts.into_iter().find(|name| *name == base.strip_suffix(".py").unwrap_or(base)) {
+            Some(name) => name,
+            None if low.contains("/renpy/") => "renpy",
+            None => return None,
         }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        let base = path_basename(arg).to_ascii_lowercase();
-        let stem = base.strip_suffix(".py").unwrap_or(&base);
-        return match stem {
-            "lutris" => Some(("lutris".to_string(), Some("games"))),
-            "bottles" => Some(("bottles".to_string(), Some("games"))),
-            "anki" => Some(("anki".to_string(), None)),
-            "calibre" => Some(("calibre".to_string(), None)),
-            "thonny" => Some(("thonny".to_string(), None)),
-            "mu-editor" => Some(("mu-editor".to_string(), None)),
-            "kodi" => Some(("kodi".to_string(), None)),
-            "renpy" => Some(("renpy".to_string(), Some("games"))),
-            _ if arg.to_ascii_lowercase().contains("/renpy/") => {
-                Some(("renpy".to_string(), Some("games")))
-            }
-            _ => None,
-        };
-    }
-    None
+    };
+    Some((name.to_string(), matches!(name, "lutris" | "bottles" | "renpy").then_some("games")))
 }
 
 fn is_electron_runtime(lower_bin: &str) -> bool {
@@ -1057,7 +919,6 @@ fn is_electron_runtime(lower_bin: &str) -> bool {
 }
 
 fn extract_electron_app_name(args: &[String]) -> Option<String> {
-    let is_chromium_subproc = args.iter().any(|a| a.starts_with("--type="));
     for arg in args.iter().skip(1) {
         let candidate = arg.strip_prefix("--app-path=").unwrap_or(arg);
         if candidate.starts_with('-') {
@@ -1082,41 +943,27 @@ fn extract_electron_app_name(args: &[String]) -> Option<String> {
             }
         }
     }
-    if is_chromium_subproc {
-        return None;
-    }
     None
 }
 
 fn normalize_electron_segment(seg: &str) -> String {
     match seg {
-        "heroic" | "heroic-games-launcher" => "heroic".to_string(),
-        "element" | "element-desktop" => "element-desktop".to_string(),
-        "signal" | "signal-desktop" => "signal-desktop".to_string(),
-        "code" | "code-oss" | "visual-studio-code" => "code".to_string(),
-        "codium" | "vscodium" => "vscodium".to_string(),
-        "discord" => "discord".to_string(),
-        "vesktop" => "vesktop".to_string(),
-        "armcord" => "armcord".to_string(),
-        "legcord" => "legcord".to_string(),
-        "webcord" => "webcord".to_string(),
-        "equibop" => "equibop".to_string(),
-        "slack" => "slack".to_string(),
-        "obsidian" => "obsidian".to_string(),
-        "ferdium" => "ferdium".to_string(),
-        "beeper" => "beeper".to_string(),
-        "freetube" => "freetube".to_string(),
-        "turbowarp" | "turbowarp-desktop" => "turbowarp".to_string(),
-        "scratch" | "scratch-desktop" => "scratch".to_string(),
-        other => other.to_string(),
+        "heroic-games-launcher" => "heroic",
+        "element" => "element-desktop",
+        "signal" => "signal-desktop",
+        "code-oss" | "visual-studio-code" => "code",
+        "codium" => "vscodium",
+        "turbowarp-desktop" => "turbowarp",
+        "scratch-desktop" => "scratch",
+        other => other,
     }
+    .to_string()
 }
 
 fn is_inheritable_launcher_desktop_id(desk: &str) -> bool {
     let low = desk.trim().trim_end_matches(".desktop").to_ascii_lowercase();
     let tail = low.rsplit('.').next().unwrap_or(&low);
     is_terminal(tail)
-        || is_terminal(&low)
         || matches!(
             tail,
             "walker" | "rofi" | "wofi" | "fuzzel" | "quickshell" | "steam" | "lutris" | "heroic" | "hgl"
@@ -1339,25 +1186,7 @@ impl InstalledAppIndex {
 
     fn lookup_bin(&self, bin: &str) -> Option<&DesktopAppMeta> {
         let low = bin.trim().to_ascii_lowercase();
-        if let Some(meta) = self.by_bin.get(&low) {
-            return Some(meta);
-        }
-        let cleaned = clean_game_exe_stem(bin);
-        if cleaned.is_empty() {
-            return None;
-        }
-        let norm = cleaned
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        if norm != low {
-            return self.by_bin.get(&norm);
-        }
-        None
+        self.by_bin.get(&low).or_else(|| self.by_bin.get(&dash_name(&clean_game_exe_stem(bin))))
     }
 
     pub fn knows_binary(&self, bin: &str) -> bool {
@@ -1400,7 +1229,7 @@ impl InstalledAppIndex {
             }
             return;
         }
-        let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+        let bin = app.bin();
         if let Some(meta) = self.lookup_bin(bin) {
             app.app_label = meta.label.clone();
             if app.category.is_none() && meta.category.is_some() {
@@ -1433,7 +1262,7 @@ impl InstalledAppIndex {
         {
             return meta.label.clone();
         }
-        let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+        let bin = app.bin();
         if let Some(meta) = self.lookup_bin(bin) {
             return meta.label.clone();
         }
@@ -1448,31 +1277,18 @@ impl InstalledAppIndex {
 /// browsers/games/chat/terminals, or anything explicitly targeted by a parent AppRule) —
 /// filtering out all OS plumbing & CLI helpers.
 #[cfg(test)]
-pub fn is_trackable_user_app(
-    app: &RunningApp,
-    has_rule: bool,
-    known_desktop_bins: &HashMap<String, String>,
-) -> bool {
-    if has_rule {
-        return true;
+pub fn is_trackable_user_app(app: &RunningApp, has_rule: bool, known_desktop_bins: &HashMap<String, String>) -> bool {
+    is_trackable_user_app_with_index(app, has_rule, &index_of(known_desktop_bins, &HashMap::new()))
+}
+
+#[cfg(test)]
+fn index_of(bins: &HashMap<String, String>, steam: &HashMap<String, String>) -> InstalledAppIndex {
+    let meta = |label: &String| DesktopAppMeta { desktop_id: None, label: label.clone(), category: None };
+    InstalledAppIndex {
+        by_steam: steam.clone(),
+        by_bin: bins.iter().map(|(bin, label)| (bin.clone(), meta(label))).collect(),
+        ..Default::default()
     }
-    if is_ignored_app_key(&app.app_key) {
-        return false;
-    }
-    if app.steam_appid.is_some() || app.flatpak_id.is_some() {
-        return true;
-    }
-    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
-    if is_ignored_infra(bin) {
-        return false;
-    }
-    if app.desktop_id.as_deref().is_some_and(is_ignored_desktop_id) {
-        return false;
-    }
-    if app.desktop_id.is_some() || app.category.is_some() {
-        return true;
-    }
-    known_desktop_bins.contains_key(&bin.to_ascii_lowercase())
 }
 
 pub fn is_trackable_user_app_with_index(
@@ -1489,7 +1305,7 @@ pub fn is_trackable_user_app_with_index(
     if app.steam_appid.is_some() || app.flatpak_id.is_some() {
         return true;
     }
-    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    let bin = app.bin();
     if is_ignored_infra(bin) {
         return false;
     }
@@ -1509,23 +1325,7 @@ pub fn friendly_app_label(
     known_desktop_bins: &HashMap<String, String>,
     known_steam_names: &HashMap<String, String>,
 ) -> String {
-    if let Some(ref sid) = app.steam_appid {
-        if let Some(name) = known_steam_names.get(sid) {
-            return name.clone();
-        }
-        return format!("Steam Game #{sid}");
-    }
-    if let Some(ref fp) = app.flatpak_id {
-        return friendly_flatpak_fallback(fp);
-    }
-    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
-    if let Some(name) = known_desktop_bins.get(&bin.to_ascii_lowercase()) {
-        return name.clone();
-    }
-    if let Some(label) = friendly_binary_label(bin) {
-        return label;
-    }
-    app.app_label.clone()
+    index_of(known_desktop_bins, known_steam_names).friendly_label(app)
 }
 
 fn known_program(lower_bin: &str) -> Option<&'static (&'static str, &'static str, &'static [&'static str])> {
@@ -1633,12 +1433,8 @@ fn friendly_desktop_fallback(desk: &str) -> String {
 }
 
 fn parse_real_uid(status_text: &str) -> Option<u32> {
-    for line in status_text.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().next()?.parse::<u32>().ok();
-        }
-    }
-    None
+    let rest = status_text.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    rest.split_whitespace().next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -1776,7 +1572,7 @@ pub fn is_steam_client(app: &RunningApp) -> bool {
     if app.steam_appid.is_some() {
         return false;
     }
-    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    let bin = app.bin();
     if bin.eq_ignore_ascii_case("steam") {
         return true;
     }
@@ -1834,7 +1630,7 @@ pub fn is_game_launcher(app: &RunningApp) -> bool {
     if app.steam_appid.is_some() {
         return false;
     }
-    let bin = if !app.exe_name.is_empty() { &app.exe_name } else { &app.comm };
+    let bin = app.bin();
     if matches!(
         bin.to_ascii_lowercase().as_str(),
         "steam"
@@ -1883,48 +1679,24 @@ pub fn is_game_launcher(app: &RunningApp) -> bool {
 /// Returns true if `rule` matches `app`.
 pub fn rule_matches_app(rule: &AppRule, app: &RunningApp) -> bool {
     let val = rule.match_value.trim();
+    let is = |id: &Option<String>, clean: &str| id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(clean));
     match rule.match_type {
-        AppMatchType::SteamAppId => {
-            let clean = val.strip_prefix("steam:").unwrap_or(val);
-            app.steam_appid.as_deref() == Some(clean)
-        }
-        AppMatchType::Flatpak => {
-            let clean = val.strip_prefix("flatpak:").unwrap_or(val);
-            app.flatpak_id
-                .as_deref()
-                .map(|id| id.eq_ignore_ascii_case(clean))
-                .unwrap_or(false)
-        }
+        AppMatchType::SteamAppId => app.steam_appid.as_deref() == Some(val.strip_prefix("steam:").unwrap_or(val)),
+        AppMatchType::Flatpak => is(&app.flatpak_id, val.strip_prefix("flatpak:").unwrap_or(val)),
         AppMatchType::DesktopId => {
-            let clean = val
-                .strip_prefix("desktop:")
-                .unwrap_or(val)
-                .trim_end_matches(".desktop");
-            if app
-                .desktop_id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(clean))
-            {
-                return true;
-            }
+            let clean = val.strip_prefix("desktop:").unwrap_or(val).trim_end_matches(".desktop");
             let tail = clean.rsplit('.').next().unwrap_or(clean);
-            !tail.is_empty()
-                && app.steam_appid.is_none()
-                && app.flatpak_id.is_none()
-                && (app.exe_name.eq_ignore_ascii_case(clean)
-                    || app.exe_name.eq_ignore_ascii_case(tail))
+            is(&app.desktop_id, clean)
+                || !tail.is_empty()
+                    && app.steam_appid.is_none()
+                    && app.flatpak_id.is_none()
+                    && (app.exe_name.eq_ignore_ascii_case(clean) || app.exe_name.eq_ignore_ascii_case(tail))
         }
         AppMatchType::Binary => {
             let clean = val.strip_prefix("bin:").unwrap_or(val);
             app.exe_name.eq_ignore_ascii_case(clean) || app.comm.eq_ignore_ascii_case(clean)
         }
-        AppMatchType::Category => {
-            let clean = val.strip_prefix("category:").unwrap_or(val);
-            app.category
-                .as_deref()
-                .map(|c| c.eq_ignore_ascii_case(clean))
-                .unwrap_or(false)
-        }
+        AppMatchType::Category => is(&app.category, val.strip_prefix("category:").unwrap_or(val)),
         AppMatchType::AndroidPackage | AppMatchType::AppleBundleId => false,
     }
 }
@@ -2049,30 +1821,16 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
     }
 
     // 2. Heroic Games Launcher libraries (Epic/Legendary, GOG, Sideloaded, Nile)
+    let mut launcher_games = Vec::new();
     for home in &home_dirs {
-        for rel in [
-            ".config/heroic",
-            ".var/app/com.heroicgameslauncher.hgl/config/heroic",
-        ] {
-            let cfg_dir = home.join(rel);
-            if cfg_dir.is_dir() {
-                for (app, aliases) in scan_heroic_dir(&cfg_dir) {
-                    let meta = DesktopAppMeta {
-                        desktop_id: None,
-                        label: app.label.clone(),
-                        category: app.category.clone(),
-                    };
-                    for alias in aliases {
-                        index.register_desktop_alias(&alias, &meta);
-                    }
-                    push_unique(app);
-                }
-            }
+        for rel in [".config/heroic", ".var/app/com.heroicgameslauncher.hgl/config/heroic"] {
+            launcher_games.extend(scan_heroic_dir(&home.join(rel)));
         }
     }
 
     // 3. Lutris libraries (`pga.db` + YAML configs)
     for home in &home_dirs {
+        let uid = fs::metadata(home).map_or(u32::MAX, |m| m.uid());
         for (db_rel, cfg_rel) in [
             (".local/share/lutris/pga.db", ".config/lutris/games"),
             (
@@ -2080,52 +1838,28 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
                 ".var/app/net.lutris.Lutris/config/lutris/games",
             ),
         ] {
-            let db_path = home.join(db_rel);
-            if db_path.is_file() {
-                let cfg_dir = home.join(cfg_rel);
-                for (app, aliases) in scan_lutris_db(&db_path, &cfg_dir, fs::metadata(home).map_or(u32::MAX, |m| m.uid())) {
-                    let meta = DesktopAppMeta {
-                        desktop_id: None,
-                        label: app.label.clone(),
-                        category: app.category.clone(),
-                    };
-                    for alias in aliases {
-                        index.register_desktop_alias(&alias, &meta);
-                    }
-                    push_unique(app);
-                }
-            }
+            launcher_games.extend(scan_lutris_db(&home.join(db_rel), &home.join(cfg_rel), uid));
         }
     }
-
-    // 4. Flatpak apps (system + per-user)
-    let mut flatpak_dirs: Vec<PathBuf> = vec![roots.system_flatpak_dir.clone()];
-    for home in &home_dirs {
-        flatpak_dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
-    }
-    for dir in flatpak_dirs {
-        scan_desktop_dir(
-            &dir,
-            AppMatchType::Flatpak,
-            "flatpak",
-            &mut index,
-            &mut push_unique,
-        );
+    for (app, aliases) in launcher_games {
+        let meta = DesktopAppMeta { desktop_id: None, label: app.label.clone(), category: app.category.clone() };
+        for alias in aliases {
+            index.register_desktop_alias(&alias, &meta);
+        }
+        push_unique(app);
     }
 
-    // 5. System + per-user `.desktop` apps (including Steam/Lutris/Heroic/AppImage user shortcuts)
-    let mut desktop_dirs = roots.system_desktop_dirs.clone();
-    for home in &home_dirs {
-        desktop_dirs.push(home.join(".local/share/applications"));
-    }
-    for dir in desktop_dirs {
-        scan_desktop_dir(
-            &dir,
-            AppMatchType::DesktopId,
-            "desktop",
-            &mut index,
-            &mut push_unique,
-        );
+    // 4. Flatpak apps, then `.desktop` apps (including Steam/Lutris/Heroic/AppImage user shortcuts),
+    //    each for the system and per user.
+    let flatpak_dirs = vec![roots.system_flatpak_dir.clone()];
+    for (mut dirs, per_user, match_type, source) in [
+        (flatpak_dirs, ".local/share/flatpak/exports/share/applications", AppMatchType::Flatpak, "flatpak"),
+        (roots.system_desktop_dirs.clone(), ".local/share/applications", AppMatchType::DesktopId, "desktop"),
+    ] {
+        dirs.extend(home_dirs.iter().map(|home| home.join(per_user)));
+        for dir in dirs {
+            scan_desktop_dir(&dir, match_type, source, &mut index, &mut push_unique);
+        }
     }
 
     index.merge_installed(&found);
@@ -2243,6 +1977,10 @@ fn parse_steam_library_paths(raw: &str) -> Vec<String> {
     out
 }
 
+fn installed_game(label: String, match_type: AppMatchType, match_value: String, source: &str) -> InstalledApp {
+    InstalledApp { label, match_type, match_value, source: source.to_string(), category: Some("games".to_string()), device_name: None }
+}
+
 fn parse_steam_acf(raw: &str) -> Option<InstalledApp> {
     let mut appid: Option<String> = None;
     let mut name: Option<String> = None;
@@ -2268,108 +2006,45 @@ fn parse_steam_acf(raw: &str) -> Option<InstalledApp> {
     {
         return None;
     }
-    Some(InstalledApp {
-        label,
-        match_type: AppMatchType::SteamAppId,
-        match_value: id,
-        source: "steam".to_string(),
-        category: Some("games".to_string()),
-        device_name: None,
-    })
+    Some(installed_game(label, AppMatchType::SteamAppId, id, "steam"))
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    read_bounded_utf8(path).and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
 }
 
 fn scan_heroic_dir(cfg_dir: &Path) -> Vec<(InstalledApp, Vec<String>)> {
     let mut out = Vec::new();
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().trim().to_string();
 
     // 1. Epic Games via Legendary (`legendaryConfig/legendary/installed.json`)
-    let legendary_path = cfg_dir.join("legendaryConfig/legendary/installed.json");
-    if let Some(raw) = read_bounded_utf8(&legendary_path)
-        && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        for (app_name, entry) in map {
-            let title = entry
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(app_name.as_str())
-                .to_string();
-            let exe = entry
-                .get("executable")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            push_launcher_game(&mut out, title, &app_name, exe, "heroic");
-        }
+    for (app_name, entry) in read_json(&cfg_dir.join("legendaryConfig/legendary/installed.json")).as_object().into_iter().flatten() {
+        let title = Some(text(&entry["title"])).filter(|t| !t.is_empty()).unwrap_or_else(|| app_name.clone());
+        push_launcher_game(&mut out, title, app_name, &text(&entry["executable"]), "heroic");
     }
 
     // 2. Sideloaded Heroic games (`sideload_apps/library.json`)
-    let sideload_path = cfg_dir.join("sideload_apps/library.json");
-    if let Some(raw) = read_bounded_utf8(&sideload_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(games) = val.get("games").and_then(|v| v.as_array())
-    {
-        for entry in games {
-            let title = entry
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let app_name = entry
-                .get("app_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let exe = entry
-                .get("install")
-                .and_then(|i| i.get("executable"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if let Some(t) = title {
-                push_launcher_game(&mut out, t.to_string(), app_name, exe, "heroic");
-            }
+    for entry in read_json(&cfg_dir.join("sideload_apps/library.json"))["games"].as_array().into_iter().flatten() {
+        let title = text(&entry["title"]);
+        if !title.is_empty() {
+            push_launcher_game(&mut out, title, &text(&entry["app_name"]), &text(&entry["install"]["executable"]), "heroic");
         }
     }
 
     // 3. GOG installed games (`gog_store/installed.json` + optional `store_cache/gog_library.json`)
-    let gog_installed_path = cfg_dir.join("gog_store/installed.json");
-    if let Some(raw) = read_bounded_utf8(&gog_installed_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(installed) = val.get("installed").and_then(|v| v.as_array())
-    {
-        let mut titles: HashMap<String, String> = HashMap::new();
-        let gog_lib_path = cfg_dir.join("store_cache/gog_library.json");
-        if let Some(lib_raw) = read_bounded_utf8(&gog_lib_path)
-            && let Ok(lib_val) = serde_json::from_str::<serde_json::Value>(&lib_raw)
-            && let Some(games) = lib_val.get("games").and_then(|v| v.as_array())
-        {
-            for g in games {
-                if let (Some(id), Some(title)) = (
-                    g.get("app_name").and_then(|v| v.as_str()),
-                    g.get("title").and_then(|v| v.as_str()),
-                ) {
-                    titles.insert(id.to_string(), title.trim().to_string());
-                }
-            }
-        }
-        for entry in installed {
-            let app_name = entry
-                .get("appName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let install_path = entry
-                .get("install_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let title = titles
-                .get(app_name)
-                .cloned()
-                .or_else(|| {
-                    let tail = path_basename(install_path);
-                    (!tail.is_empty()).then(|| tail.to_string())
-                })
-                .unwrap_or_default();
-            if !title.is_empty() {
-                push_launcher_game(&mut out, title, app_name, install_path, "heroic");
-            }
+    let library = read_json(&cfg_dir.join("store_cache/gog_library.json"));
+    let titles: HashMap<&str, String> = library["games"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| Some((g["app_name"].as_str()?, g["title"].as_str()?.trim().to_string())))
+        .collect();
+    for entry in read_json(&cfg_dir.join("gog_store/installed.json"))["installed"].as_array().into_iter().flatten() {
+        let app_name = entry["appName"].as_str().unwrap_or_default();
+        let install_path = entry["install_path"].as_str().unwrap_or_default();
+        let title = titles.get(app_name).cloned().unwrap_or_else(|| path_basename(install_path).to_string());
+        if !title.is_empty() {
+            push_launcher_game(&mut out, title, app_name, install_path, "heroic");
         }
     }
 
@@ -2406,30 +2081,20 @@ fn scan_lutris_db(db_path: &Path, cfg_dir: &Path, uid: u32) -> Vec<(InstalledApp
         if title.is_empty() {
             continue;
         }
-        let exe = if !cfg_stem.trim().is_empty() {
-            let yml = cfg_dir.join(format!("{}.yml", cfg_stem.trim()));
-            read_bounded_utf8(&yml)
-                .and_then(|raw| extract_lutris_yaml_exe(&raw))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let exe = read_bounded_utf8(&cfg_dir.join(format!("{}.yml", cfg_stem.trim())))
+            .filter(|_| !cfg_stem.trim().is_empty())
+            .and_then(|raw| extract_lutris_yaml_exe(&raw))
+            .unwrap_or_default();
         push_launcher_game(&mut out, title, &slug, &exe, "lutris");
     }
     out
 }
 
 fn extract_lutris_yaml_exe(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("exe:") {
-            let val = rest.trim().trim_matches(['"', '\'']);
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    raw.lines()
+        .filter_map(|line| line.trim().strip_prefix("exe:"))
+        .map(|rest| rest.trim().trim_matches(['"', '\'']).to_string())
+        .find(|exe| !exe.is_empty())
 }
 
 fn push_launcher_game(
@@ -2440,28 +2105,8 @@ fn push_launcher_game(
     source: &str,
 ) {
     let exe_base = path_basename(exe_path);
-    let cleaned_exe = if !exe_base.is_empty() {
-        let stem = clean_game_exe_stem(exe_base);
-        stem.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
-    } else {
-        String::new()
-    };
-
-    let slug_norm = id_or_slug
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
+    let cleaned_exe = dash_name(&clean_game_exe_stem(exe_base));
+    let slug_norm = dash_name(id_or_slug);
 
     let match_val = if !cleaned_exe.is_empty() && !is_ignored_infra(&cleaned_exe) {
         cleaned_exe.clone()
@@ -2485,17 +2130,7 @@ fn push_launcher_game(
         aliases.push(slug_norm);
     }
 
-    out.push((
-        InstalledApp {
-            label: title,
-            match_type: AppMatchType::Binary,
-            match_value: match_val,
-            source: source.to_string(),
-            category: Some("games".to_string()),
-            device_name: None,
-        },
-        aliases,
-    ));
+    out.push((installed_game(title, AppMatchType::Binary, match_val, source), aliases));
 }
 
 #[cfg(test)]
@@ -2568,14 +2203,7 @@ fn parse_desktop_entry_full(
         && let Some(steam_id) = extract_steam_url_appid(&exec_line)
     {
         return Some(ParsedDesktopEntry {
-            app: InstalledApp {
-                label: name,
-                match_type: AppMatchType::SteamAppId,
-                match_value: steam_id,
-                source: "steam".to_string(),
-                category: Some("games".to_string()),
-                device_name: None,
-            },
+            app: installed_game(name, AppMatchType::SteamAppId, steam_id, "steam"),
             exec_aliases: Vec::new(),
         });
     }
@@ -2786,17 +2414,11 @@ fn extract_desktop_exec_bin(exec_line: &str) -> Option<String> {
         }
         // Unwrap `python3 /usr/bin/lutris` -> `lutris`
         if is_python_interpreter(&base) {
-            if let Some((script, _)) = extract_python_user_app(&tokens[i..]) {
-                return Some(script);
-            }
-            return Some(base);
+            return Some(extract_python_user_app(&tokens[i..]).map_or(base, |(script, _)| script));
         }
         // Unwrap `electron /usr/lib/obsidian/app.asar` -> `obsidian`
         if is_electron_runtime(&base) {
-            if let Some(app_name) = extract_electron_app_name(&tokens[i..]) {
-                return Some(app_name);
-            }
-            return Some(base);
+            return Some(extract_electron_app_name(&tokens[i..]).unwrap_or(base));
         }
         return Some(path_basename(tok).to_string());
     }
