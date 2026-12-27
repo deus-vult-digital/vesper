@@ -198,10 +198,15 @@ impl DaemonState {
     }
 
     /// The new computer died before devices followed it, or a parent changed their mind.
-    pub fn take_charge_again(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
+    pub async fn take_charge_again(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
         let moved = self.moved().ok_or((409, "This Hub is already in charge.".to_string()))?;
         self.confirm_owner(peer, pin)?;
+        let at = NewAddress { lan_url: moved.lan_url.clone(), tailscale_url: moved.tailscale_url.clone() };
+        crate::term::remember_other_copy(&self.lock_store(), &moved.computer, at).map_err(|e| (500, e))?;
         self.sign_above(&moved.term).map_err(|e| (500, e))?;
+        // The new computer stops before this one starts. If it doesn't answer, it is broken or off, and this Hub
+        // tells it as soon as it is back.
+        self.stop_other_copy().await;
         // Until this is gone the Hub stays stopped, so it is never in charge without its new term.
         let store = self.lock_store();
         store.delete_setting(SETTING_MOVED).map_err(|e| (500, e.to_string()))?;
@@ -349,19 +354,22 @@ async fn close_tailscale(web_socket: &std::path::Path, dry_run: bool) -> Result<
     Err(format!("Tailscale did not close it ({why}). In a terminal on this computer, run: sudo tailscale serve --https={port} off."))
 }
 
-/// Whether the Hub key is behind `url`. Home Wi-Fi addresses prove it in the TLS handshake. Over Tailscale the
-/// certificate proves the name, and the computer there says which key it holds.
+/// The encrypted address of a copy of this Hub, and the key to check there. Home Wi-Fi addresses prove the key in the
+/// TLS handshake. Over Tailscale the certificate proves the name instead.
+pub fn encrypted<'a>(url: &str, pin: &'a str) -> Option<(String, Option<&'a str>)> {
+    match TrustedHub::new(url, pin) {
+        Some(home) => Some((home.https_url(), Some(pin))),
+        None => url.starts_with("https://").then(|| (url.trim_end_matches('/').to_string(), None)),
+    }
+}
+
+/// Whether the Hub key is behind `url`. Over Tailscale the computer there says which key it holds.
 async fn holds_key(url: &str, pin: &str) -> bool {
     #[derive(Deserialize)]
     struct Holder {
         hub_pin: String,
     }
-    let home = TrustedHub::new(url, pin);
-    let base = home.as_ref().map_or_else(|| url.trim_end_matches('/').to_string(), TrustedHub::https_url);
-    if !base.starts_with("https://") {
-        return false;
-    }
-    let key = home.as_ref().map(|t| t.pin.as_str());
+    let Some((base, key)) = encrypted(url, pin) else { return false };
     let reply = vesper_common::http_client::curl_request_ext("GET", &format!("{base}/api/move/check"), 10, &[], None, None, key, None).await;
     reply.ok().and_then(|raw| serde_json::from_slice::<Holder>(&raw).ok()).is_some_and(|h| h.hub_pin == pin)
 }

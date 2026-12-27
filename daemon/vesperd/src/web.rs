@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
     ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, DevicePlatform, ErrorCode, FocusWindow, GrantKind, HubMovedTo,
-    LocalAiHarness, Request, Response, ResponseData, SignInProof, SyncHeartbeatRequest, SyncRole, TimeWindow,
+    LocalAiHarness, Request, Response, ResponseData, SignInProof, SignedHubTerm, SyncHeartbeatRequest, SyncRole, TimeWindow,
     WebFilterPolicy,
 };
 
@@ -1096,15 +1096,20 @@ async fn route_api(
         ("POST", ["api", "hub", "use"]) => {
             let v = json_body!();
             let pin: String = field!(v, "pin");
-            match state.use_this_hub(admin, Some(&pin)) {
-                Ok(()) => (200, json!({ "ok": true })),
-                Err(refusal) => refuse_without_owner(refusal),
+            if let Err(refusal) = state.use_this_hub(admin, Some(&pin)) {
+                return refuse_without_owner(refusal);
             }
+            state.stop_other_copy().await;
+            (200, json!({ "ok": true }))
         }
+        ("POST", ["api", "hub", "other-is-off"]) => match state.hide_other_copy(&admin.username) {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(e) => (500, json!({ "error": e })),
+        },
         ("POST", ["api", "hub", "take-back"]) => {
             let v = json_body!();
             let pin: Option<String> = opt!(v, "pin");
-            match state.take_charge_again(admin, pin.as_deref()) {
+            match state.take_charge_again(admin, pin.as_deref()).await {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err(refusal) => refuse_without_owner(refusal),
             }
@@ -1548,6 +1553,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "sign_ins": state.list_sign_ins(),
             "moves": state.list_moves(),
             "restored_at": state.restored_at(),
+            "other_copy_on": state.other_copy_on(),
             "moved": state.moved().map(|m| json!({ "computer": m.computer, "lan_url": m.lan_url, "tailscale_url": m.tailscale_url, "children_here": state.children_here(), "pinned": state.is_pinned_hub() })),
             "moved_here": state.moved_here_from().map(|from| json!({ "from": from, "since": state.in_charge_since() })),
             "theme": state.get_theme(),
@@ -1579,12 +1585,22 @@ async fn handle_move_http(req: &HttpRequest, address: Option<IpAddr>, state: &Da
         #[serde(flatten)]
         to: NewAddress,
     }
+    #[derive(serde::Deserialize)]
+    struct Followed {
+        term: SignedHubTerm,
+    }
     fn body<T: DeserializeOwned>(req: &HttpRequest) -> Result<T, (u16, String)> {
         parse_json(&req.body).map_err(|e| (400, e))
     }
     let text = |(status, e): (u16, &'static str)| (status, e.to_string());
     Ok(MoveReply::Json(match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/move/check") => json!({ "hub_pin": state.hub_pin() }),
+        // Another copy of this Hub took charge. The signature in the term is the only proof it needs.
+        ("POST", "/api/move/followed") => {
+            let Followed { term } = body(req)?;
+            let caller = address.map_or_else(|| req.headers.get("x-forwarded-for").cloned().unwrap_or_default(), |ip| ip.to_string());
+            json!(state.hear_other_copy(&term, &caller).map_err(text)?)
+        }
         ("POST", "/api/move/version") => json!({ "version": env!("CARGO_PKG_VERSION") }),
         // Devices and parents' computers ask where the Hub went. A signed term is no secret.
         ("GET", "/api/move/moved") => match state.moved() {

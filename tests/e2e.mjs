@@ -1291,17 +1291,44 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   await until("the laptop to get the new Hub's limits", () => limit() === 1800, 60_000);
   assert.equal(laptop.json('sam', ['--local', 'sync', 'status']).hub_url, 'http://192.168.77.2:8480');
 
-  // The new computer breaks. A parent takes charge again on the old one, and everything comes back.
-  await next.stop();
+  // A parent takes charge again on the old computer while the new one is on. The new one has stopped by the answer.
   const again = await session();
-  assert.equal((await api('/api/overview', undefined, again)).json.moved.computer, 'new-server');
+  const overview = async () => (await api('/api/overview', undefined, again)).json;
+  const limits = (m, minutes) => m.run('pat', ['vesperctl', 'schedule', 'set', 'alex', '--weekday', minutes, '--weekend', minutes, '--window', '00:00-23:59']);
+  assert.equal((await overview()).moved.computer, 'new-server');
   assert.equal((await api('/api/hub/take-back', {}, again)).status, 403);
   assert.equal((await api('/api/hub/take-back', { pin: PIN }, again)).status, 200);
-  old.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '20', '--weekend', '20', '--window', '00:00-23:59']);
+  assert.match(limits(next, '600').err, /Another copy of this Hub/);
+  assert.equal(limits(old, '20').code, 0);
+  assert.equal((await overview()).other_copy_on, null, 'nothing to warn about');
   await until('the laptop to come back', () => limit() === 1200, 60_000);
-  // Switched on again, it is no longer in charge, and the laptop stays.
+
+  // On the new computer a parent says that one is theirs after all, and the old one stops.
+  const there = (route, body) => {
+    const r = next.run('root', ['curl', '-sS', '-c', '/run/jar', '-b', '/run/jar', '-H', 'Content-Type: application/json', ...(body ? ['-d', JSON.stringify(body)] : []), `http://127.0.0.1:8480${route}`]);
+    return JSON.parse(r.out || JSON.stringify(r.err));
+  };
+  there('/api/auth/login', { pin: PIN });
+  const { replaced_by: seen } = there('/api/overview');
+  assert.deepEqual([seen.device, seen.url], ['', HUB_URL]);
+  assert.equal(there('/api/hub/use', { pin: PIN }).ok, true);
+  assert.match(limits(old, '600').err, /Another copy of this Hub/);
+  assert.equal(limits(next, '25').code, 0);
+  await until('the laptop to follow the new computer again', () => limit() === 1500, 60_000);
+
+  // The new computer breaks. The old one takes over without its answer, and warns until it has heard from it.
+  await next.stop();
+  assert.equal((await api('/api/hub/use', { pin: PIN }, again)).status, 200);
+  assert.ok((await overview()).other_copy_on);
+  assert.equal(limits(old, '20').code, 0);
+  await until('the laptop to come back once more', () => limit() === 1200, 60_000);
+  assert.equal((await api('/api/hub/other-is-off', {}, again)).status, 200);
+  assert.equal((await overview()).other_copy_on, null, 'a parent said it stays off');
+  // Switched on again, it hears that it isn't in charge, and the laptop stays.
   await next.start();
-  await sleep(4000);
+  await until('the new computer to stop', () => /Another copy of this Hub/.test(limits(next, '600').err), 20_000);
+  assert.equal(limits(old, '20').code, 0);
+  await sleep(2000);
   assert.equal(limit(), 1200);
   await next.stop();
 

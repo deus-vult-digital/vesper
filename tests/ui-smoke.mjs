@@ -1051,8 +1051,17 @@ async function main() {
     assert.match(await cdp.eval(`document.querySelector('.replaced').innerText`), /no Parent PIN, so only .+ can choose it/);
     overview.setup.pin_configured = true;
     delete overview.replaced_by;
+    // The other copy didn't answer: the warning stays until it stopped or a parent says it is off.
+    overview.other_copy_on = 'new-server';
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
-    await cdp.waitFor(() => document.querySelector('.replaced') === null);
+    await cdp.waitFor(() => document.querySelector('.replaced') === null && document.querySelector('.other-copy-on') !== null);
+    assert.match(await cdp.eval(`document.querySelector('.other-copy-on').innerText`), /new-server hasn't stopped yet[\s\S]*both can change rules/);
+    await cdp.eval(`document.querySelector('.other-copy-on button').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Vesper stops it'));
+    assert.ok(sent.some(([p]) => p === 'POST /api/hub/other-is-off'));
+    delete overview.other_copy_on;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.other-copy-on') === null);
 
     // A new computer asks to become the Hub: Move sends the PIN, and the card names what won't follow by itself.
     overview.moves = [{ request_id: 'mv-1', computer: 'new-server', address: '192.168.1.60', code: '735102' }];

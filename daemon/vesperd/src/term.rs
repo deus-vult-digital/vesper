@@ -8,17 +8,24 @@ use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNIN
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::db::{DbResult, Store};
-use vesper_common::protocol::{AuditSeverity, Event, Request, SignedHubTerm, SyncHeartbeatResponse, TrustedHub};
+use vesper_common::http_client::curl_request_ext;
+use vesper_common::protocol::{AuditSeverity, Event, Request, SignedHubTerm, SyncHeartbeatResponse, SyncRole, TrustedHub};
 
+use crate::hub_move::{NewAddress, Stopped};
 use crate::state::{DaemonState, is_local_admin};
 
 /// Hub: its own current term.
 const SETTING_HUB_TERM: &str = "sync_hub_term";
 /// Hub: the newest term of another copy of it that a laptop has followed.
 const SETTING_RIVAL_TERM: &str = "sync_hub_rival";
+/// Hub: the copy it took over from, until that one says it stopped.
+const SETTING_OTHER_COPY: &str = "sync_hub_other_copy";
+const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Laptop: the Hub's key, and the newest term it has followed. Pairing again clears both.
 const SETTING_KNOWN_HUB_KEY: &str = "sync_spoke_hub_key";
 const SETTING_FOLLOWED_TERM: &str = "sync_spoke_hub_term";
@@ -136,6 +143,61 @@ struct Rival {
     device_name: String,
 }
 
+/// What a Hub answers to another copy of it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Standing {
+    /// Its own term, or the one of the computer it moved to.
+    term: Option<SignedHubTerm>,
+    in_charge: bool,
+    moved: bool,
+}
+
+/// The copy that this Hub took over from.
+#[derive(Serialize, Deserialize)]
+struct OtherCopy {
+    computer: String,
+    at: NewAddress,
+    /// A parent said it stays off, so the console no longer warns.
+    #[serde(default)]
+    hidden: bool,
+}
+
+pub fn remember_other_copy(store: &Store, computer: &str, at: NewAddress) -> Result<(), String> {
+    let copy = OtherCopy { computer: computer.into(), at, hidden: false };
+    store.set_setting(SETTING_OTHER_COPY, &serde_json::json!(copy).to_string()).map_err(|e| e.to_string())
+}
+
+/// Who sent terms in the last minute. Checking one costs a signature check, and nobody has to sign in for it.
+#[derive(Default)]
+pub struct HeardTerms(Vec<(String, Instant)>);
+
+impl HeardTerms {
+    fn allow(&mut self, address: &str, now: Instant) -> Result<(), (u16, &'static str)> {
+        self.0.retain(|(_, at)| now.duration_since(*at) < CHECK_EVERY);
+        if self.0.len() >= 200 || self.0.iter().filter(|(a, _)| a == address).count() >= 10 {
+            return Err((429, "too many requests. Wait a minute"));
+        }
+        self.0.push((address.to_string(), now));
+        Ok(())
+    }
+}
+
+/// A Hub that took over keeps telling the other copy until it stopped. One that a Hub moved to keeps asking the old
+/// one, which can take charge again while this computer is off or has a new address.
+pub fn spawn_other_copy_checks(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        loop {
+            if state.stopped().is_none() && state.effective_sync_role() != SyncRole::Spoke {
+                state.stop_other_copy().await;
+                if let Some(old) = state.moved_here_from() {
+                    state.compare_with(&old).await;
+                }
+            }
+            tokio::time::sleep(CHECK_EVERY).await;
+        }
+    });
+}
+
 /// Signs the term after the ones this Hub has held. `before` is the database an import replaces: when a
 /// parent goes back to a backup on the same Hub, laptops already follow a later term than the backup's.
 /// It leaves out another copy's term, so a Hub that ranks below one still asks a parent.
@@ -204,11 +266,12 @@ impl DaemonState {
         term.outranks(own.as_ref()).then_some((term, rival.device_name))
     }
 
-    /// A laptop sent back the term it follows. Only one signed with this Hub's own key counts.
-    pub fn notice_hub_term(&self, seen: &SignedHubTerm, device_name: &str) {
+    /// A laptop sent back the term it follows, or another copy of this Hub (`laptop` is `None`) sent its own. Only
+    /// one signed with this Hub's own key counts.
+    pub fn notice_hub_term(&self, seen: &SignedHubTerm, laptop: Option<&str>) {
         let Some(pin) = self.hub_pin() else { return };
         let Some(term) = verify(seen, &pin) else {
-            debug!(device = %device_name, "ignored a Hub term this Hub didn't sign");
+            debug!(?laptop, "ignored a Hub term this Hub didn't sign");
             return;
         };
         let own = self.signed_hub_term().and_then(|t| verify(&t, &pin));
@@ -216,7 +279,11 @@ impl DaemonState {
         if !term.outranks(own.as_ref()) || known.is_some_and(|k| !term.outranks(Some(&k))) {
             return;
         }
-        let device_name: String = device_name.trim().chars().take(64).collect();
+        let device_name: String = laptop.unwrap_or_default().trim().chars().take(64).collect();
+        let (audit, alert) = match laptop {
+            Some(_) => (format!("{device_name} follows another copy of this Hub, so this one stopped making changes"), "A computer follows another copy of this Hub. Open Vesper to say which one is yours."),
+            None => ("another copy of this Hub said that it took charge, so this one stopped making changes".to_string(), "Another copy of this Hub took charge. Open Vesper to say which one is yours."),
+        };
         {
             let store = self.lock_store();
             let rival = Rival { term: seen.clone(), device_name };
@@ -224,21 +291,104 @@ impl DaemonState {
                 warn!("could not save which Hub is in charge: {e}");
                 return;
             }
-            let _ = store.append_audit(AuditSeverity::Severe, "sync", "hub_replaced", &format!("{} follows another copy of this Hub, so this one stopped making changes", rival.device_name));
+            let _ = store.append_audit(AuditSeverity::Severe, "sync", "hub_replaced", &audit);
         }
-        self.emit_event(Event::SecurityAlert { child_uid: None, severity: AuditSeverity::Severe, action: "hub_replaced".into(), message: "A computer follows another copy of this Hub. Open Vesper to say which one is yours.".into() });
+        self.emit_event(Event::SecurityAlert { child_uid: None, severity: AuditSeverity::Severe, action: "hub_replaced".into(), message: alert.into() });
+    }
+
+    /// Another copy of this Hub sent its term. Anyone may pass one on, so only a higher number than any seen here
+    /// stops this Hub. The answer lets the sender see whether it did.
+    pub fn hear_other_copy(&self, seen: &SignedHubTerm, address: &str) -> Result<Standing, (u16, &'static str)> {
+        self.heard_terms.lock().expect("heard terms lock").allow(address, Instant::now())?;
+        if self.effective_sync_role() == SyncRole::Spoke {
+            return Err((404, "this computer is not a Vesper Hub"));
+        }
+        let pin = self.hub_pin().ok_or((503, "this Hub's key can't be read"))?;
+        let term = verify(seen, &pin).ok_or((403, "this Hub didn't sign that"))?;
+        let stopped = self.stopped();
+        if matches!(stopped, None | Some(Stopped::Replaced)) {
+            let own = self.signed_hub_term().and_then(|t| verify(&t, &pin));
+            let known = [own, self.replaced_by().map(|(t, _)| t)].into_iter().flatten().map(|t| t.number).max();
+            if known.is_none_or(|n| term.number > n) {
+                self.notice_hub_term(seen, None);
+            }
+        }
+        Ok(match self.moved() {
+            Some(m) => Standing { term: Some(m.term), in_charge: false, moved: true },
+            None => Standing { term: self.signed_hub_term(), in_charge: matches!(self.stopped(), None | Some(Stopped::Moving)), moved: false },
+        })
+    }
+
+    /// Sends this Hub's term to the copy at `url`, which stops if it is older. If that one is newer, this Hub stops.
+    async fn compare_with(&self, url: &str) -> Option<Standing> {
+        let (own, pin) = (self.signed_hub_term()?, self.hub_pin()?);
+        let (base, key) = crate::hub_move::encrypted(url, &pin)?;
+        let headers = [("Content-Type", "application/json".to_string())];
+        let body = serde_json::json!({ "term": own }).to_string();
+        let reply = curl_request_ext("POST", &format!("{base}/api/move/followed"), 5, &headers, None, None, key, Some(body.as_bytes())).await;
+        let theirs: Standing = serde_json::from_slice(&reply.map_err(|e| debug!("the other copy at {url} doesn't answer: {e}")).ok()?).ok()?;
+        verify(theirs.term.as_ref()?, &pin)?;
+        self.notice_hub_term(theirs.term.as_ref()?, None);
+        Some(theirs)
+    }
+
+    /// Tells the copy that this Hub took over from, and remembers it until it says that it stopped.
+    pub async fn stop_other_copy(&self) {
+        // It may have moved on to another computer, and that one again.
+        for _ in 0..4 {
+            let Some(raw) = self.lock_store().get_setting(SETTING_OTHER_COPY).ok().flatten() else { return };
+            let Ok(mut copy) = serde_json::from_str::<OtherCopy>(&raw) else { return };
+            let mut answer = self.compare_with(&copy.at.lan_url).await;
+            if answer.is_none() {
+                answer = self.compare_with(&copy.at.tailscale_url).await;
+            }
+            let Some(theirs) = answer else { return };
+            // After a move, the computer at that address can be this one.
+            let same = theirs.term == self.signed_hub_term();
+            if theirs.in_charge && !same {
+                return;
+            }
+            let next = theirs.term.filter(|_| theirs.moved && !same).and_then(|t| verify(&t, &self.hub_pin()?));
+            let store = self.lock_store();
+            if store.get_setting(SETTING_OTHER_COPY).ok().flatten().as_ref() != Some(&raw) {
+                return; // A parent chose again meanwhile.
+            }
+            let Some(next) = next else {
+                let _ = store.delete_setting(SETTING_OTHER_COPY);
+                return;
+            };
+            copy.at = NewAddress { lan_url: next.lan_url, tailscale_url: next.tailscale_url };
+            let _ = store.set_setting(SETTING_OTHER_COPY, &serde_json::json!(copy).to_string());
+        }
+    }
+
+    /// The copy that may still be in charge too, for the warning to parents.
+    pub fn other_copy_on(&self) -> Option<String> {
+        let copy = self.lock_store().get_setting(SETTING_OTHER_COPY).ok().flatten().and_then(|raw| serde_json::from_str::<OtherCopy>(&raw).ok())?;
+        (!copy.hidden && self.stopped().is_none()).then_some(copy.computer)
+    }
+
+    /// A parent says that computer stays off. This Hub keeps trying to tell it.
+    pub fn hide_other_copy(&self, actor: &str) -> Result<(), String> {
+        let store = self.lock_store();
+        let raw = store.get_setting(SETTING_OTHER_COPY).map_err(|e| e.to_string())?;
+        let Some(mut copy) = raw.and_then(|raw| serde_json::from_str::<OtherCopy>(&raw).ok()) else { return Ok(()) };
+        copy.hidden = true;
+        store.set_setting(SETTING_OTHER_COPY, &serde_json::json!(copy).to_string()).map_err(|e| e.to_string())?;
+        let _ = store.append_audit(AuditSeverity::Warn, actor, "other_hub_is_off", &format!("a parent said that Vesper on '{}' stays off", copy.computer));
+        Ok(())
     }
 
     /// A parent says this Hub is theirs, with the Parent PIN. Without one, only the owner can say so, over
-    /// Tailscale. Laptops follow it from their next sync.
+    /// Tailscale. Laptops follow it from their next sync. The caller then runs `stop_other_copy`.
     pub fn use_this_hub(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
-        if self.replaced_by().is_none() {
-            return Err((409, "This Hub is already in charge.".into()));
-        }
+        let (other, _) = self.replaced_by().ok_or((409, "This Hub is already in charge.".to_string()))?;
         self.confirm_owner(peer, pin)?;
         let (tailscale_url, lan_url) = self.probe_hub_urls();
         let store = self.lock_store();
         let terms = [read_term(&store, SETTING_HUB_TERM), read_rival(&store).map(|r| r.term)];
+        // First, so that a crash in between can't leave the other copy in charge unnoticed.
+        remember_other_copy(&store, "The other copy of this Hub", NewAddress { lan_url: other.lan_url, tailscale_url: other.tailscale_url }).map_err(|e| (500, e))?;
         sign_after(&store, terms, lan_url.as_deref(), tailscale_url.as_deref()).map_err(|e| (500, e))?;
         let _ = store.append_audit(AuditSeverity::Warn, &peer.username, "hub_took_charge", "a parent chose this Hub over another copy of it");
         Ok(())
@@ -566,6 +716,69 @@ mod tests {
 
         let replaced = restored(&hub.export_hub_snapshot_bytes().unwrap(), "hub-2").signed_hub_term().unwrap();
         assert!(handle_hub_heartbeat(&hub, hb(replaced), None).is_err());
+    }
+
+    #[test]
+    fn a_term_that_anyone_can_send_stops_a_hub_only_if_its_number_is_higher() {
+        let first = node(SyncRole::Hub, "first");
+        first.hub_pin().unwrap();
+        let backup = first.export_hub_snapshot_bytes().unwrap();
+        let (one, two) = (restored(&backup, "one"), restored(&backup, "two"));
+        let term = |hub: &DaemonState| hub.signed_hub_term().unwrap();
+        let fake = restored(&node(SyncRole::Hub, "fake").export_hub_snapshot_bytes().unwrap(), "fake");
+        assert_eq!(one.hear_other_copy(&term(&fake), "192.168.1.66").unwrap_err().0, 403);
+        assert_eq!(node(SyncRole::Spoke, "laptop").hear_other_copy(&term(&one), "192.168.1.20").unwrap_err().0, 404);
+
+        assert!(one.hear_other_copy(&term(&two), "192.168.1.21").unwrap().in_charge, "the same number, from another copy");
+        two.sign_above(&term(&one)).unwrap();
+        let answer = one.hear_other_copy(&term(&two), "192.168.1.21").unwrap();
+        assert!(!answer.in_charge && one.replaced_by().is_some_and(|(_, laptop)| laptop.is_empty()));
+        assert!(two.hear_other_copy(&answer.term.unwrap(), "192.168.1.20").unwrap().in_charge, "a lower number changes nothing");
+
+        for _ in 0..20 {
+            let _ = two.hear_other_copy(&term(&fake), "192.168.1.66");
+        }
+        assert_eq!(two.hear_other_copy(&term(&one), "192.168.1.66").unwrap_err().0, 429);
+        assert!(two.hear_other_copy(&term(&one), "192.168.1.20").is_ok(), "one address can't use up another's requests");
+    }
+
+    #[tokio::test]
+    async fn taking_a_hub_back_also_stops_the_computer_it_moved_on_to() {
+        let parent = PeerIdentity::synthetic(1000, "pat", true);
+        let phone = PeerIdentity::synthetic(0, "local:pat", true);
+        let first = node(SyncRole::Hub, "first");
+        first.handle_request(&parent, Request::SetParentPin { pin: "482915".into(), current_pin: None });
+        first.hub_pin().unwrap();
+        let backup = first.export_hub_snapshot_bytes().unwrap();
+        let on = |hub: DaemonState| async move {
+            let hub = Arc::new(hub);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let config = crate::web::WebConfig { allowed_parents: vec![], allow_dev_unauth: false };
+            tokio::spawn(crate::web::serve_tcp_listener(listener, Arc::clone(&hub), Arc::new(config)));
+            (hub, url)
+        };
+        let move_to = |from: &DaemonState, to: &DaemonState, url: &str| {
+            let term = from.next_term(url, "").unwrap();
+            to.replace_database(&from.export_hub_snapshot_bytes().unwrap(), "move", Some((&term, ""))).unwrap();
+            let moved = serde_json::json!({ "computer": "next", "lan_url": url, "tailscale_url": "", "request_id": "", "nonce_hash": "", "term": term });
+            from.lock_store().set_setting(crate::hub_move::SETTING_MOVED, &moved.to_string()).unwrap();
+        };
+        let (one, _) = on(restored(&backup, "one")).await;
+        let (two, two_url) = on(node(SyncRole::Standalone, "two")).await;
+        let (three, three_url) = on(node(SyncRole::Standalone, "three")).await;
+        move_to(&one, &two, &two_url);
+        move_to(&two, &three, &three_url);
+        let in_charge = || [&one, &two, &three].map(|h| h.stopped().is_none());
+        assert_eq!(in_charge(), [false, false, true]);
+
+        // It learns of the third computer from the second, and asks before it takes over from that one.
+        one.take_charge_again(&phone, Some("482915")).await.unwrap();
+        assert_eq!(in_charge(), [false, false, true]);
+        one.use_this_hub(&phone, Some("482915")).unwrap();
+        one.stop_other_copy().await;
+        assert_eq!(in_charge(), [true, false, false]);
+        assert!(one.other_copy_on().is_none());
     }
 
     #[test]

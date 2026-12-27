@@ -111,6 +111,7 @@ async fn main() {
     state.sync_web_policies();
     spawn_spoke_sync_loop(Arc::clone(&state));
     hub_receive::resume(&state);
+    term::spawn_other_copy_checks(Arc::clone(&state));
     let listener = bind_ctl_socket(&args.socket).await.unwrap_or_else(|e| {
         error!(socket = %args.socket.display(), "failed to bind control socket: {e}");
         std::process::exit(1);

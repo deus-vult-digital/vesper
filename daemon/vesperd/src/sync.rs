@@ -95,7 +95,7 @@ pub fn handle_hub_heartbeat(
         return Err("invalid device_id".to_string());
     }
     if let Some(term) = &req.hub_term {
-        state.notice_hub_term(term, &req.device_name);
+        state.notice_hub_term(term, Some(&req.device_name));
     }
     if let Some(why) = state.stopped() {
         return Err(why.message().to_string());

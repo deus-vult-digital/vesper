@@ -1142,11 +1142,21 @@
       out.push(el("div", { class: "card hotp replaced" },
         makeEyebrow("Two Copies of This Hub", "Waiting for you"),
         el("div", { class: "row-title" }, "Is this your Hub now?"),
-        el("div", { class: "kid-sub" }, `${other.device} follows another copy of it${where}, which took over on ${new Date(other.since * 1000).toLocaleDateString()}. Until you choose, this Hub makes no changes, and computers keep the limits they have.`),
-        el("div", { class: "kid-sub mt-8" }, "If this is your Hub, switch off or erase the other copy first. If the other one is, leave this as it is."),
+        el("div", { class: "kid-sub" }, `${other.device ? `${other.device} follows another copy of it${where}, which` : `Another copy of it${where}`} took over on ${new Date(other.since * 1000).toLocaleDateString()}. Until you choose, this Hub makes no changes, and computers keep the limits they have.`),
+        el("div", { class: "kid-sub mt-8" }, "If this is your Hub, choose it here, and the other copy stops. If the other one is, leave this as it is."),
         setup.pin_configured ? null : el("div", { class: "kid-sub mt-8" }, `This Hub has no Parent PIN, so only ${setup.owner?.display_name || "its owner"} can choose it, signed in over Tailscale.`),
         el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/use", { pin: pin.value.trim() }, "This is your Hub. Computers follow it at their next sync."); } },
           setup.pin_configured ? pin : null, submitBtn("Use This Hub", "hot"))
+      ));
+    }
+
+    const otherOn = state.overview.other_copy_on;
+    if (otherOn) {
+      out.push(el("div", { class: "card hotp other-copy-on" },
+        makeEyebrow("Two Hubs", "Check the other computer"),
+        el("div", { class: "row-title" }, `${otherOn} hasn't stopped yet`),
+        el("div", { class: "kid-sub" }, "This is your Hub, but it can't reach the other one. If that one is on, both can change rules. Switch it off, or connect it to the same network as this computer. Then it stops by itself and this message goes away."),
+        el("div", { class: "btn-row mt-10" }, btn("It Stays Off", "", () => act("POST", "/api/hub/other-is-off", {}, "Thanks. If it comes back, Vesper stops it.")))
       ));
     }
 
@@ -1164,7 +1174,7 @@
         el("div", { class: "btn-row mt-10" }, el("a", { class: "btn hot", href: url }, "Open Vesper There")),
         el("details", { class: "mt-10" },
           el("summary", null, `Is ${moved.computer} broken?`),
-          el("div", { class: "kid-sub mt-8" }, "This computer can be your Hub again. Changes made since the move are lost, and computers come back by themselves."),
+          el("div", { class: "kid-sub mt-8" }, `This computer can be your Hub again. Changes made since the move are lost, and computers come back by themselves. Vesper on ${moved.computer} stops as soon as this computer reaches it. Until then, keep it switched off, or both can change rules.`),
           el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/take-back", { pin: pin.value.trim() }, "This is your Hub again."); } },
             setup.pin_configured ? pin : null, submitBtn("Take Charge Again", ""))
         ),

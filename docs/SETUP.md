@@ -313,14 +313,14 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 2. Open Vesper as usual. **Overview** shows the request with a code.
 3. If the codes match, enter the Parent PIN and click **Move**.
 
-Children, limits, history, paired computers and parents' sign-ins move along. The old Hub stops making changes before the new one starts, so there are never two in charge. If anything goes wrong before that, the old one carries on. Children's computers keep their limits throughout.
+Children, limits, history, paired computers and parents' sign-ins move along. The old Hub stops making changes before the new one starts. If anything goes wrong before that, the old one carries on. Children's computers keep their limits throughout.
 
 - **Children's computers** on this version follow by themselves. The new Hub's **Overview** lists those that still have to. Leave the old computer on until the list is gone. Update older computers before the move, or pair them again after it.
 - **Android tablets** have to be paired again.
 - **Log out at bedtime** is off for every child after the move, so the screen locks instead. Turn it on again if you use it.
 - **Parents' computers** follow on their next command. On a phone, open the new address and sign in with the same PIN.
 - **Children with an account on the new computer** are matched by username. Check that each username belongs to the same child on both computers.
-- **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. Changes made since the move are lost.
+- **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. Changes made since the move are lost. The new computer stops as soon as the old one reaches it. Until then **Overview** warns you, and you should keep the new one switched off, because both can change rules.
 - **When every device has followed**, open the old Hub, choose **Has every device followed?** and click **Erase This Old Hub**. Traces stay on the disk, including the Hub's key, so wipe the whole disk before you give the computer away. If a child uses that computer, connect it to the new Hub like any other. Until then it applies the limits from before the move, and after erasing it applies none until it is connected. A computer that was installed with `--hub` stays a Hub with the same owner and PIN, until you remove `--sync-role hub` from `/etc/vesper/vesperd.env` or uninstall Vesper. On NixOS, remove Vesper's service from your configuration and rebuild, together with any service that runs `tailscale serve` for it. Until then every restart brings back an empty second Hub.
 
 Both computers need this version, and must reach each other over home Wi-Fi or Tailscale.
@@ -349,6 +349,7 @@ On another computer it also asks for the Parent PIN, and so does `hub import` wh
    If the old Hub still runs, `vesperctl sync migrate-spokes <new-address>` on it does this for all of them.
 5. **Sign parents' computers in** at the new address with `vesperctl login <new-address>`.
 
+- Switch the old Hub off if it still runs. A restored Hub doesn't know where the old one is, so the old one stops making changes only once a laptop that follows the restored Hub reaches it.
 - Once a laptop on this version has followed a Hub, it ignores the one before it and any other copy of the same backup. To go back to one of those, open its **Overview** and click **Use This Hub**. Don't put a restored or moved Hub back to an older version, because those laptops would then ignore it.
 - A backup made before v0.18.5 has no Hub key, so the new Hub makes its own. Laptops that remember the old key refuse it and must be paired again.
 
