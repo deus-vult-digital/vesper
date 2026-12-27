@@ -59,7 +59,7 @@ use crate::remote::{
     DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
-use crate::sessions::{SessionInfo, SessionProvider};
+use crate::sessions::{SessionInfo, SessionProvider, started_by_desktop_shell};
 use crate::setup::{
     configure_tailscale_serve, discover_candidate_accounts, probe_pam_status, probe_tailscale,
 };
@@ -87,6 +87,10 @@ const SETTING_SPOKE_DEVICE_NAME: &str = "sync_spoke_device_name";
 const SETTING_CO_GUARDIANS: &str = "co_guardians_json";
 const APP_BLOCKED_EVENT_COOLDOWN_SECS: u64 = 60;
 const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
+/// On Omarchy, how long after the grace period Vesper's lock screen may go unconfirmed before a blocked
+/// child's session ends. The tray confirms every 15 seconds, so a few missed ones don't end it. vesperd's clock
+/// doesn't run while the computer sleeps, and after vesperd starts the whole time applies again.
+const LOCK_SCREEN_MISSING_SECS: u64 = 120;
 const SIGKILL_RETRY_INTERVAL_SECS: u64 = 30;
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
@@ -199,6 +203,12 @@ pub struct DaemonState {
     pub maint_dir: PathBuf,
     /// Tailscale logins from `--allowed-parents`.
     pub allowed_parents: Vec<String>,
+    /// Omarchy ignores requests to lock, so there Vesper's own lock screen is the only one.
+    pub is_omarchy: bool,
+    /// Whether a request came from a command the desktop shell started, as the tray's do.
+    pub started_by_shell: fn(Option<i32>, u32) -> bool,
+    /// When each child's tray last said Vesper's lock screen was showing.
+    lock_screen_seen: Mutex<HashMap<u32, Instant>>,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
@@ -273,6 +283,9 @@ impl DaemonState {
             remote_keys_dir: PathBuf::from(DEFAULT_REMOTE_KEYS_DIR),
             maint_dir: PathBuf::from(DEFAULT_MAINT_DIR),
             allowed_parents: Vec::new(),
+            is_omarchy: std::path::Path::new("/usr/share/omarchy/bin/omarchy-update").exists(),
+            started_by_shell: started_by_desktop_shell,
+            lock_screen_seen: Mutex::new(HashMap::new()),
             remote_sessions: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
@@ -342,6 +355,18 @@ impl DaemonState {
 
     pub(crate) fn clear_grace_deadline(&self, child_uid: u32) {
         self.grace_deadlines.lock().expect("grace lock").remove(&child_uid);
+    }
+
+    /// Moves the last lock attempt for this child back by `by`, as if that time had passed.
+    #[cfg(test)]
+    pub(crate) fn backdate_lock_attempt(&self, child_uid: u32, by: Duration) {
+        if let Some(gs) = self.grace_deadlines.lock().expect("grace lock").get_mut(&child_uid) {
+            gs.deadline -= by;
+            gs.lock_attempted_at = gs.lock_attempted_at.map(|t| t - by);
+        }
+        if let Some(t) = self.lock_screen_seen.lock().expect("lock screen lock").get_mut(&child_uid) {
+            *t -= by;
+        }
     }
 
     pub(crate) fn build_child_status_event(&self, store: &Store, child: &ChildRecord) -> Option<Event> {
@@ -1563,7 +1588,24 @@ impl DaemonState {
                 Response::ok(ResponseData::LocalAiAdminStatus(Box::new(self.build_local_ai_admin_status())))
             }
             Request::GetMyLocalAiGrant => self.handle_get_my_local_ai_grant(peer),
+            Request::LockScreenShown => self.handle_lock_screen_shown(peer),
         }
+    }
+
+    /// Only the child's own tray may say so: a command the desktop shell started, running as that child.
+    fn handle_lock_screen_shown(&self, peer: &PeerIdentity) -> Response {
+        let child = self.lock_store().get_child_by_uid(peer.uid).ok().flatten().filter(|c| c.uid < REMOTE_UID_BASE && c.username == peer.username);
+        let Some(child) = child else {
+            return Response::err(ErrorCode::Forbidden, "only a child's own Vesper tray can report this");
+        };
+        if !(self.started_by_shell)(peer.pid, peer.uid) {
+            return Response::err(ErrorCode::Forbidden, "only Vesper's tray can report this");
+        }
+        self.lock_screen_seen.lock().expect("lock screen lock").insert(child.uid, Instant::now());
+        if let Err(e) = self.lock_store().note_tray_confirms_lock(child.uid) {
+            return db_err(e);
+        }
+        Response::ok(ResponseData::LockScreenNoted)
     }
 
     fn with_child<F>(&self, username: &str, f: F) -> Response
@@ -4616,8 +4658,30 @@ impl DaemonState {
                     }
                     Some(_) => {}
                 }
+                let grace_ended_at = deadlines.get(&child.uid).map(|gs| gs.deadline).filter(|d| now_mono >= *d);
                 // A parent's grant waits for this while it holds the store.
                 drop(deadlines);
+                // On Omarchy, Vesper's lock screen is the only lock. If it stays away, the session ends. Only a
+                // child whose tray has confirmed before can be logged out, so an older tray never causes it.
+                // A lock screen left showing on the desktop says nothing about a text console the child switched to.
+                let seen = if s.text_console { None } else { self.lock_screen_seen.lock().expect("lock screen lock").get(&child.uid).copied() };
+                let lock_screen_missing = grace_ended_at.is_some_and(|ended| {
+                    let since = seen.map_or(ended, |t| t.max(ended));
+                    now_mono.saturating_duration_since(since) >= Duration::from_secs(LOCK_SCREEN_MISSING_SECS)
+                });
+                if self.is_omarchy && !logs_out && s.active && lock_screen_missing && s.username == child.username
+                    && self.lock_store().tray_confirms_lock(child.uid)
+                {
+                    match provider.log_out(child.uid) {
+                        Ok(()) => {
+                            // Signing in again starts a fresh grace period.
+                            self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
+                            let _ = self.lock_store().append_audit(AuditSeverity::Warn, "vesperd", "logged_out_no_lock_screen", &format!("logged out {}: Vesper's lock screen wasn't showing", child.username));
+                            continue;
+                        }
+                        Err(e) => warn!("failed to log out {}: {e}", child.username),
+                    }
+                }
                 // Logging out goes by account number, which Linux gives to a new account once the old one is
                 // deleted. Only the child's own account is logged out; any other session with that number only locks.
                 if end_session && logs_out && s.username != child.username {

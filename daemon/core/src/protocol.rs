@@ -1994,6 +1994,8 @@ pub enum Request {
     GetLocalAiAdminStatus,
     /// Local user-session query (SO_PEERCRED) returning the calling child's authorized Local AI grant.
     GetMyLocalAiGrant,
+    /// The tray says Vesper's lock screen is showing for the calling child now.
+    LockScreenShown,
 }
 
 /// Daemon -> Client response enum.
@@ -2035,6 +2037,7 @@ pub enum ResponseData {
     },
     Login(LoginDecision),
     Subscribed,
+    LockScreenNoted,
     Child(ChildRecord),
     Children {
         children: Vec<ChildRecord>,

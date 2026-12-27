@@ -374,6 +374,7 @@ impl Store {
             ("children", "fun_time_weekday_mins", "INTEGER NOT NULL DEFAULT 60"),
             ("children", "fun_time_weekend_mins", "INTEGER NOT NULL DEFAULT 120"),
             ("children", "bedtime_logout", "INTEGER NOT NULL DEFAULT 0"),
+            ("children", "tray_confirms_lock", "INTEGER NOT NULL DEFAULT 0"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1602,9 +1603,20 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this child's tray has said that Vesper's lock screen was showing, at least once.
+    pub fn tray_confirms_lock(&self, child_uid: u32) -> bool {
+        self.query_opt("SELECT tray_confirms_lock FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0)).ok().flatten().unwrap_or(false)
+    }
+
+    pub fn note_tray_confirms_lock(&self, child_uid: u32) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET tray_confirms_lock = 1 WHERE uid = ?1 AND tray_confirms_lock = 0", params![child_uid])?;
+        Ok(())
+    }
+
     /// A restored backup turns this on for nobody.
     pub fn turn_off_bedtime_logout(&self) -> DbResult<()> {
-        self.conn.execute("UPDATE children SET bedtime_logout = 0", [])?;
+        // Which trays confirm the lock screen belongs to the computer that saw them, not to a backup.
+        self.conn.execute("UPDATE children SET bedtime_logout = 0, tray_confirms_lock = 0", [])?;
         Ok(())
     }
 

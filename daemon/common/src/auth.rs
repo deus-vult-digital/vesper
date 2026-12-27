@@ -208,7 +208,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         Request::SubmitRequest { .. }
         | Request::RemoteSessionStart { .. }
         | Request::RemoteSessionEnd { .. }
-        | Request::GetMyLocalAiGrant => Ok(()),
+        | Request::GetMyLocalAiGrant
+        | Request::LockScreenShown => Ok(()),
         Request::VerifyPinUnlock { username: None, .. }
         | Request::RedeemTimeBank { username: None, .. } => Ok(()),
         Request::VerifyPinUnlock { username: Some(u), .. }

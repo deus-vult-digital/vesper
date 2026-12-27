@@ -6,6 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Security
 - **Log out at bedtime (`vesperd`)**: Vesper logs out only the child's own account. If a deleted child's account number now belongs to another account, that account's screen locks instead.
+- **Omarchy lock screen (`vesperd`, `vesperctl`)**: when a child's time is up and Vesper's lock screen hasn't shown for about two minutes after the warning, Vesper ends that child's session, and unsaved work is lost. This only happens on Omarchy, and only for a child whose Vesper tray has shown the lock screen on that computer before, so a computer with an older tray isn't affected. Update the tray along with vesperd.
 
 ## [0.18.10] — 2026-12-27
 

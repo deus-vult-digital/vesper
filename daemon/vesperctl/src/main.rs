@@ -68,6 +68,11 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum LockScreenAction {
+    Shown,
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Ping vesperd and print version + uptime.
     Ping,
@@ -75,6 +80,9 @@ enum Commands {
     Status { #[arg(long)] user: Option<String> },
     /// Stream real-time events as newline-delimited JSON.
     Watch,
+    /// Used by Vesper's tray: reports that its lock screen is showing.
+    #[command(hide = true)]
+    LockScreen { #[command(subcommand)] action: LockScreenAction },
     /// Enroll, list, or remove child Linux accounts.
     Kid { #[command(subcommand)] action: KidAction },
     /// Configure weekday/weekend limits and allowed time windows.
@@ -633,6 +641,10 @@ fn resolve_transport_with(
     if let Some(ref sock) = cli.socket {
         return Transport::Local(sock.clone());
     }
+    // Only this computer's vesperd can use the tray's report, whatever Hub the account points at.
+    if matches!(cli.command, Commands::LockScreen { .. }) {
+        return Transport::Local(default_sock);
+    }
 
     if let Some(hub_url) = cli.hub.as_deref().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).or(env_hub) {
         let saved = saved.filter(|c| c.hub_url == hub_url);
@@ -924,6 +936,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::HealthCheck { device } => Request::RunMaintJob { device_id: device, action: MaintAction::HealthCheck, source: None, package_name: None },
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
+        Commands::LockScreen { action: LockScreenAction::Shown } => Request::LockScreenShown,
         Commands::Doctor
         | Commands::Watch
         | Commands::Tailscale { .. }
@@ -1929,6 +1942,7 @@ fn print_human(data: &ResponseData) {
         }
         ResponseData::Login(d) => println!("managed={} allowed={} message={}", d.managed, d.allowed, d.message.as_deref().unwrap_or("ok")),
         ResponseData::Subscribed => println!("Subscribed."),
+        ResponseData::LockScreenNoted => println!("Noted."),
         ResponseData::AppRule(r) => println!("Rule {} | {} | {:?} {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" ({m}m/day)")).unwrap_or_else(|| if r.in_fun_time() { " (Fun time)".into() } else { String::new() })),
         ResponseData::AppRules { username, rules } => {
             println!("App rules for {username}:");
@@ -2806,6 +2820,10 @@ mod tests {
             resolve_transport_with(&cli_ai_launch, Some(loaded.clone()), None, None),
             Transport::Local(_)
         ));
+
+        let cli_lock = Cli::try_parse_from(["vesperctl", "lock-screen", "shown"]).unwrap();
+        let env_hub = Some("https://other.ts.net:8443".to_string());
+        assert!(matches!(resolve_transport_with(&cli_lock, Some(loaded.clone()), env_hub, None), Transport::Local(_)), "the tray's report never leaves this computer");
 
         // Explicit --hub to a different host does NOT leak saved token from the other Hub!
         let cli_other_hub = Cli::try_parse_from(["vesperctl", "--hub", "https://other.ts.net:8443", "status"]).unwrap();

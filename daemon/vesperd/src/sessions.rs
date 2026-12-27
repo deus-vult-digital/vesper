@@ -14,6 +14,8 @@ pub struct SessionInfo {
     pub active: bool,
     pub locked: bool,
     pub idle: bool,
+    /// A text console, where no lock screen can show.
+    pub text_console: bool,
 }
 
 pub trait SessionProvider: Send + Sync {
@@ -173,10 +175,27 @@ fn session_from_props(
         active: prop("Active") == "yes" || prop("State") == "active",
         locked: prop("LockedHint") == "yes" && locker_running(entry.uid),
         idle: prop("IdleHint") == "yes" && session_type == "tty",
+        text_console: session_type == "tty",
         id: entry.session,
         uid: entry.uid,
         username: entry.user,
     })
+}
+
+/// The program that runs Omarchy's desktop shell, and with it Vesper's tray.
+const DESKTOP_SHELLS: &[&str] = &["quickshell"];
+
+/// Whether the process `pid` was started by the desktop shell running as `uid`, as the tray's commands are.
+/// A command typed in a terminal is not.
+pub fn started_by_desktop_shell(pid: Option<i32>, uid: u32) -> bool {
+    pid.is_some_and(|pid| started_by_desktop_shell_in(Path::new("/proc"), pid, uid, 0))
+}
+
+fn started_by_desktop_shell_in(proc_root: &Path, pid: i32, uid: u32, trusted_owner: u32) -> bool {
+    let parent = fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
+        .ok()
+        .and_then(|status| status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|p| p.trim().parse::<u32>().ok()));
+    parent.is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, &[DESKTOP_SHELLS]))
 }
 
 /// True when a known lock screen runs as `uid` from a binary owned by `trusted_owner` (root in
@@ -234,9 +253,13 @@ mod tests {
 
     /// Adds `<root>/<pid>` with a status file for `uid` and an exe link to `bin` (mode `mode`).
     fn stand_in_process(root: &Path, pid: u32, uid: u32, bin: &Path, mode: u32) {
+        stand_in_child(root, pid, 1, uid, bin, mode);
+    }
+
+    fn stand_in_child(root: &Path, pid: u32, ppid: u32, uid: u32, bin: &Path, mode: u32) {
         let dir = root.join(pid.to_string());
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("status"), format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+        fs::write(dir.join("status"), format!("Name:\tx\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::write(bin, b"bin").unwrap();
         fs::set_permissions(bin, fs::Permissions::from_mode(mode)).unwrap();
@@ -287,5 +310,29 @@ mod tests {
         stand_in_process(&proc2, 20, 1001, &others.join("a/swaylock"), 0o777);
         stand_in_process(&proc2, 21, 1001, &others.join("b/sleep"), 0o755);
         assert!(!trusted_locker_running(&proc2, 1001, me), "a writable binary or an unknown program");
+    }
+
+    #[test]
+    fn only_a_command_the_desktop_shell_started_counts_as_the_tray() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = fs::metadata(tmp.path()).unwrap().uid();
+        let (proc_root, sys, home) = (tmp.path().join("proc"), tmp.path().join("usr/bin"), tmp.path().join("home"));
+        stand_in_process(&proc_root, 100, 1001, &sys.join("quickshell"), 0o755);
+        stand_in_child(&proc_root, 101, 100, 1001, &sys.join("vesperctl"), 0o755);
+        assert!(started_by_desktop_shell_in(&proc_root, 101, 1001, me), "the tray's command");
+
+        stand_in_process(&proc_root, 200, 1001, &sys.join("bash"), 0o755);
+        stand_in_child(&proc_root, 201, 200, 1001, &sys.join("vesperctl"), 0o755);
+        assert!(!started_by_desktop_shell_in(&proc_root, 201, 1001, me), "typed in a terminal");
+        stand_in_process(&proc_root, 300, 1001, &home.join("quickshell"), 0o777);
+        stand_in_child(&proc_root, 301, 300, 1001, &sys.join("vesperctl"), 0o755);
+        assert!(!started_by_desktop_shell_in(&proc_root, 301, 1001, me), "a copy the child can change");
+        stand_in_process(&proc_root, 400, 1002, &sys.join("quickshell"), 0o755);
+        stand_in_child(&proc_root, 401, 400, 1001, &sys.join("vesperctl"), 0o755);
+        assert!(!started_by_desktop_shell_in(&proc_root, 401, 1001, me), "another person's desktop shell");
+        stand_in_child(&proc_root, 501, 1, 1001, &sys.join("vesperctl"), 0o755);
+        assert!(!started_by_desktop_shell_in(&proc_root, 501, 1001, me), "left behind by a shell that ended");
+        assert!(!started_by_desktop_shell_in(&proc_root, 999, 1001, me), "a process that is gone");
+        assert!(!started_by_desktop_shell(None, 1001), "no process at all");
     }
 }

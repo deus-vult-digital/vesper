@@ -311,7 +311,7 @@ mod tests {
     }
 
     fn active_session(id: &str, uid: u32, username: &str) -> SessionInfo {
-        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false }
+        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false, text_console: false }
     }
 
     async fn raw_unix_http(sock: &Path, req: &str) -> String {
@@ -1285,7 +1285,7 @@ mod tests {
         // and a subsequent tick while over/at limit must accrue 0 active seconds.
         state.lock_store().record_usage(1001, today, 3590, 0).unwrap();
         let sess = FakeProvider::new(vec![SessionInfo {
-            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false,
+            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false, text_console: false,
         }]);
         let procs = FakeProcessProvider::new(vec![]);
         let now_local = Local::now();
@@ -3552,6 +3552,97 @@ mod tests {
             if matches!(evt, Event::LockOverlay { .. }) { re_emitted += 1; }
         }
         assert_eq!(re_emitted, 1, "unlocking while still blocked should emit one fresh LockOverlay");
+    }
+
+    /// On Omarchy Vesper's lock screen is the only lock, so a blocked child whose lock screen stays away for two
+    /// minutes is logged out. Only the child's own tray can say it is showing, and older trays never cause it.
+    #[test]
+    fn on_omarchy_a_child_without_the_lock_screen_is_logged_out() {
+        const TRAY: i32 = 4242;
+        let mut state = make_state(15);
+        state.is_omarchy = true;
+        // Stands in for the process check: only the tray's commands come from the desktop shell.
+        state.started_by_shell = |pid, _| pid == Some(TRAY);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        enroll(&state, &admin, "maya", 1002, "Maya");
+        set_daily_limit(&state, &admin, "alex", 60);
+        state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+        let sess = FakeProvider::new(vec![active_session("a", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![]);
+        let signed_in = |secs: u64| {
+            // Omarchy ignores requests to lock.
+            sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+            !sess.sessions.lock().unwrap().is_empty()
+        };
+        let confirm = |peer: PeerIdentity| state.handle_request(&peer, Request::LockScreenShown);
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+
+        // An older tray never confirms, so its child is never logged out.
+        assert!(signed_in(0));
+        assert!(signed_in(16 + 600), "no confirming tray seen yet");
+
+        // Nobody but the child's own tray marks or keeps the child.
+        for peer in [PeerIdentity { pid: Some(999), ..PeerIdentity::synthetic(1001, "alex", false) }, PeerIdentity { pid: Some(TRAY), ..admin.clone() }] {
+            assert!(matches!(confirm(peer), Response::Error { code: ErrorCode::Forbidden, .. }));
+        }
+        assert!(matches!(confirm(PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1002, "maya", false) }), Response::Ok { .. }));
+        assert!(!state.lock_store().tray_confirms_lock(1001), "Maya's tray speaks only for Maya");
+        assert!(signed_in(600));
+
+        // A lock screen that keeps confirming keeps the session, also with a few missed confirmations.
+        for _ in 0..10 {
+            assert!(matches!(confirm(tray.clone()), Response::Ok { .. }));
+            assert!(signed_in(30));
+        }
+        assert!(signed_in(30) && signed_in(30) && signed_in(29), "three missed confirmations don't end it");
+        // A command typed in a terminal doesn't count.
+        assert!(matches!(confirm(PeerIdentity { pid: Some(999), ..tray.clone() }), Response::Error { .. }));
+        assert!(!signed_in(1), "two minutes without the lock screen ends the session");
+        assert!(state.lock_store().tray_confirms_lock(1001), "the mark stays");
+        let restored = make_state(15);
+        restored.restore_hub_snapshot_bytes(&state.export_hub_snapshot_bytes().unwrap(), "parent").unwrap();
+        assert!(!restored.lock_store().tray_confirms_lock(1001), "a backup doesn't carry the mark to another computer");
+
+        // Signing in again starts a fresh grace period.
+        sess.sessions.lock().unwrap().push(active_session("b", 1001, "alex"));
+        assert!(signed_in(0) && signed_in(16) && signed_in(118), "a fresh grace period, then two minutes");
+        assert!(!signed_in(1));
+
+        // A text console can't show the lock screen, so one left showing on the desktop doesn't keep it.
+        sess.sessions.lock().unwrap().push(SessionInfo { text_console: true, ..active_session("t", 1001, "alex") });
+        assert!(signed_in(0) && signed_in(16));
+        for _ in 0..3 {
+            assert!(matches!(confirm(tray.clone()), Response::Ok { .. }));
+            assert!(signed_in(30));
+        }
+        assert!(signed_in(28), "two minutes after the grace period, less a second");
+        assert!(matches!(confirm(tray.clone()), Response::Ok { .. }));
+        assert!(!signed_in(1));
+
+        // Another account that got the child's number is never logged out this way.
+        sess.sessions.lock().unwrap().push(active_session("g", 1001, "guest"));
+        assert!(signed_in(0) && signed_in(16 + 600));
+        sess.sessions.lock().unwrap().clear();
+
+        // Other desktops keep today's behaviour.
+        state.lock_store().set_manual_lock(1001, None).unwrap();
+        let mut elsewhere = make_state(15);
+        elsewhere.is_omarchy = false;
+        elsewhere.started_by_shell = |_, _| true;
+        enroll(&elsewhere, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&elsewhere, &admin, "alex", 60);
+        elsewhere.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+        assert!(matches!(elsewhere.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        let sess2 = FakeProvider::new(vec![active_session("a", 1001, "alex")]);
+        for secs in [0, 16, 600] {
+            sess2.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            elsewhere.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            elsewhere.tick(&sess2, &procs, Duration::from_secs(5), Local::now());
+        }
+        assert_eq!(sess2.sessions.lock().unwrap().len(), 1);
     }
 
     #[test]
