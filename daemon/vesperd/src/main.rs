@@ -3086,7 +3086,6 @@ mod tests {
 
     #[test]
     fn website_time_covers_all_of_a_childs_programs() {
-        use std::os::unix::process::CommandExt;
         let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
         let admin = PeerIdentity::synthetic(5000, "parent", true);
         let kid = unsafe { libc::getuid() };
@@ -3101,8 +3100,9 @@ mod tests {
              CREATE TABLE visits (url, visit_time, visit_duration, transition); INSERT INTO visits VALUES (1, {at}, 0, 536870912);"
         )).unwrap();
         let program = dir.path().join("python3");
-        std::fs::copy("/usr/bin/tail", &program).unwrap();
-        let mut browser = std::process::Command::new(&program).arg0("tail").arg("-f").arg(&history).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::copy("/bin/sh", &program).unwrap();
+        // Keeps the file open until it is killed, as a browser does.
+        let mut browser = std::process::Command::new(&program).args(["-c", "read wait"]).stdin(std::process::Stdio::piped()).stderr(std::fs::File::open(&history).unwrap()).spawn().unwrap();
 
         let now = Local::now();
         let procs = ProcfsProvider { dry_run: true };
