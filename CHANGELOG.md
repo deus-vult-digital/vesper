@@ -4,6 +4,18 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.15] — 2026-12-27
+
+Update the Hub and the children's computers to get these changes, then `vesperctl` on parents' computers. Older laptops and tablets keep syncing.
+
+**Move your Hub to another computer with one approval.** Install Vesper as a Hub on the new computer, press Enter at the PIN question, and allow the move on the old Hub's **Overview**. Children, limits, history and paired computers come along, and children's computers keep their limits meanwhile. Computers on an older version, and Android tablets, have to be paired again, so update the computers first.
+
+**While two copies of a Hub can't reach each other, both can change rules.** That can happen when you click **Take Charge Again** or **Use This Hub** while the other computer is on but out of reach. **Overview** warns you until the other one has stopped. Keep it switched off until then.
+
+**After a move or a restore, don't go back to an older version of Vesper on the Hub.** Laptops that followed it would ignore it.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
 ### Added
 - **Moving a Hub (`vesperd`, `vesperctl`, `web/`)**: move your Hub to another computer with one approval. Install Vesper as a Hub on the new computer and press Enter at the PIN question. The old Hub's **Overview** shows the request with a code. Enter the Parent PIN and click **Move**.
   - Children, limits, history, paired computers and parents' sign-ins move along. Computers follow without pairing again, and keep their limits throughout. Android tablets, and laptops on older versions, have to be paired again.
