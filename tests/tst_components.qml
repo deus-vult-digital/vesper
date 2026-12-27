@@ -844,6 +844,96 @@ Item {
       svc.destroy()
     }
 
+    function test_the_lock_screen_shows_why_and_what_to_do() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
+      var child = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached" })
+      svc.familyState = child
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
+      var field = placeholder => itemsWhere(overlay, item => item.visible && item.placeholderText === placeholder)[0]
+      var lock = extra => overlay.open(JSON.stringify(Object.assign({ mode: "lock", reason: "daily_limit_reached", message: "Time is up", enforced: true }, extra)))
+
+      for (const [reason, title] of [["daily_limit_reached", "lock.dailyLimit"], ["outside_allowed_hours", "lock.downtime"], ["manual_lock", "lock.manual"], ["disabled", "lock.disabled"]]) {
+        lock({ reason: reason })
+        verify(shown(title), reason)
+        verify(shown("Time is up"))
+      }
+      compare(shown("action.close"), undefined, "a lock screen has no way out")
+
+      // The countdown says whether the child is locked out or logged out, and ends with the message alone.
+      lock({ graceSecs: 2 })
+      verify(shown("Time is up — lock.grace"))
+      lock({ graceSecs: 2, logsOut: true })
+      verify(shown("Time is up — lock.graceLogout"))
+      var countdown = Array.from(overlay.resources).find(item => item.interval === 1000)
+      verify(countdown.running)
+      countdown.triggered()
+      compare(overlay.graceRemaining, 1)
+      countdown.triggered()
+      countdown.triggered()
+      compare(overlay.graceRemaining, 0)
+      verify(shown("Time is up"))
+      verify(!countdown.running)
+      lock({ graceSecs: 2, message: "" })
+      verify(shown("lock.grace"))
+      svc.familyState = Object.assign({}, child, { allowed: true })
+      overlay.close()
+      verify(!countdown.running)
+      svc.familyState = child
+
+      // Asking for time, until the parent's Hub refuses.
+      lock()
+      verify(shown("+30m").selected && !shown("+1h").selected)
+      shown("+1h").clicked()
+      field("request.notePlaceholder").text = "Homework"
+      var canAsk = () => [shown("+15m"), field("request.notePlaceholder"), shown("request.send")].map(item => item.enabled)
+      compare(canAsk(), [true, true, true])
+      shown("request.send").clicked()
+      var actionProc = Array.from(svc.resources).find(item => item.objectName === "actionProc")
+      verify(actionProc.command.includes("60") && actionProc.command.includes("--note=Homework"))
+      compare(shown("request.sent").color, Color.accent)
+      compare(canAsk(), [false, false, false])
+      svc.actionBusy = false
+      compare(canAsk(), [false, false, false], "still waiting for a parent")
+      svc.requestSent(false, "Not today")
+      compare(shown("Not today").color, Color.urgent)
+      compare(canAsk(), [true, true, true])
+
+      // A request that already waits says so instead of asking again.
+      svc.familyState = Object.assign({}, child, { pendingRequests: 1, requestAllowed: false, requestBlockReason: "pending_request" })
+      verify(shown("request.pendingNotice"))
+      compare(canAsk(), [false, false, false])
+      actionProc.command = []
+      overlay.submitRequest()
+      compare(actionProc.command, [])
+
+      // A parent can still unlock here, with their PIN and their choice of minutes.
+      shown("pin.open").clicked()
+      compare(shown("request.send"), undefined)
+      compare(shown("+15m").enabled, true)
+      field("pin.placeholder").text = "12"
+      shown("pin.submit").clicked()
+      compare(shown("pin.invalid").color, Color.urgent)
+      compare(field("pin.placeholder").text, "")
+      field("pin.placeholder").text = "1234"
+      shown("pin.submit").clicked()
+      compare(Array.from(svc.resources).find(item => item.objectName === "pinProc").running, true)
+      compare(shown("pin.submit").enabled, false)
+      svc.pinUnlockFinished(false, "Incorrect parent PIN")
+      compare(shown("Incorrect parent PIN").color, Color.urgent)
+      svc.pinUnlockFinished(true, "Session unlocked")
+      compare(overlay.opened, false)
+
+      // Without the service nothing can be sent, and it says so.
+      lock()
+      overlay.shell = null
+      overlay.submitRequest()
+      compare(shown("status.offline").color, Color.urgent)
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_ipc_opens_one_panel_on_the_focused_monitor() {
       var svc = create("Service.qml")
       svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, isAdmin: true })
