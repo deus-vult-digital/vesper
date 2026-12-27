@@ -123,6 +123,10 @@ const WEB_AUTH_RATE_LIMIT_UID: i64 = 0;
 /// PINs from another device cannot lock parents out of the devices they use.
 const SETTING_WEB_KNOWN_ADDRESSES: &str = "web_known_addresses";
 const MAX_WEB_KNOWN_ADDRESSES: usize = 32;
+/// The child's browser files say which websites are open, so they can list any number. Websites with a
+/// rule always count. Of the others, a check counts this many and a day keeps this many.
+const MAX_UNRULED_SITES_PER_CHECK: usize = 50;
+const MAX_SITES_PER_DAY: usize = 500;
 
 pub fn default_reward_presets() -> Vec<RewardPreset> {
     vec![
@@ -4694,15 +4698,25 @@ impl DaemonState {
             let store = self.lock_store();
             let rules = store.list_web_rules(uid).unwrap_or_default();
             let mut counted = HashSet::new();
+            let mut unruled = 0;
             for domain in reading.in_use.iter().filter(|d| !policy.is_some_and(|p| blocks(p, d))) {
                 // Time on a subdomain counts toward the rule that covers it.
                 let rule = rules.iter().filter(|r| domain_in(domain, &r.domain)).max_by_key(|r| r.domain.len());
                 let name = rule.map_or(domain.as_str(), |r| r.domain.as_str());
-                if !counted.insert(name) || rule.is_some_and(WebRule::in_fun_time) && !fun_time_counted.insert(uid) {
+                if rule.is_none() && unruled >= MAX_UNRULED_SITES_PER_CHECK
+                    || !counted.insert(name)
+                    || rule.is_some_and(WebRule::in_fun_time) && !fun_time_counted.insert(uid)
+                {
                     continue;
                 }
-                if let Err(e) = store.add_web_domain_secs(uid, today, name, delta_secs) {
-                    warn!("failed to record website time: {e}");
+                let recorded = match rule {
+                    Some(_) => store.add_web_domain_secs(uid, today, name, delta_secs).map(|()| true),
+                    None => store.add_web_domain_secs_within(uid, today, name, delta_secs, MAX_SITES_PER_DAY),
+                };
+                match recorded {
+                    Ok(true) => unruled += usize::from(rule.is_none()),
+                    Ok(false) => unruled = MAX_UNRULED_SITES_PER_CHECK,
+                    Err(e) => warn!("failed to record website time: {e}"),
                 }
             }
         }

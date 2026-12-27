@@ -3101,6 +3101,54 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_listing_thousands_of_websites_still_counts_a_limited_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Store::open(&dir.path().join("vesper.db")).unwrap(), 0, 60);
+        let admin = PeerIdentity::synthetic(5000, "parent", true);
+        let kid = unsafe { libc::getuid() };
+        enroll(&state, &admin, "alex", kid, "Alex");
+        set_daily_limit(&state, &admin, "alex", 600);
+        let site = Request::UpsertWebRule { username: "alex".into(), domain: "youtube.com".into(), action: WebRuleAction::Limit, daily_limit_mins: Some(30), pause_mins: None };
+        assert!(matches!(state.handle_request(&admin, site), Response::Ok { .. }));
+
+        // The child's own Firefox files list a window on each of thousands of made-up websites, and one on
+        // YouTube after them all.
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(profile.join("sessionstore-backups")).unwrap();
+        let window = |url: String| serde_json::json!({ "selected": 1, "tabs": [{ "index": 1, "entries": [{ "url": url, "title": "" }] }] });
+        let mut windows: Vec<_> = (0..3000).map(|i| window(format!("https://a{i:04}.example.com/"))).collect();
+        windows.push(window("https://www.youtube.com/watch?v=1".into()));
+        let session = serde_json::json!({ "windows": windows }).to_string();
+        std::fs::write(profile.join("sessionstore-backups/recovery.jsonlz4"), [&b"mozLz40\0"[..], &lz4_flex::block::compress_prepend_size(session.as_bytes())].concat()).unwrap();
+        let places = profile.join("places.sqlite");
+        std::fs::write(&places, b"").unwrap();
+        let program = dir.path().join("firefox");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        // Keeps its places file open, as Firefox does.
+        let mut browser = std::process::Command::new(&program).args(["-c", "read wait"]).stdin(std::process::Stdio::piped()).stderr(std::fs::File::open(&places).unwrap()).spawn().unwrap();
+
+        let now = Local::now();
+        let procs = ProcfsProvider { dry_run: true };
+        let youtube = || {
+            let store = state.lock_store();
+            store.pooled_web_usage_today_for_domain(&store.get_child_by_uid(kid).unwrap().unwrap(), now.date_naive(), "youtube.com", "")
+        };
+        let mut checks = 0;
+        while youtube() < 5 * 20 && checks < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            state.tick(&FakeProvider::new(vec![active_session("s1", kid, "alex")]), &procs, Duration::from_secs(5), now);
+            state.finish_web_readings();
+            checks += 1;
+        }
+        browser.kill().unwrap();
+        browser.wait().unwrap();
+        assert!(youtube() >= 5 * 20, "YouTube counts like any limited website");
+        let sites: i64 = rusqlite::Connection::open(dir.path().join("vesper.db")).unwrap()
+            .query_row("SELECT COUNT(*) FROM usage_web_daily WHERE child_uid = ?1", [kid], |r| r.get(0)).unwrap();
+        assert!(sites <= 500, "{sites} websites kept for one day");
+    }
+
+    #[test]
     fn website_time_covers_all_of_a_childs_programs() {
         let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
         let admin = PeerIdentity::synthetic(5000, "parent", true);

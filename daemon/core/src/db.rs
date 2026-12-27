@@ -1100,6 +1100,25 @@ impl Store {
         Ok(())
     }
 
+    /// Like `add_web_domain_secs`, but a website not yet listed today is added only while the child has
+    /// fewer than `max_sites` today. Says whether the time was recorded.
+    pub fn add_web_domain_secs_within(&self, child_uid: u32, date: NaiveDate, domain: &str, secs: u64, max_sites: usize) -> DbResult<bool> {
+        let date = date.format("%Y-%m-%d").to_string();
+        let changed = self.conn.execute(
+            "UPDATE usage_web_daily SET active_secs = active_secs + ?4 WHERE child_uid = ?1 AND date = ?2 AND domain = ?3",
+            params![child_uid, date, domain, secs as i64],
+        )?;
+        if changed > 0 {
+            return Ok(true);
+        }
+        let added = self.conn.execute(
+            "INSERT INTO usage_web_daily (child_uid, date, domain, active_secs)
+             SELECT ?1, ?2, ?3, ?4 WHERE (SELECT COUNT(*) FROM usage_web_daily WHERE child_uid = ?1 AND date = ?2) < ?5",
+            params![child_uid, date, domain, secs as i64, max_sites as i64],
+        )?;
+        Ok(added > 0)
+    }
+
     pub fn record_web_visit(&self, child_uid: u32, v: &WebVisitRecord) -> DbResult<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO web_visits (child_uid, date, domain, url, title, browser, visited_at)
