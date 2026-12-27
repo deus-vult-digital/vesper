@@ -146,6 +146,11 @@ async fn main() {
 
     spawn_notification_dispatcher(Arc::clone(&state));
     state.sync_remote_authorized_keys();
+    // Views from before a restart are no longer on record, so the child's bar wouldn't show them.
+    let children = state.lock_store().list_children().unwrap_or_default();
+    for child in children {
+        state.end_remote_views(child.uid);
+    }
     spawn_maint_monitor(Arc::clone(&state));
     maint::spawn_release_check_loop(Arc::clone(&state));
     if !args.no_web {
@@ -719,6 +724,27 @@ mod tests {
         assert!(matches!(state.handle_request(&admin, Request::SetChildRemote { username: "alex".into(), enabled: false }), Response::Ok { data: ResponseData::RemoteChildUpdated { enabled: false, .. } }));
         assert!(!key_file.exists());
         assert!(matches!(state.handle_request(&kid, Request::RemoteSessionStart { guardian_name: "Dad".into(), peer: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
+
+        // Two parents view at once. When one leaves, the child still sees the other.
+        let viewer = || match state.handle_request(&kid, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => children[0].active_remote_session.as_ref().map(|s| s.guardian_name.clone()),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let view = |start: bool, who: &str| {
+            let (guardian_name, peer) = (who.to_string(), None);
+            assert!(matches!(state.handle_request(&kid, if start { Request::RemoteSessionStart { guardian_name, peer } } else { Request::RemoteSessionEnd { guardian_name, peer } }), Response::Ok { .. }));
+        };
+        let turn = |on| state.lock_store().set_child_remote_enabled(1001, on).unwrap();
+        turn(true);
+        view(true, "Dad");
+        view(true, "Mom");
+        view(false, "Mom");
+        assert_eq!(viewer().as_deref(), Some("Dad"));
+
+        // A view that was open when a parent turned access off still takes its notice down.
+        turn(false);
+        view(false, "Dad");
+        assert_eq!(viewer(), None);
         assert!(matches!(state.handle_request(&admin, Request::RemoveRemoteKey { key_id }), Response::Ok { data: ResponseData::RemoteKeyRemoved { .. } }));
     }
 

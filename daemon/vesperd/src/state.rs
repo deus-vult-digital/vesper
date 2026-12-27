@@ -36,7 +36,7 @@ use vesper_common::protocol::{
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
 use crate::apps::{
-    InstalledCatalog, LEGACY_INFRA_APP_KEYS, ONE_TIME_STALE_APP_KEYS, ProcessProvider, RunningApp,
+    InstalledCatalog, LEGACY_INFRA_APP_KEYS, ONE_TIME_STALE_APP_KEYS, ProcessProvider, ProcfsProvider, RunningApp,
     STALE_APP_PRUNE_SETTING_KEY, canonical_installed_app_key, discover_installed_catalog,
     find_matching_rule, is_game_launcher, is_generic_game_store, is_steam_client,
     is_trackable_user_app_with_index,
@@ -61,7 +61,7 @@ use crate::pair::{
     PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
 };
 use crate::remote::{
-    DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper, remote_problem,
+    DEFAULT_REMOTE_KEYS_DIR, end_views, probe_remote_environment, remote_gliff_helper, remote_problem,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
 use crate::sessions::{SessionInfo, SessionProvider, desktop_shell_session, started_by_desktop_shell};
@@ -285,7 +285,9 @@ pub struct DaemonState {
     linger_logged: Mutex<HashMap<u32, chrono::NaiveDate>>,
     /// Another program has the Home Wi-Fi port.
     pub lan_port_taken: AtomicBool,
-    remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
+    /// Open views of each child's screen, newest last. Two parents can view at once, and a view that reconnects
+    /// opens before the old one has closed.
+    remote_sessions: Mutex<HashMap<u32, Vec<ActiveRemoteSession>>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     web_pin_lock: Mutex<()>,
@@ -1770,9 +1772,34 @@ impl DaemonState {
             (entries, store.list_remote_keys().unwrap_or_default())
         };
         let helper = remote_gliff_helper(&std::env::current_exe().unwrap_or_default());
-        if let Err(e) = sync_authorized_keys_dir(&self.remote_keys_dir, &entries, &keys, &helper) {
-            warn!("failed to sync remote authorized_keys: {e}");
+        match sync_authorized_keys_dir(&self.remote_keys_dir, &entries, &keys, &helper) {
+            Ok(lost) => lost.iter().filter_map(|name| uid_for_username(name)).for_each(|uid| self.end_remote_views(uid)),
+            Err(e) => warn!("failed to sync remote authorized_keys: {e}"),
         }
+    }
+
+    /// Ends open views of a child's screen, for access that a parent took away. The notice on the child's bar goes
+    /// once the view has closed.
+    pub fn end_remote_views(&self, uid: u32) {
+        if !end_views(uid, &ProcfsProvider { dry_run: self.dry_run }) {
+            while self.forget_remote_session(uid, None).is_some() {}
+        }
+    }
+
+    /// Takes one view off the record: this parent's oldest, or any. The child's bar then names whoever is left.
+    fn forget_remote_session(&self, uid: u32, from: Option<(&str, Option<&str>)>) -> Option<ActiveRemoteSession> {
+        let (ended, left) = {
+            let mut all = self.remote_sessions.lock().expect("remote sessions lock");
+            let views = all.get_mut(&uid)?;
+            let which = views.iter().position(|v| from.is_none_or(|f| f == (v.guardian_name.as_str(), v.peer.as_deref())))?;
+            (views.remove(which), views.last().cloned())
+        };
+        let shown = left.as_ref().unwrap_or(&ended);
+        self.emit(Event::RemoteSessionChanged {
+            child_uid: uid, username: shown.username.clone(), active: left.is_some(),
+            guardian_name: shown.guardian_name.clone(), peer: shown.peer.clone(),
+        });
+        Some(ended)
     }
 
     pub fn build_remote_status(&self) -> RemoteStatus {
@@ -1830,7 +1857,7 @@ impl DaemonState {
                 username: c.username,
                 display_name: c.display_name,
                 enabled,
-                active_session: active_map.get(&c.uid).cloned(),
+                active_session: active_map.get(&c.uid).and_then(|v| v.last().cloned()),
             })
             .collect();
         RemoteStatus {
@@ -2331,7 +2358,7 @@ impl DaemonState {
 
         let snap = self.sessions.lock().expect("sessions lock").get(&child.uid).cloned().unwrap_or_default();
         let remote_enabled = store.is_child_remote_enabled(child.uid).unwrap_or(false);
-        let active_remote_session = self.remote_sessions.lock().expect("remote sessions lock").get(&child.uid).cloned();
+        let active_remote_session = self.remote_sessions.lock().expect("remote sessions lock").get(&child.uid).and_then(|v| v.last().cloned());
         let focus_state = effective_focus(store, child.uid, &now_local, holiday_today);
         let focus_active = focus_state.active;
         let focus_mode = focus_active.then_some(focus_state);
@@ -3104,14 +3131,6 @@ impl DaemonState {
             );
             child
         };
-        if !enabled
-            && let Some(sess) = self.remote_sessions.lock().expect("remote sessions lock").remove(&child.uid)
-        {
-            self.emit(Event::RemoteSessionChanged {
-                child_uid: child.uid, username: child.username.clone(), active: false,
-                guardian_name: sess.guardian_name, peer: sess.peer,
-            });
-        }
         self.sync_remote_authorized_keys();
         Response::ok(ResponseData::RemoteChildUpdated { username: child.username, enabled })
     }
@@ -3407,40 +3426,24 @@ impl DaemonState {
             let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_started", &format!("{clean_guardian} started Gliff screen assist for {}{peer_note}", child.username));
             child
         };
-        self.remote_sessions.lock().expect("remote sessions lock").insert(
-            child.uid,
+        self.remote_sessions.lock().expect("remote sessions lock").entry(child.uid).or_default().push(
             ActiveRemoteSession { child_uid: child.uid, username: child.username.clone(), guardian_name: clean_guardian.clone(), peer: clean_peer.clone(), started_at: Utc::now() },
         );
         self.emit(Event::RemoteSessionChanged { child_uid: child.uid, username: child.username, active: true, guardian_name: clean_guardian.clone(), peer: clean_peer });
         Response::ok(ResponseData::RemoteSessionRecorded { active: true, guardian_name: clean_guardian })
     }
 
+    /// Works for any account with a view on record, also after a parent turned access off or removed the child.
+    /// Otherwise the notice would stay on their bar after the view closed.
     fn handle_remote_session_end(&self, peer: &PeerIdentity, guardian_name: &str, remote_peer: Option<String>) -> Response {
         let clean_guardian = validate_guardian_label(guardian_name).unwrap_or_else(|_| "Guardian".to_string());
         let clean_peer = sanitize_remote_peer(remote_peer);
-        let uname = {
-            let store = self.lock_store();
-            match store.get_child_by_uid(peer.uid) {
-                Ok(Some(child)) => {
-                    if !peer.is_admin && !store.is_child_remote_enabled(child.uid).unwrap_or(false) {
-                        return Response::err(ErrorCode::Forbidden, "remote Gliff screen assist is not enabled for this account");
-                    }
-                    child.username
-                }
-                Ok(None) if peer.is_admin => peer.username.clone(),
-                Ok(None) => return Response::err(ErrorCode::Forbidden, "caller is not an enrolled child account"),
-                Err(e) => return db_err(e),
-            }
-        };
-        let Some(prev) = self.remote_sessions.lock().expect("remote sessions lock").remove(&peer.uid) else {
-            return Response::ok(ResponseData::RemoteSessionRecorded { active: false, guardian_name: clean_guardian });
-        };
-        {
-            let store = self.lock_store();
-            let dur = format!(" ({}s)", (Utc::now() - prev.started_at).num_seconds().max(0));
-            let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {uname}{dur}"));
+        if let Some(prev) = self.forget_remote_session(peer.uid, Some((clean_guardian.as_str(), clean_peer.as_deref()))) {
+            let secs = (Utc::now() - prev.started_at).num_seconds().max(0);
+            let _ = self.lock_store().append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {} ({secs}s)", prev.username));
+        } else if !peer.is_admin && !matches!(self.lock_store().get_child_by_uid(peer.uid), Ok(Some(_))) {
+            return Response::err(ErrorCode::Forbidden, "caller is not an enrolled child account");
         }
-        self.emit(Event::RemoteSessionChanged { child_uid: peer.uid, username: uname, active: false, guardian_name: clean_guardian.clone(), peer: clean_peer });
         Response::ok(ResponseData::RemoteSessionRecorded { active: false, guardian_name: clean_guardian })
     }
 

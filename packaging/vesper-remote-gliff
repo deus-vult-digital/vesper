@@ -46,6 +46,12 @@ CHILD_PID=""
 cleanup() {
   if [[ -n "$CHILD_PID" ]]; then
     kill "$CHILD_PID" 2>/dev/null || true
+    # Gliff can take half a minute to finish by itself. Access that a parent took away ends sooner.
+    for _ in {1..30}; do
+      kill -0 "$CHILD_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
   vesperctl remote session-end "${SESSION_ARGS[@]}" </dev/null >/dev/null 2>&1 || true

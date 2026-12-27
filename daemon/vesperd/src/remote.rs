@@ -5,6 +5,8 @@ use std::process::Command;
 
 use vesper_common::protocol::{RemoteKey, RemoteNeed};
 
+use crate::apps::ProcessProvider;
+
 pub const DEFAULT_REMOTE_KEYS_DIR: &str = "/etc/vesper/authorized_keys";
 pub const SSHD_REMOTE_CONF_PATH: &str = "/etc/ssh/sshd_config.d/90-vesper-remote.conf";
 
@@ -158,19 +160,20 @@ fn is_safe_username(u: &str) -> bool {
 
 /// Synchronizes `/etc/vesper/authorized_keys/<child>` files for all enrolled children.
 /// Enabled children receive `0644 root:root` forced-command key files; disabled or removed
-/// children have their files removed immediately.
+/// children have their files removed immediately. Returns the accounts that a key no longer opens.
 pub fn sync_authorized_keys_dir(
     dir: &Path,
     children: &[(String, bool)],
     keys: &[RemoteKey],
     helper_bin: &str,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
 
     let rendered = render_authorized_keys(keys, helper_bin);
     let mut keep = std::collections::HashSet::new();
+    let mut lost = Vec::new();
 
     for (username, enabled) in children {
         if !is_safe_username(username) {
@@ -178,6 +181,10 @@ pub fn sync_authorized_keys_dir(
         }
         let target = dir.join(username);
         if *enabled && !keys.is_empty() {
+            let before = fs::read_to_string(&target).unwrap_or_default();
+            if before.lines().any(|key| !rendered.lines().any(|l| l == key)) {
+                lost.push(username.clone());
+            }
             let tmp = dir.join(format!(".{username}.tmp"));
             fs::write(&tmp, &rendered)
                 .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
@@ -185,8 +192,6 @@ pub fn sync_authorized_keys_dir(
             fs::rename(&tmp, &target)
                 .map_err(|e| format!("failed to install {}: {e}", target.display()))?;
             keep.insert(username.clone());
-        } else if target.exists() {
-            let _ = fs::remove_file(&target);
         }
     }
 
@@ -199,11 +204,28 @@ pub fn sync_authorized_keys_dir(
             }
             if !keep.contains(&name) {
                 let _ = fs::remove_file(entry.path());
+                lost.push(name);
             }
         }
     }
 
-    Ok(())
+    Ok(lost)
+}
+
+/// Ends every open view of this account's screen. The helper then stops Gliff and tells vesperd, which takes the
+/// notice off the child's bar. Returns whether there was one.
+pub fn end_views(uid: u32, processes: &dyn ProcessProvider) -> bool {
+    let is_helper = |pid: &u32| {
+        let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        args.split(|b| *b == 0).any(|arg| arg.ends_with(b"/vesper-remote-gliff"))
+    };
+    let views: Vec<u32> = processes.list_pids(uid).into_iter().filter(is_helper).collect();
+    for pid in &views {
+        if let Err(e) = processes.terminate_pid(*pid, false) {
+            tracing::warn!("could not end a view of the screen of user {uid}: {e}");
+        }
+    }
+    !views.is_empty()
 }
 
 fn binary_exists(name: &str) -> bool {
@@ -302,14 +324,29 @@ mod tests {
         assert!(alex.contains("restrict,command=\"/usr/bin/vesper-remote-gliff --label 'Dad'\" ssh-ed25519 "));
         assert!(!dir.path().join("sam").exists());
 
-        // Disabling alex removes the key file immediately
-        sync_authorized_keys_dir(
-            dir.path(),
-            &[("alex".to_string(), false)],
-            &keys,
-            &helper,
-        )
-        .unwrap();
+        // Access that goes away also ends open views; a key that is added doesn't.
+        let sync = |alex: bool, keys: &[RemoteKey]| sync_authorized_keys_dir(dir.path(), &[("alex".to_string(), alex)], keys, &helper).unwrap();
+        let mom = RemoteKey { id: "k2".into(), label: "Mom".into(), ..keys[0].clone() };
+        let both = [keys[0].clone(), mom];
+        assert!(sync(true, &both).is_empty() && sync(true, &both).is_empty());
+        assert_eq!(sync(true, &keys), ["alex"], "Mom's key is gone");
+        assert_eq!(sync(false, &keys), ["alex"]);
         assert!(!dir.path().join("alex").exists());
+        assert!(sync(false, &keys).is_empty());
+    }
+
+    #[test]
+    fn ends_only_open_views() {
+        // SAFETY: `getuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let processes = crate::apps::ProcfsProvider { dry_run: false };
+        let start = |name: &str| Command::new("sh").args(["-c", "sleep 60; :", name]).spawn().unwrap();
+        let (mut view, mut other) = (start("/opt/test/vesper-remote-gliff"), start("/opt/test/something-else"));
+        assert!(end_views(uid, &processes));
+        assert!(!view.wait().unwrap().success());
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(!end_views(uid, &processes));
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 }
