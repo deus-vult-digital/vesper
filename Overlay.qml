@@ -279,12 +279,10 @@ Item {
               border.color: Qt.alpha(root.surfaceAccent, 0.45)
               anchors.top: parent.top
 
-              Text {
+              Txt {
                 anchors.centerIn: parent
-                textFormat: Text.PlainText
                 text: "\u{F0498}"
                 color: root.surfaceAccent
-                font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.title
               }
             }
@@ -293,21 +291,17 @@ Item {
               width: root.mode === "pair_request" ? (parent.width - Style.space(54)) : parent.width
               spacing: Style.space(4)
 
-              Text {
+              Txt {
                 visible: root.mode === "pair_request"
                 width: parent.width
-                textFormat: Text.PlainText
                 text: strings.t("admin.pairEyebrow")
                 color: root.surfaceAccent
-                font.family: Style.font.menuFamily
-                font.pixelSize: Style.font.bodySmall
                 font.bold: true
                 font.letterSpacing: Style.space(1)
               }
 
-              Text {
+              Txt {
                 width: parent.width
-                textFormat: Text.PlainText
                 text: {
                   if (root.mode === "pair_request") return strings.t("admin.pairCodeTitle").arg(root.hubName !== "" ? root.hubName : "Vesper Hub")
                   if (root.showPinForm && !root.enforced) {
@@ -325,26 +319,20 @@ Item {
                   return strings.t("lock.dailyLimit")
                 }
                 wrapMode: Text.WordWrap
-                color: root.surfaceForeground
-                font.family: Style.font.menuFamily
                 font.pixelSize: Style.font.title
                 font.bold: true
               }
 
-              Text {
+              Txt {
                 visible: root.mode === "pair_request" || root.message !== "" || root.graceRemaining > 0
                 width: parent.width
-                textFormat: Text.PlainText
                 text: root.mode === "pair_request"
                   ? strings.t("admin.pairCodeHint")
                   : (root.graceRemaining > 0
                     ? (root.message !== "" ? root.message + " — " : "") + strings.t(root.logsOut ? "lock.graceLogout" : "lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
                     : root.message)
                 wrapMode: Text.WordWrap
-                color: root.surfaceForeground
                 opacity: 0.72
-                font.family: Style.font.menuFamily
-                font.pixelSize: Style.font.bodySmall
               }
             }
           }
@@ -372,26 +360,19 @@ Item {
                 anchors.rightMargin: Style.space(16)
                 spacing: Style.space(6)
 
-                Text {
+                Txt {
                   width: parent.width
-                  textFormat: Text.PlainText
                   horizontalAlignment: Text.AlignHCenter
                   text: strings.t("admin.pairCodeLabel")
-                  color: root.surfaceForeground
                   opacity: 0.68
-                  font.family: Style.font.menuFamily
-                  font.pixelSize: Style.font.bodySmall
                   font.bold: true
                   font.letterSpacing: Style.space(1)
                 }
 
-                Text {
+                Txt {
                   width: parent.width
-                  textFormat: Text.PlainText
                   horizontalAlignment: Text.AlignHCenter
                   text: root.pairCode
-                  color: root.surfaceForeground
-                  font.family: Style.font.menuFamily
                   font.pixelSize: Math.max(Style.font.displayLarge, Style.space(32))
                   font.bold: true
                   font.letterSpacing: Style.space(4)
@@ -466,18 +447,14 @@ Item {
               border.width: Style.normalBorderWidth
               border.color: Qt.alpha(root.surfaceAccent, 0.42)
 
-              Text {
+              Txt {
                 id: blockHintText
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.margins: Style.space(8)
-                textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 text: root.requestBlockedHint
-                color: root.surfaceForeground
-                font.family: Style.font.menuFamily
-                font.pixelSize: Style.font.bodySmall
                 font.bold: true
               }
             }
@@ -532,15 +509,12 @@ Item {
           }
 
           // Feedback line
-          Text {
+          Txt {
             visible: root.feedbackText !== "" && !(root.requestBlocked && !root.showPinForm && root.feedbackOk)
             width: parent.width
-            textFormat: Text.PlainText
             text: root.feedbackText
             wrapMode: Text.WordWrap
             color: root.feedbackOk ? root.surfaceAccent : root.surfaceUrgent
-            font.family: Style.font.menuFamily
-            font.pixelSize: Style.font.bodySmall
           }
 
           // Bottom toggle & dismiss bar
@@ -569,6 +543,13 @@ Item {
         }
       }
     }
+  }
+
+  component Txt: Text {
+    textFormat: Text.PlainText
+    color: root.surfaceForeground
+    font.family: Style.font.menuFamily
+    font.pixelSize: Style.font.bodySmall
   }
 
   component OverlayBtn: Ui.Button {
