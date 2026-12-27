@@ -2618,11 +2618,18 @@ impl DaemonState {
         if let Err(resp) = self.save_json_setting(SETTING_OWNER_RECORD, &owner, &peer.username, "owner_claimed", &detail) {
             return resp;
         }
+        if existing.is_some() && !same_login {
+            self.alert_parents("owner_claimed", "Vesper has a new owner. If that wasn't you, open Vesper now.");
+        }
         if let Some(hashed) = hashed_pin {
+            let had_pin = self.has_parent_pin();
             if let Err(e) = self.lock_store().set_setting(SETTING_PARENT_PIN_HASH, &hashed) {
                 return db_err(e);
             }
             self.clear_all_web_sessions();
+            if had_pin {
+                self.alert_parents("parent_pin_updated", "The Parent PIN was changed. If that wasn't you, open Vesper now.");
+            }
         }
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
@@ -4117,6 +4124,11 @@ impl DaemonState {
         Response::ok(ResponseData::MaintBatch { jobs: queued })
     }
 
+    /// For changes that let someone else run this Hub.
+    pub(crate) fn alert_parents(&self, action: &str, message: &str) {
+        self.emit(Event::SecurityAlert { child_uid: None, severity: AuditSeverity::Severe, action: action.into(), message: message.into() });
+    }
+
     /// Who may set the PIN, from the console or `vesperctl`.
     fn confirm_pin_change(&self, peer: &PeerIdentity, current_pin: Option<&str>) -> Result<(), (u16, String)> {
         // Until there is a PIN, only an administrator on this computer can open its console without Tailscale, and
@@ -4133,12 +4145,16 @@ impl DaemonState {
         if let Err(refusal) = self.confirm_pin_change(peer, current_pin) {
             return owner_refusal(refusal);
         }
+        let had_pin = self.has_parent_pin();
         {
             let store = self.lock_store();
             if let Err(e) = store.set_setting(SETTING_PARENT_PIN_HASH, &hash) { return db_err(e); }
             let _ = store.append_audit(AuditSeverity::Info, &peer.username, "parent_pin_updated", "updated Argon2id Parent PIN hash");
         }
         self.clear_all_web_sessions();
+        if had_pin {
+            self.alert_parents("parent_pin_updated", "The Parent PIN was changed. If that wasn't you, open Vesper now.");
+        }
         Response::ok(ResponseData::PinUpdated)
     }
 

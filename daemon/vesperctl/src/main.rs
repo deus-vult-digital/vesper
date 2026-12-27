@@ -948,7 +948,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let mut resp = send_request(&transport, &req).await?;
     // Without the current PIN, the Hub answers like this when it needs it.
-    if let Request::SetParentPin { current_pin, .. } = &mut req
+    if let Request::SetParentPin { current_pin, .. } | Request::ClaimOwner { current_pin, .. } = &mut req
         && matches!(resp, Response::Error { code: ErrorCode::InvalidPin, .. })
     {
         *current_pin = Some(read_pin_from_stdin("Current Parent PIN: ")?);

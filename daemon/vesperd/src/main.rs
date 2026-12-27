@@ -523,6 +523,7 @@ mod tests {
         assert_eq!((saved.display_name.as_str(), saved.username.as_str(), saved.tailscale_login.as_deref()), ("Jordan", "guardian", Some("guardian@example.com")));
         assert_eq!(as_peer(&peer("local:guardian"), set_pin("482910", None)), None, "the console at the Hub chooses the first PIN");
 
+        let mut alerts = state.subscribe_alerts();
         // With a PIN, everyone away from the Hub needs it. Leaving it out isn't a wrong guess, so it never locks.
         for _ in 0..2 {
             for req in [set_pin("111111", None), claim(None, Some("111111"), None), claim(Some("robin@example.com"), None, None)] {
@@ -541,6 +542,11 @@ mod tests {
         assert_eq!(rpc(set_pin("739201", Some("482910"))).await, None);
         assert!(state.check_parent_pin("739201", None).is_ok());
         assert_eq!(as_peer(&admin, set_pin("264813", None)), None, "an administrator at the Hub needs no PIN");
+        let mut told = vec![];
+        while let Ok(Event::SecurityAlert { action, .. }) = alerts.try_recv() {
+            if action != "web_pin_failed" { told.push(action); }
+        }
+        assert_eq!(told, ["parent_pin_updated", "owner_claimed", "parent_pin_updated", "parent_pin_updated"], "every parent hears of a change, and not of a refused one");
         srv.abort();
 
         // A new Hub has nobody to ask. Once it has a PIN, claiming it takes that PIN.

@@ -8,6 +8,7 @@ All notable changes to **Vesper** are documented in this file.
 - **Restored Hubs open over home Wi-Fi at once (`vesperd`)**: a Hub restored with `vesperctl hub import` kept its home Wi-Fi address closed until Vesper restarted, even when the backup had it on.
 
 ### Security
+- **Alerts for a new PIN or owner (`vesperd`)**: every parent gets an alert when the Parent PIN or the Hub's owner changes. `vesperctl setup claim-owner` on another computer now asks for the PIN when it needs it.
 - **One Hub in charge (`vesperd`, `web/app.js`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced.
   - If one backup is restored on two computers, the Hub that laptops don't follow stops making changes and alerts parents. **Overview** asks **Is this your Hub now?** Enter the Parent PIN and click **Use This Hub**, and the laptops follow it without pairing again. They keep their limits meanwhile.
   - A Hub without a Parent PIN asks its owner, signed in over Tailscale. While it waits, parents can still remove devices, sign-ins and other parents, but can't restore a backup.

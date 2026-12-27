@@ -930,8 +930,11 @@ test('changing the PIN or the owner from another computer needs the Parent PIN',
   const remote = ['--hub', 'http://127.0.0.1:8480', '--token', token];
   hub.refused('pat', [...remote, 'pin', 'set'], /PIN/, { input: '246802\n' });
   hub.refused('pat', [...remote, 'pin', 'set'], /Incorrect Parent PIN/, { input: '246802\n000000\n' });
-  hub.refused('pat', [...remote, 'setup', 'claim-owner', '--tailscale-login', 'robin@example.com'], /current Parent PIN/);
+  const claim = (login) => [...remote, 'setup', 'claim-owner', '--tailscale-login', login];
+  hub.refused('pat', claim('robin@example.com'), /Incorrect Parent PIN/, { input: '000000\n' });
   assert.equal(hub.json('pat', ['setup', 'status']).owner.tailscale_login, OWNER);
+  hub.ctl('pat', claim('robin@example.com'), { input: `${PIN}\n` });
+  hub.ctl('pat', claim(OWNER), { input: `${PIN}\n` });
   hub.ctl('pat', [...remote, 'pin', 'set'], { input: `246802\n${PIN}\n` });
   // An administrator on the Hub needs no PIN, so a forgotten one is replaced there.
   hub.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
