@@ -1032,8 +1032,24 @@ async fn try_cutover_spoke_hub(
         return;
     }
     let probe_payload = build_spoke_heartbeat(state);
-    match post_heartbeat(new_hub_url, state.trusted_hub(new_hub_url).as_ref(), token, &probe_payload).await {
+    let trusted = state.trusted_hub(new_hub_url);
+    let mut probe = post_heartbeat(new_hub_url, trusted.as_ref(), token, &probe_payload).await;
+    // A new Hub made from a backup older than this laptop's own key knows only the key it was paired with.
+    let own_key = state.get_spoke_device_key().filter(|own| token == Some(own.as_str()));
+    let mut forget_own_key = false;
+    if probe.as_ref().is_err_and(|e| e.contains("returned error: 403"))
+        && own_key.is_some()
+        && let Some(paired) = state.effective_sync_token()
+        && let Ok(resp) = post_heartbeat(new_hub_url, trusted.as_ref(), Some(&paired), &probe_payload).await
+    {
+        probe = Ok(resp);
+        forget_own_key = true;
+    }
+    match probe {
         Ok(new_resp) => {
+            if forget_own_key {
+                state.set_spoke_device_key(None);
+            }
             if let Err(e) = state.persist_spoke_hub_url(new_hub_url, "sync-redirect", old_hub_url) {
                 warn!(new_hub = %new_hub_url, "verified new Hub but failed to persist URL: {e}");
                 return;
@@ -1198,6 +1214,32 @@ mod tests {
         assert_eq!(seen(&hub), before, "a removed laptop still synced");
         assert!(own_key().is_some(), "the laptop dropped its key after a refusal");
         assert!(hub.lock_store().active_device_key(&device).unwrap().is_none());
+    }
+
+    /// A laptop with its own key could not move to a new Hub made from a backup older than the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_laptop_moves_to_a_hub_restored_from_before_its_own_key() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (old_hub, old_url, _) = hub_on_recorded_wifi(token).await;
+        let (new_hub, new_url, _) = hub_on_recorded_wifi(token).await;
+        let spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        {
+            let store = spoke.lock_store();
+            store.set_setting("sync_spoke_enabled", "true").unwrap();
+            store.set_setting("sync_spoke_hub_url", &old_url).unwrap();
+            store.set_setting("sync_spoke_token", token).unwrap();
+        }
+        let device = spoke.sync.device_id.clone();
+        for hub in [&old_hub, &new_hub] {
+            hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.18.5", Utc::now()).unwrap();
+        }
+        let own = old_hub.issue_device_key(Some(&device), "laptop", &[], None).unwrap();
+        spoke.set_spoke_device_key(Some(&own));
+        let key = spoke.spoke_sync_key();
+        assert_eq!(key.as_deref(), Some(own.as_str()));
+        try_cutover_spoke_hub(&spoke, &old_url, &new_url, key.as_deref()).await;
+        assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(new_url.as_str()), "the laptop moved");
+        assert_eq!(spoke.get_spoke_device_key(), None, "it syncs with the paired key until the new Hub gives it one");
     }
 
     #[test]
