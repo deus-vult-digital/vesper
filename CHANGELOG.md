@@ -4,6 +4,16 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.14] — 2026-12-27
+
+Update the Hub to get these changes, then `vesperctl` on parents' computers. Older laptops and tablets keep syncing.
+
+**The Parent PIN now protects the Hub itself.** Changing the PIN, giving the Hub to another Tailscale account, and exporting or restoring the Hub from another computer all ask for the current PIN.
+
+**Forgot the PIN?** The Hub's owner can set a new one in the console over Tailscale, in **Setup → 03 · Access & Security**. Anyone who gets into the owner's Tailscale account could do the same, so protect that account with two-step sign-in. On the Hub computer, an administrator can run `vesperctl pin set`.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
 ### Security
 - **Exporting and restoring a Hub (`vesperd`, `vesperctl`)**: `vesperctl hub export` and `hub import` ask for the Hub's Parent PIN when they run on another computer. Without a PIN, only the owner can do either, signed in over Tailscale. An administrator on the Hub computer needs no PIN, and neither does a new Hub without an owner. Update `vesperctl` on parents' computers before you use either there.
 - **Changing the Parent PIN or the owner (`vesperd`, `vesperctl`, `web/`)**: changing the PIN, or which Tailscale account owns the Hub, asks for the current PIN. An administrator on the Hub computer needs no PIN, so `vesperctl pin set` there replaces a forgotten one. So does the owner in the console over Tailscale. Without a PIN, only the owner can do either, signed in over Tailscale or at the Hub. A new Hub still sets its first PIN and owner without one.
