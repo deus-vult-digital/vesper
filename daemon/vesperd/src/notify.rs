@@ -11,7 +11,7 @@ use vesper_common::http_client::http_post_text;
 use crate::state::DaemonState;
 
 /// Optional outbound phone notification settings (ntfy or generic HTTPS webhook).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationConfig {
     /// Outbound HTTPS/HTTP webhook or ntfy topic URL (e.g. `https://ntfy.example.ts.net/vesper`).
     pub webhook_url: String,
@@ -35,6 +35,22 @@ pub struct NotificationConfig {
     /// Minimum minutes between request push alerts for the same child (0 = instant).
     #[serde(default)]
     pub min_request_interval_mins: u32,
+}
+
+/// What applies until a parent saves this form.
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: String::new(),
+            pwa_url: String::new(),
+            on_requests: true,
+            on_security_alerts: true,
+            weekly_digest: false,
+            quiet_start: None,
+            quiet_end: None,
+            min_request_interval_mins: 0,
+        }
+    }
 }
 
 fn default_true() -> bool {

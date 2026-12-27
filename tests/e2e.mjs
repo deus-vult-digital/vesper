@@ -501,6 +501,7 @@ test('alert settings save, and test alerts and the weekly summary are delivered'
   const sink = http.createServer((q, s) => { let b = ''; q.on('data', (c) => { b += c; }); q.on('end', () => { seen.push(b); s.end('ok'); }); });
   await new Promise((r) => sink.listen(9099, LAN_IP, r));
   const cfg = await web('GET', '/api/settings/notifications');
+  if (!process.env.VESPER_HUB_BIN) assert.ok(cfg.on_requests && cfg.on_security_alerts, 'on until a parent turns them off');
   await web('PUT', '/api/settings/notifications', { ...cfg, webhook_url: `http://${LAN_IP}:9099/family` });
   await web('POST', '/api/settings/notifications/test');
   await web('POST', '/api/settings/notifications/digest');
