@@ -42,13 +42,33 @@ pub fn generate_random_hex(bytes_len: usize) -> String {
     hex_encode(&buf)
 }
 
+fn blake2b(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Blake2b256::new();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
 /// Domain-separated Blake2b-256 hex digest (used for hashing Guardian API tokens at rest).
 pub fn blake2b_hex(domain: &[u8], data: &[u8]) -> String {
-    let mut h = Blake2b256::new();
-    h.update(domain);
-    h.update(b":");
-    h.update(data);
-    hex_encode(&h.finalize())
+    hex_encode(&blake2b(&[domain, b":", data]))
+}
+
+/// A slow, memory-hard key from something a person types.
+fn argon2id(secret: &str, salt: &[u8]) -> Result<[u8; 32], argon2::Error> {
+    let mut out = [0u8; 32];
+    Argon2::default().hash_password_into(secret.as_bytes(), salt, &mut out)?;
+    Ok(out)
+}
+
+fn derive_subkey(domain: &[u8], base_key: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
+    blake2b(&[domain, b":", base_key, b":", nonce])
+}
+
+/// Encrypts or decrypts `input` with one 32-byte key block for each 32 bytes.
+fn xor_blocks(input: &[u8], block: impl Fn(usize) -> [u8; 32]) -> Vec<u8> {
+    input.chunks(32).enumerate().flat_map(|(i, chunk)| chunk.iter().zip(block(i)).map(|(b, k)| b ^ k)).collect()
 }
 
 /// Hashes a raw Guardian API token before storing or looking it up in SQLite.
@@ -148,60 +168,16 @@ pub fn open_hub_migration(passphrase: &str, sealed: &[u8]) -> Result<Vec<u8>, St
 }
 
 fn derive_passphrase_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
-    let mut out = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
-        .map_err(|e| format!("failed to derive migration key: {e}"))?;
-    Ok(out)
-}
-
-fn derive_subkey(domain: &[u8], base_key: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
-    let mut h = Blake2b256::new();
-    h.update(domain);
-    h.update(b":");
-    h.update(base_key);
-    h.update(b":");
-    h.update(nonce);
-    let digest = h.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    argon2id(passphrase, salt).map_err(|e| format!("failed to derive migration key: {e}"))
 }
 
 fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8], input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    for (idx, chunk) in input.chunks(32).enumerate() {
-        let mut h = Blake2b256::new();
-        h.update(b"vesper-hub-mig-ks-v1:");
-        h.update(enc_key);
-        h.update(nonce);
-        h.update((idx as u64).to_le_bytes());
-        let block = h.finalize();
-        for (b, k) in chunk.iter().zip(block.iter()) {
-            out.push(b ^ k);
-        }
-    }
-    out
+    xor_blocks(input, |i| blake2b(&[b"vesper-hub-mig-ks-v1:", enc_key, nonce, &(i as u64).to_le_bytes()]))
 }
 
-fn compute_migration_mac(
-    mac_key: &[u8; 32],
-    salt: &[u8],
-    nonce: &[u8],
-    ciphertext: &[u8],
-) -> [u8; 32] {
-    let mut h = Blake2b256::new();
-    h.update(b"vesper-hub-mig-tag-v1:");
-    h.update(mac_key);
-    h.update(MIGRATION_MAGIC);
-    h.update(salt);
-    h.update(nonce);
-    h.update((ciphertext.len() as u64).to_le_bytes());
-    h.update(ciphertext);
-    let digest = h.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+fn compute_migration_mac(mac_key: &[u8; 32], salt: &[u8], nonce: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+    let len = (ciphertext.len() as u64).to_le_bytes();
+    blake2b(&[b"vesper-hub-mig-tag-v1:", mac_key, MIGRATION_MAGIC, salt, nonce, &len, ciphertext])
 }
 
 /// Validates and hashes a new Parent PIN with Argon2id. Shorter PINs set by older versions keep working.
@@ -257,76 +233,24 @@ pub fn normalize_pair_code(raw: &str) -> Option<String> {
 /// Derives a slow, memory-hard 32-byte pairing secret via Argon2id(code, spoke_nonce)
 /// so even an active Wi-Fi sniffer capturing the commitment cannot offline-crack 6-digit codes.
 fn derive_pair_base_secret(spoke_nonce: &str, code_digits: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
     let salt = if spoke_nonce.len() >= 8 {
         spoke_nonce.as_bytes()
     } else {
         b"vesper-pair-salt"
     };
-    if Argon2::default()
-        .hash_password_into(code_digits.as_bytes(), salt, &mut out)
-        .is_err()
-    {
-        let mut fallback = Blake2b256::new();
-        fallback.update(b"vesper-pair-fallback:");
-        fallback.update(salt);
-        fallback.update(code_digits.as_bytes());
-        out.copy_from_slice(&fallback.finalize());
-    }
-    out
+    argon2id(code_digits, salt).unwrap_or_else(|_| blake2b(&[b"vesper-pair-fallback:", salt, code_digits.as_bytes()]))
 }
 
 pub fn compute_commitment(nonce_hex: &str, code_digits: &str) -> String {
-    let base = derive_pair_base_secret(nonce_hex, code_digits);
-    let mut hasher = Blake2b256::new();
-    hasher.update(b"vesper-pair-commit-v2:");
-    hasher.update(base);
-    hex_encode(&hasher.finalize())
-}
-
-fn derive_pair_key(domain: &[u8], base_secret: &[u8; 32], hub_nonce: &str) -> [u8; 32] {
-    let mut hasher = Blake2b256::new();
-    hasher.update(domain);
-    hasher.update(b":");
-    hasher.update(base_secret);
-    hasher.update(b":");
-    hasher.update(hub_nonce.as_bytes());
-    let out = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&out);
-    key
+    hex_encode(&blake2b(&[b"vesper-pair-commit-v2:", &derive_pair_base_secret(nonce_hex, code_digits)]))
 }
 
 fn pair_xor_keystream(enc_key: &[u8; 32], input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    for (idx, chunk) in input.chunks(32).enumerate() {
-        let mut h = Blake2b256::new();
-        h.update(b"vesper-pair-ks-v1:");
-        h.update(enc_key);
-        h.update((idx as u32).to_le_bytes());
-        let block = h.finalize();
-        for (b, k) in chunk.iter().zip(block.iter()) {
-            out.push(b ^ k);
-        }
-    }
-    out
+    xor_blocks(input, |i| blake2b(&[b"vesper-pair-ks-v1:", enc_key, &(i as u32).to_le_bytes()]))
 }
 
-fn compute_pair_mac(
-    mac_key: &[u8; 32],
-    spoke_nonce: &str,
-    hub_nonce: &str,
-    ciphertext: &[u8],
-) -> String {
-    let mut h = Blake2b256::new();
-    h.update(b"vesper-pair-mac-v1:");
-    h.update(mac_key);
-    h.update(spoke_nonce.as_bytes());
-    h.update(b":");
-    h.update(hub_nonce.as_bytes());
-    h.update(b":");
-    h.update(ciphertext);
-    hex_encode(&h.finalize())
+fn compute_pair_mac(mac_key: &[u8; 32], spoke_nonce: &str, hub_nonce: &str, ciphertext: &[u8]) -> String {
+    hex_encode(&blake2b(&[b"vesper-pair-mac-v1:", mac_key, spoke_nonce.as_bytes(), b":", hub_nonce.as_bytes(), b":", ciphertext]))
 }
 
 pub fn seal_pairing_grant(
@@ -337,8 +261,8 @@ pub fn seal_pairing_grant(
 ) -> Result<SealedGrant, String> {
     let plain = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
     let base = derive_pair_base_secret(spoke_nonce, code_digits);
-    let enc_key = derive_pair_key(b"vesper-pair-enc-v2", &base, hub_nonce);
-    let mac_key = derive_pair_key(b"vesper-pair-auth-v2", &base, hub_nonce);
+    let enc_key = derive_subkey(b"vesper-pair-enc-v2", &base, hub_nonce.as_bytes());
+    let mac_key = derive_subkey(b"vesper-pair-auth-v2", &base, hub_nonce.as_bytes());
     let ciphertext = pair_xor_keystream(&enc_key, &plain);
     let mac_hex = compute_pair_mac(&mac_key, spoke_nonce, hub_nonce, &ciphertext);
     Ok(SealedGrant {
@@ -356,14 +280,14 @@ pub fn open_pairing_grant(
     let ciphertext = hex_decode(&sealed.ciphertext_hex)
         .ok_or_else(|| "invalid ciphertext hex in pairing grant".to_string())?;
     let base = derive_pair_base_secret(spoke_nonce, code_digits);
-    let mac_key = derive_pair_key(b"vesper-pair-auth-v2", &base, &sealed.hub_nonce);
+    let mac_key = derive_subkey(b"vesper-pair-auth-v2", &base, sealed.hub_nonce.as_bytes());
     let expected_mac = compute_pair_mac(&mac_key, spoke_nonce, &sealed.hub_nonce, &ciphertext);
     if !constant_time_eq(&expected_mac, &sealed.mac_hex) {
         return Err(
             "pairing grant authentication failed (wrong code or tampered payload)".to_string(),
         );
     }
-    let enc_key = derive_pair_key(b"vesper-pair-enc-v2", &base, &sealed.hub_nonce);
+    let enc_key = derive_subkey(b"vesper-pair-enc-v2", &base, sealed.hub_nonce.as_bytes());
     let plain = pair_xor_keystream(&enc_key, &ciphertext);
     serde_json::from_slice(&plain).map_err(|e| format!("invalid pairing grant payload: {e}"))
 }
