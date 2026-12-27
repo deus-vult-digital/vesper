@@ -42,10 +42,31 @@ Item {
       return found
     }
 
-    // As in Quickshell, a program that can't start only stops running. env can start, and exits with 127.
+    // As in Quickshell, a program that can't start only stops running. env and sh can start, and exit with 127.
     function failToStart(proc) {
       proc.running = false
-      if (proc.command[0] === "env") proc.exited(127, 0)
+      if (proc.command[0] === "env" || proc.command[0] === "/bin/sh") proc.exited(127, 0)
+    }
+
+    // What the tray asks vesperctl for.
+    function asked(proc) {
+      compare(proc.command.slice(0, 2), ["/bin/sh", "-c"])
+      return proc.command.slice(4)
+    }
+
+    // Ends the running status poll. Without a payload it fails.
+    function answer(svc, payload) {
+      var proc = findChild(svc, "statusProc")
+      proc.stdout.text = payload ? JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } }) : ""
+      proc.running = false
+      proc.stdout.streamFinished()
+      proc.exited(payload ? 0 : 9, 0)
+    }
+
+    // The same answer from this computer's vesperd and, where the tray asks it too, from the Hub.
+    function answerAll(svc, payload) {
+      answer(svc, payload)
+      if (!svc.childHere) answer(svc, payload)
     }
 
     function test_service_and_panel_instantiate_with_cursor_surface_rows() {
@@ -443,14 +464,7 @@ Item {
       var svc = Qt.createComponent("../Service.qml").createObject(harness, {
         shell: ({ summon: function(id, json) { shown.push(JSON.parse(json).mode) }, hide: function(id) { hidden += 1 } })
       })
-      var statusProc = findChild(svc, "statusProc")
-      verify(statusProc !== null)
-      var poll = function(payload) {
-        statusProc.stdout.text = payload ? JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } }) : ""
-        statusProc.stdout.streamFinished()
-        statusProc.running = false
-        statusProc.exited(payload ? 0 : 9, 0)
-      }
+      var poll = function(payload) { svc.refresh(); answerAll(svc, payload) }
       var lockAlex = JSON.stringify({ event: "lock_overlay", child_uid: 1001, username: "alex", reason: "daily_limit_reached", grace_secs: 60, message: "Time is up" })
       var parent = { managed: false, is_admin: true, caller_is_child: false, children: [] }
       var alex = function(allowed) {
@@ -473,7 +487,6 @@ Item {
       svc = Qt.createComponent("../Service.qml").createObject(harness, {
         shell: ({ summon: function(id, json) { shown.push(JSON.parse(json).mode) }, hide: function(id) { hidden += 1 } })
       })
-      statusProc = findChild(svc, "statusProc")
       svc.handleWatchLine(lockAlex)
       svc.handleWatchLine(JSON.stringify({ event: "status_changed", child_uid: 1001, username: "alex" }))
       poll(alex(false))
@@ -497,13 +510,7 @@ Item {
         overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
         return svc
       }
-      var poll = function(svc, payload) {
-        var proc = findChild(svc, "statusProc")
-        proc.stdout.text = payload ? JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } }) : ""
-        proc.stdout.streamFinished()
-        proc.running = false
-        proc.exited(payload ? 0 : 9, 0)
-      }
+      var poll = answerAll
       var alex = function(reason, next) {
         return { managed: true, is_admin: false, caller_is_child: true, children: [{ child: { username: "alex", display_name: "Alex" },
           access: { allowed: !reason, lock_reason: reason || null, next_allowed: next || null } }] }
@@ -581,6 +588,76 @@ Item {
         svc.destroy()
       }
       overlay.destroy()
+    }
+
+    function test_a_childs_tray_uses_only_this_computers_vesperd() {
+      var hidden = 0, shown = []
+      var svc = create("Service.qml", { shell: ({ summon: function(id, json) { shown.push(JSON.parse(json).mode) }, hide: function(id) { hidden += 1 } }),
+        settings: ({ command: "/home/alex/vesperctl", socketPath: "/home/alex/ctl.sock" }) })
+      var statusProc = findChild(svc, "statusProc"), watchProc = findChild(svc, "watchProc")
+      var blocked = { managed: true, is_admin: false, caller_is_child: true, children: [{ child: { username: "alex" }, access: { allowed: false, lock_reason: "manual_lock" } }] }
+      compare(asked(statusProc), ["--local", "--json", "status"])
+      compare(asked(watchProc), ["--local", "watch"])
+      answer(svc, blocked)
+      compare(shown, ["lock"])
+      compare(statusProc.running, false, "the Hub is not asked")
+      compare(watchProc.running, true, "the watch goes on")
+
+      // A vesperd that does not answer changes nothing.
+      svc.refresh()
+      answer(svc, null)
+      compare(statusProc.running, false, "nor is it asked now")
+      compare(svc.familyState.daemonReachable, false)
+      compare(hidden, 0)
+      svc.refresh()
+      compare(asked(statusProc), ["--local", "--json", "status"])
+      verify(svc.submitTimeRequest(15, "more-time", "", ""))
+      compare(asked(findChild(svc, "actionProc")).slice(0, 4), ["--local", "--json", "requests", "submit"])
+      svc.actionBusy = false
+      verify(svc.submitPinUnlock("1234", 15, "", ""))
+      compare(asked(findChild(svc, "pinProc")).slice(0, 4), ["--local", "--json", "pin", "unlock"])
+
+      // vesperd may also start after the tray.
+      svc.destroy()
+      svc = create("Service.qml")
+      answer(svc, null)
+      answer(svc, { managed: true, is_admin: false, caller_is_child: true, remote_hub: true, children: [{ child: { username: "alex" }, access: { allowed: true } }] })
+      compare(svc.familyState.allowed, true)
+      svc.refresh()
+      answer(svc, blocked)
+      compare(svc.familyState.allowed, false)
+      svc.destroy()
+    }
+
+    function test_a_parents_tray_follows_the_hub_sign_in() {
+      var hub = { managed: true, is_admin: true, caller_is_child: false, remote_hub: true, children: [{ child: { username: "alex" }, access: { allowed: true } }] }
+      // With no vesperd on this computer, and with one that has no children.
+      for (const here of [null, { managed: false, is_admin: true, caller_is_child: false, children: [] }]) {
+        var svc = create("Service.qml")
+        var statusProc = findChild(svc, "statusProc"), watchProc = findChild(svc, "watchProc")
+        answer(svc, here)
+        compare(svc.familyState.daemonReachable, false, "the first answer is not shown")
+        compare(asked(statusProc), ["--json", "status"])
+        compare(statusProc.running, true)
+        answer(svc, hub)
+        compare(statusProc.running, false)
+        compare(svc.familyState.remoteHub, true)
+        compare(svc.familyState.children.length, 1)
+        // The watch started before that was known, so it starts again.
+        compare(watchProc.running, false)
+        watchProc.exited(0, 0)
+        tryCompare(watchProc, "running", true, 1000)
+        compare(asked(watchProc), ["watch"])
+        verify(svc.approveRequest("8a2f74fa-8679-4dff-8579-34b18201be6e"))
+        compare(asked(findChild(svc, "actionProc")).slice(0, 3), ["--json", "requests", "approve"])
+        // A Hub that is away for a moment leaves the household shown.
+        svc.refresh()
+        answer(svc, here)
+        answer(svc, null)
+        compare(svc.familyState.children.length, 1)
+        compare(svc.familyState.daemonReachable, false)
+        svc.destroy()
+      }
     }
 
     function test_an_event_during_a_poll_polls_again() {
@@ -758,11 +835,8 @@ Item {
 
     function test_parent_computer_shares_its_model_when_a_child_is_turned_on() {
       var svc = create("Service.qml", { manifest: ({ id: "dev.deusvult.vesper", version: "0.18.2" }) })
-      var statusProc = findChild(svc, "statusProc"), hostProc = findChild(svc, "aiHostProc")
-      var receive = (payload) => {
-        statusProc.stdout.text = JSON.stringify({ type: "ok", data: { kind: "status", payload: Object.assign({ daemon_version: "0.18.2", managed: true, children: [] }, payload) } })
-        statusProc.stdout.streamFinished()
-      }
+      var hostProc = findChild(svc, "aiHostProc")
+      var receive = (payload) => { svc.refresh(); answerAll(svc, Object.assign({ daemon_version: "0.18.2", managed: true, children: [] }, payload)) }
       var finish = (outcome) => {
         hostProc.stdout.text = JSON.stringify({ type: "ok", outcome: outcome })
         hostProc.running = false
@@ -775,7 +849,7 @@ Item {
       verify(!hostProc.running, "a child's own tray never shares")
       receive({ is_admin: true, local_ai_wanted: true })
       verify(hostProc.running)
-      compare(hostProc.command, ["env", "vesperctl", "--json", "ai", "host"])
+      compare(asked(hostProc), ["--json", "ai", "host"])
 
       fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
       var panel = create("Panel.qml", { bar: fakeBar })
@@ -784,7 +858,7 @@ Item {
       verify(allow.visible)
       panel.open()
       allow.clicked()
-      compare(hostProc.command, ["env", "vesperctl", "--json", "ai", "host", "--allow-sharing"])
+      compare(asked(hostProc), ["--json", "ai", "host", "--allow-sharing"])
       verify(!panel.opened, "the popout must give the keyboard back for the password")
       verify(!allow.enabled, "a second click would be lost while the first one runs")
       finish({ hosting: true, problem: null, needs_operator: false })
@@ -801,17 +875,8 @@ Item {
         manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" })
       })
 
-      // Default socketPath omits --socket so vesperctl honors remote parent client.json.
-      compare(svc.ctlArgs(["status"]), ["env", "vesperctl", "--json", "status"])
-      compare(svc.ctlArgs(["watch"], false), ["env", "vesperctl", "watch"])
-
-      // Custom socketPath explicitly passes --socket.
-      var customSvc = create("Service.qml", {
-        manifest: ({ id: "dev.deusvult.vesper", version: "0.14.1" }),
-        settings: ({ socketPath: "/tmp/custom-vesper.sock" })
-      })
-      compare(customSvc.ctlArgs(["status"]), ["env", "vesperctl", "--socket", "/tmp/custom-vesper.sock", "--json", "status"])
-      customSvc.destroy()
+      // Once this computer's vesperd did not claim the account, vesperctl follows the parent's Hub sign-in.
+      answer(svc, null)
 
       // openDashboard delegates to vesper-console (which honors remote Hub login).
       var openProc = findChild(svc, "openProc")
@@ -824,7 +889,7 @@ Item {
       var aiPublishProc = findChild(svc, "aiPublishProc")
       verify(aiPublishProc !== null, "aiPublishProc should be discoverable")
       svc.publishLocalAiHost()
-      compare(aiPublishProc.command, ["env", "vesperctl", "ai", "publish", "--quiet", "--if-published-host"])
+      compare(asked(aiPublishProc), ["ai", "publish", "--quiet", "--if-published-host"])
 
       // The popout is closed by the time a model launch fails, so the reason must reach a notification.
       var aiLaunchProc = findChild(svc, "aiLaunchProc")
@@ -832,7 +897,7 @@ Item {
       verify(aiLaunchProc !== null && notifyProc !== null)
       notifyProc.running = false
       verify(svc.launchLocalAi("dad-spark", "qwen3.8-27b-gufo", "pi"))
-      compare(aiLaunchProc.command, ["env", "vesperctl", "--json", "ai", "launch", "dad-spark/qwen3.8-27b-gufo", "--harness", "pi"])
+      compare(asked(aiLaunchProc), ["--json", "ai", "launch", "dad-spark/qwen3.8-27b-gufo", "--harness", "pi"])
       aiLaunchProc.stderr.text = "vesperctl: pi is not installed\n"
       aiLaunchProc.running = false
       aiLaunchProc.exited(1, 0)
@@ -846,6 +911,7 @@ Item {
       var svc = create("Service.qml", {
         manifest: { id: "dev.deusvult.vesper", version: "0.16.0" }
       })
+      answer(svc, null)
       fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
 
       var panel = create("Panel.qml", { bar: fakeBar })
@@ -1004,7 +1070,7 @@ Item {
       updateNowBtn.clicked()
       verify(selfUpdateProc.running)
       verify(actionProc.running)
-      compare(actionProc.command, ["env", "vesperctl", "--json", "maint", "update-all"])
+      compare(asked(actionProc), ["--json", "maint", "update-all"])
 
       panel.destroy()
       svc.destroy()

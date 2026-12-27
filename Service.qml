@@ -12,8 +12,6 @@ Item {
   property var manifest: null
   property var settings: ({})
 
-  property string configuredCommand: ""
-  property string configuredSocketPath: ""
   property bool configuredNotifications: true
   property int configuredRefreshSeconds: 30
 
@@ -42,14 +40,6 @@ Item {
     && !pluginFilesOutdated
   readonly property bool upstreamUpdateActionable: upstreamUpdateAvailable && Boolean(updateSummary && updateSummary.actionable)
   readonly property var barEntrySettings: Model.extractBarSettings(shell ? shell.barConfig : null, pluginId)
-  readonly property string helperCommand: {
-    let c = configuredCommand || (barEntrySettings && barEntrySettings.command) || (settings && settings.command) || "vesperctl"
-    return Model.isValidCommand(String(c)) ? String(c).trim() : "vesperctl"
-  }
-  readonly property string socketPath: {
-    let s = configuredSocketPath || (barEntrySettings && barEntrySettings.socketPath) || (settings && settings.socketPath) || "/run/vesper/ctl.sock"
-    return Model.isValidSocketPath(String(s)) ? String(s).trim() : "/run/vesper/ctl.sock"
-  }
   readonly property bool notificationsEnabled: configuredNotifications
     && (!barEntrySettings || barEntrySettings.showNotifications !== false)
     && (!settings || settings.showNotifications !== false)
@@ -57,6 +47,10 @@ Item {
   property var familyState: Model.defaultState()
   // Whether a status has ever said whose account this is. Failed polls keep the last answer.
   readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
+  // This computer's own vesperd decides whether this is a child's account. If so, the tray uses only that vesperd.
+  // Otherwise it follows a parent's Hub sign-in. A failed answer changes neither.
+  property bool childHere: false
+  property bool accountChecked: false
   property var heldWatchLines: []
   property var setupState: Model.defaultSetupState()
   property bool actionBusy: false
@@ -99,36 +93,20 @@ Item {
     }
   }
 
-  onSocketPathChanged: scheduleReconfigure()
-  onHelperCommandChanged: scheduleReconfigure()
+  // The installed vesperctl, and PATH only where Vesper is in neither place. exec keeps Quickshell its parent,
+  // and a missing program exits with 127, which Quickshell would not report if it started vesperctl itself.
+  readonly property string ctlLauncher: 'for d in /usr/bin /usr/local/bin; do [ -x "$d/vesperctl" ] && exec "$d/vesperctl" "$@"; done; exec vesperctl "$@"'
 
-  // Through env, because Quickshell never emits exited for a program that can't start, and env does start:
-  // it exits with 127 when the program is missing.
-  function ctlArgs(extra, jsonMode) {
-    var base = ["env", root.helperCommand]
-    if (root.socketPath !== "" && root.socketPath !== "/run/vesper/ctl.sock") {
-      base.push("--socket", root.socketPath)
-    }
+  function ctlArgs(extra, jsonMode, local) {
+    var base = ["/bin/sh", "-c", root.ctlLauncher, "vesperctl"]
+    if (local || root.childHere || !root.accountChecked) base.push("--local")
     if (jsonMode !== false) base.push("--json")
     return base.concat(extra)
   }
 
-  function scheduleReconfigure() {
-    if (statusProc.running) statusProc.running = false
-    if (watchProc.running) watchProc.running = false
-    reconnectBackoffMs = 2000
-    reconfigureTimer.restart()
-  }
-
-  function configure(command, sockPath, notifications, refreshSecs) {
-    let nextCmd = Model.isValidCommand(String(command || "")) ? String(command).trim() : ""
-    let nextSock = Model.isValidSocketPath(String(sockPath || "")) ? String(sockPath).trim() : ""
-    let changed = (nextCmd !== "" && nextCmd !== configuredCommand) || (nextSock !== "" && nextSock !== configuredSocketPath)
-    if (nextCmd !== "") configuredCommand = nextCmd
-    if (nextSock !== "") configuredSocketPath = nextSock
+  function configure(notifications, refreshSecs) {
     configuredNotifications = notifications !== false
     configuredRefreshSeconds = Model.refreshInterval(refreshSecs)
-    if (changed) scheduleReconfigure()
   }
 
   function refresh() {
@@ -138,9 +116,26 @@ Item {
       return
     }
     refreshAgain = false
-    statusProc.command = ctlArgs(["status"])
+    runStatus(true)
+  }
+
+  function runStatus(local) {
+    statusProc.local = local
+    statusProc.command = ctlArgs(["status"], true, local)
     statusTimeout.restart()
     statusProc.running = true
+  }
+
+  // Returns whether the answer is about this account, rather than a reason to ask the Hub.
+  function checkAccount(answer) {
+    const wasLocal = root.childHere || !root.accountChecked
+    if (!answer.errorMessage) root.childHere = answer.managed && !Model.isParentView(answer)
+    root.accountChecked = true
+    if (root.childHere !== wasLocal && watchProc.running) {
+      root.reconnectBackoffMs = 120
+      watchProc.running = false
+    }
+    return root.childHere
   }
 
   function runSetup(kind, extra, markBusy) {
@@ -495,10 +490,12 @@ Item {
   Process {
     id: statusProc
     objectName: "statusProc"
+    property bool local: false
     stdout: StdioCollector {
       onStreamFinished: {
         statusTimeout.stop()
         let next = Model.parseStatusResponse(this.text)
+        if (statusProc.local && !root.checkAccount(next)) return
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
         if (root.pluginSourceDir !== "") diskManifestFile.reread()
         if (next.errorMessage) { root.statusFailed(next); return }
@@ -550,6 +547,11 @@ Item {
     }
     onExited: function(exitCode) {
       statusTimeout.stop()
+      if (statusProc.local && !root.childHere) {
+        root.accountChecked = true
+        root.runStatus(false)
+        return
+      }
       if (exitCode !== 0 && !root.familyState.daemonReachable) {
         let offline = Model.defaultState()
         offline.errorMessage = "vesperd unreachable"
@@ -578,7 +580,6 @@ Item {
     }
   }
 
-  Timer { id: reconfigureTimer; interval: 120; onTriggered: { root.startWatch(); root.refresh() } }
   Timer { id: reconnectTimer; interval: 2000; onTriggered: root.startWatch() }
   Timer { id: fallbackPollTimer; interval: root.configuredRefreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
 

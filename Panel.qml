@@ -142,8 +142,6 @@ Ui.Panel {
   function syncServiceSettings() {
     if (!famService || typeof famService.configure !== "function") return
     famService.configure(
-      setting("command", "vesperctl"),
-      setting("socketPath", "/run/vesper/ctl.sock"),
       setting("showNotifications", true),
       setting("refreshSeconds", 30)
     )

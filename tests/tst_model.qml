@@ -29,18 +29,6 @@ TestCase {
     compare(clipped.length, 6)
   }
 
-  function test_command_and_socket_validation() {
-    verify(Model.isValidCommand("vesperctl"))
-    verify(Model.isValidCommand("/usr/bin/vesperctl"))
-    verify(!Model.isValidCommand("vesperctl; rm -rf /"))
-    verify(!Model.isValidCommand("vesperctl $(id)"))
-    verify(!Model.isValidCommand(""))
-
-    verify(Model.isValidSocketPath("/run/vesper/ctl.sock"))
-    verify(!Model.isValidSocketPath("relative.sock"))
-    verify(!Model.isValidSocketPath("/run/../etc/passwd"))
-  }
-
   function test_parseStatusResponse_managed_child() {
     var payload = statusJson({
       managed: true,
@@ -169,13 +157,12 @@ TestCase {
       layout: {
         right: [
           { id: "omarchy.tray" },
-          { id: "dev.deusvult.vesper", socketPath: "/run/user/1000/vesper/ctl.sock", command: "/usr/bin/vesperctl" }
+          { id: "dev.deusvult.vesper", refreshSeconds: 60 }
         ]
       }
     }
     var extracted = Model.extractBarSettings(barCfg, "dev.deusvult.vesper")
-    compare(extracted.socketPath, "/run/user/1000/vesper/ctl.sock")
-    compare(extracted.command, "/usr/bin/vesperctl")
+    compare(extracted.refreshSeconds, 60)
   }
 
   function test_setup_response_and_url_validation() {
