@@ -467,6 +467,36 @@ mod tests {
         task.abort();
     }
 
+    /// The copy of a Hub holds every secret of the family.
+    #[tokio::test]
+    async fn a_hub_moves_only_over_encryption_and_never_for_a_web_page() {
+        let dir = tempdir().unwrap();
+        let sock = dir.path().join("web.sock");
+        let state = Arc::new(make_state(15));
+        let cfg = Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tasks = [
+            tokio::spawn(serve_web(bind_web_socket(&sock).await.unwrap(), Arc::clone(&state), Arc::clone(&cfg))),
+            tokio::spawn(serve_tcp_listener(listener, Arc::clone(&state), cfg)),
+        ];
+        let proof = r#"{"request_id":"r","nonce":"n"}"#;
+        let ask = |step: &str, hdr: &str| match step {
+            "check" | "moved" => format!("GET /api/move/{step} HTTP/1.1\r\nHost: localhost\r\n{hdr}\r\n"),
+            _ => post_json_req(&format!("/api/move/{step}"), hdr, proof),
+        };
+        for step in ["check", "moved", "version", "start", "confirm", "poll", "copy", "step-down", "cancel"] {
+            let refused = |reply: String| reply.starts_with("HTTP/1.1 403") && reply.contains("only over an encrypted connection");
+            assert!(refused(raw_tcp_http(addr, &ask(step, "")).await), "{step} over plain home Wi-Fi");
+            // Tailscale encrypts what arrives on this socket.
+            for page in ["Origin: https://hub.example.ts.net\r\n", "Origin: null\r\n", "Sec-Fetch-Site: same-origin\r\n"] {
+                assert!(refused(raw_unix_http(&sock, &ask(step, page)).await), "{step} for a page with {page}");
+            }
+            assert!(!refused(raw_unix_http(&sock, &ask(step, "")).await), "{step} for another computer");
+        }
+        tasks.iter().for_each(|t| t.abort());
+    }
+
     #[test]
     fn owner_onboarding_guards_ownership_and_prevents_self_enrollment() {
         let state = make_state(15);
