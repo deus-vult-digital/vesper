@@ -401,146 +401,106 @@ Ui.Panel {
         }
 
         // Reload suggestion when newer plugin files are already on disk waiting for a shell restart (parent view only)
-        Rectangle {
+        Card {
           visible: root.isParentView && root.famService && root.famService.shellReloadRecommended
-          width: parent.width
-          implicitHeight: reloadCol.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: Qt.alpha(root.panelAccent, 0.12)
-          border.width: Style.normalBorderWidth
-          border.color: Qt.alpha(root.panelAccent, 0.45)
 
-          Column {
-            id: reloadCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(6)
+          BodyLabel {
+            font.bold: true
+            text: strings.t("update.reloadTitle").arg(root.famService ? (root.famService.targetReloadVersion || root.daemonVersion || root.pluginVersion) : root.pluginVersion)
+          }
 
-            BodyLabel {
-              font.bold: true
-              text: strings.t("update.reloadTitle").arg(root.famService ? (root.famService.targetReloadVersion || root.daemonVersion || root.pluginVersion) : root.pluginVersion)
-            }
+          BodyLabel {
+            opacity: 0.78
+            text: strings.t("update.reloadBody")
+          }
 
-            BodyLabel {
-              opacity: 0.78
-              text: strings.t("update.reloadBody")
-            }
-
-            ActionBtn {
-              width: parent.width
-              active: true
-              enabled: !root.famService || !root.famService.shellRestarting
-              text: (root.famService && root.famService.shellRestarting) ? strings.t("update.reloading") : strings.t("update.reloadAction")
-              onClicked: {
-                if (root.famService) root.famService.restartOmarchyShell()
-              }
+          ActionBtn {
+            width: parent.width
+            active: true
+            enabled: !root.famService || !root.famService.shellRestarting
+            text: (root.famService && root.famService.shellRestarting) ? strings.t("update.reloading") : strings.t("update.reloadAction")
+            onClicked: {
+              if (root.famService) root.famService.restartOmarchyShell()
             }
           }
         }
 
         // Diagnostic notice when vesperd is ahead of the plugin files on disk (parent view only)
-        Rectangle {
+        Card {
           visible: root.isParentView && root.famService && root.famService.pluginFilesOutdated
-          width: parent.width
-          implicitHeight: outdatedCol.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: Qt.alpha(root.panelWarning, 0.12)
-          border.width: Style.normalBorderWidth
-          border.color: Qt.alpha(root.panelWarning, 0.45)
+          tint: root.panelWarning
+          spacing: Style.space(4)
 
-          Column {
-            id: outdatedCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(4)
+          BodyLabel {
+            font.bold: true
+            text: strings.t("update.outdatedTitle").arg(root.pluginVersion).arg((root.famService && root.famService.localPeerVersion !== "") ? root.famService.localPeerVersion : root.daemonVersion)
+          }
 
-            BodyLabel {
-              font.bold: true
-              text: strings.t("update.outdatedTitle").arg(root.pluginVersion).arg((root.famService && root.famService.localPeerVersion !== "") ? root.famService.localPeerVersion : root.daemonVersion)
-            }
-
-            BodyLabel {
-              opacity: 0.78
-              text: strings.t("update.outdatedBody")
-            }
+          BodyLabel {
+            opacity: 0.78
+            text: strings.t("update.outdatedBody")
           }
         }
 
         // Upstream / fleet / local Vesper update notice (parent view only)
-        Rectangle {
+        Card {
           objectName: "updateCard"
           visible: root.hasUpstreamUpdate
-          width: parent.width
-          implicitHeight: upstreamUpdateCol.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.12) : Qt.alpha(root.panelForeground, 0.06)
-          border.width: Style.normalBorderWidth
-          border.color: root.hasActionableUpdate ? Qt.alpha(root.panelAccent, 0.45) : Qt.alpha(root.panelForeground, 0.22)
+          tint: root.hasActionableUpdate ? root.panelAccent : root.panelForeground
+          fill: root.hasActionableUpdate ? 0.12 : 0.06
+          edge: root.hasActionableUpdate ? 0.45 : 0.22
 
-          Column {
-            id: upstreamUpdateCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
+          BodyLabel {
+            objectName: "updateCardTitle"
+            font.bold: true
+            text: (root.updateSummary && root.updateSummary.titleText !== "")
+              ? root.updateSummary.titleText
+              : strings.t("update.availableTitle").arg(root.famService ? root.famService.latestReleaseVersion : "")
+          }
+
+          BodyLabel {
+            objectName: "updateCardSummary"
+            opacity: 0.84
+            text: (root.updateSummary && root.updateSummary.summaryLine !== "")
+              ? root.updateSummary.summaryLine
+              : strings.t("update.availableBody")
+                  .arg(root.daemonVersion || root.pluginVersion)
+                  .arg((root.famService && root.famService.latestReleaseSource !== "") ? root.famService.latestReleaseSource : "pkg.deusvult.dev")
+          }
+
+          BodyLabel {
+            objectName: "updateCardDetail"
+            visible: root.updateSummary && root.updateSummary.detailLine !== ""
+            opacity: 0.68
+            text: root.updateSummary ? root.updateSummary.detailLine : ""
+          }
+
+          Row {
+            width: parent.width
             spacing: Style.space(6)
 
-            BodyLabel {
-              objectName: "updateCardTitle"
-              font.bold: true
-              text: (root.updateSummary && root.updateSummary.titleText !== "")
-                ? root.updateSummary.titleText
-                : strings.t("update.availableTitle").arg(root.famService ? root.famService.latestReleaseVersion : "")
-            }
-
-            BodyLabel {
-              objectName: "updateCardSummary"
-              opacity: 0.84
-              text: (root.updateSummary && root.updateSummary.summaryLine !== "")
-                ? root.updateSummary.summaryLine
-                : strings.t("update.availableBody")
-                    .arg(root.daemonVersion || root.pluginVersion)
-                    .arg((root.famService && root.famService.latestReleaseSource !== "") ? root.famService.latestReleaseSource : "pkg.deusvult.dev")
-            }
-
-            BodyLabel {
-              objectName: "updateCardDetail"
-              visible: root.updateSummary && root.updateSummary.detailLine !== ""
-              opacity: 0.68
-              text: root.updateSummary ? root.updateSummary.detailLine : ""
-            }
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
-
-              ActionBtn {
-                objectName: "updateNowBtn"
-                visible: root.updateSummary && root.updateSummary.canUpdateNow === true
-                width: (parent.width - Style.space(6)) / 2
-                active: true
-                enabled: !root.actionBusy && !(root.famService && root.famService.selfUpdating)
-                text: (root.famService && root.famService.selfUpdating)
-                  ? strings.t("update.installing")
-                  : (root.updateSummary && root.updateSummary.updateCount > 1)
-                  ? root.updateSummary.actionLabel
-                  : strings.t("update.installAction")
-                onClicked: {
-                  if (root.famService) root.famService.updateNow()
-                }
+            ActionBtn {
+              objectName: "updateNowBtn"
+              visible: root.updateSummary && root.updateSummary.canUpdateNow === true
+              width: (parent.width - Style.space(6)) / 2
+              active: true
+              enabled: !root.actionBusy && !(root.famService && root.famService.selfUpdating)
+              text: (root.famService && root.famService.selfUpdating)
+                ? strings.t("update.installing")
+                : (root.updateSummary && root.updateSummary.updateCount > 1)
+                ? root.updateSummary.actionLabel
+                : strings.t("update.installAction")
+              onClicked: {
+                if (root.famService) root.famService.updateNow()
               }
+            }
 
-              ActionBtn {
-                objectName: "updateDetailsBtn"
-                width: (root.updateSummary && root.updateSummary.canUpdateNow === true) ? (parent.width - Style.space(6)) / 2 : parent.width
-                text: strings.t("update.openMaint")
-                onClicked: {
-                  if (root.famService && root.famService.openDashboard("settings/maint")) root.close()
-                }
+            ActionBtn {
+              objectName: "updateDetailsBtn"
+              width: (root.updateSummary && root.updateSummary.canUpdateNow === true) ? (parent.width - Style.space(6)) / 2 : parent.width
+              text: strings.t("update.openMaint")
+              onClicked: {
+                if (root.famService && root.famService.openDashboard("settings/maint")) root.close()
               }
             }
           }
@@ -610,77 +570,64 @@ Ui.Panel {
           SectionHeader { text: strings.t("parent.requests") }
           Repeater {
             model: root.famState.pendingRequestItems
-            delegate: Rectangle {
+            delegate: Card {
               id: reqCard
               required property var modelData
-              width: parent.width
-              implicitHeight: reqCol.implicitHeight + Style.space(16)
-              radius: Style.cornerRadius
-              color: Qt.alpha(root.panelAccent, 0.10)
-              border.width: Style.normalBorderWidth
-              border.color: Qt.alpha(root.panelAccent, 0.40)
+              fill: 0.10
+              edge: 0.40
 
-              Column {
-                id: reqCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.margins: Style.space(8)
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(reqName.implicitHeight, reqAsk.implicitHeight)
+
+                Txt {
+                  id: reqName
+                  text: reqCard.modelData.displayName
+                  elide: Text.ElideRight
+                  font.bold: true
+                  anchors.left: parent.left
+                  anchors.right: reqAsk.left
+                  anchors.rightMargin: Style.space(8)
+                }
+
+                Txt {
+                  id: reqAsk
+                  text: root.requestSummary(reqCard.modelData)
+                  color: root.panelAccent
+                  font.bold: true
+                  anchors.right: parent.right
+                }
+              }
+
+              BodyLabel {
+                visible: reqCard.modelData.note !== ""
+                opacity: 0.78
+                text: "\u201C" + reqCard.modelData.note + "\u201D"
+              }
+
+              Row {
+                width: parent.width
                 spacing: Style.space(6)
 
-                Item {
-                  width: parent.width
-                  implicitHeight: Math.max(reqName.implicitHeight, reqAsk.implicitHeight)
-
-                  Txt {
-                    id: reqName
-                    text: reqCard.modelData.displayName
-                    elide: Text.ElideRight
-                    font.bold: true
-                    anchors.left: parent.left
-                    anchors.right: reqAsk.left
-                    anchors.rightMargin: Style.space(8)
-                  }
-
-                  Txt {
-                    id: reqAsk
-                    text: root.requestSummary(reqCard.modelData)
-                    color: root.panelAccent
-                    font.bold: true
-                    anchors.right: parent.right
-                  }
-                }
-
-                BodyLabel {
-                  visible: reqCard.modelData.note !== ""
-                  opacity: 0.78
-                  text: "\u201C" + reqCard.modelData.note + "\u201D"
-                }
-
-                Row {
-                  width: parent.width
-                  spacing: Style.space(6)
-
-                  ActionBtn {
-                    width: (parent.width - Style.space(6)) / 2
-                    text: strings.t("parent.approve")
-                    active: true
-                    enabled: !root.actionBusy
-                    onClicked: {
-                      if (root.famService && root.famService.approveRequest(reqCard.modelData.id)) {
-                        root.localFeedback = strings.t("parent.requestApproved").arg(reqCard.modelData.displayName)
-                      }
+                ActionBtn {
+                  width: (parent.width - Style.space(6)) / 2
+                  text: strings.t("parent.approve")
+                  active: true
+                  enabled: !root.actionBusy
+                  onClicked: {
+                    if (root.famService && root.famService.approveRequest(reqCard.modelData.id)) {
+                      root.localFeedback = strings.t("parent.requestApproved").arg(reqCard.modelData.displayName)
                     }
                   }
+                }
 
-                  ActionBtn {
-                    width: (parent.width - Style.space(6)) / 2
-                    text: strings.t("parent.deny")
-                    enabled: !root.actionBusy
-                    onClicked: {
-                      if (root.famService && root.famService.denyRequest(reqCard.modelData.id)) {
-                        root.localFeedback = strings.t("parent.requestDenied").arg(reqCard.modelData.displayName)
-                      }
+                ActionBtn {
+                  width: (parent.width - Style.space(6)) / 2
+                  text: strings.t("parent.deny")
+                  enabled: !root.actionBusy
+                  onClicked: {
+                    if (root.famService && root.famService.denyRequest(reqCard.modelData.id)) {
+                      root.localFeedback = strings.t("parent.requestDenied").arg(reqCard.modelData.displayName)
                     }
                   }
                 }
@@ -1240,53 +1187,43 @@ Ui.Panel {
           }
 
           // Unclaimed Spoke Pair Code box
-          Rectangle {
+          Card {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed && root.setupState.pairEligible && root.setupState.pairCode !== ""
-            width: parent.width
-            implicitHeight: pairCodeCol.implicitHeight + Style.space(12)
-            radius: Style.cornerRadius
-            color: Qt.alpha(root.panelAccent, 0.12)
-            border.width: Style.normalBorderWidth
-            border.color: Qt.alpha(root.panelAccent, 0.4)
+            edge: 0.4
+            padding: Style.space(12)
+            spacing: Style.space(2)
 
-            Column {
-              id: pairCodeCol
-              anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-              anchors.margins: Style.space(8)
-              spacing: Style.space(2)
-
-              BodyLabel {
-                opacity: 0.78
-                text: strings.t("admin.pairCodeTitle").arg(root.setupState.pairChallengeHub !== "" ? root.setupState.pairChallengeHub : "Vesper Hub")
-              }
-              Txt {
-                width: parent.width
-                text: root.setupState.pairCode
-                font.pixelSize: Style.font.title
-                font.bold: true
-              }
-              BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
-              Row {
-                visible: root.setupState.pairChallengeHub !== ""
-                width: parent.width
-                spacing: Style.space(6)
-                ActionBtn {
-                  width: (parent.width - Style.space(6)) / 2
-                  text: strings.t("admin.pairAccept")
-                  active: true
-                  enabled: !root.actionBusy
-                  onClicked: {
-                    if (root.famService && root.famService.acceptPairChallenge()) {
-                      root.localFeedback = strings.t("admin.pairAccepted")
-                    }
+            BodyLabel {
+              opacity: 0.78
+              text: strings.t("admin.pairCodeTitle").arg(root.setupState.pairChallengeHub !== "" ? root.setupState.pairChallengeHub : "Vesper Hub")
+            }
+            Txt {
+              width: parent.width
+              text: root.setupState.pairCode
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+            BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
+            Row {
+              visible: root.setupState.pairChallengeHub !== ""
+              width: parent.width
+              spacing: Style.space(6)
+              ActionBtn {
+                width: (parent.width - Style.space(6)) / 2
+                text: strings.t("admin.pairAccept")
+                active: true
+                enabled: !root.actionBusy
+                onClicked: {
+                  if (root.famService && root.famService.acceptPairChallenge()) {
+                    root.localFeedback = strings.t("admin.pairAccepted")
                   }
                 }
-                ActionBtn {
-                  width: (parent.width - Style.space(6)) / 2
-                  text: strings.t("admin.pairDecline")
-                  enabled: !root.actionBusy
-                  onClicked: { if (root.famService) root.famService.rejectPairChallenge() }
-                }
+              }
+              ActionBtn {
+                width: (parent.width - Style.space(6)) / 2
+                text: strings.t("admin.pairDecline")
+                enabled: !root.actionBusy
+                onClicked: { if (root.famService) root.famService.rejectPairChallenge() }
               }
             }
           }
@@ -1432,22 +1369,36 @@ Ui.Panel {
     wrapMode: Text.WordWrap
   }
 
-  component AccentBanner: Rectangle {
-    property string text: ""
+  component Card: Rectangle {
+    property color tint: root.panelAccent
+    property real fill: 0.12
+    property real edge: 0.45
+    property int padding: Style.space(16)
+    property alias spacing: cardColumn.spacing
+    default property alias content: cardColumn.data
     width: parent ? parent.width : 0
-    implicitHeight: bannerLbl.implicitHeight + Style.space(12)
+    implicitHeight: cardColumn.implicitHeight + padding
     radius: Style.cornerRadius
-    color: Qt.alpha(root.panelAccent, 0.16)
+    color: Qt.alpha(tint, fill)
     border.width: Style.normalBorderWidth
-    border.color: Qt.alpha(root.panelAccent, 0.5)
+    border.color: Qt.alpha(tint, edge)
 
-    BodyLabel {
-      id: bannerLbl
-      anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+    Column {
+      id: cardColumn
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
       anchors.margins: Style.space(8)
-      text: parent.text
-      font.bold: true
+      spacing: Style.space(6)
     }
+  }
+
+  component AccentBanner: Card {
+    property alias text: bannerLabel.text
+    fill: 0.16
+    edge: 0.5
+    padding: Style.space(12)
+    BodyLabel { id: bannerLabel; font.bold: true }
   }
 
   component InfoRow: Item {
