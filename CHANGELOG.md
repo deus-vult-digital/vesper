@@ -4,6 +4,14 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.7] — 2026-12-27
+
+Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime. Website time and logging out at bedtime work on a laptop once it runs this version.
+
+**Leave tablets on the version they have.** This release is again signed with a different key, so a tablet cannot update to it without removing Vesper and pairing again, and limits do not apply in between. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** phone alerts on a real phone. They were tested with Chrome on a computer and Google's push service, not on an iPhone, in Safari or in Firefox. Use **Send Test** after turning them on.
+
 ### Added
 - **Log out at bedtime (`vesperd`, `web/app.js`, `Overlay.qml`)**: a switch for each child in **Rules → 02 · Daily Schedule & Bedtime** logs them out of Linux computers at bedtime instead of locking the screen. It is off by default, and unsaved work is lost.
   - The 5-minute warning says when they will be logged out. There are no extra messages.
