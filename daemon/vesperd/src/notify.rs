@@ -126,8 +126,9 @@ pub fn validate_notification_config(cfg: &NotificationConfig) -> Result<(), Stri
 pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
     let state_digest = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut rx = state.subscribe();
+        let mut rx = state.subscribe_alerts();
         let mut last_req_push: HashMap<String, Instant> = HashMap::new();
+        // Each alert is sent in its own task, so a slow alert service doesn't hold up the next one.
         loop {
             match rx.recv().await {
                 Ok(evt) => {
@@ -171,27 +172,33 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                                 &request,
                                 target_override.as_deref(),
                             );
-                            // A phone's lock screen shows what was asked for, but not the child's own words.
-                            let for_app = format!("For {} minutes. Tap to answer.", request.requested_mins);
-                            let phone = Alert {
-                                title: title.trim_start_matches("Vesper: "),
-                                body: if request.kind == RequestKind::UnlockApp { &for_app } else { "Tap to answer." },
-                                route: "requests",
-                            };
-                            if let Err(e) = deliver(&state, &cfg, &title, &body, "high", &phone).await {
-                                warn!("outbound notification failed: {e}");
-                            }
+                            let state = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                // A phone's lock screen shows what was asked for, but not the child's own words.
+                                let for_app = format!("For {} minutes. Tap to answer.", request.requested_mins);
+                                let phone = Alert {
+                                    title: title.trim_start_matches("Vesper: "),
+                                    body: if request.kind == RequestKind::UnlockApp { &for_app } else { "Tap to answer." },
+                                    route: "requests",
+                                };
+                                if let Err(e) = deliver(&state, &cfg, &title, &body, "high", &phone).await {
+                                    warn!("outbound notification failed: {e}");
+                                }
+                            });
                         }
                         Event::SecurityAlert { message, .. } if cfg.on_security_alerts => {
-                            let phone = Alert { title: "Security Alert", body: &message, route: "activity/all/security" };
-                            if let Err(e) = deliver(&state, &cfg, "Vesper Security Alert", &message, "urgent", &phone).await {
-                                warn!("outbound security alert failed: {e}");
-                            }
+                            let state = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                let phone = Alert { title: "Security Alert", body: &message, route: "activity/all/security" };
+                                if let Err(e) = deliver(&state, &cfg, "Vesper Security Alert", &message, "urgent", &phone).await {
+                                    warn!("outbound security alert failed: {e}");
+                                }
+                            });
                         }
                         _ => {}
                     }
                 }
-                Err(RecvError::Lagged(n)) => debug!(skipped = n, "notification dispatcher lagged"),
+                Err(RecvError::Lagged(n)) => warn!(skipped = n, "too many alerts at once; some were not sent"),
                 Err(RecvError::Closed) => break,
             }
         }
@@ -526,5 +533,38 @@ mod tests {
         cfg.quiet_start = None;
         cfg.min_request_interval_mins = 180;
         assert!(validate_notification_config(&cfg).is_err());
+    }
+
+    /// Alerts arrive while the alert service is slow and other things happen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_security_alert_gets_through_while_an_earlier_one_is_still_sending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = Arc::new(DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 0, 60));
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = NotificationConfig { webhook_url: format!("http://{}/family", service.local_addr().unwrap()), ..Default::default() };
+        state.set_notification_config(&cfg, "pat").unwrap();
+        let (got, mut posts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = service.accept().await {
+                let got = got.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    let n = conn.read(&mut buf).await.unwrap_or(0);
+                    let _ = got.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        spawn_notification_dispatcher(Arc::clone(&state));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state.emit_event(Event::RequestCreated { request: sample_req(RequestKind::MoreTime, None, None) });
+        assert!(posts.recv().await.unwrap().contains("asked for"));
+        state.emit_event(Event::SecurityAlert { child_uid: None, severity: vesper_common::protocol::AuditSeverity::Severe, action: "web_pin_failed".into(), message: "wrong PINs".into() });
+        for _ in 0..300 {
+            state.emit_event(Event::UnclaimedDevicesChanged { count: 1 });
+        }
+        let alert = tokio::time::timeout(Duration::from_secs(5), posts.recv()).await.expect("the security alert was dropped").unwrap();
+        assert!(alert.contains("Security Alert"), "{alert}");
     }
 }

@@ -178,6 +178,8 @@ pub struct DaemonState {
     store: Mutex<Store>,
     started_at: Instant,
     events: broadcast::Sender<Event>,
+    /// Only what parents' phones are told about, kept apart from the many other events.
+    alerts: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<u32, SessionSnapshot>>,
     grace_deadlines: Mutex<HashMap<u32, GraceState>>,
     /// Children already logged out this bedtime. Signing in again only locks the screen.
@@ -221,6 +223,8 @@ pub struct DaemonState {
     local_ai_checks: Mutex<HashMap<String, (Vec<String>, LocalAiCheck)>>,
     /// Spoke: this laptop's own last Local AI check, and the host revision it was made with.
     pub local_ai_check: Mutex<Option<(u64, LocalAiCheck)>>,
+    /// When a laptop last caused an alert about wrong PINs, by child.
+    wrong_pin_alerts: Mutex<HashMap<u32, Instant>>,
     #[cfg(test)]
     pub local_pkg_manager_override: Option<String>,
 }
@@ -230,6 +234,7 @@ impl DaemonState {
         let _ = store.prune_infra_app_usage(LEGACY_INFRA_APP_KEYS);
         let _ = store.prune_app_usage_keys_once(STALE_APP_PRUNE_SETTING_KEY, ONE_TIME_STALE_APP_KEYS);
         let (events, _) = broadcast::channel(256);
+        let (alerts, _) = broadcast::channel(256);
         let initial_theme = load_active_omarchy_theme(None);
         let initial_lan = store.get_setting(SETTING_WEB_LAN_ENABLED).ok().flatten().is_some_and(|v| v == "true");
         let initial_port = store
@@ -247,6 +252,7 @@ impl DaemonState {
             store: Mutex::new(store),
             started_at: Instant::now(),
             events,
+            alerts,
             sessions: Mutex::new(HashMap::new()),
             grace_deadlines: Mutex::new(HashMap::new()),
             logged_out: Mutex::new(HashSet::new()),
@@ -256,6 +262,7 @@ impl DaemonState {
             last_app_blocked_emit: Mutex::new(HashMap::new()),
             local_ai_checks: Mutex::new(HashMap::new()),
             local_ai_check: Mutex::new(None),
+            wrong_pin_alerts: Mutex::new(HashMap::new()),
             grace_secs,
             app_kill_grace_secs: 5,
             app_blocked_cooldown_secs: APP_BLOCKED_EVENT_COOLDOWN_SECS,
@@ -292,8 +299,14 @@ impl DaemonState {
 
     pub fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> { self.store.lock().expect("store lock") }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> { self.events.subscribe() }
+    pub fn subscribe_alerts(&self) -> broadcast::Receiver<Event> { self.alerts.subscribe() }
     pub fn emit_event(&self, event: Event) { self.emit(event); }
-    fn emit(&self, event: Event) { let _ = self.events.send(event); }
+    fn emit(&self, event: Event) {
+        if matches!(event, Event::RequestCreated { .. } | Event::SecurityAlert { .. }) {
+            let _ = self.alerts.send(event.clone());
+        }
+        let _ = self.events.send(event);
+    }
     pub fn subscribe_tcp_web_reload(&self) -> watch::Receiver<(bool, u16)> { self.tcp_web_reload.subscribe() }
     pub fn tcp_web_binding(&self) -> (bool, u16) { *self.tcp_web_reload.borrow() }
     pub fn subscribe_pair_wakeup(&self) -> watch::Receiver<u64> { self.pair_wakeup.subscribe() }
@@ -1028,6 +1041,16 @@ impl DaemonState {
 
     pub fn get_owner(&self) -> Option<OwnerRecord> { self.get_json_setting(SETTING_OWNER_RECORD) }
     pub fn get_co_guardians(&self) -> Vec<String> { self.get_json_setting(SETTING_CO_GUARDIANS).unwrap_or_default() }
+    /// Allows one alert about a child's wrong PINs in ten minutes, whichever laptops they were on.
+    pub fn may_alert_wrong_pins(&self, child_uid: u32) -> bool {
+        let mut last = self.wrong_pin_alerts.lock().expect("wrong pin alerts lock");
+        let quiet = last.get(&child_uid).is_none_or(|at| at.elapsed() >= Duration::from_secs(600));
+        if quiet {
+            last.insert(child_uid, Instant::now());
+        }
+        quiet
+    }
+
     pub fn get_notification_config(&self) -> NotificationConfig { self.get_json_setting(SETTING_NOTIFICATIONS).unwrap_or_default() }
     pub fn get_reward_presets(&self) -> Vec<RewardPreset> {
         self.get_json_setting::<Vec<RewardPreset>>(SETTING_REWARD_PRESETS)

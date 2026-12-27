@@ -21,6 +21,8 @@ All notable changes to **Vesper** are documented in this file.
 - **Moving a Hub (`vesperd`)**: a Hub restored from an export takes over the old Hub's connection key at once, so laptops that remember that key can follow. Before, it needed a restart.
 - **Time Bank (`vesperd`)**: a laptop keeps Time Bank use queued until the Hub confirms it.
 - **Pairing a laptop (`vesperd`)**: **Accept & Connect** works after a parent clicks **Claim** a second time.
+- **Phone alerts (`vesperd`)**: wrong PIN tries on a child's laptop send at most one alert per child in ten minutes. It names the child. **Activity** shows which computer it was.
+- **Missed alerts (`vesperd`)**: an alert still arrives when the alert service is slow or a lot happens at once.
 
 ## [0.18.7] — 2026-12-27
 

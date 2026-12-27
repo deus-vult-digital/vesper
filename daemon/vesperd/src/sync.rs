@@ -364,12 +364,20 @@ pub fn handle_hub_heartbeat(
     for ev in req.recent_events.iter().take(25) {
         let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
         // A Hub restored from a backup sees old events again, so only the last day can alert.
-        if is_new && ev.action == "pin_unlock_failed" && ev.severity == AuditSeverity::Severe && now - ev.timestamp < chrono::Duration::days(1) {
+        if is_new
+            && ev.action == "pin_unlock_failed"
+            && ev.severity == AuditSeverity::Severe
+            && now - ev.timestamp < chrono::Duration::days(1)
+            && confirmed(&ev.actor)
+            && let Ok(Some(child)) = store.get_child_by_username(&ev.actor)
+            && state.may_alert_wrong_pins(child.uid)
+        {
+            // The Hub words the alert. The console's activity list says which computer it was.
             status_events.push(Event::SecurityAlert {
-                child_uid: store.get_child_by_username(&ev.actor).ok().flatten().map(|c| c.uid),
+                child_uid: Some(child.uid),
                 severity: ev.severity,
                 action: ev.action.clone(),
-                message: format!("{} (on {})", ev.details, req.device_name),
+                message: format!("Several wrong PIN tries on a computer {} uses", child.display_name),
             });
         }
     }
@@ -2031,8 +2039,40 @@ mod tests {
         guess();
         let sent = alerts();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains("alex") && sent[0].contains("Den PC"), "{}", sent[0]);
+        assert!(sent[0].contains("Alex"), "{}", sent[0]);
         assert!(alerts().is_empty(), "the next sync must not repeat it");
+    }
+
+    #[test]
+    fn wrong_pin_alerts_are_worded_by_the_hub_and_come_once_per_child() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().add_child(1002, "sam", "Sam").unwrap();
+        let mut events = hub.subscribe();
+        let mut sync = |device: &str, name: &str, actor: &str, bound: Option<&[String]>| {
+            let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+            spoke.sync = SyncConfig { role: SyncRole::Spoke, device_id: device.into(), device_name: name.into(), ..spoke.sync };
+            let mut hb = build_spoke_heartbeat(&spoke);
+            hb.recent_events = (0..25).map(|i| vesper_common::protocol::SyncedAuditEvent {
+                event_key: format!("{device}-{actor}-{i}"),
+                timestamp: Utc::now(),
+                severity: AuditSeverity::Severe,
+                actor: actor.into(),
+                action: "pin_unlock_failed".into(),
+                details: "the laptop's own details".into(),
+            }).collect();
+            handle_hub_heartbeat(&hub, hb, bound).unwrap();
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|e| match e { Event::SecurityAlert { message, .. } => Some(message), _ => None })
+                .collect::<Vec<_>>()
+        };
+        let alex = ["alex".to_string()];
+        assert_eq!(sync("a", "Den PC", "sam", Some(&alex)), [""; 0], "Sam isn't allowed on this laptop");
+        assert_eq!(sync("a", "Den PC", "nobody", None), [""; 0]);
+        assert_eq!(sync("a", "Den PC", "alex", Some(&alex)), ["Several wrong PIN tries on a computer Alex uses"]);
+        assert_eq!(sync("b", "Den PC", "alex", None), [""; 0], "one alert per child in ten minutes, from any laptop");
+        assert_eq!(sync("b", "Loft PC", "sam", None), ["Several wrong PIN tries on a computer Sam uses"]);
     }
 
     #[test]
