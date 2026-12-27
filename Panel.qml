@@ -576,27 +576,13 @@ Ui.Panel {
               fill: 0.10
               edge: 0.40
 
-              Item {
-                width: parent.width
-                implicitHeight: Math.max(reqName.implicitHeight, reqAsk.implicitHeight)
-
-                Txt {
-                  id: reqName
-                  text: reqCard.modelData.displayName
-                  elide: Text.ElideRight
-                  font.bold: true
-                  anchors.left: parent.left
-                  anchors.right: reqAsk.left
-                  anchors.rightMargin: Style.space(8)
-                }
-
-                Txt {
-                  id: reqAsk
-                  text: root.requestSummary(reqCard.modelData)
-                  color: root.panelAccent
-                  font.bold: true
-                  anchors.right: parent.right
-                }
+              InfoRow {
+                label: reqCard.modelData.displayName
+                labelOpacity: 1
+                labelBold: true
+                value: root.requestSummary(reqCard.modelData)
+                valueColor: root.panelAccent
+                valueBold: true
               }
 
               BodyLabel {
@@ -645,38 +631,17 @@ Ui.Panel {
           SectionHeader { text: strings.t("parent.household") }
           Repeater {
             model: root.famState.children
-            delegate: Ui.CursorSurface {
-              id: kidRowItem
+            delegate: TapRow {
+              id: kidRow
               required property var modelData
-              width: parent.width
-              implicitHeight: kidInfoRow.implicitHeight + Style.space(10)
-              foreground: root.panelForeground
-              accent: root.panelAccent
-              hasCursor: kidRowMa.containsMouse
-
-              InfoRow {
-                id: kidInfoRow
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(6)
-                anchors.rightMargin: Style.space(6)
-                label: kidRowItem.modelData.displayName
-                value: root.kidSummaryStatus(kidRowItem.modelData)
-                valueColor: !kidRowItem.modelData.allowed
-                  ? root.panelUrgent
-                  : (kidRowItem.modelData.focusActive ? root.panelAccent : root.panelForeground)
-              }
-
-              MouseArea {
-                id: kidRowMa
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  if (root.famService && kidRowItem.modelData.username) {
-                    if (root.famService.openDashboard("activity/" + kidRowItem.modelData.username)) root.close()
-                  }
+              inset: Style.space(6)
+              pad: Style.space(10)
+              label: modelData.displayName
+              value: root.kidSummaryStatus(modelData)
+              valueColor: !modelData.allowed ? root.panelUrgent : (modelData.focusActive ? root.panelAccent : root.panelForeground)
+              onTapped: {
+                if (root.famService && kidRow.modelData.username) {
+                  if (root.famService.openDashboard("activity/" + kidRow.modelData.username)) root.close()
                 }
               }
             }
@@ -774,72 +739,29 @@ Ui.Panel {
 
           Repeater {
             model: root.localAiState.models
-            delegate: Ui.CursorSurface {
+            delegate: TapRow {
               id: localAiRow
               required property var modelData
-              readonly property bool canLaunch: modelData.active === true && !root.actionBusy
-              width: parent.width
-              implicitHeight: localAiRowContent.implicitHeight + Style.space(8)
-              foreground: root.panelForeground
-              accent: root.panelAccent
-              hasCursor: localAiRow.canLaunch && localAiMa.containsMouse
+              canTap: modelData.active === true && !root.actionBusy
+              label: modelData.name + (root.localAiState.host !== "" ? (" · " + root.localAiState.host) : "")
+              labelIndent: Style.space(12)
+              labelOpacity: modelData.active ? 0.9 : 0.55
+              value: modelData.active
+                ? (root.effectiveAiHarness === "omp" ? "OMP" : (root.effectiveAiHarness === "pi" ? "Pi" : strings.t("localAi.open")))
+                : strings.t("localAi.offline")
+              valueColor: modelData.active ? root.panelAccent : Commons.Color.muted
+              valueOpacity: modelData.active ? 1.0 : 0.65
+              valueBold: modelData.active
+              onTapped: root.launchLocalAiModel(modelData)
 
-              Item {
-                id: localAiRowContent
-                anchors.left: parent.left
-                anchors.right: parent.right
+              Rectangle {
+                x: localAiRow.inset
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: width / 2
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(4)
-                anchors.rightMargin: Style.space(4)
-                implicitHeight: Math.max(localAiMeta.implicitHeight, localAiAction.implicitHeight)
-
-                Row {
-                  id: localAiMeta
-                  anchors.left: parent.left
-                  anchors.right: localAiAction.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(6)
-
-                  Rectangle {
-                    width: Style.space(6)
-                    height: Style.space(6)
-                    radius: width / 2
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
-                    opacity: localAiRow.modelData.active ? 0.95 : 0.55
-                  }
-
-                  Txt {
-                    text: localAiRow.modelData.name + (root.localAiState.host !== "" ? (" · " + root.localAiState.host) : "")
-                    elide: Text.ElideRight
-                    width: Math.max(Style.space(40), localAiMeta.width - Style.space(12))
-                    opacity: localAiRow.modelData.active ? 0.9 : 0.55
-                  }
-                }
-
-                Txt {
-                  id: localAiAction
-                  text: localAiRow.modelData.active
-                    ? (root.effectiveAiHarness === "omp" ? "OMP" : (root.effectiveAiHarness === "pi" ? "Pi" : strings.t("localAi.open")))
-                    : strings.t("localAi.offline")
-                  color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
-                  opacity: localAiRow.modelData.active ? 1.0 : 0.65
-                  font.bold: localAiRow.modelData.active
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-              }
-
-              MouseArea {
-                id: localAiMa
-                anchors.fill: parent
-                enabled: localAiRow.canLaunch
-                hoverEnabled: localAiRow.canLaunch
-                cursorShape: localAiRow.canLaunch ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: {
-                  if (localAiRow.canLaunch) root.launchLocalAiModel(localAiRow.modelData)
-                }
+                color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
+                opacity: localAiRow.modelData.active ? 0.95 : 0.55
               }
             }
           }
@@ -855,123 +777,33 @@ Ui.Panel {
 
           Repeater {
             model: root.famState.activeAppLimits
-            delegate: Ui.CursorSurface {
-              id: appLimitRow
+            delegate: TapRow {
               required property var modelData
-              readonly property bool canAsk: !root.requestBlocked && Model.appLimitTargetKey(modelData) !== ""
-              width: parent.width
-              implicitHeight: appLimitContent.implicitHeight + Style.space(8)
-              foreground: root.panelForeground
-              accent: root.panelAccent
-              hasCursor: appLimitRow.canAsk && appLimitMa.containsMouse
-
-              Item {
-                id: appLimitContent
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(4)
-                anchors.rightMargin: Style.space(4)
-                implicitHeight: Math.max(appLimitLabel.implicitHeight, appLimitVal.implicitHeight) + (appLimitMembers.visible ? appLimitMembers.implicitHeight : 0)
-
-                Txt {
-                  id: appLimitLabel
-                  text: appLimitRow.modelData.label
-                  elide: Text.ElideRight
-                  opacity: 0.78
-                  anchors.left: parent.left
-                  anchors.right: appLimitVal.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.top: parent.top
-                }
-
-                Txt {
-                  id: appLimitMembers
-                  visible: text !== ""
-                  text: appLimitRow.modelData.members || ""
-                  elide: Text.ElideRight
-                  opacity: 0.55
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: appLimitLabel.bottom
-                }
-
-                Txt {
-                  id: appLimitVal
-                  text: !appLimitRow.modelData.allowedNow && appLimitRow.canAsk
-                    ? strings.t("rules.askAction").arg(root.appLimitStatusText(appLimitRow.modelData))
-                    : root.appLimitStatusText(appLimitRow.modelData)
-                  color: !appLimitRow.modelData.allowedNow
-                    ? (appLimitRow.modelData.action === "limit" ? root.panelUrgent : root.panelAccent)
-                    : (appLimitRow.modelData.remainingSecs >= 0 && appLimitRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
-                  font.bold: true
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                }
-              }
-
-              MouseArea {
-                id: appLimitMa
-                anchors.fill: parent
-                enabled: appLimitRow.canAsk
-                hoverEnabled: appLimitRow.canAsk
-                cursorShape: appLimitRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: {
-                  const lim = appLimitRow.modelData
-                  if (appLimitRow.canAsk) root.openAppRequest(Model.appLimitTargetKey(lim), lim.label, lim.reason)
-                }
-              }
+              readonly property string statusText: root.appLimitStatusText(modelData)
+              canTap: !root.requestBlocked && Model.appLimitTargetKey(modelData) !== ""
+              label: modelData.label
+              labelOpacity: 0.78
+              detail: modelData.members || ""
+              value: !modelData.allowedNow && canTap ? strings.t("rules.askAction").arg(statusText) : statusText
+              valueColor: !modelData.allowedNow
+                ? (modelData.action === "limit" ? root.panelUrgent : root.panelAccent)
+                : (modelData.remainingSecs >= 0 && modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
+              valueBold: true
+              onTapped: root.openAppRequest(Model.appLimitTargetKey(modelData), modelData.label, modelData.reason)
             }
           }
 
           // Pick a specific installed game (e.g. Stardew Valley, Sober) to request individually
-          Ui.CursorSurface {
-            id: pickGameToggle
+          TapRow {
             visible: root.famState.requestableGames.length > 0
-            width: parent.width
-            implicitHeight: pickGameToggleRow.implicitHeight + Style.space(8)
-            foreground: root.panelForeground
-            accent: root.panelAccent
             current: root.showGamePicker
-            hasCursor: pickGameMa.containsMouse
-
-            Item {
-              id: pickGameToggleRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(4)
-              anchors.rightMargin: Style.space(4)
-              implicitHeight: Math.max(pickGameLbl.implicitHeight, pickGameCount.implicitHeight)
-
-              Txt {
-                id: pickGameLbl
-                text: root.showGamePicker ? strings.t("rules.hideGames") : strings.t("rules.pickGame")
-                elide: Text.ElideRight
-                color: root.panelAccent
-                font.bold: true
-                anchors.left: parent.left
-                anchors.right: pickGameCount.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Txt {
-                id: pickGameCount
-                text: strings.tn("rules.gamesCount", root.famState.requestableGames.length).arg(Commons.I18n.formatNumber(root.famState.requestableGames.length)) + (root.showGamePicker ? " \u25B4" : " \u25BE")
-                opacity: 0.72
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            MouseArea {
-              id: pickGameMa
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.showGamePicker = !root.showGamePicker
-            }
+            label: root.showGamePicker ? strings.t("rules.hideGames") : strings.t("rules.pickGame")
+            labelColor: root.panelAccent
+            labelOpacity: 1
+            labelBold: true
+            value: strings.tn("rules.gamesCount", root.famState.requestableGames.length).arg(Commons.I18n.formatNumber(root.famState.requestableGames.length)) + (root.showGamePicker ? " \u25B4" : " \u25BE")
+            valueOpacity: 0.72
+            onTapped: root.showGamePicker = !root.showGamePicker
           }
 
           Rectangle {
@@ -998,61 +830,22 @@ Ui.Panel {
 
                 Repeater {
                   model: root.famState.requestableGames
-                  delegate: Ui.CursorSurface {
-                    id: gameRow
+                  delegate: TapRow {
                     required property var modelData
-                    readonly property bool canAsk: !root.requestBlocked
-                    width: parent.width
-                    implicitHeight: gameRowInner.implicitHeight + Style.space(6)
-                    foreground: root.panelForeground
-                    accent: root.panelAccent
-                    hasCursor: gameRow.canAsk && gameRowMa.containsMouse
-
-                    Item {
-                      id: gameRowInner
-                      anchors.left: parent.left
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      anchors.leftMargin: Style.space(6)
-                      anchors.rightMargin: Style.space(6)
-                      implicitHeight: Math.max(gameNameTxt.implicitHeight, gameStatusTxt.implicitHeight)
-
-                      Txt {
-                        id: gameNameTxt
-                        text: gameRow.modelData.label
-                        elide: Text.ElideRight
-                        opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 0.88 : 0.58
-                        anchors.left: parent.left
-                        anchors.right: gameStatusTxt.left
-                        anchors.rightMargin: Style.space(8)
-                        anchors.verticalCenter: parent.verticalCenter
-                      }
-
-                      Txt {
-                        id: gameStatusTxt
-                        text: gameRow.modelData.allowedNow && gameRow.modelData.remainingSecs >= 0
-                          ? strings.t("status.remaining").arg(Model.formatDurationCompact(gameRow.modelData.remainingSecs))
-                          : (gameRow.canAsk ? strings.t("rules.gameAsk") : strings.t("rules.blocked"))
-                        color: gameRow.modelData.allowedNow
-                          ? (gameRow.modelData.remainingSecs >= 0 && gameRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
-                          : (gameRow.canAsk ? root.panelAccent : root.panelForeground)
-                        opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 1.0 : 0.6
-                        font.bold: true
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                      }
-                    }
-
-                    MouseArea {
-                      id: gameRowMa
-                      anchors.fill: parent
-                      enabled: gameRow.canAsk
-                      hoverEnabled: gameRow.canAsk
-                      cursorShape: gameRow.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
-                      onClicked: {
-                        if (gameRow.canAsk) root.openAppRequest(gameRow.modelData.appKey, gameRow.modelData.label, "")
-                      }
-                    }
+                    canTap: !root.requestBlocked
+                    inset: Style.space(6)
+                    pad: Style.space(6)
+                    label: modelData.label
+                    labelOpacity: canTap || modelData.allowedNow ? 0.88 : 0.58
+                    value: modelData.allowedNow && modelData.remainingSecs >= 0
+                      ? strings.t("status.remaining").arg(Model.formatDurationCompact(modelData.remainingSecs))
+                      : (canTap ? strings.t("rules.gameAsk") : strings.t("rules.blocked"))
+                    valueColor: modelData.allowedNow
+                      ? (modelData.remainingSecs >= 0 && modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
+                      : (canTap ? root.panelAccent : root.panelForeground)
+                    valueOpacity: canTap || modelData.allowedNow ? 1.0 : 0.6
+                    valueBold: true
+                    onTapped: root.openAppRequest(modelData.appKey, modelData.label, "")
                   }
                 }
               }
@@ -1402,29 +1195,79 @@ Ui.Panel {
   }
 
   component InfoRow: Item {
-    property string label: ""
-    property string value: ""
-    property color valueColor: root.panelForeground
+    property alias label: labelText.text
+    property alias labelColor: labelText.color
+    property alias labelOpacity: labelText.opacity
+    property alias labelBold: labelText.font.bold
+    property int labelIndent: 0
+    property alias value: valueText.text
+    property alias valueColor: valueText.color
+    property alias valueOpacity: valueText.opacity
+    property alias valueBold: valueText.font.bold
+    property alias detail: detailText.text // A quieter second line.
+    property int inset: 0
+    property int pad: 0
     width: parent ? parent.width : 0
-    implicitHeight: Math.max(leftLabel.implicitHeight, rightValue.implicitHeight)
+    implicitHeight: Math.max(labelText.implicitHeight, valueText.implicitHeight) + detailText.height + pad
 
     Txt {
-      id: leftLabel
-      text: parent.label
+      id: labelText
       elide: Text.ElideRight
       opacity: 0.65
       anchors.left: parent.left
-      anchors.right: rightValue.left
+      anchors.leftMargin: parent.inset + parent.labelIndent
+      anchors.right: valueText.left
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
+      anchors.verticalCenterOffset: -detailText.height / 2
     }
 
     Txt {
-      id: rightValue
-      text: parent.value
-      color: parent.valueColor
+      id: valueText
       anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
+      anchors.rightMargin: parent.inset
+      anchors.verticalCenter: labelText.verticalCenter
+    }
+
+    Txt {
+      id: detailText
+      visible: text !== ""
+      height: visible ? implicitHeight : 0
+      elide: Text.ElideRight
+      opacity: 0.55
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.leftMargin: parent.inset
+      anchors.rightMargin: parent.inset
+      anchors.top: labelText.bottom
+    }
+  }
+
+  // An InfoRow that lights up under the pointer and does something when clicked.
+  component TapRow: InfoRow {
+    id: tapRow
+    property alias current: tapSurface.current
+    property bool canTap: true
+    signal tapped()
+    inset: Style.space(4)
+    pad: Style.space(8)
+
+    Ui.CursorSurface {
+      id: tapSurface
+      z: -1
+      anchors.fill: parent
+      foreground: root.panelForeground
+      accent: root.panelAccent
+      hasCursor: tapRow.canTap && tapArea.containsMouse
+    }
+
+    MouseArea {
+      id: tapArea
+      anchors.fill: parent
+      enabled: tapRow.canTap
+      hoverEnabled: tapRow.canTap
+      cursorShape: tapRow.canTap ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: tapRow.tapped()
     }
   }
 }
