@@ -4,6 +4,21 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **A key for each device (`vesperd`, `web/app.js`)**: each laptop and tablet now syncs with its own key instead of one key shared by the household. A device gets rules and settings only for its own children.
+  - Paired laptops move to their own key by themselves once they and the Hub are updated and the connection is encrypted. Nothing has to be paired again.
+  - **Remove** in **Setup → 01 · Kid's Computers** now stops that device for good. It must be paired again to come back. **Rotate Sync Token** cuts off only devices that still use the shared key.
+  - When a child appears on a computer they were not set up on, their limits and screen time count there at once. Requests, unlocks and Time Bank use wait until you click **Allow**. Enrolling a child from that computer's row allows them too.
+  - A setup command or **Tablet Pairing Text** now works for one device and must be used within 24 hours.
+  - Tablets already paired keep using the shared key until they are paired again.
+
+### Changed
+- **Two laptops with the same name**: if two laptops set up before v0.18.2 share a hostname, one of them stops syncing after the update. **Setup** shows which computer it is and how to pair it again. It keeps enforcing its last limits meanwhile.
+
+### Fixed
+- **Moving a Hub (`vesperd`)**: a Hub restored from an export takes over the old Hub's connection key at once, so laptops that remember that key can follow. Before, it needed a restart.
+- **Time Bank (`vesperd`)**: a laptop keeps Time Bank use queued until the Hub confirms it.
+
 ## [0.18.7] — 2026-12-27
 
 Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime. Website time and logging out at bedtime work on a laptop once it runs this version.
