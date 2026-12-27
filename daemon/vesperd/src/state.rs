@@ -1029,14 +1029,23 @@ impl DaemonState {
         (ticket, url)
     }
 
-    pub fn consume_web_ticket(&self, ticket: &str) -> Option<(String, String)> {
+    /// Uses up a ticket and returns who asked for it.
+    fn take_web_ticket(&self, ticket: &str) -> Option<String> {
         let now = Instant::now();
-        let actor = {
-            let mut map = self.web_tickets.lock().expect("web tickets lock");
-            map.retain(|_, (_, exp)| *exp > now);
-            map.remove(ticket.trim()).map(|(a, _)| a)
-        }?;
+        let mut map = self.web_tickets.lock().expect("web tickets lock");
+        map.retain(|_, (_, exp)| *exp > now);
+        map.remove(ticket.trim()).map(|(a, _)| a)
+    }
+
+    pub fn consume_web_ticket(&self, ticket: &str) -> Option<(String, String)> {
+        let actor = self.take_web_ticket(ticket)?;
         Some((self.create_web_session(&actor), actor))
+    }
+
+    /// Whether an administrator on this computer just asked for `ticket`. The console can ask for one too, but
+    /// its peers have a `:` in their name, which accounts can't.
+    pub fn is_local_admin_ticket(&self, ticket: &str) -> bool {
+        self.take_web_ticket(ticket).is_some_and(|actor| !actor.contains(':'))
     }
 
     pub fn create_web_session(&self, actor: &str) -> String {
@@ -1064,6 +1073,28 @@ impl DaemonState {
     }
 
     pub fn verify_web_pin_login(&self, pin: &str, address: Option<Ipv4Addr>) -> Result<(String, String), (u16, String)> {
+        let owner_name = self.check_parent_pin(pin, address)?;
+        let _ = self.lock_store().append_audit(AuditSeverity::Info, &owner_name, "web_pin_login", "guardian signed into local/LAN console with Parent PIN");
+        Ok((self.create_web_session(&owner_name), owner_name))
+    }
+
+    pub fn has_parent_pin(&self) -> bool {
+        self.get_setting_str(SETTING_PARENT_PIN_HASH).is_some_and(|v| !v.trim().is_empty())
+    }
+
+    /// Takes the Parent PIN, or without one the owner's own Tailscale sign-in. Returns the owner's name.
+    pub fn confirm_owner(&self, pin: &str, tailscale_login: Option<&str>) -> Result<String, (u16, String)> {
+        if self.has_parent_pin() {
+            return self.check_parent_pin(pin, None);
+        }
+        self.get_owner()
+            .filter(|o| o.tailscale_login.as_deref().zip(tailscale_login).is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login)))
+            .map(|o| o.username)
+            .ok_or((403, "This Hub has no Parent PIN, so only its owner can do this, over Tailscale. Or run `vesperctl pin set` on the Hub, then use that PIN.".to_string()))
+    }
+
+    /// Checks the Parent PIN and returns the owner's name. Wrong ones count toward the console's lockout.
+    pub fn check_parent_pin(&self, pin: &str, address: Option<Ipv4Addr>) -> Result<String, (u16, String)> {
         // Serialize cooldown check + Argon2id verification + failure recording so concurrent
         // HTTP bursts cannot test more than 3 guesses before the lockout activates.
         let _pin_guard = self.web_pin_lock.lock().expect("web pin lock");
@@ -1105,9 +1136,8 @@ impl DaemonState {
                     known.drain(..known.len().saturating_sub(MAX_WEB_KNOWN_ADDRESSES));
                     let _ = store.set_setting(SETTING_WEB_KNOWN_ADDRESSES, &serde_json::json!(known).to_string());
                 }
-                let _ = store.append_audit(AuditSeverity::Info, &owner_name, "web_pin_login", "guardian signed into local/LAN console with Parent PIN");
             }
-            return Ok((self.create_web_session(&owner_name), owner_name));
+            return Ok(owner_name);
         }
 
         let outcome = {

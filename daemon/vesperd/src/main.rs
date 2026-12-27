@@ -4275,8 +4275,24 @@ mod tests {
         ));
 
         // 1. Export live SQLite snapshot over HTTP using Guardian Bearer token & encrypt/decrypt archive.
-        let get_snap = format!("GET /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {guardian_token}\r\n\r\n");
-        let raw_snap_resp = raw_tcp_http_bytes(old_addr, get_snap.as_bytes()).await;
+        // It takes the right PIN, or a ticket that an administrator on the Hub computer asked for.
+        let auth = format!("Authorization: Bearer {guardian_token}\r\n");
+        let export = |body: String| post_json_req("/api/hub/snapshot/export", &auth, &body);
+        let console = PeerIdentity::synthetic(0, "token:Phone", true);
+        let ticket_for = |peer: &PeerIdentity| match old_hub.handle_request(peer, Request::IssueWebTicket) {
+            Response::Ok { data: ResponseData::WebTicket { ticket, .. } } => format!("{{\"ticket\":\"{ticket}\"}}"),
+            other => panic!("expected WebTicket, got {other:?}"),
+        };
+        let get = format!("GET /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n");
+        assert!(raw_tcp_http(old_addr, &get).await.starts_with("HTTP/1.1 403"));
+        for body in ["{}".to_string(), ticket_for(&console)] {
+            let resp = raw_tcp_http(old_addr, &export(body)).await;
+            assert!(resp.starts_with("HTTP/1.1 403") && resp.contains("pin_required"), "{resp}");
+        }
+        assert!(raw_tcp_http(old_addr, &export(r#"{"pin":"000000"}"#.into())).await.starts_with("HTTP/1.1 401"));
+        let by_admin = raw_tcp_http_bytes(old_addr, export(ticket_for(&admin)).as_bytes()).await;
+        assert!(split_http_response(&by_admin).1.starts_with(b"SQLite format 3\0"), "an administrator on the Hub computer needs no PIN");
+        let raw_snap_resp = raw_tcp_http_bytes(old_addr, export(r#"{"pin":"739201"}"#.into()).as_bytes()).await;
         let (snap_hdr, snap_bytes) = split_http_response(&raw_snap_resp);
         assert!(snap_hdr.starts_with("HTTP/1.1 200 OK"), "snapshot export failed: {snap_hdr}");
         assert!(snap_bytes.starts_with(b"SQLite format 3\0"), "snapshot must be a valid SQLite database");
@@ -4289,6 +4305,25 @@ mod tests {
         assert!(vesper_common::crypto::open_hub_migration("correct-horse-battery-staple", &tampered).is_err());
         let opened = vesper_common::crypto::open_hub_migration("correct-horse-battery-staple", &sealed).unwrap();
         assert_eq!(opened, snap_bytes);
+
+        // So does restoring over this Hub.
+        let restore = |proof: &str| {
+            let head = format!("POST /api/hub/snapshot HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n{proof}", proof.len() + opened.len());
+            [head.as_bytes(), &opened[..]].concat()
+        };
+        let owner = old_hub.get_owner().unwrap().claimed_at;
+        for (proof, status) in [(String::new(), "403"), ("{}\n".into(), "403"), (ticket_for(&console) + "\n", "403"), ("{\"pin\":\"000000\"}\n".into(), "401")] {
+            let resp = raw_tcp_http_bytes(old_addr, &restore(&proof)).await;
+            assert!(resp.starts_with(format!("HTTP/1.1 {status}").as_bytes()), "{proof}: {}", String::from_utf8_lossy(&resp));
+        }
+        assert!(old_hub.lock_store().recent_audit(50).unwrap().iter().all(|a| a.action != "hub_snapshot_restored"));
+        assert_eq!(old_hub.get_owner().unwrap().claimed_at, owner);
+        // A Hub can have a PIN before anyone claims it.
+        old_hub.lock_store().delete_setting("owner_record").unwrap();
+        assert!(raw_tcp_http_bytes(old_addr, &restore("")).await.starts_with(b"HTTP/1.1 403"));
+        let resp = raw_tcp_http_bytes(old_addr, &restore("{\"pin\":\"739201\"}\n")).await;
+        assert!(resp.starts_with(b"HTTP/1.1 200"), "the PIN restores a backup: {}", String::from_utf8_lossy(&resp));
+        assert_eq!(old_hub.get_owner().unwrap().claimed_at, owner);
 
         // 2. Import snapshot into a brand-new fresh Hub via POST /api/hub/snapshot.
         let new_hub = Arc::new(make_state(15));

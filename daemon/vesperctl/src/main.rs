@@ -1489,6 +1489,51 @@ struct SnapshotHttp {
     hub_key: Option<String>,
 }
 
+impl SnapshotHttp {
+    /// The PIN travels in the body, because request headers show in the process list.
+    async fn export(&self, body: &serde_json::Value) -> Result<(u16, Vec<u8>), String> {
+        let send = async |method: &str, path: &str, body: Option<&[u8]>| {
+            let hdrs = [("Content-Type", "application/json".to_string())];
+            let url = format!("{}{path}", self.base);
+            curl_request_raw(method, &url, 30, &hdrs, self.bearer.as_deref(), self.cookie.as_deref(), self.hub_key.as_deref(), body).await.map(|(status, raw, _)| (status, raw))
+        };
+        let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        match send("POST", "/api/hub/snapshot/export", Some(&body)).await? {
+            // Hubs before this version.
+            (404, _) => send("GET", "/api/hub/snapshot", None).await,
+            reply => Ok(reply),
+        }
+    }
+
+    /// Sends the proof as a line before the database, for the same reason.
+    async fn import(&self, proof: Option<&serde_json::Value>, db: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let hdrs = [("Content-Type", "application/vnd.sqlite3".to_string())];
+        let body = proof.map(|p| [format!("{p}\n").as_bytes(), db].concat());
+        let url = format!("{}/api/hub/snapshot", self.base);
+        curl_request_raw("POST", &url, 60, &hdrs, self.bearer.as_deref(), self.cookie.as_deref(), self.hub_key.as_deref(), Some(body.as_deref().unwrap_or(db))).await.map(|(status, raw, _)| (status, raw))
+    }
+}
+
+fn asks_pin(reply: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(reply).is_ok_and(|v| v["pin_required"] == true)
+}
+
+/// An administrator on the Hub computer needs no PIN, and shows that with a ticket from the local daemon.
+async fn local_ticket_proof(transport: &Transport) -> Result<Option<serde_json::Value>, String> {
+    match transport {
+        Transport::Local(sock) => local_web_ticket(sock).await.map(|(ticket, _)| Some(json!({ "ticket": ticket }))),
+        Transport::Remote { .. } => Ok(None),
+    }
+}
+
+async fn local_web_ticket(sock: &Path) -> Result<(String, String), String> {
+    match send_request_local(sock, &Request::IssueWebTicket).await? {
+        Response::Ok { data: ResponseData::WebTicket { ticket, url } } => Ok((ticket, url)),
+        Response::Error { message, .. } => Err(message),
+        _ => Err("failed to obtain local admin web ticket".to_string()),
+    }
+}
+
 /// Resolves an authenticated HTTP connection for binary
 /// snapshot upload/download on either a remote Hub or a local daemon.
 async fn resolve_snapshot_http(transport: &Transport) -> Result<SnapshotHttp, String> {
@@ -1500,11 +1545,7 @@ async fn resolve_snapshot_http(transport: &Transport) -> Result<SnapshotHttp, St
             hub_key: hub_key.clone(),
         }),
         Transport::Local(sock) => {
-            let (ticket, url) = match send_request_local(sock, &Request::IssueWebTicket).await? {
-                Response::Ok { data: ResponseData::WebTicket { ticket, url } } => (ticket, url),
-                Response::Error { message, .. } => return Err(message),
-                _ => return Err("failed to obtain local admin web ticket".to_string()),
-            };
+            let (ticket, url) = local_web_ticket(sock).await?;
             let base = url.split("/#").next().unwrap_or("http://127.0.0.1:8480").trim_end_matches('/').to_string();
             let body = serde_json::to_vec(&json!({ "ticket": ticket })).map_err(|e| e.to_string())?;
             let hdrs = [("Content-Type", "application/json".to_string())];
@@ -1539,18 +1580,13 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 passphrase_file.as_deref(),
                 "Enter passphrase to encrypt Hub migration archive (min 8 chars): ",
             )?;
-            let SnapshotHttp { base, bearer, cookie, hub_key } = resolve_snapshot_http(transport).await?;
-            let (status, raw_db, _) = curl_request_raw(
-                "GET",
-                &format!("{base}/api/hub/snapshot"),
-                30,
-                &[],
-                bearer.as_deref(),
-                cookie.as_deref(),
-                hub_key.as_deref(),
-                None,
-            )
-            .await?;
+            let http = resolve_snapshot_http(transport).await?;
+            let proof = local_ticket_proof(transport).await?.unwrap_or_else(|| json!({}));
+            let (mut status, mut raw_db) = http.export(&proof).await?;
+            if status == 403 && asks_pin(&raw_db) {
+                let pin = read_pin_from_stdin("Parent PIN: ")?;
+                (status, raw_db) = http.export(&json!({ "pin": pin })).await?;
+            }
             if status != 200 {
                 let detail = String::from_utf8_lossy(&raw_db);
                 return Err(format!("failed to export Hub snapshot ({status}): {detail}"));
@@ -1585,19 +1621,14 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
                 "Enter passphrase to decrypt Hub migration archive: ",
             )?;
             let raw_db = open_hub_migration(&passphrase, &sealed)?;
-            let SnapshotHttp { base, bearer, cookie, hub_key } = resolve_snapshot_http(transport).await?;
-            let hdrs = [("Content-Type", "application/vnd.sqlite3".to_string())];
-            let (status, resp_bytes, _) = curl_request_raw(
-                "POST",
-                &format!("{base}/api/hub/snapshot"),
-                60,
-                &hdrs,
-                bearer.as_deref(),
-                cookie.as_deref(),
-                hub_key.as_deref(),
-                Some(&raw_db),
-            )
-            .await?;
+            let http = resolve_snapshot_http(transport).await?;
+            // Without a proof first on another computer: a Hub without an owner, or before this version, needs none.
+            let ticket = local_ticket_proof(transport).await?;
+            let (mut status, mut resp_bytes) = http.import(ticket.as_ref(), &raw_db).await?;
+            if status == 403 && asks_pin(&resp_bytes) {
+                let pin = read_pin_from_stdin("This replaces everything on that Hub. Its Parent PIN: ")?;
+                (status, resp_bytes) = http.import(Some(&json!({ "pin": pin })), &raw_db).await?;
+            }
             if status != 200 {
                 let detail = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
                     .ok()

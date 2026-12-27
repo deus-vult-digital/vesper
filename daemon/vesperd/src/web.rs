@@ -452,27 +452,29 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // Authenticated full Hub SQLite snapshot export / restore for Hub migration.
-    if req.method == "GET" && req.path == "/api/hub/snapshot" {
-        match state.export_hub_snapshot_bytes() {
+    // Full Hub SQLite snapshot export / restore for Hub migration. It holds the Hub's key and every setting,
+    // so both ask for the Parent PIN.
+    if req.path == "/api/hub/snapshot/export" && req.method == "POST" {
+        match export_snapshot(&req, &state, (auth_mode == "tailscale").then_some(parent_actor.as_str())) {
             Ok(bytes) => {
                 let _ = write_download(&mut write_half, "application/vnd.sqlite3", "vesper-hub.db", &bytes).await;
             }
-            Err(e) => {
-                let _ = write_json(&mut write_half, 500, &json!({ "error": e }), None).await;
+            Err((status, payload)) => {
+                let _ = write_json(&mut write_half, status, &payload, None).await;
             }
         }
         return;
     }
+    if req.method == "GET" && req.path == "/api/hub/snapshot" {
+        let _ = write_json(&mut write_half, 403, &json!({ "error": "Exporting this Hub now asks for the Parent PIN. Update Vesper on this computer, then run the export again." }), None).await;
+        return;
+    }
     if req.method == "POST" && req.path == "/api/hub/snapshot" {
-        match state.restore_hub_snapshot_bytes(&req.body, &admin.username) {
-            Ok(()) => {
-                let _ = write_json(&mut write_half, 200, &json!({ "ok": true }), None).await;
-            }
-            Err(e) => {
-                let _ = write_json(&mut write_half, 400, &json!({ "error": e }), None).await;
-            }
-        }
+        let (status, payload) = match restore_snapshot(&req, &state, &admin, (auth_mode == "tailscale").then_some(parent_actor.as_str())) {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(refusal) => refusal,
+        };
+        let _ = write_json(&mut write_half, status, &payload, None).await;
         return;
     }
 
@@ -563,6 +565,41 @@ fn build_kid_report_json(
         "web_visits": web_visits,
         "web_rules": web_rules,
     }))
+}
+
+fn refuse(status: u16, e: impl Into<String>) -> (u16, Value) {
+    (status, json!({ "error": e.into() }))
+}
+
+/// `vesperctl` on the Hub computer sends a `ticket`, which only an administrator there can get. Everyone else
+/// needs the PIN. `pin_required` tells `vesperctl` to ask for it, and doesn't count as a wrong one.
+fn may_copy_hub(proof: &[u8], state: &DaemonState, tailscale_login: Option<&str>) -> Result<(), (u16, Value)> {
+    let v = parse_value(proof).map_err(|e| refuse(400, e))?;
+    let pin: Option<String> = opt_field(&v, "pin").map_err(|e| refuse(400, e))?;
+    let ticket: Option<String> = opt_field(&v, "ticket").map_err(|e| refuse(400, e))?;
+    if ticket.is_some_and(|t| state.is_local_admin_ticket(&t)) {
+        return Ok(());
+    }
+    if pin.is_none() && state.has_parent_pin() {
+        return Err((403, json!({ "error": "Enter the Parent PIN to export or restore this Hub.", "pin_required": true })));
+    }
+    state.confirm_owner(&pin.unwrap_or_default(), tailscale_login).map(|_| ()).map_err(|(status, e)| refuse(status, e))
+}
+
+fn export_snapshot(req: &HttpRequest, state: &DaemonState, tailscale_login: Option<&str>) -> Result<Vec<u8>, (u16, Value)> {
+    may_copy_hub(&req.body, state, tailscale_login)?;
+    state.export_hub_snapshot_bytes().map_err(|e| refuse(500, e))
+}
+
+/// The body is the database, or a line with the proof and then the database. A new Hub has no owner
+/// or PIN to ask for.
+fn restore_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity, tailscale_login: Option<&str>) -> Result<(), (u16, Value)> {
+    let line_end = req.body.iter().position(|b| *b == b'\n').filter(|_| req.body.starts_with(b"{"));
+    let (proof, db) = line_end.map_or((&[][..], &req.body[..]), |i| (&req.body[..i], &req.body[i + 1..]));
+    if state.get_owner().is_some() || state.has_parent_pin() {
+        may_copy_hub(proof, state, tailscale_login)?;
+    }
+    state.restore_hub_snapshot_bytes(db, &admin.username).map_err(|e| refuse(400, e))
 }
 
 async fn try_handle_download<W: AsyncWrite + Unpin>(

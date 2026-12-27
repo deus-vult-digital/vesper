@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Exporting and restoring a Hub (`vesperd`, `vesperctl`)**: `vesperctl hub export` and `hub import` ask for the Hub's Parent PIN when they run on another computer. Without a PIN, only the owner can do either, signed in over Tailscale. An administrator on the Hub computer needs no PIN, and neither does a new Hub without an owner. Update `vesperctl` on parents' computers before you use either there.
+
 ## [0.18.13] — 2026-12-27
 
 Update Vesper on the children's Omarchy laptops to get this change. Only the tray changed. Older Hubs and laptops keep syncing in the meantime.

@@ -307,6 +307,7 @@ vesperctl token revoke <token-id>
    ```bash
    vesperctl hub export vesper-hub.vesper
    ```
+   On another computer it also asks for the Parent PIN, and so does `hub import` when that Hub already has an owner. Without a PIN, both work only on the Hub itself, or for its owner over Tailscale.
 2. **Install Vesper as a headless Hub on the new server** and import the archive:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub

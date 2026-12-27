@@ -908,6 +908,23 @@ test('settings back up to a file without secrets and restore', async () => {
   assert.equal(hub.json('pat', ['setup', 'status']).reward_presets[0].label, 'Reading');
 });
 
+test('exporting or restoring the Hub from another computer needs the Parent PIN', { skip: process.env.VESPER_HUB_BIN && 'older Hubs export without it' }, async () => {
+  fs.writeFileSync(path.join(hub.dir, 'home/pat/pass'), 'correct horse battery\n');
+  const { token } = await web('POST', '/api/tokens', { label: 'Desk PC' });
+  const cmd = ['--hub', 'http://127.0.0.1:8480', '--token', token, 'hub', 'export', '/home/pat/remote.vesper', '--passphrase-file', '/home/pat/pass'];
+  hub.refused('pat', cmd, /PIN/);
+  hub.refused('pat', cmd, /Incorrect Parent PIN/, { input: '000000\n' });
+  assert.ok(!fs.existsSync(path.join(hub.dir, 'home/pat/remote.vesper')));
+  hub.ctl('pat', cmd, { input: `${PIN}\n` });
+  assert.ok(fs.existsSync(path.join(hub.dir, 'home/pat/remote.vesper')));
+  // Restoring over it asks for the PIN too.
+  const restore = cmd.map((a) => (a === 'export' ? 'import' : a));
+  hub.refused('pat', restore, /PIN/);
+  hub.refused('pat', restore, /Incorrect Parent PIN/, { input: '000000\n' });
+  hub.ctl('pat', restore, { input: `${PIN}\n` });
+  await signIn();
+});
+
 test('the whole Hub exports to an encrypted file that needs its passphrase', async () => {
   const env = { VESPER_HUB_PASSPHRASE: 'correct horse battery' };
   fs.writeFileSync(path.join(hub.dir, 'home/pat/pass'), 'correct horse battery\n');
