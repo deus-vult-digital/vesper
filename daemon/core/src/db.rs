@@ -1855,7 +1855,8 @@ impl Store {
              UNION
              SELECT id, timestamp, severity, actor, action, details FROM (
                 SELECT id, timestamp, severity, actor, action, details FROM audit_log
-                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted', 'website_time_incomplete')
+                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted', 'website_time_incomplete',
+                                 'bedtime_logged_out', 'logged_out_no_lock_screen', 'lingering_stopped')
                 ORDER BY id DESC LIMIT ?2
              )
              ORDER BY id DESC",
@@ -2824,5 +2825,15 @@ mod tests {
             events.iter().any(|e| e.action == "pin_unlock_failed" && e.severity == AuditSeverity::Severe),
             "severe wrong-PIN alert must not be evicted by normal app_blocked entries"
         );
+    }
+
+    #[test]
+    fn the_hub_hears_when_vesper_ends_a_childs_session_or_programs() {
+        let store = Store::open_in_memory().unwrap();
+        for action in ["logged_out_no_lock_screen", "bedtime_logged_out", "lingering_stopped", "schedule_updated"] {
+            store.append_audit(AuditSeverity::Warn, "vesperd", action, "alex").unwrap();
+        }
+        let sent: Vec<String> = store.recent_spoke_activity_events("laptop-1", 20).unwrap().into_iter().map(|e| e.action).collect();
+        assert_eq!(sent, ["lingering_stopped", "bedtime_logged_out", "logged_out_no_lock_screen"]);
     }
 }

@@ -74,6 +74,8 @@
     fun_time_updated: "Fun Time Updated",
     bedtime_logout_updated: "Bedtime Log-Out Changed",
     bedtime_logged_out: "Logged Out at Bedtime",
+    logged_out_no_lock_screen: "Logged Out: No Lock Screen",
+    lingering_stopped: "Background Services Stopped",
     web_rule_removed: "Website Rule Removed",
     website_time_incomplete: "Website Time Incomplete",
     pin_unlock_granted: "Parent PIN Unlock",

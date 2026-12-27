@@ -359,7 +359,7 @@ pub fn handle_hub_heartbeat(
         }
     }
 
-    // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks).
+    // Idempotently import child activity/security audit events from the spoke (app_blocked, login_denied, PIN unlocks, log-outs).
     let mut status_events = Vec::new();
     for ev in req.recent_events.iter().take(25) {
         let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
