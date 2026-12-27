@@ -94,6 +94,20 @@ pub fn handle_hub_heartbeat(
     if req.device_id.trim().is_empty() || req.device_id.len() > 96 {
         return Err("invalid device_id".to_string());
     }
+    // A device counts at most the time that passes in one day, and the day clocks go back lasts 25
+    // hours. Two days leaves room for that and a clock set back by hand. A larger number would be
+    // stored as a negative one and cancel the time other devices reported.
+    const DAY_SECS: u64 = 2 * 86_400;
+    for u in &mut req.usage_today {
+        u.active_secs = u.active_secs.min(DAY_SECS);
+        u.idle_secs = u.idle_secs.min(DAY_SECS);
+    }
+    for a in &mut req.app_usage_today {
+        a.usage.active_secs = a.usage.active_secs.min(DAY_SECS);
+    }
+    for w in &mut req.web_usage_today {
+        w.usage.active_secs = w.usage.active_secs.min(DAY_SECS);
+    }
     let reported: HashSet<String> = req
         .usage_today
         .iter()
@@ -1317,6 +1331,41 @@ mod tests {
         assert_eq!(TrustedHub::new("http://192.168.1.10:8480/", &pin).unwrap().https_url(), "https://192.168.1.10:8480");
         assert_eq!(TrustedHub::new("https://hub.example.ts.net:8443", &pin), None);
         assert_eq!(TrustedHub::new("http://192.168.1.10:8480", "/etc/passwd"), None);
+    }
+
+    #[test]
+    fn a_device_reporting_impossible_time_cannot_cancel_other_devices_time() {
+        let make = |role: SyncRole, id: &str| {
+            let mut s = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+            s.sync = SyncConfig { role, device_id: id.into(), device_name: id.into(), hub_url: None, sync_token: Some("super-secret-sync-token-1234".into()), interval_secs: 30 };
+            s
+        };
+        let (hub, honest, tampered) = (make(SyncRole::Hub, "hub-pc"), make(SyncRole::Spoke, "laptop-a"), make(SyncRole::Spoke, "laptop-b"));
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        for node in [&hub, &honest, &tampered] {
+            node.handle_request(&admin, Request::AddChild { username: "alex".into(), uid: Some(2001), display_name: Some("Alex".into()) });
+        }
+        let today = Local::now().date_naive();
+        // Laptop A was on all through the 25-hour day when clocks go back.
+        let long_day = 25 * 3600;
+        honest.lock_store().record_usage(2001, today, long_day, 0).unwrap();
+        honest.lock_store().record_app_usage(2001, today, "steam:413150", "Stardew Valley", Some(FUN_TIME), long_day).unwrap();
+        tampered.lock_store().record_usage(2001, today, 20 * 60, 0).unwrap();
+        tampered.lock_store().record_app_usage(2001, today, "steam:413150", "Stardew Valley", Some(FUN_TIME), 20 * 60).unwrap();
+        let active_on_hub = || match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => children[0].access.active_secs_today,
+            other => panic!("unexpected: {other:?}"),
+        };
+        handle_hub_heartbeat(&hub, build_spoke_heartbeat(&honest), None).unwrap();
+        assert_eq!(active_on_hub(), long_day, "a real 25-hour day is not cut short");
+        let mut beat = build_spoke_heartbeat(&tampered);
+        beat.usage_today.iter_mut().for_each(|u| u.active_secs = 1 << 63);
+        beat.app_usage_today.iter_mut().for_each(|a| a.usage.active_secs = 1 << 63);
+        handle_hub_heartbeat(&hub, beat, None).unwrap();
+
+        let child = hub.lock_store().get_child_by_username("alex").unwrap().unwrap();
+        assert!(hub.lock_store().fun_time_used_secs(&child, today, "") >= long_day, "laptop A's Fun time still counts in full");
+        assert!(active_on_hub() >= long_day, "laptop A's screen time still counts");
     }
 
     #[test]
