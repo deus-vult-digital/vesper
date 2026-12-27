@@ -55,7 +55,7 @@ impl SignIns {
     pub fn start(&mut self, body: SignInStart, address: &str, hub_key: &str, now: Instant) -> Result<SignInStarted, Refusal> {
         self.prune(now);
         let computer = body.computer.trim();
-        if computer.is_empty() || computer.len() > 64 || computer.chars().any(char::is_control) {
+        if computer.is_empty() || computer.len() > 64 || computer.chars().any(crate::local_ai::is_hidden) {
             return Err((400, "the computer's name must be 1 to 64 printable characters"));
         }
         if body.commitment.len() != 64 {
@@ -177,6 +177,19 @@ mod tests {
         assert!(s.poll(&id, "someone else's number", now).is_err());
         assert!(matches!(s.poll(&id, &nonce, now), Ok(Polled::Approved { by, .. }) if by == "pat"));
         assert!(s.poll(&id, &nonce, now).is_err());
+    }
+
+    #[test]
+    fn a_name_that_could_read_as_another_computers_is_refused() {
+        let (mut s, now) = (SignIns::default(), Instant::now());
+        let mut start = |computer: &str| {
+            let body = SignInStart { commitment: sign_in_commitment("n"), computer: computer.into(), username: "robin".into() };
+            s.start(body, computer, "sha256//hub", now).map(|_| ()).map_err(|e| e.0)
+        };
+        for name in ["robin\u{202e}potksed", "robin\u{2028}desktop", "robin\u{200b}", "robin\ndesktop", ""] {
+            assert_eq!(start(name), Err(400), "{name:?}");
+        }
+        assert_eq!(start("Zoë's desktop"), Ok(()));
     }
 
     #[test]

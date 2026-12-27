@@ -19,6 +19,7 @@ pub use vesper_common::protocol::{
 };
 use vesper_common::protocol::{CandidateAccount, DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
 
+use crate::local_ai::{is_hidden, sanitize_label};
 use crate::maint::probe_local_maint_status;
 use crate::setup::discover_spoke_accounts;
 use crate::state::{DEFAULT_LOCAL_WEB_PORT, DaemonState};
@@ -146,7 +147,7 @@ impl HubPairingRegistry {
             candidate_users: body
                 .candidate_users
                 .into_iter()
-                .filter(|u| !u.username.trim().is_empty() && u.username.chars().count() <= 32 && !u.username.chars().any(char::is_control))
+                .filter(|u| u.username.chars().any(char::is_alphanumeric) && u.username.chars().count() <= 32 && !u.username.chars().any(is_hidden))
                 .map(|u| CandidateAccount { display_name: sanitize_label(&u.display_name, "", 64), ..u })
                 .take(16)
                 .collect(),
@@ -440,20 +441,6 @@ impl LocalPairSession {
 fn is_hex_len(raw: &str, min_len: usize, max_len: usize) -> bool {
     let s = raw.trim();
     s.len() >= min_len && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sanitize_label(raw: &str, fallback: &str, max_len: usize) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(max_len)
-        .collect();
-    if cleaned.is_empty() {
-        fallback.to_string()
-    } else {
-        cleaned
-    }
 }
 
 /// Spawns the lightweight LAN UDP discovery responder on the Hub (`8481/udp`).
@@ -919,13 +906,13 @@ mod tests {
         }
 
         let long = "a".repeat(33);
-        let names = ["alex", "alex.smith", "Zoë", "sam\nalex", "\u{1b}[2Ksam", "", " ", long.as_str(), &long[1..]];
-        let accounts: Vec<_> = names.iter().map(|n| serde_json::json!({ "username": n, "uid": 1001, "display_name": "Alex\nSmith" })).collect();
+        let names = ["alex", "alex.smith", "Zoë", "sam\nalex", "\u{1b}[2Ksam", "sam\u{202e}xela", "sam\u{2028}alex", "sam\u{200b}", "علی\u{200c}رضا", "", " ", "\u{200d}", long.as_str(), &long[1..]];
+        let accounts: Vec<_> = names.iter().map(|n| serde_json::json!({ "username": n, "uid": 1001, "display_name": "Alex\n\u{202e}\u{2028}Smith" })).collect();
         let body = serde_json::json!({ "device_id": "alex-tablet", "hostname": "alex-tablet", "version": "0.18.15", "distro": "android", "is_omarchy": false,
             "transport": "lan", "address": null, "candidate_users": accounts, "nonce": "00112233445566778899aabbccddeeff", "commitment": "" });
         reg.record_announcement(serde_json::from_value(body).unwrap()).unwrap();
         let users = reg.list_unclaimed().into_iter().find(|d| d.device_id == "alex-tablet").unwrap().candidate_users;
-        assert_eq!(users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["alex", "alex.smith", "Zoë", &long[1..]]);
+        assert_eq!(users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["alex", "alex.smith", "Zoë", "علی\u{200c}رضا", &long[1..]]);
         assert!(users.iter().all(|u| u.display_name == "AlexSmith"));
     }
 
