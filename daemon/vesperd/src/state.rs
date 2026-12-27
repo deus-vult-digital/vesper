@@ -875,15 +875,26 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Leaves this computer as if Vesper was just installed.
+    /// Its settings make this computer a Hub, whatever the database says.
+    pub fn is_pinned_hub(&self) -> bool {
+        self.sync.role == SyncRole::Hub
+    }
+
+    /// Leaves this computer as if Vesper was just installed. One that stays a Hub keeps its owner and PIN, because
+    /// a Hub without an owner lets in everyone on the tailnet.
     pub(crate) fn start_over(&self, actor: &str) -> Result<(), String> {
         let empty = std::env::temp_dir().join(format!("vesper-empty-{}.db", uuid::Uuid::new_v4()));
         let res = (|| {
             let store = Store::open_in_memory()?;
             store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id)?;
+            let mut live = self.lock_store();
+            for key in [SETTING_OWNER_RECORD, SETTING_PARENT_PIN_HASH] {
+                if let Some(value) = live.get_setting(key)?.filter(|_| self.is_pinned_hub()) {
+                    store.set_setting(key, &value)?;
+                }
+            }
             store.append_audit(AuditSeverity::Warn, actor, "hub_erased", "erased this Hub after it moved to another computer")?;
             store.export_sqlite_snapshot(&empty)?;
-            let mut live = self.lock_store();
             live.restore_sqlite_snapshot(&empty)?;
             live.drop_old_pages()
         })();

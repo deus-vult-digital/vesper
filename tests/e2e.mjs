@@ -1335,6 +1335,22 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   const early = await api('/api/hub/erase', { pin: PIN }, parent);
   assert.equal(early.status, 409, 'not while it may be the only copy');
   await third.start();
+  // While everyone on the tailnet could still open this console, it keeps its owner, its PIN and its data.
+  const tailscale = (off) => fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), `#!/bin/sh
+case "$*" in
+  "serve status --json") [ -e /run/ts-off ] && echo '{}' || echo '{"Web":{"old-hub.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"unix:/run/vesper/web.sock"}}}}}';;
+  "serve --https=8443 off") ${off};;
+  *) exit 1;;
+esac\n`, { mode: 0o755 });
+  tailscale('echo "backend error" >&2; exit 1');
+  const open = await api('/api/hub/erase', { pin: PIN }, parent);
+  assert.equal(open.status, 409, open.text);
+  assert.match(open.json.error, /Nothing was erased[\s\S]*backend error[\s\S]*sudo tailscale serve --https=8443 off/);
+  assert.ok(old.json('pat', ['setup', 'status']).owner);
+  assert.equal((await api('/api/hub/erase', {}, parent)).status, 403, 'the PIN is still there');
+  fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), '#!/bin/sh\necho "failed to connect to local tailscaled" >&2; exit 1\n', { mode: 0o755 });
+  assert.match((await api('/api/hub/erase', { pin: PIN }, parent)).json.error, /Nothing was erased[\s\S]*start Tailscale/);
+  tailscale('touch /run/ts-off');
   const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
   assert.match(files(), /key_der/);
   assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);

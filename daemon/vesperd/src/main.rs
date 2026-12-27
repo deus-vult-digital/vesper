@@ -498,6 +498,20 @@ mod tests {
     }
 
     #[test]
+    fn an_erased_computer_that_stays_a_hub_keeps_its_owner() {
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        for (role, kept) in [(SyncRole::Hub, true), (SyncRole::Standalone, false)] {
+            let mut state = make_state(15);
+            state.sync.role = role;
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            state.handle_request(&admin, Request::ClaimOwner { display_name: None, tailscale_login: Some("guardian@example.com".into()), pin: Some("482910".into()), enable_tailscale: false, https_port: 8443, current_pin: None });
+            state.start_over("guardian").unwrap();
+            assert_eq!((state.get_owner().is_some(), state.has_parent_pin()), (kept, kept), "{role:?}");
+            assert!(state.children_here().is_empty());
+        }
+    }
+
+    #[test]
     fn owner_onboarding_guards_ownership_and_prevents_self_enrollment() {
         let state = make_state(15);
         let (admin1, admin2, kid) = (PeerIdentity::synthetic(1000, "guardian", true), PeerIdentity::synthetic(1005, "otheradmin", true), PeerIdentity::synthetic(1001, "alex", false));

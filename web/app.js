@@ -1168,11 +1168,19 @@
           el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/take-back", { pin: pin.value.trim() }, "This is your Hub again."); } },
             setup.pin_configured ? pin : null, submitBtn("Take Charge Again", ""))
         ),
-        el("details", { class: "mt-10" },
+        el("details", { class: "mt-10", ...(state.eraseProblem ? { open: "true" } : {}) },
           el("summary", null, "Has every device followed?"),
-          el("div", { class: "kid-sub mt-8" }, `Then you can erase Vesper's data on this computer. It can't be your Hub again after that, and a device that hasn't followed must be paired again.${here.length ? ` ${here.join(" and ")} ${here.length > 1 ? "have" : "has"} an account here, with no limits from when you erase it until you connect this computer in Vesper on ${moved.computer}.` : ""}`),
-          el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/erase", { pin: erasePin.value.trim() }, "Erased. Opening Vesper on its new computer.", { refresh: false, onSuccess: () => { location.href = url; } }); } },
-            setup.pin_configured ? erasePin : null, submitBtn("Erase This Old Hub", "danger"))
+          el("div", { class: "kid-sub mt-8" }, "Then you can erase Vesper's data on this computer. It can't be your Hub again after that, and a device that hasn't followed must be paired again."),
+          here.length ? el("div", { class: "kid-sub mt-8" }, `${here.join(" and ")} ${here.length > 1 ? "have" : "has"} an account here, with no limits from when you erase it until you connect this computer in Vesper on ${moved.computer}.${moved.pinned ? " To connect it, first remove --sync-role hub from Vesper's settings on this computer." : ""}`) : null,
+          el("div", { class: "kid-sub mt-8" }, "Traces stay on the disk. Before you give this computer away, wipe the whole disk."),
+          state.eraseProblem ? el("div", { class: "kid-sub mt-8 erase-problem", role: "alert", style: "color:var(--danger)" }, state.eraseProblem) : null,
+          el("form", { class: "inline-form mt-8", onSubmit: async (e) => {
+            e.preventDefault();
+            try {
+              await api("POST", "/api/hub/erase", { pin: erasePin.value.trim() });
+              location.href = url;
+            } catch (err) { state.eraseProblem = err.message; renderCurrentTab(); }
+          } }, setup.pin_configured ? erasePin : null, submitBtn("Erase This Old Hub", "danger"))
         )
       ));
     }

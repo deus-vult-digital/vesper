@@ -418,6 +418,11 @@ async function startMockServer() {
       const body = await readBody(req);
       sent.push([`${req.method} ${url.pathname}`, body]);
       const segs = url.pathname.split('/').filter(Boolean);
+      if (url.pathname === '/api/hub/erase') {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: "Nothing was erased, because this computer's Tailscale address is still open: run: sudo tailscale serve --https=8443 off." }));
+        return;
+      }
       if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
@@ -1063,7 +1068,12 @@ async function main() {
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.querySelector('.hub-moved') !== null);
     assert.equal(await cdp.eval(`document.querySelector('.hub-moved a').getAttribute('href')`), 'http://192.168.1.60:8480');
-    assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it/);
+    assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it[\s\S]*wipe the whole disk/);
+    // When the old computer can't be erased safely, the reason stays on the page.
+    await cdp.eval(`document.querySelectorAll('.hub-moved input')[1].value = '482915'; Array.from(document.querySelectorAll('.hub-moved button')).find((b) => b.textContent === 'Erase This Old Hub').click()`);
+    await cdp.waitFor(() => document.querySelector('.erase-problem')?.textContent.includes('sudo tailscale serve --https=8443 off'));
+    assert.equal(await cdp.eval(`document.querySelector('.erase-problem').closest('details').open`), true);
+    cdp.errors.splice(0, cdp.errors.length, ...cdp.errors.filter((e) => !e.includes('409')));
     delete overview.moved;
     const synced = overview.sync.devices.filter((d) => !d.last_seen);
     for (const d of synced) d.last_seen = new Date().toISOString();

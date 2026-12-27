@@ -42,6 +42,24 @@ pub fn probe_tailscale(web_socket: &Path) -> TailscaleInfo {
     info
 }
 
+/// The port that opens this console to the tailnet. Unlike `probe_tailscale`, fails when Tailscale is installed but
+/// doesn't say, because the address comes back when it runs again.
+pub fn tailscale_serve_port(web_socket: &Path) -> Result<Option<u16>, String> {
+    let unclear = |why: String| format!("Tailscale doesn't answer ({why}). On this computer, start Tailscale, or remove it if you don't use it.");
+    let out = match Command::new("tailscale").args(["serve", "status", "--json"]).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unclear(e.to_string())),
+    };
+    if !out.status.success() {
+        return Err(unclear(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).map_err(|e| unclear(e.to_string()))?;
+    let mut info = TailscaleInfo { installed: true, running: true, dns_name: None, login_name: None, serve_active: false, serve_url: None, serve_port: None, web_socket: String::new() };
+    parse_tailscale_serve_json(&val, web_socket, &mut info);
+    Ok(info.serve_active.then_some(info.serve_port.unwrap_or(443)))
+}
+
 /// Runs `tailscale serve --bg --https=<port> unix:<web_socket>` (or disables it) as root.
 pub fn configure_tailscale_serve(
     web_socket: &Path,

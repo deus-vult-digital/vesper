@@ -320,7 +320,7 @@ Children, limits, history, paired computers and parents' sign-ins move along. Th
 - **Parents' computers** follow on their next command. On a phone, open the new address and sign in with the same PIN.
 - **Children with an account on the new computer** are matched by username. Check that each username belongs to the same child on both computers.
 - **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. Changes made since the move are lost.
-- **When every device has followed**, open the old Hub, choose **Has every device followed?** and click **Erase This Old Hub**. If a child uses that computer, connect it to the new Hub like any other. Until then it applies the limits from before the move, and after erasing it applies none until it is connected.
+- **When every device has followed**, open the old Hub, choose **Has every device followed?** and click **Erase This Old Hub**. Traces stay on the disk, including the Hub's key, so wipe the whole disk before you give the computer away. If a child uses that computer, connect it to the new Hub like any other. Until then it applies the limits from before the move, and after erasing it applies none until it is connected. A computer that was installed with `--hub` stays a Hub with the same owner and PIN, until you remove `--sync-role hub` from `/etc/vesper/vesperd.env` or uninstall Vesper.
 
 Both computers need this version, and must reach each other over home Wi-Fi or Tailscale.
 

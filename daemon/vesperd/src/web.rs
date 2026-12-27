@@ -1116,20 +1116,8 @@ async fn route_api(
         ("POST", ["api", "hub", "erase"]) => {
             let v = json_body!();
             let pin: Option<String> = opt!(v, "pin");
-            // Read first, because the console may be open through it.
-            let serve_port = crate::setup::probe_tailscale(&state.web_socket_path).serve_port;
             if let Err(refusal) = state.erase_moved(admin, pin.as_deref()).await {
                 return refuse_without_owner(refusal);
-            }
-            // An empty Hub lets in everyone on the tailnet. Closed after this reply got through.
-            if let Some(port) = serve_port {
-                let (socket, dry_run) = (state.web_socket_path.clone(), state.dry_run);
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if let Err(e) = crate::setup::configure_tailscale_serve(&socket, port, true, dry_run) {
-                        warn!("could not close this computer's Tailscale address: {e}");
-                    }
-                });
             }
             (200, json!({ "ok": true }))
         }
@@ -1560,7 +1548,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "sign_ins": state.list_sign_ins(),
             "moves": state.list_moves(),
             "restored_at": state.restored_at(),
-            "moved": state.moved().map(|m| json!({ "computer": m.computer, "lan_url": m.lan_url, "tailscale_url": m.tailscale_url, "children_here": state.children_here() })),
+            "moved": state.moved().map(|m| json!({ "computer": m.computer, "lan_url": m.lan_url, "tailscale_url": m.tailscale_url, "children_here": state.children_here(), "pinned": state.is_pinned_hub() })),
             "moved_here": state.moved_here_from().map(|from| json!({ "from": from, "since": state.in_charge_since() })),
             "theme": state.get_theme(),
         }),
