@@ -317,14 +317,12 @@ Ui.Panel {
           width: parent.width
           implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, heroRemaining.visible ? heroRemaining.implicitHeight : 0)
 
-          Text {
+          Txt {
             id: heroIcon
-            textFormat: Text.PlainText
             text: root.shieldGlyph
             color: (root.isUrgent || (root.isParentView && root.famState.pendingRequests > 0))
               ? (root.isUrgent ? root.panelUrgent : root.panelAccent)
               : (root.isWarning ? root.panelWarning : root.panelForeground)
-            font.family: root.uiFont
             font.pixelSize: Style.font.display
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -339,24 +337,19 @@ Ui.Panel {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
 
-            Text {
+            Txt {
               width: parent.width
-              textFormat: Text.PlainText
               text: root.isParentView ? strings.t("app.title") : (root.famState.displayName || strings.t("app.title"))
               elide: Text.ElideRight
-              color: root.panelForeground
-              font.family: root.uiFont
               font.pixelSize: Style.font.title
               font.bold: true
             }
 
-            Text {
+            Txt {
               width: parent.width
-              textFormat: Text.PlainText
               elide: Text.ElideRight
               color: root.isUrgent ? root.panelUrgent : root.panelForeground
               opacity: root.isUrgent ? 0.92 : 0.65
-              font.family: root.uiFont
               font.pixelSize: Style.font.caption
               font.bold: true
               font.capitalization: Font.AllUppercase
@@ -395,13 +388,11 @@ Ui.Panel {
             }
           }
 
-          Text {
+          Txt {
             id: heroRemaining
             visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.remainingLabel !== ""
-            textFormat: Text.PlainText
             text: root.remainingLabel
             color: root.isUrgent ? root.panelUrgent : (root.isWarning ? root.panelWarning : root.panelForeground)
-            font.family: root.uiFont
             font.pixelSize: Style.font.title
             font.bold: true
             anchors.right: parent.right
@@ -641,27 +632,20 @@ Ui.Panel {
                   width: parent.width
                   implicitHeight: Math.max(reqName.implicitHeight, reqAsk.implicitHeight)
 
-                  Text {
+                  Txt {
                     id: reqName
-                    textFormat: Text.PlainText
                     text: reqCard.modelData.displayName
                     elide: Text.ElideRight
-                    color: root.panelForeground
-                    font.family: root.uiFont
-                    font.pixelSize: Style.font.bodySmall
                     font.bold: true
                     anchors.left: parent.left
                     anchors.right: reqAsk.left
                     anchors.rightMargin: Style.space(8)
                   }
 
-                  Text {
+                  Txt {
                     id: reqAsk
-                    textFormat: Text.PlainText
                     text: root.requestSummary(reqCard.modelData)
                     color: root.panelAccent
-                    font.family: root.uiFont
-                    font.pixelSize: Style.font.bodySmall
                     font.bold: true
                     anchors.right: parent.right
                   }
@@ -819,14 +803,12 @@ Ui.Panel {
                   accent: root.panelAccent
                   hasCursor: activeChoice || harnessPillMa.containsMouse
 
-                  Text {
+                  Txt {
                     id: harnessPillText
                     anchors.centerIn: parent
-                    textFormat: Text.PlainText
                     text: harnessPill.modelData.label
                     color: harnessPill.activeChoice ? root.panelAccent : root.panelForeground
                     opacity: harnessPill.activeChoice ? 1.0 : 0.65
-                    font.family: root.uiFont
                     font.pixelSize: Style.font.caption
                     font.bold: harnessPill.activeChoice
                   }
@@ -881,28 +863,21 @@ Ui.Panel {
                     opacity: localAiRow.modelData.active ? 0.95 : 0.55
                   }
 
-                  Text {
-                    textFormat: Text.PlainText
+                  Txt {
                     text: localAiRow.modelData.name + (root.localAiState.host !== "" ? (" · " + root.localAiState.host) : "")
                     elide: Text.ElideRight
                     width: Math.max(Style.space(40), localAiMeta.width - Style.space(12))
-                    color: root.panelForeground
                     opacity: localAiRow.modelData.active ? 0.9 : 0.55
-                    font.family: root.uiFont
-                    font.pixelSize: Style.font.bodySmall
                   }
                 }
 
-                Text {
+                Txt {
                   id: localAiAction
-                  textFormat: Text.PlainText
                   text: localAiRow.modelData.active
                     ? (root.effectiveAiHarness === "omp" ? "OMP" : (root.effectiveAiHarness === "pi" ? "Pi" : strings.t("localAi.open")))
                     : strings.t("localAi.offline")
                   color: localAiRow.modelData.active ? root.panelAccent : Commons.Color.muted
                   opacity: localAiRow.modelData.active ? 1.0 : 0.65
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.bodySmall
                   font.bold: localAiRow.modelData.active
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
@@ -952,47 +927,36 @@ Ui.Panel {
                 anchors.rightMargin: Style.space(4)
                 implicitHeight: Math.max(appLimitLabel.implicitHeight, appLimitVal.implicitHeight) + (appLimitMembers.visible ? appLimitMembers.implicitHeight : 0)
 
-                Text {
+                Txt {
                   id: appLimitLabel
-                  textFormat: Text.PlainText
                   text: appLimitRow.modelData.label
                   elide: Text.ElideRight
-                  color: root.panelForeground
                   opacity: 0.78
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.bodySmall
                   anchors.left: parent.left
                   anchors.right: appLimitVal.left
                   anchors.rightMargin: Style.space(8)
                   anchors.top: parent.top
                 }
 
-                Text {
+                Txt {
                   id: appLimitMembers
-                  textFormat: Text.PlainText
                   visible: text !== ""
                   text: appLimitRow.modelData.members || ""
                   elide: Text.ElideRight
-                  color: root.panelForeground
                   opacity: 0.55
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.bodySmall
                   anchors.left: parent.left
                   anchors.right: parent.right
                   anchors.top: appLimitLabel.bottom
                 }
 
-                Text {
+                Txt {
                   id: appLimitVal
-                  textFormat: Text.PlainText
                   text: !appLimitRow.modelData.allowedNow && appLimitRow.canAsk
                     ? strings.t("rules.askAction").arg(root.appLimitStatusText(appLimitRow.modelData))
                     : root.appLimitStatusText(appLimitRow.modelData)
                   color: !appLimitRow.modelData.allowedNow
                     ? (appLimitRow.modelData.action === "limit" ? root.panelUrgent : root.panelAccent)
                     : (appLimitRow.modelData.remainingSecs >= 0 && appLimitRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.bodySmall
                   font.bold: true
                   anchors.right: parent.right
                   anchors.top: parent.top
@@ -1033,14 +997,11 @@ Ui.Panel {
               anchors.rightMargin: Style.space(4)
               implicitHeight: Math.max(pickGameLbl.implicitHeight, pickGameCount.implicitHeight)
 
-              Text {
+              Txt {
                 id: pickGameLbl
-                textFormat: Text.PlainText
                 text: root.showGamePicker ? strings.t("rules.hideGames") : strings.t("rules.pickGame")
                 elide: Text.ElideRight
                 color: root.panelAccent
-                font.family: root.uiFont
-                font.pixelSize: Style.font.bodySmall
                 font.bold: true
                 anchors.left: parent.left
                 anchors.right: pickGameCount.left
@@ -1048,14 +1009,10 @@ Ui.Panel {
                 anchors.verticalCenter: parent.verticalCenter
               }
 
-              Text {
+              Txt {
                 id: pickGameCount
-                textFormat: Text.PlainText
                 text: strings.tn("rules.gamesCount", root.famState.requestableGames.length).arg(Commons.I18n.formatNumber(root.famState.requestableGames.length)) + (root.showGamePicker ? " \u25B4" : " \u25BE")
-                color: root.panelForeground
                 opacity: 0.72
-                font.family: root.uiFont
-                font.pixelSize: Style.font.bodySmall
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
               }
@@ -1113,24 +1070,19 @@ Ui.Panel {
                       anchors.rightMargin: Style.space(6)
                       implicitHeight: Math.max(gameNameTxt.implicitHeight, gameStatusTxt.implicitHeight)
 
-                      Text {
+                      Txt {
                         id: gameNameTxt
-                        textFormat: Text.PlainText
                         text: gameRow.modelData.label
                         elide: Text.ElideRight
-                        color: root.panelForeground
                         opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 0.88 : 0.58
-                        font.family: root.uiFont
-                        font.pixelSize: Style.font.bodySmall
                         anchors.left: parent.left
                         anchors.right: gameStatusTxt.left
                         anchors.rightMargin: Style.space(8)
                         anchors.verticalCenter: parent.verticalCenter
                       }
 
-                      Text {
+                      Txt {
                         id: gameStatusTxt
-                        textFormat: Text.PlainText
                         text: gameRow.modelData.allowedNow && gameRow.modelData.remainingSecs >= 0
                           ? strings.t("status.remaining").arg(Model.formatDurationCompact(gameRow.modelData.remainingSecs))
                           : (gameRow.canAsk ? strings.t("rules.gameAsk") : strings.t("rules.blocked"))
@@ -1138,8 +1090,6 @@ Ui.Panel {
                           ? (gameRow.modelData.remainingSecs >= 0 && gameRow.modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
                           : (gameRow.canAsk ? root.panelAccent : root.panelForeground)
                         opacity: gameRow.canAsk || gameRow.modelData.allowedNow ? 1.0 : 0.6
-                        font.family: root.uiFont
-                        font.pixelSize: Style.font.bodySmall
                         font.bold: true
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
@@ -1309,12 +1259,9 @@ Ui.Panel {
                 opacity: 0.78
                 text: strings.t("admin.pairCodeTitle").arg(root.setupState.pairChallengeHub !== "" ? root.setupState.pairChallengeHub : "Vesper Hub")
               }
-              Text {
+              Txt {
                 width: parent.width
-                textFormat: Text.PlainText
                 text: root.setupState.pairCode
-                color: root.panelForeground
-                font.family: root.uiFont
                 font.pixelSize: Style.font.title
                 font.bold: true
               }
@@ -1424,17 +1371,13 @@ Ui.Panel {
           width: parent.width
           implicitHeight: Math.max(parentUnlockLink.implicitHeight, versionFooterText.implicitHeight)
 
-          Text {
+          Txt {
             id: parentUnlockLink
             visible: root.isKidView && root.famState.daemonReachable && root.famState.allowed
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
             text: strings.t("pin.open")
-            color: root.panelForeground
             opacity: parentUnlockArea.containsMouse ? 0.95 : 0.62
-            font.family: root.uiFont
-            font.pixelSize: Style.font.bodySmall
 
             MouseArea {
               id: parentUnlockArea
@@ -1445,16 +1388,12 @@ Ui.Panel {
             }
           }
 
-          Text {
+          Txt {
             id: versionFooterText
             visible: root.footerVersionLabel !== ""
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
             opacity: 0.58
-            color: root.panelForeground
-            font.family: root.uiFont
-            font.pixelSize: Style.font.bodySmall
             text: root.footerVersionLabel
           }
         }
@@ -1481,13 +1420,16 @@ Ui.Panel {
     opacity: enabled ? 1.0 : 0.5
   }
 
-  component BodyLabel: Text {
-    width: parent ? parent.width : 0
+  component Txt: Text {
     textFormat: Text.PlainText
-    wrapMode: Text.WordWrap
     color: root.panelForeground
     font.family: root.uiFont
     font.pixelSize: Style.font.bodySmall
+  }
+
+  component BodyLabel: Txt {
+    width: parent ? parent.width : 0
+    wrapMode: Text.WordWrap
   }
 
   component AccentBanner: Rectangle {
@@ -1515,28 +1457,21 @@ Ui.Panel {
     width: parent ? parent.width : 0
     implicitHeight: Math.max(leftLabel.implicitHeight, rightValue.implicitHeight)
 
-    Text {
+    Txt {
       id: leftLabel
-      textFormat: Text.PlainText
       text: parent.label
       elide: Text.ElideRight
-      color: root.panelForeground
       opacity: 0.65
-      font.family: root.uiFont
-      font.pixelSize: Style.font.bodySmall
       anchors.left: parent.left
       anchors.right: rightValue.left
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
     }
 
-    Text {
+    Txt {
       id: rightValue
-      textFormat: Text.PlainText
       text: parent.value
       color: parent.valueColor
-      font.family: root.uiFont
-      font.pixelSize: Style.font.bodySmall
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
     }
