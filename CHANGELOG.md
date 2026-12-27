@@ -13,6 +13,7 @@ All notable changes to **Vesper** are documented in this file.
   - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. It stops the new one first. If it can't reach that computer, it takes over anyway, warns you on **Overview**, and stops the other as soon as they reach each other. Until then keep the other one switched off, or both can change rules. **Erase This Old Hub** removes its data, but only while the new one answers and once the old computer is off your Tailscale network. Wipe the disk before you give that computer away.
 
 ### Fixed
+- **Remote screen keys on headless computers (`packaging/install.sh`)**: a headless install left out the folder for remote screen keys, so Vesper could not save them there. Installing or updating Vesper now creates it, also on computers that are already set up.
 - **Restored Hubs open over home Wi-Fi at once (`vesperd`)**: a Hub restored with `vesperctl hub import` kept its home Wi-Fi address closed until Vesper restarted, even when the backup had it on.
 
 ### Security

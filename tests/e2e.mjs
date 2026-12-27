@@ -1127,6 +1127,19 @@ test('the console adds children, changes the PIN and Wi-Fi access, and makes a n
   assert.equal((await login('135790')).status, 200);
 });
 
+test('a headless install or update makes the folder for remote screen keys before Vesper starts', () => {
+  const systemctl = path.join(kid.dir, 'bin/systemctl');
+  const before = fs.readFileSync(systemctl);
+  fs.writeFileSync(systemctl, '#!/bin/sh\n[ "$1" != restart ] || stat -c "%U %a" /etc/vesper/authorized_keys > /var/lib/keys-at-start\n');
+  fs.rmSync(path.join(kid.dir, 'etc/vesper/authorized_keys'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(kid.dir, 'lib/src/bin'));
+  for (const b of ['vesperd', 'vesperctl']) fs.copyFileSync(path.join(kid.dir, 'bin', b), path.join(kid.dir, 'lib/src/bin', b));
+  const r = kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--headless']);
+  fs.writeFileSync(systemctl, before);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(fs.readFileSync(path.join(kid.dir, 'lib/keys-at-start'), 'utf8'), 'root 755\n');
+});
+
 test('uninstalling Vesper removes the login gate first', () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);

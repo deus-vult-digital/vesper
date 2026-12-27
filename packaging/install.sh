@@ -102,7 +102,8 @@ install -Dm755 "$TARGET/vesperd" "$BIN_DIR/vesperd"
 install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
 install -Dm755 "$ROOT/packaging/vesper-maint-runner" "$BIN_DIR/vesper-maint-runner"
 install -Dm755 "$ROOT/packaging/vesper-self-update" "$BIN_DIR/vesper-self-update"
-install -d -m755 /etc/vesper
+# vesperd can only write remote screen keys here if the folder exists before the service starts.
+install -d -m755 /etc/vesper /etc/vesper/authorized_keys
 
 if (( HEADLESS == 0 )); then
   install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
@@ -115,7 +116,7 @@ if (( HEADLESS == 0 )); then
   ! command -v update-desktop-database >/dev/null 2>&1 || update-desktop-database -q "$SHARE_DIR/applications" || true
   install -Dm644 "$ROOT/web/icon.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/vesper.svg"
   install -Dm644 "$ROOT/packaging/sshd-vesper-remote.conf" /etc/ssh/sshd_config.d/90-vesper-remote.conf
-  install -d -m755 /etc/vesper/authorized_keys /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies
+  install -d -m755 /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies
 fi
 
 sed "s|^ExecStart=/usr/bin/vesperd|ExecStart=$BIN_DIR/vesperd|" \
