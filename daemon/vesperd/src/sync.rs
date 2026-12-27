@@ -1032,7 +1032,14 @@ async fn try_cutover_spoke_hub(
         return;
     }
     let probe_payload = build_spoke_heartbeat(state);
-    let trusted = state.trusted_hub(new_hub_url);
+    // A Hub moved by export and import keeps its key. A laptop that encrypts its connection to the
+    // old Hub expects that key at the new address too, and never sends its keys there unencrypted.
+    let current = state.trusted_hub(old_hub_url);
+    let trusted = state.trusted_hub(new_hub_url).or_else(|| current.as_ref().and_then(|t| TrustedHub::new(new_hub_url, &t.pin)));
+    if current.is_some() && trusted.is_none() && !new_hub_url.starts_with("https://") {
+        warn!(new_hub = %new_hub_url, "not following the Hub move: the new address cannot be encrypted (keeping {old_hub_url})");
+        return;
+    }
     let mut probe = post_heartbeat(new_hub_url, trusted.as_ref(), token, &probe_payload).await;
     // A new Hub made from a backup older than this laptop's own key knows only the key it was paired with.
     let own_key = state.get_spoke_device_key().filter(|own| token == Some(own.as_str()));
@@ -1049,6 +1056,11 @@ async fn try_cutover_spoke_hub(
         Ok(new_resp) => {
             if forget_own_key {
                 state.set_spoke_device_key(None);
+            }
+            if let Some(hub) = trusted.as_ref().filter(|_| state.trusted_hub(new_hub_url).is_none())
+                && let Err(e) = state.trust_hub(hub)
+            {
+                warn!(new_hub = %new_hub_url, "moved, but could not remember the Hub's key: {e}");
             }
             if let Err(e) = state.persist_spoke_hub_url(new_hub_url, "sync-redirect", old_hub_url) {
                 warn!(new_hub = %new_hub_url, "verified new Hub but failed to persist URL: {e}");
@@ -1221,8 +1233,15 @@ mod tests {
     async fn a_laptop_moves_to_a_hub_restored_from_before_its_own_key() {
         let token = "0123456789abcdef0123456789abcdef";
         let (old_hub, old_url, _) = hub_on_recorded_wifi(token).await;
-        let (new_hub, new_url, _) = hub_on_recorded_wifi(token).await;
+        let (new_hub, new_url, new_sent) = hub_on_recorded_wifi(token).await;
+        let (_stranger, stranger_url, stranger_sent) = hub_on_recorded_wifi(token).await;
+        // The new Hub was imported from the old one, so it has the same key; the stranger does not.
+        let pin = old_hub.hub_pin().unwrap();
+        let tls = old_hub.lock_store().get_setting("hub_tls_identity").unwrap().unwrap();
+        new_hub.lock_store().set_setting("hub_tls_identity", &tls).unwrap();
+        assert_eq!(new_hub.hub_pin().as_deref(), Some(pin.as_str()));
         let spoke = DaemonState::new(Store::open_in_memory().unwrap(), 15, 15);
+        spoke.trust_hub(&TrustedHub::new(&old_url, &pin).unwrap()).unwrap();
         {
             let store = spoke.lock_store();
             store.set_setting("sync_spoke_enabled", "true").unwrap();
@@ -1237,7 +1256,16 @@ mod tests {
         spoke.set_spoke_device_key(Some(&own));
         let key = spoke.spoke_sync_key();
         assert_eq!(key.as_deref(), Some(own.as_str()));
+        let readable = |sent: &std::sync::Mutex<Vec<u8>>| { let b = String::from_utf8_lossy(&sent.lock().unwrap()).to_string(); b.contains("vsk_") || b.contains(token) };
+
+        // Pointed at a machine with another key, the laptop stays and sends nothing readable.
+        try_cutover_spoke_hub(&spoke, &old_url, &stranger_url, key.as_deref()).await;
+        assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(old_url.as_str()));
+        assert!(!readable(&stranger_sent), "a key crossed the Wi-Fi readable");
+
         try_cutover_spoke_hub(&spoke, &old_url, &new_url, key.as_deref()).await;
+        assert!(!readable(&new_sent), "a key crossed the Wi-Fi readable on the way to the new Hub");
+        assert_eq!(spoke.trusted_hub(&new_url).map(|t| t.pin), Some(pin), "the laptop keeps encrypting at the new address");
         assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(new_url.as_str()), "the laptop moved");
         assert_eq!(spoke.get_spoke_device_key(), None, "it syncs with the paired key until the new Hub gives it one");
     }
