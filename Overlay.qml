@@ -16,7 +16,8 @@ Item {
   property bool opened: false
 
   readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "dev.deusvult.vesper"
-  readonly property color surfaceBackground: Commons.Color.menu.background
+  // A theme may leave its menus without a background. The text is then meant for the theme's own.
+  readonly property color surfaceBackground: Commons.Color.menu.background.a > 0 ? Commons.Color.menu.background : Commons.Color.background
   readonly property color surfaceForeground: Commons.Color.menu.text
   readonly property color surfaceScrim: Commons.Color.menu.scrim
   readonly property color surfaceAccent: Commons.Color.accent
@@ -212,6 +213,7 @@ Item {
       // Centered themed dialog card; blocks backdrop click-through.
       Ui.BorderSurface {
         id: card
+        objectName: "card"
         anchors.centerIn: parent
         width: Math.min(Style.space(root.mode === "pair_request" ? 440 : 420), parent.width - Style.gapsOut * 2)
         implicitHeight: cardColumn.implicitHeight + contentTopInset + contentBottomInset

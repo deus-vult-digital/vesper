@@ -508,6 +508,12 @@ Item {
       compare(backdrop.color.a, 1)
       tryCompare(backdrop, "opacity", 1)
       verify(backdrop.width === overlay.width && backdrop.height === overlay.height)
+      Color.menu.background = "transparent"
+      var themeBackground = Color.background
+      Color.background = "#eff1f5"
+      compare(backdrop.color, "#eff1f5", "without a menu background, the lock screen uses the theme's own")
+      compare(findChild(overlay, "card").color, "#eff1f5")
+      Color.background = themeBackground
       Color.menu.background = solid
       overlay.destroy()
     }
