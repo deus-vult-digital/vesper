@@ -274,7 +274,7 @@ Parent management is completely separate from machine-level Spoke sync. A kid's 
    ```
 2. The installer finds your Hub and shows a 6-digit code. Open Vesper where you are already signed in, such as on your phone. **Overview** shows this computer's name and a code. If the codes match, click **Allow**. If they don't, or you didn't start this, click **Refuse**.
 
-To sign in later, or on another Linux desktop, run `vesperctl login`. If it doesn't find the Hub, add the address: `vesperctl login https://vesper-hub.your-tailnet.ts.net:8443`. A request lasts 5 minutes, and an enrolled child's account can't ask.
+To sign in later, or on another Linux desktop, run `vesperctl login`. If it doesn't find the Hub, add the address: `vesperctl login https://vesper-hub.your-tailnet.ts.net:8443`. A request lasts 5 minutes, and an enrolled child's account can't ask. Over Tailscale, the codes match only when the Hub and this computer are both on v0.18.8 or newer, or both older.
 
 Each computer gets its own access, saved in `~/.config/vesper/client.json` with mode `0600`. To take it away, click **Sign Out** next to its name in **Setup → 03 · Access & Security → Parents' Computers**.
 

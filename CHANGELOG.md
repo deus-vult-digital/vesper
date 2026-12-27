@@ -11,6 +11,8 @@ All notable changes to **Vesper** are documented in this file.
   - When a child appears on a computer they were not set up on, their limits and screen time count there at once. Requests, unlocks and Time Bank use wait until you click **Allow**. Enrolling a child from that computer's row allows them too.
   - A setup command or **Tablet Pairing Text** now works for one device and must be used within 24 hours.
   - Tablets already paired keep using the shared key until they are paired again.
+- **Signing in a parent's computer over Tailscale (`vesperctl login`, `vesperd`)**: the 6-digit code now also covers the Hub's Tailscale name. Update both the Hub and that computer first: if only one is updated, the codes differ, so don't click **Allow**. Computers already signed in stay signed in, and home Wi-Fi works as before.
+- **Usage reports (`vesperd`)**: the Hub ignores impossible times from a device, and keeps at most 500 websites without a limit per child and day. Websites with a limit always count.
 
 ### Changed
 - **Two laptops with the same name**: if two laptops set up before v0.18.2 share a hostname, one of them stops syncing after the update. **Setup** shows which computer it is and how to pair it again. It keeps enforcing its last limits meanwhile.
@@ -18,6 +20,7 @@ All notable changes to **Vesper** are documented in this file.
 ### Fixed
 - **Moving a Hub (`vesperd`)**: a Hub restored from an export takes over the old Hub's connection key at once, so laptops that remember that key can follow. Before, it needed a restart.
 - **Time Bank (`vesperd`)**: a laptop keeps Time Bank use queued until the Hub confirms it.
+- **Pairing a laptop (`vesperd`)**: **Accept & Connect** works after a parent clicks **Claim** a second time.
 
 ## [0.18.7] — 2026-12-27
 
