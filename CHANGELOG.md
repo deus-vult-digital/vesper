@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Linux sign-out (`vesperd`)**: a child's own background services now stop when they sign out, including any a parent set up under the child's account. Parents' accounts aren't affected.
+
 ## [0.18.11] — 2026-12-27
 
 Update the children's Omarchy laptops to get this change, both `vesperd` and the tray. Older Hubs and laptops keep syncing in the meantime.

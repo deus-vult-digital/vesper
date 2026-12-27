@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 use vesper_common::auth::{
-    PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, verify_pin,
+    PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, username_for_uid, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, SETTING_DEVICE_ID, Store};
 use vesper_common::policy::{
@@ -91,6 +91,8 @@ const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
 /// child's session ends. The tray confirms every 15 seconds, so a few missed ones don't end it. vesperd's clock
 /// doesn't run while the computer sleeps, and after vesperd starts the whole time applies again.
 const LOCK_SCREEN_MISSING_SECS: u64 = 120;
+/// How long to wait before trying again to stop a child's programs running on after sign-out.
+const LINGER_RETRY_SECS: u64 = 300;
 const SIGKILL_RETRY_INTERVAL_SECS: u64 = 30;
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
@@ -209,6 +211,14 @@ pub struct DaemonState {
     pub started_by_shell: fn(Option<i32>, u32) -> bool,
     /// When each child's tray last said Vesper's lock screen was showing.
     lock_screen_seen: Mutex<HashMap<u32, Instant>>,
+    /// Where logind marks the accounts whose programs may run while they aren't signed in.
+    pub linger_dir: PathBuf,
+    /// The account name for a user number on this computer.
+    pub account_name: fn(u32) -> Option<String>,
+    /// Children for whom turning that off failed, and when to try again.
+    linger_retry: Mutex<HashMap<u32, Instant>>,
+    /// The day each child's turning off was last written to the audit log, which takes one entry a day.
+    linger_logged: Mutex<HashMap<u32, chrono::NaiveDate>>,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
@@ -237,6 +247,29 @@ pub struct DaemonState {
     wrong_pin_alerts: Mutex<HashMap<u32, Instant>>,
     #[cfg(test)]
     pub local_pkg_manager_override: Option<String>,
+}
+
+/// logind's file name for an account under its linger directory. It escapes the name as C would, so an accented
+/// name such as `zoé` is `zo\303\251` there.
+pub(crate) fn linger_file_name(username: &str) -> String {
+    let mut out = String::new();
+    for b in username.bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\'' => out.push_str("\\'"),
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x0b => out.push_str("\\v"),
+            b if !(b' '..0x7f).contains(&b) => out.push_str(&format!("\\{b:03o}")),
+            b => out.push(b as char),
+        }
+    }
+    out
 }
 
 impl DaemonState {
@@ -286,6 +319,10 @@ impl DaemonState {
             is_omarchy: std::path::Path::new("/usr/share/omarchy/bin/omarchy-update").exists(),
             started_by_shell: started_by_desktop_shell,
             lock_screen_seen: Mutex::new(HashMap::new()),
+            linger_dir: PathBuf::from("/var/lib/systemd/linger"),
+            account_name: username_for_uid,
+            linger_retry: Mutex::new(HashMap::new()),
+            linger_logged: Mutex::new(HashMap::new()),
             remote_sessions: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
@@ -355,6 +392,47 @@ impl DaemonState {
 
     pub(crate) fn clear_grace_deadline(&self, child_uid: u32) {
         self.grace_deadlines.lock().expect("grace lock").remove(&child_uid);
+    }
+
+    /// A child's programs stop when they sign out. Linux lets any account keep them running, and start them at
+    /// boot, which Vesper wouldn't see. Only a child whose account on this computer still has the enrolled name.
+    fn stop_children_lingering(&self, provider: &dyn SessionProvider, children: &[ChildRecord], now: Instant, today: chrono::NaiveDate) {
+        if self.dry_run {
+            return;
+        }
+        for child in children {
+            if !self.linger_dir.join(linger_file_name(&child.username)).exists() || (self.account_name)(child.uid).as_deref() != Some(child.username.as_str()) {
+                continue;
+            }
+            let mut retry = self.linger_retry.lock().expect("linger lock");
+            if retry.get(&child.uid).is_some_and(|at| now < *at) {
+                continue;
+            }
+            match provider.stop_lingering(&child.username) {
+                Ok(()) => {
+                    retry.remove(&child.uid);
+                    drop(retry);
+                    info!(user = %child.username, "stopped programs running on after sign-out");
+                    if self.linger_logged.lock().expect("linger lock").insert(child.uid, today) == Some(today) {
+                        continue;
+                    }
+                    let _ = self.lock_store().append_audit(AuditSeverity::Warn, "vesperd", "lingering_stopped", &format!("{}'s programs no longer run after they sign out", child.username));
+                }
+                Err(e) => {
+                    if retry.insert(child.uid, now + Duration::from_secs(LINGER_RETRY_SECS)).is_none() {
+                        warn!("could not stop {}'s programs running on after sign-out, trying again every few minutes: {e}", child.username);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves the next try to stop this child's programs running on back by `by`, as if that time had passed.
+    #[cfg(test)]
+    pub(crate) fn backdate_linger_retry(&self, child_uid: u32, by: Duration) {
+        if let Some(at) = self.linger_retry.lock().expect("linger lock").get_mut(&child_uid) {
+            *at -= by;
+        }
     }
 
     /// Moves the last lock attempt for this child back by `by`, as if that time had passed.
@@ -4559,6 +4637,7 @@ impl DaemonState {
         };
         let (today, now_utc, now_mono) = (now_local.date_naive(), now_local.to_utc(), Instant::now());
         let today_s = today.format("%Y-%m-%d").to_string();
+        self.stop_children_lingering(provider, &children, now_mono, today);
         let mut allowed_active_uids: HashSet<u32> = HashSet::new();
 
         for child in &children {

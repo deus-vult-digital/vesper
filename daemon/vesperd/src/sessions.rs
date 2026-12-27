@@ -26,6 +26,8 @@ pub trait SessionProvider: Send + Sync {
     fn lock_session(&self, session_id: &str) -> Result<(), String>;
     /// Ends every session of this user, and only theirs.
     fn log_out(&self, uid: u32) -> Result<(), String>;
+    /// Stops this user's programs from running on, or starting at boot, while they aren't signed in.
+    fn stop_lingering(&self, username: &str) -> Result<(), String>;
 }
 
 /// Real systemd-logind provider using `loginctl` with argv-only invocations.
@@ -84,6 +86,10 @@ impl SessionProvider for LogindProvider {
 
     fn log_out(&self, uid: u32) -> Result<(), String> {
         self.loginctl("terminate-user", &uid.to_string())
+    }
+
+    fn stop_lingering(&self, username: &str) -> Result<(), String> {
+        self.loginctl("disable-linger", username)
     }
 }
 

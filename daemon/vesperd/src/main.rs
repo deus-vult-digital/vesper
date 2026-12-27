@@ -263,12 +263,17 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeProvider {
         sessions: Mutex<Vec<SessionInfo>>,
         locked_ids: Mutex<Vec<String>>,
+        /// Accounts whose lingering was turned off, and where logind's marks are.
+        unlingered: Mutex<Vec<String>>,
+        linger_dir: Option<PathBuf>,
+        linger_fails: std::sync::atomic::AtomicBool,
     }
     impl FakeProvider {
-        fn new(sessions: Vec<SessionInfo>) -> Self { Self { sessions: Mutex::new(sessions), locked_ids: Mutex::new(Vec::new()) } }
+        fn new(sessions: Vec<SessionInfo>) -> Self { Self { sessions: Mutex::new(sessions), ..Default::default() } }
     }
     impl SessionProvider for FakeProvider {
         fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
@@ -279,6 +284,16 @@ mod tests {
         }
         fn log_out(&self, uid: u32) -> Result<(), String> {
             self.sessions.lock().unwrap().retain(|s| s.uid != uid);
+            Ok(())
+        }
+        fn stop_lingering(&self, username: &str) -> Result<(), String> {
+            self.unlingered.lock().unwrap().push(username.to_string());
+            if self.linger_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("logind didn't answer".into());
+            }
+            if let Some(dir) = &self.linger_dir {
+                let _ = std::fs::remove_file(dir.join(crate::state::linger_file_name(username)));
+            }
             Ok(())
         }
     }
@@ -1985,6 +2000,7 @@ mod tests {
         impl SessionProvider for SlowLogout {
             fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.list_sessions() }
             fn lock_session(&self, id: &str) -> Result<(), String> { self.sessions.lock_session(id) }
+            fn stop_lingering(&self, name: &str) -> Result<(), String> { self.sessions.stop_lingering(name) }
             fn log_out(&self, _uid: u32) -> Result<(), String> {
                 let state = self.state.clone();
                 std::thread::spawn(move || state.handle_request(&PeerIdentity::synthetic(1000, "parent", true), Request::GrantTime {
@@ -3515,6 +3531,7 @@ mod tests {
                 Ok(())
             }
             fn log_out(&self, _uid: u32) -> Result<(), String> { Ok(()) }
+            fn stop_lingering(&self, _username: &str) -> Result<(), String> { Ok(()) }
         }
 
         let state = make_state(0);
@@ -3613,6 +3630,77 @@ mod tests {
             assert!(!signed_in(1), "{order}");
         }
     }
+
+    #[test]
+    fn a_childs_programs_stop_when_they_sign_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = make_state(15);
+        state.dry_run = false;
+        state.linger_dir = tmp.path().to_path_buf();
+        // Maya's account was deleted and another account got her number. Sam has no account here.
+        state.account_name = |uid| match uid { 1000 => Some("parent".into()), 1001 => Some("alex".into()), 1002 => Some("guest".into()), 1004 => Some("zoé".into()), _ => None };
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        enroll(&state, &admin, "maya", 1002, "Maya");
+        enroll(&state, &admin, "sam", 1003, "Sam");
+        enroll(&state, &admin, "zoé", 1004, "Zoé");
+        let sess = FakeProvider { linger_dir: Some(tmp.path().to_path_buf()), ..FakeProvider::new(vec![active_session("a", 1001, "alex")]) };
+        let procs = FakeProcessProvider::new(vec![]);
+        // logind's own file names: an accented name is escaped.
+        let file = |name: &str| tmp.path().join(if name == "zoé" { r"zo\303\251" } else { name });
+        let lingers = |name: &str| file(name).exists();
+        let turn_on = |name: &str| std::fs::write(file(name), b"").unwrap();
+        let tick_at = |when: chrono::DateTime<Local>| state.tick(&sess, &procs, Duration::from_secs(5), when);
+        let tick = || tick_at(Local::now());
+        let calls = || sess.unlingered.lock().unwrap().clone();
+        let audits = |name: &str| state.lock_store().recent_audit(500).unwrap().iter().filter(|e| e.action == "lingering_stopped" && e.details.starts_with(&format!("{name}'s"))).count();
+
+        for name in ["parent", "alex", "maya", "guest", "sam", "zoé"] {
+            turn_on(name);
+        }
+        tick();
+        assert_eq!(calls(), ["alex", "zoé"], "only a child whose account here still has the enrolled name");
+        assert!(!lingers("alex") && !lingers("zoé"));
+        assert!(lingers("parent") && lingers("maya") && lingers("guest") && lingers("sam"));
+        assert_eq!(sess.sessions.lock().unwrap().len(), 1, "a signed-in child keeps their session");
+        assert_eq!((audits("alex"), audits("zoé")), (1, 1));
+        tick();
+        assert_eq!(calls().len(), 2, "nothing to do while it stays off");
+
+        // Turned on again and again on one day, it goes off each time, with one entry for the day.
+        for n in 1..=20 {
+            turn_on("alex");
+            tick();
+            assert!(!lingers("alex"));
+            assert_eq!(calls().len(), 2 + n);
+        }
+        assert_eq!(audits("alex"), 1);
+        // The next day takes one more entry.
+        turn_on("alex");
+        tick_at(Local::now() + chrono::Duration::days(1));
+        assert_eq!((calls().len(), audits("alex"), lingers("alex")), (23, 2, false));
+
+        // A failure is tried again later, not on every check.
+        sess.linger_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        turn_on("alex");
+        tick();
+        tick();
+        assert_eq!(calls().len(), 24);
+        state.backdate_linger_retry(1001, Duration::from_secs(300));
+        sess.linger_fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        tick();
+        assert_eq!((calls().len(), lingers("alex")), (25, false));
+
+        // A dry run changes nothing.
+        let mut dry = make_state(15);
+        dry.linger_dir = tmp.path().to_path_buf();
+        dry.account_name = state.account_name;
+        enroll(&dry, &admin, "alex", 1001, "Alex");
+        turn_on("alex");
+        dry.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+        assert_eq!((calls().len(), lingers("alex")), (25, true));
+    }
+
 
     /// On Omarchy Vesper's lock screen is the only lock, so a blocked child whose lock screen stays away for two
     /// minutes is logged out. Only the child's own tray can say it is showing, and older trays never cause it.
