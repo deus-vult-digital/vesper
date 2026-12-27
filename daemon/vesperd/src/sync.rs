@@ -953,7 +953,6 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
             let payload = build_spoke_heartbeat(&state);
             let token = state.spoke_sync_key();
-            let sent_redemption_ids: Vec<String> = payload.bank_redemptions.iter().map(|r| r.id.clone()).collect();
             let trusted = state.trusted_hub(&hub_url);
             match post_heartbeat(&hub_url, trusted.as_ref(), token.as_deref(), &payload).await {
                 Ok(mut resp) => {
@@ -961,9 +960,6 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                         && (trusted.is_some() || hub_url.starts_with("https://"))
                     {
                         state.set_spoke_device_key(Some(&key));
-                    }
-                    if !sent_redemption_ids.is_empty() {
-                        let _ = state.lock_store().mark_bank_redemptions_synced(&sent_redemption_ids);
                     }
                     let redirect_target = resp
                         .redirect_hub_url
@@ -1141,6 +1137,53 @@ mod tests {
             }
         });
         (hub, url, sent)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn banked_time_spent_before_a_parent_allows_the_child_is_taken_off_once_they_do() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (hub, url, _) = hub_on_recorded_wifi(token).await;
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().set_time_bank_mins(1001, 30).unwrap();
+        let spoke = Arc::new(DaemonState::new(Store::open_in_memory().unwrap(), 15, 15));
+        {
+            let store = spoke.lock_store();
+            store.set_setting("sync_spoke_enabled", "true").unwrap();
+            store.set_setting("sync_spoke_hub_url", &url).unwrap();
+            store.set_setting("sync_spoke_token", token).unwrap();
+            store.add_child(2001, "alex", "Alex").unwrap();
+            store.set_time_bank_mins(2001, 30).unwrap();
+        }
+        let device = spoke.sync.device_id.clone();
+        hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.0.1", Utc::now()).unwrap();
+        // This laptop's key doesn't cover Alex yet, so the Hub holds back what it sends for him.
+        spoke.set_spoke_device_key(Some(&hub.issue_device_key(Some(&device), "laptop", &[], None).unwrap()));
+        let kid = PeerIdentity::synthetic(2001, "alex", false);
+        assert!(matches!(
+            spoke.handle_request(&kid, Request::RedeemTimeBank { username: None, minutes: 15 }),
+            Response::Ok { data: ResponseData::TimeBank { balance_mins: 15, .. } }
+        ));
+
+        spawn_spoke_sync_loop(Arc::clone(&spoke));
+        for _ in 0..4 {
+            spoke.wake_spoke_sync();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert!(hub.lock_store().list_sync_devices(Utc::now()).unwrap().iter().any(|d| d.device_id == device && d.version != "0.0.1"), "the laptop syncs");
+        assert_eq!(hub.lock_store().get_time_bank_mins(1001).unwrap(), 30, "held back until a parent allows Alex here");
+        assert_eq!(spoke.lock_store().list_unsynced_bank_redemptions().unwrap().len(), 1, "the laptop keeps it to send again");
+        assert_eq!(spoke.lock_store().get_time_bank_mins(2001).unwrap(), 15, "and the bank doesn't refill meanwhile");
+
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        assert!(matches!(hub.handle_request(&admin, Request::ConfirmDeviceChild { device_id: device.clone(), username: "alex".into() }), Response::Ok { .. }));
+        for _ in 0..20 {
+            spoke.wake_spoke_sync();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if hub.lock_store().get_time_bank_mins(1001).unwrap() == 15 && spoke.lock_store().list_unsynced_bank_redemptions().unwrap().is_empty() {
+                return;
+            }
+        }
+        panic!("the redemption should reach the Hub once Alex is allowed: Hub bank {}", hub.lock_store().get_time_bank_mins(1001).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]
