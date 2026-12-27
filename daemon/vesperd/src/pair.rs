@@ -127,6 +127,9 @@ impl HubPairingRegistry {
                 existing.device.code_ready = has_commit;
                 existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
                 notify_change = true;
+            } else if commit_changed && existing.challenge_pending_poll {
+                // The computer hasn't seen this claim yet, so a code it sends now belongs to an earlier
+                // claim. Its new code follows once it polls.
             } else if commit_changed {
                 let had_commit = !existing.commitment.is_empty();
                 existing.commitment = commitment;
@@ -961,7 +964,8 @@ mod tests {
         let err = reg.accept_local("kid-pc-sec", &nonce, "123456", grant.clone()).unwrap_err();
         assert_eq!(err.0, 409);
 
-        // 2. Spoke posts its legitimate on-demand commitment while challenge is active.
+        // 2. Spoke polls, then posts its legitimate on-demand commitment while challenge is active.
+        assert_eq!(reg.poll("kid-pc-sec", &nonce).status, "challenge");
         let spoke_code = "482917";
         let spoke_commit = compute_commitment(&nonce, spoke_code);
         reg.record_announcement(make_announce(spoke_commit)).expect("commit announce");
@@ -982,11 +986,53 @@ mod tests {
         // 5. Fresh challenge clears stale commitment, then legitimate commit + matching code succeeds.
         reg.challenge("kid-pc-sec", "parent-hub", ChallengeOptions::default()).expect("re-challenge");
         assert_eq!(reg.accept_local("kid-pc-sec", &nonce, attacker_code, grant.clone()).unwrap_err().0, 409);
+        assert_eq!(reg.poll("kid-pc-sec", &nonce).status, "challenge");
         let fresh_code = "739204";
         reg.record_announcement(make_announce(compute_commitment(&nonce, fresh_code))).expect("fresh commit");
         let (sealed, name, rem) = reg.accept_local("kid-pc-sec", &nonce, fresh_code, grant.clone()).expect("legit accept");
         assert_eq!((name.as_str(), rem), ("Alex Laptop", 0));
         assert_eq!(open_pairing_grant(&nonce, fresh_code, &sealed).expect("open"), grant);
+    }
+
+    #[test]
+    fn a_second_claim_accepts_the_code_made_for_it() {
+        let mut reg = HubPairingRegistry::default();
+        let nonce = "00112233445566778899aabbccddeeff".to_string();
+        let announce = |commitment: String| PairAnnounceBody {
+            device_id: "kid-pc-again".to_string(),
+            hostname: "alex-laptop".to_string(),
+            version: "0.18.7".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            platform: DevicePlatform::Linux,
+            transport: "lan".to_string(),
+            address: None,
+            candidate_users: Vec::new(),
+            nonce: nonce.clone(),
+            commitment,
+        };
+        let grant = PairingGrantPayload {
+            hub_url: "http://192.168.1.10:8480".to_string(),
+            sync_token: "secret-hub-sync-token-0123456789".to_string(),
+            device_name: "Alex Laptop".to_string(),
+            kids: vec!["alex".to_string()],
+            hub_pin: None,
+        };
+        let (first, second) = ("482917", "739204");
+
+        reg.record_announcement(announce(String::new())).unwrap();
+        reg.challenge("kid-pc-again", "parent-hub", ChallengeOptions::default()).unwrap();
+        assert_eq!(reg.poll("kid-pc-again", &nonce).status, "challenge");
+        reg.record_announcement(announce(compute_commitment(&nonce, first))).unwrap();
+        // The parent clicks Claim again. The laptop's next round announces the first code before it polls.
+        reg.challenge("kid-pc-again", "parent-hub", ChallengeOptions::default()).unwrap();
+        reg.record_announcement(announce(compute_commitment(&nonce, first))).unwrap();
+        assert_eq!(reg.poll("kid-pc-again", &nonce).status, "challenge");
+        reg.record_announcement(announce(compute_commitment(&nonce, second))).unwrap();
+
+        assert_eq!(reg.accept_local("kid-pc-again", &nonce, first, grant.clone()).unwrap_err().0, 403, "the first code is gone");
+        let (sealed, _, _) = reg.accept_local("kid-pc-again", &nonce, second, grant.clone()).expect("Accept & Connect works");
+        assert_eq!(open_pairing_grant(&nonce, second, &sealed).unwrap(), grant);
     }
 
     #[test]
@@ -1016,6 +1062,7 @@ mod tests {
         })
         .expect("announce");
         reg.challenge("kid-pc-rl", "parent-hub", ChallengeOptions::default()).expect("challenge");
+        assert_eq!(reg.poll("kid-pc-rl", &nonce).status, "challenge");
         reg.record_announcement(PairAnnounceBody {
             device_id: "kid-pc-rl".to_string(),
             hostname: "sam-pc".to_string(),

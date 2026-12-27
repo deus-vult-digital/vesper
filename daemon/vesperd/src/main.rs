@@ -890,6 +890,7 @@ mod tests {
         // Once Hub clicks Claim (challenge), local-accept requires a committed code first (409),
         // then succeeds once the Spoke announces its commitment and returns the encrypted grant!
         assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true }), Response::Ok { .. }));
+        assert_eq!(hub.poll_unclaimed_grant("sam-pc-id", &nonce2).status, "challenge");
         let (code2, _, _) = spoke2.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
         let acc_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"{code2}\"}}");
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await.starts_with("HTTP/1.1 409"));
@@ -1065,6 +1066,7 @@ mod tests {
             }),
             Response::Ok { .. }
         ));
+        assert_eq!(hub.poll_unclaimed_grant("kid-laptop-auto", &nonce).status, "challenge");
         let code = "482917";
         hub.record_unclaimed_announcement(PairAnnounceBody {
             device_id: "kid-laptop-auto".into(),
