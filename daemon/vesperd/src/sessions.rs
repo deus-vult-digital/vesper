@@ -205,10 +205,27 @@ pub fn started_by_desktop_shell(pid: Option<i32>, uid: u32) -> bool {
 }
 
 fn started_by_desktop_shell_in(proc_root: &Path, pid: i32, uid: u32, trusted_owner: u32) -> bool {
-    let parent = fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
+    parent_pid(proc_root, pid).is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, &[DESKTOP_SHELLS]))
+}
+
+fn parent_pid(proc_root: &Path, pid: i32) -> Option<u32> {
+    fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
         .ok()
-        .and_then(|status| status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|p| p.trim().parse::<u32>().ok()));
-    parent.is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, &[DESKTOP_SHELLS]))
+        .and_then(|status| status.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|p| p.trim().parse::<u32>().ok()))
+}
+
+/// The logind session that started the desktop shell behind `pid`, as the shell's environment names it. Only for a
+/// command that `started_by_desktop_shell` accepted. Omarchy runs the shell under the user's service manager, so
+/// neither its cgroup nor logind can say.
+pub fn desktop_shell_session(pid: Option<i32>, _uid: u32) -> Option<String> {
+    pid.and_then(|pid| desktop_shell_session_in(Path::new("/proc"), pid))
+}
+
+fn desktop_shell_session_in(proc_root: &Path, pid: i32) -> Option<String> {
+    let env = fs::read(proc_root.join(parent_pid(proc_root, pid)?.to_string()).join("environ")).ok()?;
+    let id = env.split(|b| *b == 0).find_map(|var| var.strip_prefix(b"XDG_SESSION_ID="))?;
+    let id = std::str::from_utf8(id).ok()?;
+    (!id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_string())
 }
 
 /// True when a known lock screen runs as `uid` from a binary owned by `trusted_owner` (root in
@@ -337,6 +354,28 @@ mod tests {
         stand_in_process(&proc2, 20, 1001, &others.join("a/swaylock"), 0o777);
         stand_in_process(&proc2, 21, 1001, &others.join("b/sleep"), 0o755);
         assert!(!trusted_locker_running(&proc2, 1001, me), "a writable binary or an unknown program");
+    }
+
+    #[test]
+    fn the_desktop_shells_session_comes_from_its_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let proc = |pid: u32, ppid: u32, env: &[u8]| {
+            let dir = root.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("status"), format!("Name:\tx\nPPid:\t{ppid}\n")).unwrap();
+            fs::write(dir.join("environ"), env).unwrap();
+        };
+        proc(10, 1, b"HOME=/home/alex\0XDG_SESSION_ID=1082\0XDG_SESSION_TYPE=wayland\0");
+        proc(11, 10, b"XDG_SESSION_ID=9999\0");
+        assert_eq!(desktop_shell_session_in(root, 11).as_deref(), Some("1082"), "the shell's, not the command's");
+        proc(20, 1, b"HOME=/home/alex\0");
+        proc(21, 20, b"");
+        assert_eq!(desktop_shell_session_in(root, 21), None);
+        proc(30, 1, b"XDG_SESSION_ID=../x\0");
+        proc(31, 30, b"");
+        assert_eq!(desktop_shell_session_in(root, 31), None);
+        assert_eq!(desktop_shell_session_in(root, 99), None);
     }
 
     #[test]

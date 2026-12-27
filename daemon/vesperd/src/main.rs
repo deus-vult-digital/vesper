@@ -305,6 +305,7 @@ mod tests {
     fn make_state(grace_secs: u64) -> DaemonState {
         let mut s = DaemonState::new(Store::open_in_memory().unwrap(), grace_secs, 30);
         s.dry_run = true;
+        s.tray_session = |_, _| None;
         s
     }
 
@@ -3701,6 +3702,91 @@ mod tests {
         assert_eq!((calls().len(), lingers("alex")), (25, true));
     }
 
+    #[test]
+    fn a_lock_screen_report_counts_only_for_the_session_the_tray_runs_in() {
+        const TRAY: i32 = 4242;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+        let desktop = |active: bool| SessionInfo { active, ..active_session("d", 1001, "alex") };
+        // A text console, and one relabelled to look like a desktop.
+        let console = |active: bool| SessionInfo { active, text_console: true, ..active_session("t", 1001, "alex") };
+        let disguised = |active: bool| SessionInfo { active, ..active_session("t", 1001, "alex") };
+        let terminal = SessionInfo { on_screen: false, ..active_session("p", 1001, "alex") };
+        // A blocked child on Omarchy, with these sessions and a tray whose desktop shell runs in `tray_in`.
+        let blocked = |sessions: Vec<SessionInfo>, tray_in: fn(Option<i32>, u32) -> Option<String>| {
+            let mut state = make_state(15);
+            state.is_omarchy = true;
+            state.started_by_shell = |pid, _| pid == Some(TRAY);
+            state.tray_session = tray_in;
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            set_daily_limit(&state, &admin, "alex", 60);
+            state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+            (state, FakeProvider::new(sessions))
+        };
+        let in_desktop: fn(Option<i32>, u32) -> Option<String> = |_, _| Some("d".into());
+        let procs = FakeProcessProvider::new(vec![]);
+        let signed_in = |state: &DaemonState, sess: &FakeProvider, secs: u64| {
+            sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(sess, &procs, Duration::from_secs(5), Local::now());
+            !sess.sessions.lock().unwrap().is_empty()
+        };
+        let confirm = |state: &DaemonState| assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        // Reports every 30 seconds for two and a half minutes keep the session.
+        let kept = |state: &DaemonState, sess: &FakeProvider| (0..5).all(|_| { confirm(state); signed_in(state, sess, 30) });
+        // Reports that keep coming, and the session still ends two minutes after the grace period.
+        let ends = |state: &DaemonState, sess: &FakeProvider| {
+            assert!(signed_in(state, sess, 0) && signed_in(state, sess, 16));
+            for _ in 0..3 {
+                confirm(state);
+                assert!(signed_in(state, sess, 30));
+            }
+            assert!(signed_in(state, sess, 28));
+            confirm(state);
+            !signed_in(state, sess, 1)
+        };
+
+        for swap in [false, true] {
+            let order = |mut v: Vec<SessionInfo>| { if swap { v.reverse() } v };
+            // A text console in use, relabelled as a desktop, isn't kept by the desktop's lock screen.
+            let (state, sess) = blocked(order(vec![desktop(false), disguised(true)]), in_desktop);
+            assert!(ends(&state, &sess), "relabelled console, swapped: {swap}");
+            // A terminal without a seat next to the desktop leaves the desktop in charge.
+            let (state, sess) = blocked(order(vec![desktop(true), terminal.clone()]), in_desktop);
+            assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16) && kept(&state, &sess), "terminal, swapped: {swap}");
+            assert!(signed_in(&state, &sess, 30) && signed_in(&state, &sess, 30) && signed_in(&state, &sess, 29), "two minutes after the last report, less a second");
+            assert!(!signed_in(&state, &sess, 1), "and without reports it ends, swapped: {swap}");
+        }
+
+        // Back and forth: a minute on a console during the grace period's two minutes, then back on the desktop.
+        let (state, sess) = blocked(vec![desktop(true), console(false)], in_desktop);
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16));
+        *sess.sessions.lock().unwrap() = vec![desktop(false), console(true)];
+        confirm(&state);
+        assert!(signed_in(&state, &sess, 30) && signed_in(&state, &sess, 30), "a minute on the console");
+        *sess.sessions.lock().unwrap() = vec![desktop(true), console(false)];
+        assert!(kept(&state, &sess) && kept(&state, &sess), "back on the desktop, the lock screen keeps it");
+        // Its two minutes ran out long ago, so going to the console again ends it.
+        *sess.sessions.lock().unwrap() = vec![desktop(false), console(true)];
+        confirm(&state);
+        assert!(!signed_in(&state, &sess, 5));
+
+        // A tray that names the text console as its session doesn't keep the console.
+        let (state, sess) = blocked(vec![desktop(false), console(true)], |_, _| Some("t".into()));
+        assert!(ends(&state, &sess), "a real text console is ruled out whatever the tray says");
+
+        // A desktop started from a text sign-in takes a desktop's type, and its own tray keeps it.
+        let (state, sess) = blocked(vec![disguised(true)], |_, _| Some("t".into()));
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16) && kept(&state, &sess) && kept(&state, &sess));
+
+        // When the tray's session can't be told, or isn't one of the child's, the type decides, as before.
+        for unknown in [(|_, _| None) as fn(Option<i32>, u32) -> Option<String>, |_, _| Some("1084".into())] {
+            let (state, sess) = blocked(vec![desktop(true)], unknown);
+            assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16) && kept(&state, &sess) && kept(&state, &sess));
+            let (state, sess) = blocked(vec![desktop(false), console(true)], unknown);
+            assert!(ends(&state, &sess));
+        }
+    }
 
     /// On Omarchy Vesper's lock screen is the only lock, so a blocked child whose lock screen stays away for two
     /// minutes is logged out. Only the child's own tray can say it is showing, and older trays never cause it.

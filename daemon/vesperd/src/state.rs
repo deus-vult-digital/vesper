@@ -59,7 +59,7 @@ use crate::remote::{
     DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
-use crate::sessions::{SessionInfo, SessionProvider, started_by_desktop_shell};
+use crate::sessions::{SessionInfo, SessionProvider, desktop_shell_session, started_by_desktop_shell};
 use crate::setup::{
     configure_tailscale_serve, discover_candidate_accounts, probe_pam_status, probe_tailscale,
 };
@@ -209,8 +209,10 @@ pub struct DaemonState {
     pub is_omarchy: bool,
     /// Whether a request came from a command the desktop shell started, as the tray's do.
     pub started_by_shell: fn(Option<i32>, u32) -> bool,
-    /// When each child's tray last said Vesper's lock screen was showing.
-    lock_screen_seen: Mutex<HashMap<u32, Instant>>,
+    /// The logind session whose desktop shell started a command, if it can be told.
+    pub tray_session: fn(Option<i32>, u32) -> Option<String>,
+    /// When each child's tray last said Vesper's lock screen was showing, and from which session.
+    lock_screen_seen: Mutex<HashMap<u32, (Instant, Option<String>)>>,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
     pub linger_dir: PathBuf,
     /// The account name for a user number on this computer.
@@ -318,6 +320,7 @@ impl DaemonState {
             allowed_parents: Vec::new(),
             is_omarchy: std::path::Path::new("/usr/share/omarchy/bin/omarchy-update").exists(),
             started_by_shell: started_by_desktop_shell,
+            tray_session: desktop_shell_session,
             lock_screen_seen: Mutex::new(HashMap::new()),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
@@ -442,7 +445,7 @@ impl DaemonState {
             gs.deadline -= by;
             gs.lock_attempted_at = gs.lock_attempted_at.map(|t| t - by);
         }
-        if let Some(t) = self.lock_screen_seen.lock().expect("lock screen lock").get_mut(&child_uid) {
+        if let Some((t, _)) = self.lock_screen_seen.lock().expect("lock screen lock").get_mut(&child_uid) {
             *t -= by;
         }
     }
@@ -1679,7 +1682,8 @@ impl DaemonState {
         if !(self.started_by_shell)(peer.pid, peer.uid) {
             return Response::err(ErrorCode::Forbidden, "only Vesper's tray can report this");
         }
-        self.lock_screen_seen.lock().expect("lock screen lock").insert(child.uid, Instant::now());
+        let session = (self.tray_session)(peer.pid, peer.uid);
+        self.lock_screen_seen.lock().expect("lock screen lock").insert(child.uid, (Instant::now(), session));
         if let Err(e) = self.lock_store().note_tray_confirms_lock(child.uid) {
             return db_err(e);
         }
@@ -4617,7 +4621,9 @@ impl DaemonState {
     ) {
         let delta_secs = clamp_tick_delta(elapsed, self.max_tick_secs);
         let mut by_uid: HashMap<u32, SessionInfo> = HashMap::new();
+        let mut ids_by_uid: HashMap<u32, Vec<String>> = HashMap::new();
         for s in provider.list_sessions() {
+            ids_by_uid.entry(s.uid).or_default().push(s.id.clone());
             // One in use comes first. Between those, one on the screen beats a terminal without a seat, such as
             // SSH, whatever order they are listed in.
             let rank = |s: &SessionInfo| (s.active && !s.locked, s.on_screen);
@@ -4746,7 +4752,12 @@ impl DaemonState {
                 // On Omarchy, Vesper's lock screen is the only lock. If it stays away, the session ends. Only a
                 // child whose tray has confirmed before can be logged out, so an older tray never causes it.
                 // A lock screen left showing on the desktop says nothing about a text console the child switched to.
-                let seen = if s.text_console { None } else { self.lock_screen_seen.lock().expect("lock screen lock").get(&child.uid).copied() };
+                // When the tray's session is one of the child's, a report also counts only while that session is
+                // the one in use, so a text console that claims a desktop's type isn't kept either.
+                let seen = self.lock_screen_seen.lock().expect("lock screen lock").get(&child.uid).cloned().and_then(|(t, tray)| {
+                    let theirs = tray.filter(|id| ids_by_uid.get(&child.uid).is_some_and(|ids| ids.contains(id)));
+                    (!s.text_console && theirs.is_none_or(|id| id == s.id)).then_some(t)
+                });
                 let lock_screen_missing = grace_ended_at.is_some_and(|ended| {
                     let since = seen.map_or(ended, |t| t.max(ended));
                     now_mono.saturating_duration_since(since) >= Duration::from_secs(LOCK_SCREEN_MISSING_SECS)
