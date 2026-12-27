@@ -24,7 +24,16 @@ pub fn login_gate_files(pam_dir: &Path) -> Vec<PathBuf> {
         .find(|files| !files.is_empty())
         .unwrap_or_default();
     files.extend(present(&["greetd"]));
+    // Omarchy's sign-in includes greetd's `auth` lines, and the gate with them. Its file is changed only if that ever
+    // ends, because pacman stops updating a config file that was changed.
+    files.extend(present(&["omarchy-login"]).into_iter().filter(|f| has_login_gate(f) || !includes_greetd_auth(f)));
     files
+}
+
+fn includes_greetd_auth(pam_file: &Path) -> bool {
+    std::fs::read_to_string(pam_file).is_ok_and(|raw| {
+        raw.lines().any(|l| matches!(l.split_whitespace().collect::<Vec<_>>()[..], ["auth", "include" | "substack", "greetd", ..]))
+    })
 }
 
 /// Ends each line of the login gate in a PAM file.

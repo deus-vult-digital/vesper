@@ -2619,7 +2619,7 @@ fn set_login_gate(pam_file: &Path, backup_dir: &Path, enable: bool) -> Result<Op
             "account requisite pam_deny.so",
         ];
         const GREETD_GATE: [&str; 1] = ["auth requisite pam_listfile.so item=user sense=deny file=/run/vesper/no-login onerr=succeed quiet"];
-        let (kind, gate) = if pam_file.ends_with("greetd") { ("auth", &GREETD_GATE[..]) } else { ("account", &GATE[..]) };
+        let (kind, gate) = if pam_file.ends_with("greetd") || pam_file.ends_with("omarchy-login") { ("auth", &GREETD_GATE[..]) } else { ("account", &GATE[..]) };
         // It comes before every other line of its kind: Debian's pam_unix line skips the line after it. Above
         // this comment, Debian's own tool keeps the gate and still updates the rest of the file.
         let is_start = |l: &String| l.starts_with("# here are the per-package modules") || l.trim_start().trim_start_matches('-').starts_with(kind);
@@ -2809,6 +2809,22 @@ mod tests {
         assert!(gated.len() == 1 && gated[0].starts_with("auth requisite pam_listfile.so") && gated[0].contains("onerr=succeed"), "{gated:?}");
         set(&greetd, false);
         assert_eq!(std::fs::read_to_string(&greetd).unwrap(), plain);
+
+        // Omarchy's sign-in file is left alone while it includes greetd's lines, and gets its own line without them.
+        let omarchy = pam_dir.join("omarchy-login");
+        std::fs::write(&omarchy, "auth      include      greetd\naccount   include      greetd\n").unwrap();
+        assert!(!login_gate_files(&pam_dir).contains(&omarchy));
+        let changed = "auth      include      system-login\naccount   include      greetd\n";
+        std::fs::write(&omarchy, changed).unwrap();
+        assert!(login_gate_files(&pam_dir).contains(&omarchy));
+        set(&omarchy, true);
+        assert!(std::fs::read_to_string(&omarchy).unwrap().starts_with("auth requisite pam_listfile.so"));
+        // It is still found, so it can be taken out, once the include is back.
+        let both = std::fs::read_to_string(&omarchy).unwrap().replace("system-login", "greetd");
+        std::fs::write(&omarchy, both).unwrap();
+        assert!(login_gate_files(&pam_dir).contains(&omarchy));
+        set(&omarchy, false);
+        assert!(!has_login_gate(&omarchy) && !login_gate_files(&pam_dir).contains(&omarchy));
         let _ = std::fs::remove_dir_all(&base);
     }
 
