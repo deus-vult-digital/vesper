@@ -53,7 +53,7 @@ adb install -r vesper-android-vX.Y.Z.apk
 adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver
 ```
 
-Open **Vesper** and tap **Scan Home Wi-Fi for Hub** (or paste **Tablet Pairing JSON** from **Setup → 01 · Kid's Computers**). In **Rules**, search for **Web Browsers** and click **Block** to suspend all browsers at the OS level while keeping approved apps like Mattermost online, and set a **Private DNS** hostname in **Rules → 04** for Tailscale-safe DNS filtering. Tablets share pooled screen time, Lock Task Mode bedtime locks with offline Parent PIN unlock, and silent self-updates ([ADB, factory-reset QR & setup guide](docs/ANDROID_SPOKE.md)).
+Open **Vesper** and tap **Scan Home Wi-Fi for Hub** (or paste **Tablet Pairing Text** from **Setup → 01 · Kid's Computers**). In **Rules**, search for **Web Browsers** and click **Block** to suspend all browsers at the OS level while keeping approved apps like Mattermost online, and set a **Private DNS** hostname in **Rules → 04** for Tailscale-safe DNS filtering. Tablets share pooled screen time, Lock Task Mode bedtime locks with offline Parent PIN unlock, and silent self-updates ([ADB, factory-reset QR & setup guide](docs/ANDROID_SPOKE.md)).
 
 ### 3. Phone access (optional)
 

@@ -226,15 +226,17 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    vesperctl sync status
    vesperctl sync unclaimed
    vesperctl sync remove <stale-device-id>
-   vesperctl sync rotate-token
+   vesperctl sync rotate-token                # cuts off only devices still on the household key
    vesperctl setup unpair [--keep-children]   # run on a Spoke to disconnect from Hub
    ```
+
+Computers and tablets that sync with their own key keep working after `rotate-token`, so remove a lost or stolen one with `vesperctl sync remove <device-id>` or **Remove** in **Setup → 01 · Kid's Computers**.
 
 Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
 ### Android Tablet Spokes (Device Owner DPC)
 
-Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Tablet Pairing JSON** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and block **Web Browsers** in **Rules**, and use **Private DNS** to filter the rest while approved internet apps like Mattermost stay online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
+Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Make Tablet Pairing Text** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and block **Web Browsers** in **Rules**, and use **Private DNS** to filter the rest while approved internet apps like Mattermost stay online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
 
 ## 8. Dedicated Headless Server Hub, Parent Desktop Access & Hub Migration
 
@@ -434,7 +436,7 @@ vesperctl ai harnesses [--json]
 | **Requests** | 1-tap approvals for more time, downtime bypass, and specific app/game unlock requests, plus active request cooldowns. |
 | **Rules** | **01 · Games, Apps & Websites** (one search box for limits and the shared Fun time, for one child or all of them), **02 · Daily Schedule & Bedtime** (daily budgets, Open Daytime, per-day overrides), **03 · Scheduled Focus Windows**, **04 · DNS & Browser Safety** (including tablet Private DNS), and **Copy Rules to Siblings**. |
 | **Activity** | Combined **All Children** 7-day screen-time chart, Apps & Games usage, Websites & Recent URLs, Audit Trail, per-child filter, and CSV export. |
-| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing JSON), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, parents' computers), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI** (one switch per child to use the model on a parent's computer). |
+| **Setup** | **01 · Kid's Computers** (Linux auto-discovery + Android Tablet Pairing Text), **02 · Household Accounts**, **03 · Access & Security** (PIN, LAN, Tailscale, parents' computers), **04 · System Maintenance**, **05 · Remote Screen Assist**, **06 · Alerts** (ntfy/webhook + quiet hours), **07 · Advanced** (Co-Guardians, reward presets, PAM gate, JSON backup/restore, Hub migration & Spoke cutover), and **08 · Local AI** (one switch per child to use the model on a parent's computer). |
 
 ### CLI Reference (`vesperctl`)
 

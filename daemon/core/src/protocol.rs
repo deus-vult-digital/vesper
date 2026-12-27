@@ -1239,6 +1239,12 @@ pub fn supports_health_check(device_version: &str) -> bool {
     is_newer_semver(device_version, "0.18.3")
 }
 
+/// True when a device keeps the sync key a Hub sends it. Tablet apps up to 0.18.7 ignore it and keep
+/// syncing with the key they were paired with.
+pub fn keeps_offered_sync_key(platform: DevicePlatform, version: &str) -> bool {
+    platform == DevicePlatform::Linux || is_newer_semver(version, "0.18.7")
+}
+
 /// True when a fleet machine's installed Vesper version is strictly behind the target version.
 ///
 /// A machine already on (or ahead of) the latest release is never treated as behind merely

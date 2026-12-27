@@ -42,7 +42,7 @@ Verify it succeeded—Android prints `Success: Device owner set to package dev.d
 Open **Vesper** on the tablet and choose one of three pairing flows:
 
 - **Home Wi-Fi Auto-Discovery (6-Digit Code, recommended)**: enter the child username (optional), tap **Scan Home Wi-Fi for Hub** (discovers your Hub on UDP `8481`), click **Claim** in the Vesper Guardian Console (**Setup → 01 · Kid's Computers**), and either tap **Accept Here** on the tablet or enter the 6-digit code on the Hub.
-- **Tablet Pairing JSON (Tailscale or LAN)**: in the Guardian Console (**Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced) → Generate Manual Spoke Command**), click **Copy Tablet JSON**, paste it into **Paste Pairing JSON** on the tablet, and tap **Pair from JSON**.
+- **Tablet Pairing Text (Tailscale or LAN)**: in the Guardian Console (**Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**), enter the tablet's name and child, click **Make Tablet Pairing Text** and then **Copy Tablet Pairing Text**, paste it into **Paste Pairing JSON** on the tablet, and tap **Pair from JSON**. Each text makes a key for one tablet and must be used within 24 hours; make a new one for each tablet.
 - **Manual URL & Sync Token**: enter your Hub's Tailscale HTTPS URL (e.g. `https://your-hub.tailnet.ts.net:8443`) or LAN HTTP URL (`http://192.168.1.x:8480`), Sync Token, and Tablet Name, then tap **Connect Manually**. Cleartext `http://` is permitted only for RFC1918 LAN / `.local` addresses; Tailscale and public URLs require `https://`.
 
 ### 4. Bind the tablet to a child

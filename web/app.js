@@ -216,6 +216,9 @@
     openSections: {},
     showManualPairing: false,
     hubPairing: null,
+    tabletPairing: null,
+    tabletName: "kids-tablet",
+    tabletKid: "",
     createdGuardianToken: null,
     pairingMachineName: "kids-pc",
     pairingKidName: "",
@@ -532,11 +535,13 @@
     return act("POST", "/api/setup/tailscale", { https_port: p, disable: Boolean(disable) }, disable ? "Tailscale Serve disabled" : `Tailscale Serve active on :${p}`);
   });
 
-  async function enrollChildWithPreset(username, displayName, presetId) {
+  /** Enrolls a child. Given the computer the account was found on, also lets that computer manage them. */
+  async function enrollChildWithPreset(username, displayName, presetId, device) {
     const cleanUser = username.trim();
     if (!cleanUser) { showToast("Enter a Linux username"); return false; }
     try {
       await api("POST", "/api/kids", { username: cleanUser, display_name: (displayName || "").trim() || null });
+      if (device?.own_key) await api("POST", `/api/sync/devices/${enc(device.device_id)}/children`, { username: cleanUser });
       const preset = SCHEDULE_PRESETS.find((p) => p.id === presetId);
       if (preset) {
         const toWin = (s, e) => (preset.enforceHours === false || (s === "00:00" && e === "23:59")) ? [] : [{ start: `${s}:00`, end: `${e}:00` }];
@@ -1261,7 +1266,7 @@
         el("div", { class: "btn-row mt-10" },
           ...pairedUnenrolled.map(({ device, user }) =>
             btn(`+ Enroll ${user.display_name || user.username} (@${user.username} on ${device.device_name})`, "hot sm", () =>
-              enrollChildWithPreset(user.username, user.display_name || user.username, state.enrollPreset))
+              enrollChildWithPreset(user.username, user.display_name || user.username, state.enrollPreset, device))
           )
         )
       ));
@@ -3312,6 +3317,8 @@
       return `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub '${targetHub}' --token '${p.sync_token}' --name '${safeName}'${kidArgs}`;
     };
     const pairCodeEl = state.hubPairing ? el("code", null, buildSpokeOneLiner(state.hubPairing)) : null;
+    const tabletName = el("input", { type: "text", placeholder: "e.g. maya-tablet", value: state.tabletName || "kids-tablet" });
+    const tabletKid = el("input", { type: "text", placeholder: "e.g. maya", value: state.tabletKid });
     const syncPreview = () => {
       state.pairingMachineName = pairName.value; state.pairingKidName = pairKid.value;
       if (pairCodeEl && state.hubPairing) pairCodeEl.textContent = buildSpokeOneLiner(state.hubPairing);
@@ -3346,10 +3353,10 @@
           return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
             el("div", null, el("div", { class: "row-title" }, d.device_name),
               d.refused_at ? el("div", { class: "kid-sub", style: "color:var(--danger)" }, `Refused at ${fmtAuditTime(d.refused_at)}: ${d.refused_reason || "another computer syncs as this one"}`) : null,
-              d.unconfirmed_children?.length ? el("div", { class: "kid-sub" }, `Waiting for your OK: ${d.unconfirmed_children.map((n) => kids.find((k) => k.status.child.username === n)?.status.child.display_name || n).join(", ")}. Limits already apply here; usage, requests and unlocks from this computer wait until you allow them.`) : null,
+              d.unconfirmed_children?.length ? el("div", { class: "kid-sub" }, `Waiting for your OK: ${d.unconfirmed_children.map((n) => kids.find((k) => k.status.child.username === n)?.status.child.display_name || n).join(", ")}. Limits and screen time already count here; requests, unlocks and Time Bank use from this computer wait until you allow them.`) : null,
               el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.platform && d.platform !== "linux" ? ` · ${d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)}` : ""}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
             el("div", { class: "btn-row gap-6" },
-              ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset))),
+              ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset, d))),
               ...(d.unconfirmed_children || []).map((name) => {
                 const label = kids.find((k) => k.status.child.username === name)?.status.child.display_name || name;
                 return btn(`Allow ${label} here`, "hot sm", () => act("POST", `/api/sync/devices/${enc(d.device_id)}/children`, { username: name }, `${d.device_name} now manages ${label}`));
@@ -3391,6 +3398,7 @@
               })
             : null
         ),
+        sync.role === "hub" ? el("div", { class: "kid-sub mt-8" }, "Rotating the sync token cuts off only devices that still use it. Computers and tablets with their own key keep syncing, so use Remove next to a lost one.") : null,
         state.showManualPairing ? el("div", { class: "divider" },
           el("form", {
             onSubmit: (e) => {
@@ -3406,6 +3414,30 @@
           ),
           state.hubPairing ? el("div", { class: "mt-10" },
             el("div", { class: "code-line" }, pairCodeEl, btn("Copy", "sm", () => copyText(buildSpokeOneLiner(state.hubPairing), "Kid machine 1-liner copied")))
+          ) : null,
+          el("form", {
+            class: "divider",
+            onSubmit: (e) => {
+              e.preventDefault();
+              state.tabletName = tabletName.value.trim() || "kids-tablet";
+              state.tabletKid = tabletKid.value.trim();
+              const kids = /^[a-z_][a-z0-9_-]{0,31}$/.test(state.tabletKid) ? [state.tabletKid] : [];
+              act("POST", "/api/sync/pairing", { device_name: state.tabletName, kids }, "Tablet pairing text ready", { onSuccess: (res) => { state.tabletPairing = res.data?.payload || null; } });
+            },
+          },
+            el("div", { class: "kid-sub" }, "Android tablet: paste the pairing text into Paste Pairing JSON in the Vesper app, and run the ADB command once to make Vesper the Device Owner. Each text pairs one tablet and must be used within 24 hours."),
+            el("div", { class: "form-grid two mt-10" }, field("Tablet name", tabletName), field("Child Linux username", tabletKid)),
+            el("div", { class: "btn-row mt-10" }, submitBtn(state.tabletPairing ? "Make New Tablet Pairing Text" : "Make Tablet Pairing Text", "sm"))
+          ),
+          state.tabletPairing ? el("div", { class: "form-grid mt-10" },
+            codeLine(JSON.stringify({
+              vesper_pair: true,
+              hub_url: state.tabletPairing.hub_url || state.tabletPairing.lan_hub_url || "",
+              sync_token: state.tabletPairing.sync_token || "",
+              device_name: state.tabletName || "kids-tablet",
+              child_username: state.tabletKid || undefined,
+            }), "Tablet pairing text copied", "Copy Tablet Pairing Text"),
+            codeLine("adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver", "ADB Device Owner command copied", "Copy ADB Command")
           ) : null
         ) : null
       ) : null

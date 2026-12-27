@@ -1581,9 +1581,10 @@ fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, hb: &SyncHear
 
 /// Over an encrypted connection, the reply can carry the device's own key, which it uses from
 /// its next sync on. A device syncing with a printed key gets one every time until it uses one,
-/// bound to the printed key's children, so the printed key is worthless afterwards. A laptop
-/// still on the household key gets one bound to the children it reports enforcing. Tablets on
-/// the household key move once their app can fall back when a key is refused.
+/// bound to the printed key's children, so the printed key is worthless afterwards. Tablet apps up
+/// to 0.18.7 ignore the offer, so they get none and keep their printed key, which stays valid once
+/// used. A laptop still on the household key gets one bound to the children it reports enforcing.
+/// Tablets on the household key move once their app can fall back when a key is refused.
 fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller, encrypted: bool) -> (u16, Value) {
     let hb: SyncHeartbeatRequest = match parse_json(&req.body) {
         Ok(h) => h,
@@ -1596,7 +1597,7 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller,
     let device_name = hb.device_name.trim().to_string();
     let own_key_children = match caller {
         _ if !encrypted => None,
-        SyncCaller::DeviceKey(key) if key.expires_at.is_some() => Some(key.children.clone()),
+        SyncCaller::DeviceKey(key) if key.expires_at.is_some() && vesper_common::protocol::keeps_offered_sync_key(hb.platform, &hb.version) => Some(key.children.clone()),
         SyncCaller::SharedKey if hb.platform == DevicePlatform::Linux => {
             Some(hb.usage_today.iter().map(|u| u.username.clone()).collect::<Vec<_>>())
         }
@@ -1812,13 +1813,13 @@ mod tests {
         let admin = PeerIdentity::synthetic(0, "parent", true);
         assert!(matches!(hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }), Response::Ok { .. }));
         let shared = hub.effective_sync_token().expect("the household key");
-        let beat = |key: &str, device: &str, platform: &str, encrypted: bool| -> (u16, Option<String>) {
+        let beat_as = |key: &str, device: &str, platform: &str, version: &str, encrypted: bool| -> (u16, Option<String>) {
             let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
             let caller = match authorize_sync_headers(&headers, &hub) {
                 Ok(caller) => caller,
                 Err((status, _)) => return (status, None),
             };
-            let body = json!({ "device_id": device, "device_name": device, "version": "0.18.6", "platform": platform, "usage_today": [] });
+            let body = json!({ "device_id": device, "device_name": device, "version": version, "platform": platform, "usage_today": [] });
             let req = HttpRequest {
                 method: "POST".into(),
                 path: "/api/sync/heartbeat".into(),
@@ -1829,6 +1830,8 @@ mod tests {
             let (status, reply) = handle_sync_http(&req, &hub, &caller, encrypted);
             (status, reply.get("device_sync_key").and_then(Value::as_str).map(str::to_string))
         };
+        // Tablets after 0.18.7 keep a key they are offered.
+        let beat = |key: &str, device: &str, platform: &str, encrypted: bool| beat_as(key, device, platform, "0.18.8", encrypted);
         let sync = |key: &str, device: &str| beat(key, device, "linux", false).0;
 
         assert_eq!(sync(&shared, "laptop-z"), 403, "a device the Hub has never seen cannot join with the household key");
@@ -1884,6 +1887,15 @@ mod tests {
         assert_eq!(sync(&brief, "laptop-h"), 200);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(sync(&brief, "laptop-h"), 200);
+
+        // The released tablet app ignores offered keys. It is offered none, so the Hub doesn't pile
+        // up unused keys, and the printed key it paired with keeps working after its time.
+        let tablet = hub.issue_device_key(None, "Tablet J", &["maya".into()], Some(chrono::Duration::milliseconds(200))).unwrap();
+        assert_eq!(beat_as(&tablet, "tablet-j", "android", "0.18.7", true), (200, None));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for _ in 0..3 {
+            assert_eq!(beat_as(&tablet, "tablet-j", "android", "0.18.7", true), (200, None));
+        }
     }
 
     /// Two laptops set up before v0.18.2 with one hostname share an id. Once one moved to its own

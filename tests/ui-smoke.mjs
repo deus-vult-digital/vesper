@@ -100,7 +100,7 @@ function buildFixture() {
       role: 'hub', device_id: 'hub-desktop', device_name: 'Living Room Hub',
       redirect_hub_url: null,
       devices: [
-        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }, { username: 'maya', display_name: 'Maya' }], own_key: true, unconfirmed_children: ['maya'] },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }, { username: 'maya', display_name: 'Maya' }, { username: 'robin', display_name: 'Robin' }], own_key: true, unconfirmed_children: ['maya'] },
         { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }], own_key: true, refused_at: iso(2), refused_reason: 'another computer at 192.168.1.44 (accounts: maya) also syncs as this one, and rule changes no longer reach it. On that computer, unpair it from the Hub, restart it, and pair it again with a code.' },
         { device_id: 'leo-tablet', device_name: 'leo-tablet', role: 'spoke', platform: 'android', version: '0.11.1', last_seen: iso(3), online: true, gliff_ready: false, active_users: ['leo'], local_users: [{ username: 'leo', display_name: 'Leo' }] },
       ],
@@ -467,6 +467,9 @@ async function startMockServer() {
         return;
       } else if (segs[0] === 'api' && segs[1] === 'tokens' && segs[2] && req.method === 'DELETE') {
         overview.guardian_tokens = overview.guardian_tokens.filter((t) => t.id !== segs[2]);
+      } else if (segs[0] === 'api' && segs[1] === 'sync' && segs[2] === 'pairing' && req.method === 'POST') {
+        res.end(JSON.stringify({ ok: true, data: { payload: { hub_url: 'https://hub.family.ts.net:8443', lan_hub_url: 'http://192.168.1.10:8480', sync_token: `vsk_mock_setup_key_${++nextId}` } } }));
+        return;
       } else if (segs[0] === 'api' && segs[1] === 'sync' && segs[2] === 'redirect' && req.method === 'POST') {
         overview.sync.redirect_hub_url = body.new_hub_url || null;
       }
@@ -1274,9 +1277,19 @@ async function main() {
     assert.match(computers, /Waiting for your OK: Maya\./);
     assert.match(computers, /Refused at .*another computer at 192\.168\.1\.44 \(accounts: maya\) also syncs as this one.*pair it again with a code\./);
     assert.deepEqual(await submit('#sec-settings-computers', 'Allow Maya here'), [['POST /api/sync/devices/alex-laptop/children', { username: 'maya' }]]);
+    assert.match(computers, /Rotating the sync token cuts off only devices that still use it\..*use Remove next to a lost one\./);
+    const enrolled = await submit('#sec-settings-computers', '+ Enroll Robin');
+    assert.deepEqual(enrolled.slice(0, 2), [['POST /api/kids', { username: 'robin', display_name: 'Robin' }], ['POST /api/sync/devices/alex-laptop/children', { username: 'robin' }]], 'enrolling on a computer also allows the child there');
     await submit('#sec-settings-computers', 'Manual 1-Line Command (Advanced)');
     await fill('#sec-settings-computers form', { "Kid's machine name": 'study-pc', 'Child Linux username': 'alex, sam' });
     assert.deepEqual(await submit('#sec-settings-computers', 'Generate Manual Spoke Command'), [['POST /api/sync/pairing', { device_name: 'study-pc', kids: ['alex', 'sam'] }]]);
+    await fill('#sec-settings-computers form.divider', { 'Tablet name': 'maya-tablet', 'Child Linux username': 'maya' });
+    assert.deepEqual(await submit('#sec-settings-computers', 'Make Tablet Pairing Text'), [['POST /api/sync/pairing', { device_name: 'maya-tablet', kids: ['maya'] }]]);
+    const tablet = await cdp.eval(`document.querySelector('#sec-settings-computers').textContent`);
+    const pairingText = JSON.parse(tablet.match(/\{"vesper_pair".*?\}/)[0]);
+    assert.deepEqual(pairingText, { vesper_pair: true, hub_url: 'https://hub.family.ts.net:8443', sync_token: pairingText.sync_token, device_name: 'maya-tablet', child_username: 'maya' });
+    assert.match(pairingText.sync_token, /^vsk_mock_setup_key_/);
+    assert.match(tablet, /adb shell dpm set-device-owner dev\.deusvult\.vesper\/\.dpc\.VesperAdminReceiver/);
     await submit('#sec-settings-computers', 'Hide Manual 1-Line Command');
     for (const [scope, label, confirm, request] of [
       ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
