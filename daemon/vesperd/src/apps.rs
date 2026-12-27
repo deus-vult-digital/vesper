@@ -14,45 +14,22 @@ const MAX_CMDLINE_BYTES: usize = 16 * 1024;
 /// Plumbing / desktop-host / shell / coreutils / launcher-helper processes that should never be
 /// tracked as standalone user apps.
 const IGNORED_INFRA_BINARIES: &[&str] = &[
-    "systemd", "sd-pam", "dbus-daemon", "dbus-broker", "dbus-broker-launch", "dbus-monitor", "gdbus",
-    "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio",
-    "hyprland", "Hyprland", "hypridle", "hyprlock", "hyprpaper", "hyprsunset", "hyprpolkitagent",
-    "hyprpicker", "hyprshot", "quickshell", "qs", "waybar", "mako", "dunst", "swaybg", "swayidle",
-    "swaylock", "swaync", "swaync-client", "swayosd-server", "swayosd-client",
-    "swayosd-libinput-backend", "swww", "swww-daemon", "awww", "awww-daemon",
-    "walker", "elephant", "rofi", "wofi", "fuzzel", "tofi", "bemenu", "dmenu",
-    "eww", "ags", "astal", "caelestia", "dms", "vicinae", "ulauncher",
-    "cliphist", "wl-copy", "wl-paste", "wl-clip-persist", "wlsunset", "gammastep", "redshift",
-    "kanshi", "shikane", "slurp", "grim", "wayfreeze", "udiskie", "herdr", "ttfx",
-    "uwsm", "uwsm-app", "xdg-terminal-exec", "foot-server", "wezterm-mux-server",
-    "tmux", "zellij", "screen",
-    "xdg-desktop-portal", "xdg-desktop-portal-hyprland", "xdg-desktop-portal-gtk",
-    "xdg-desktop-portal-kde", "xdg-desktop-portal-wlr", "xdg-document-portal",
-    "xdg-permission-store", "xdg-dbus-proxy",
-    "gvfsd", "gvfsd-fuse", "gvfsd-metadata", "gvfsd-trash", "gvfsd-network", "gvfsd-dnssd",
-    "at-spi-bus-launcher", "at-spi2-registryd", "polkit-agent",
-    "polkit-gnome-authentication-agent-1", "polkit-kde-authentication-agent-1",
-    "ssh-agent", "gpg-agent", "pinentry", "dirmngr", "scdaemon", "keyboxd",
-    "dconf-service", "gnome-keyring-daemon", "kwalletd5", "kwalletd6", "kded5", "kded6",
-    "kglobalacceld", "kactivitymanagerd", "xembedsniproxy", "gmenudbusmenuproxy",
-    "obexd", "mpris-proxy", "fcitx5", "fcitx", "bt-agent", "blueman-applet", "blueman-tray",
-    "nm-applet", "fusermount", "fusermount3", "revokefs-fuse", "fuse-overlayfs",
-    "p11-kit-server", "inotifywait",
-    "chrome_crashpad_handler", "chrome-sandbox", "nacl_helper", "nacl_helper_bootstrap",
-    "zypak-helper", "zypak-sandbox",
-    "bwrap", "slirp4netns", "pasta", "flatpak-session-helper", "flatpak-portal",
-    "flatpak-dbus-proxy", "flatpak-spawn",
-    "steamwebhelper", "steamerrorreporter", "steam-runtime-launcher-service",
-    "steam-runtime-supervisor", "pressure-vessel-adverb", "pressure-vessel-wrap",
-    "pv-adverb", "srt-bwrap", "fossilize_replay", "gamemoded", "gamemoderun", "mangohud",
-    "wineserver", "umu-run",
-    "bash", "sh", "dash", "zsh", "fish", "cat", "sleep", "grep", "rg", "awk", "sed", "find", "fd",
-    "xargs", "tee", "tail", "head", "env", "timeout", "socat", "jq", "curl", "wget", "git", "ssh",
-    "sshd", "rsync", "tar", "gzip", "zstd", "python", "python3", "node", "perl", "ruby", "java",
-    "dbus-launch", "xwayland", "Xwayland",
-    "btop", "htop", "nvtop", "wiremix", "impala", "bluetui", "fastfetch", "alsamixer", "pulsemixer",
-    "nmtui", "nvim", "vim", "vi", "nano",
-    "vesperctl", "vesperd", "vesper-pam-check", "vesper-console", "vesper-remote-gliff",
+    "systemd", "sd-pam", "gdbus", "wireplumber", "pulseaudio", "quickshell", "qs", "waybar", "mako",
+    "dunst", "swaybg", "swayidle", "swaylock", "swww", "swww-daemon", "awww", "awww-daemon", "walker",
+    "elephant", "rofi", "wofi", "fuzzel", "tofi", "bemenu", "dmenu", "eww", "ags", "astal", "caelestia",
+    "dms", "vicinae", "ulauncher", "cliphist", "wlsunset", "gammastep", "redshift", "kanshi", "shikane",
+    "slurp", "grim", "wayfreeze", "udiskie", "herdr", "ttfx", "foot-server", "wezterm-mux-server", "tmux",
+    "zellij", "screen", "ssh-agent", "gpg-agent", "pinentry", "dirmngr", "scdaemon", "keyboxd",
+    "dconf-service", "kded5", "kded6", "kglobalacceld", "kactivitymanagerd", "xembedsniproxy",
+    "gmenudbusmenuproxy", "obexd", "mpris-proxy", "bt-agent", "blueman-applet", "blueman-tray", "nm-applet",
+    "revokefs-fuse", "fuse-overlayfs", "p11-kit-server", "inotifywait", "chrome-sandbox", "nacl_helper",
+    "nacl_helper_bootstrap", "zypak-helper", "zypak-sandbox", "bwrap", "slirp4netns", "pasta",
+    "steamwebhelper", "steamerrorreporter", "pv-adverb", "srt-bwrap", "fossilize_replay", "gamemoded",
+    "gamemoderun", "mangohud", "wineserver", "umu-run", "bash", "sh", "dash", "zsh", "fish", "cat", "sleep",
+    "grep", "rg", "awk", "sed", "find", "fd", "xargs", "tee", "tail", "head", "env", "timeout", "socat",
+    "jq", "curl", "wget", "git", "ssh", "sshd", "rsync", "tar", "gzip", "zstd", "python", "python3", "node",
+    "perl", "ruby", "java", "xwayland", "btop", "htop", "nvtop", "wiremix", "impala", "bluetui",
+    "fastfetch", "alsamixer", "pulsemixer", "nmtui", "nvim", "vim", "vi", "nano", "vesperctl", "vesperd",
     "gliff", "gliff-server", "tailscaled", "tailscale",
 ];
 
@@ -91,133 +68,118 @@ pub const ONE_TIME_STALE_APP_KEYS: &[&str] = &[
     "bin:wine-preloader",
 ];
 
-const GAME_BINARIES: &[&str] = &[
-    "steam",
-    "gamescope",
-    "lutris",
-    "heroic",
-    "prismlauncher",
-    "minecraft-launcher",
-    "minecraft",
-    "modrinth-app",
-    "atlauncher",
-    "polymc",
-    "multimc",
-    "retroarch",
-    "bottles",
-    "sober",
-    "vinegar",
-    "minetest",
-    "luanti",
-    "itch",
-    "supertuxkart",
-    "supertux2",
-    "pyrogenesis",
-    "0ad",
-    "wesnoth",
-    "openttd",
-    "xonotic-glx",
-    "xonotic-sdl",
-    "veloren-voxygen",
-    "dolphin-emu",
-    "pcsx2-qt",
-    "pcsx2",
-    "rpcs3",
-    "ryujinx",
-    "duckstation-qt",
-    "melonds",
-    "mgba-qt",
-    "ppsspp",
-    "ppssppsdl",
-    "scummvm",
-    "dosbox",
-    "dosbox-x",
-    "gzdoom",
-    "openmw",
-    "hedgewars",
-    "ddnet",
-    "teeworlds",
-    "factorio",
-    "terraria",
-    "celeste",
-    "hollow_knight",
-    "stardewvalley",
-    "mindustry",
-    "cataclysm-tiles",
-    "warzone2100",
-    "freeciv-gtk3",
-    "freeciv-qt",
-    "widelands",
-    "endless-sky",
-    "unciv",
-    "frozen-bubble",
-];
-
-const BROWSER_BINARIES: &[&str] = &[
-    "firefox",
-    "firefox-esr",
-    "firefox-bin",
-    "brave",
-    "brave-browser",
-    "brave-origin",
-    "brave-origin-beta",
-    "brave-origin-nightly",
-    "chromium",
-    "chrome",
-    "google-chrome",
-    "google-chrome-stable",
-    "vivaldi-bin",
-    "vivaldi-stable",
-    "zen-bin",
-    "zen",
-    "librewolf",
-    "librewolf-bin",
-    "epiphany",
-    "helium",
-    "helium-browser",
-    "microsoft-edge",
-    "msedge",
-    "floorp",
-    "floorp-bin",
-    "waterfox",
-    "waterfox-bin",
-    "opera",
-    "tor-browser",
-];
-
-const TERMINAL_BINARIES: &[&str] = &[
-    "alacritty",
-    "ghostty",
-    "kitty",
-    "foot",
-    "footclient",
-    "wezterm-gui",
-    "wezterm",
-    "konsole",
-    "gnome-terminal",
-];
-
-const CHAT_BINARIES: &[&str] = &[
-    "discord",
-    "discord-canary",
-    "discord-ptb",
-    "vesktop",
-    "armcord",
-    "legcord",
-    "webcord",
-    "equibop",
-    "signal-desktop",
-    "telegram-desktop",
-    "element-desktop",
-    "slack",
-    "ferdium",
-    "beeper",
-    "zapzap",
-    "cinny",
-    "fractal",
-    "nheko",
-    "halloy",
-    "hexchat",
+/// Programs Vesper knows: category, label and names. Either of the first two can be empty.
+const KNOWN_PROGRAMS: &[(&str, &str, &[&str])] = &[
+    ("games", "Steam", &["steam"]),
+    ("games", "Lutris", &["lutris"]),
+    ("games", "Heroic Games Launcher", &["heroic"]),
+    ("games", "Prism Launcher", &["prismlauncher"]),
+    ("games", "Minecraft Launcher", &["minecraft-launcher"]),
+    ("games", "Minecraft", &["minecraft"]),
+    ("games", "Modrinth App", &["modrinth-app"]),
+    ("games", "ATLauncher", &["atlauncher"]),
+    ("games", "PolyMC", &["polymc"]),
+    ("games", "MultiMC", &["multimc"]),
+    ("games", "RetroArch", &["retroarch"]),
+    ("games", "Bottles", &["bottles"]),
+    ("games", "Sober", &["sober"]),
+    ("games", "Vinegar", &["vinegar"]),
+    ("games", "Luanti", &["minetest", "luanti"]),
+    ("games", "SuperTuxKart", &["supertuxkart"]),
+    ("games", "SuperTux", &["supertux2"]),
+    ("games", "0 A.D.", &["0ad", "pyrogenesis"]),
+    ("games", "Battle for Wesnoth", &["wesnoth"]),
+    ("games", "OpenTTD", &["openttd"]),
+    ("games", "Dolphin Emulator", &["dolphin-emu"]),
+    ("games", "PCSX2", &["pcsx2", "pcsx2-qt"]),
+    ("games", "RPCS3", &["rpcs3"]),
+    ("games", "Ryujinx", &["ryujinx"]),
+    ("games", "DuckStation", &["duckstation-qt"]),
+    ("games", "melonDS", &["melonds"]),
+    ("games", "mGBA", &["mgba-qt"]),
+    ("games", "PPSSPP", &["ppsspp", "ppssppsdl"]),
+    ("games", "ScummVM", &["scummvm"]),
+    ("games", "DOSBox", &["dosbox", "dosbox-x"]),
+    ("games", "GZDoom", &["gzdoom"]),
+    ("games", "OpenMW", &["openmw"]),
+    ("games", "Mindustry", &["mindustry"]),
+    ("games", "Veloren", &["veloren-voxygen"]),
+    ("games", "Xonotic", &["xonotic-glx", "xonotic-sdl"]),
+    ("games", "DDNet", &["ddnet"]),
+    ("games", "Hedgewars", &["hedgewars"]),
+    ("games", "", &["gamescope", "itch", "teeworlds", "factorio", "terraria", "celeste", "hollow_knight"]),
+    ("games", "", &["stardewvalley", "cataclysm-tiles", "warzone2100", "freeciv-gtk3", "freeciv-qt", "widelands", "endless-sky"]),
+    ("games", "", &["unciv", "frozen-bubble"]),
+    ("browsers", "Brave", &["brave", "brave-browser"]),
+    ("browsers", "Brave Origin", &["brave-origin", "brave-origin-beta", "brave-origin-nightly"]),
+    ("browsers", "Chromium", &["chromium"]),
+    ("browsers", "Google Chrome", &["chrome", "google-chrome", "google-chrome-stable"]),
+    ("browsers", "Firefox", &["firefox", "firefox-esr", "firefox-bin"]),
+    ("browsers", "Zen Browser", &["zen-bin", "zen"]),
+    ("browsers", "LibreWolf", &["librewolf", "librewolf-bin"]),
+    ("browsers", "Vivaldi", &["vivaldi-bin", "vivaldi-stable"]),
+    ("browsers", "GNOME Web", &["epiphany"]),
+    ("browsers", "Helium", &["helium", "helium-browser"]),
+    ("browsers", "Microsoft Edge", &["microsoft-edge", "msedge"]),
+    ("browsers", "Floorp", &["floorp", "floorp-bin"]),
+    ("browsers", "Waterfox", &["waterfox", "waterfox-bin"]),
+    ("browsers", "Opera", &["opera"]),
+    ("browsers", "Tor Browser", &["tor-browser"]),
+    ("terminals", "Alacritty", &["alacritty"]),
+    ("terminals", "Ghostty", &["ghostty"]),
+    ("terminals", "Kitty", &["kitty"]),
+    ("terminals", "Foot", &["foot", "footclient"]),
+    ("terminals", "WezTerm", &["wezterm-gui", "wezterm"]),
+    ("terminals", "Konsole", &["konsole"]),
+    ("terminals", "GNOME Terminal", &["gnome-terminal"]),
+    ("chat", "Discord", &["discord", "discord-canary", "discord-ptb", "vesktop"]),
+    ("chat", "ArmCord", &["armcord"]),
+    ("chat", "Legcord", &["legcord"]),
+    ("chat", "WebCord", &["webcord"]),
+    ("chat", "Equibop", &["equibop"]),
+    ("chat", "Signal", &["signal-desktop"]),
+    ("chat", "Telegram", &["telegram-desktop"]),
+    ("chat", "Element", &["element-desktop"]),
+    ("chat", "Slack", &["slack"]),
+    ("chat", "Ferdium", &["ferdium"]),
+    ("chat", "Beeper", &["beeper"]),
+    ("chat", "WhatsApp", &["zapzap"]),
+    ("chat", "", &["cinny", "fractal", "nheko", "halloy", "hexchat"]),
+    ("", "LibreOffice", &["soffice.bin", "libreoffice"]),
+    ("", "Obsidian", &["obsidian"]),
+    ("", "Spotify", &["spotify"]),
+    ("", "VLC", &["vlc"]),
+    ("", "mpv", &["mpv"]),
+    ("", "OBS Studio", &["obs"]),
+    ("", "Kdenlive", &["kdenlive"]),
+    ("", "Audacity", &["audacity"]),
+    ("", "Blender", &["blender"]),
+    ("", "Krita", &["krita"]),
+    ("", "GIMP", &["gimp", "gimp-2.10", "gimp-3.0"]),
+    ("", "Inkscape", &["inkscape"]),
+    ("", "Godot", &["godot", "godot4"]),
+    ("", "VS Code", &["code", "code-oss"]),
+    ("", "VSCodium", &["codium", "vscodium"]),
+    ("", "Zed", &["zed", "zed-editor"]),
+    ("", "Files", &["nautilus"]),
+    ("", "Dolphin", &["dolphin"]),
+    ("", "Thunar", &["thunar"]),
+    ("", "Omacalc", &["omacalc"]),
+    ("", "Calculator", &["gnome-calculator"]),
+    ("", "Anki", &["anki"]),
+    ("", "Calibre", &["calibre"]),
+    ("", "Thonny", &["thonny"]),
+    ("", "Mu Editor", &["mu-editor"]),
+    ("", "FreeTube", &["freetube"]),
+    ("", "TurboWarp", &["turbowarp"]),
+    ("", "Scratch", &["scratch"]),
+    ("", "LocalSend", &["localsend", "localsend_app"]),
+    ("", "Thunderbird", &["thunderbird"]),
+    ("", "Zoom", &["zoom"]),
+    ("", "Stellarium", &["stellarium"]),
+    ("", "GCompris", &["gcompris-qt"]),
+    ("", "Tux Paint", &["tuxpaint"]),
+    ("", "Tensaku", &["tensaku"]),
 ];
 
 /// Windows / Wine OS and launcher helper executables that must not be tracked as standalone games
@@ -781,7 +743,7 @@ pub fn parse_proc_process(
 }
 
 fn is_ignored_terminal_invocation(lower_bin: &str, args: &[String], desktop_id: Option<&str>) -> bool {
-    if !TERMINAL_BINARIES.contains(&lower_bin) {
+    if !is_terminal(lower_bin) {
         return false;
     }
     if let Some(desk) = desktop_id {
@@ -1153,7 +1115,8 @@ fn normalize_electron_segment(seg: &str) -> String {
 fn is_inheritable_launcher_desktop_id(desk: &str) -> bool {
     let low = desk.trim().trim_end_matches(".desktop").to_ascii_lowercase();
     let tail = low.rsplit('.').next().unwrap_or(&low);
-    TERMINAL_BINARIES.iter().any(|t| *t == tail || *t == low)
+    is_terminal(tail)
+        || is_terminal(&low)
         || matches!(
             tail,
             "walker" | "rofi" | "wofi" | "fuzzel" | "quickshell" | "steam" | "lutris" | "heroic" | "hgl"
@@ -1169,6 +1132,14 @@ fn desktop_matches_bin(desk: &str, bin: &str) -> bool {
     dl == bl || tail == bl || (tail == "footclient" && bl == "foot")
 }
 
+/// Starts of names of further plumbing that is never a user app.
+const IGNORED_INFRA_PREFIXES: &[&str] = &[
+    "gvfs", "dbus-", "xdg-", "at-spi", "fcitx", "ibus-", "fusermount", "gnome-keyring", "hypr", "omarchy-",
+    "wl-", "systemd-", "polkit", "pipewire", "kworker", "gsd-", "goa-", "evolution-", "tracker-miner",
+    "localsearch", "tinysparql", "pinentry-", "flatpak-", "pressure-vessel", "steam-runtime", "swayosd",
+    "swaync", "kwallet", "uwsm", "elephant-", "vesper-",
+];
+
 pub fn is_ignored_infra(bin: &str) -> bool {
     let lower = bin.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -1180,39 +1151,16 @@ pub fn is_ignored_infra(bin: &str) -> bool {
     lower.ends_with("crashpad_handler")
         || lower.ends_with("crashpad-handler")
         || lower.ends_with("-crash-handler")
-        || lower.starts_with("gvfs")
-        || lower.starts_with("dbus-")
-        || lower.starts_with("xdg-")
-        || lower.starts_with("at-spi")
-        || lower.starts_with("fcitx")
-        || lower.starts_with("ibus-")
-        || lower.starts_with("fusermount")
-        || lower.starts_with("gnome-keyring")
-        || lower.starts_with("hypr")
-        || lower.starts_with("omarchy-")
-        || lower.starts_with("wl-")
-        || lower.starts_with("systemd-")
-        || lower.starts_with("polkit")
-        || lower.starts_with("pipewire")
-        || lower.starts_with("kworker")
-        || lower.starts_with("gsd-")
-        || lower.starts_with("goa-")
-        || lower.starts_with("evolution-")
-        || lower.starts_with("tracker-miner")
-        || lower.starts_with("localsearch")
-        || lower.starts_with("tinysparql")
-        || lower.starts_with("pinentry-")
-        || lower.starts_with("flatpak-")
-        || lower.starts_with("pressure-vessel")
-        || lower.starts_with("steam-runtime")
-        || lower.starts_with("swayosd")
-        || lower.starts_with("swaync")
-        || lower.starts_with("kwallet")
-        || lower.starts_with("uwsm")
-        || lower.starts_with("elephant-")
-        || lower.starts_with("vesper-")
+        || IGNORED_INFRA_PREFIXES.iter().any(|p| lower.starts_with(p))
         || is_python_interpreter(&lower)
 }
+
+/// Starts of `.desktop` names of further plumbing.
+const IGNORED_DESKTOP_PREFIXES: &[&str] = &[
+    "vesper-", "dev.deusvult.vesper", "omarchy-", "org.omarchy.", "hypr", "xdg-", "polkit", "gvfs", "fcitx",
+    "org.fcitx.", "ibus-", "blueman-", "swayosd", "swaync", "kbd-layout-viewer", "gcr-", "linguist",
+    "designer", "assistant", "qdbusviewer",
+];
 
 /// Returns true if a `.desktop` file stem belongs to OS/Omarchy/Vesper plumbing or a background
 /// server entry that must not be listed or tracked as a user-facing app.
@@ -1266,26 +1214,7 @@ pub fn is_ignored_desktop_id(stem: &str) -> bool {
     ) {
         return true;
     }
-    low.starts_with("vesper-")
-        || low.starts_with("dev.deusvult.vesper")
-        || low.starts_with("omarchy-")
-        || low.starts_with("org.omarchy.")
-        || low.starts_with("hypr")
-        || low.starts_with("xdg-")
-        || low.starts_with("polkit")
-        || low.starts_with("gvfs")
-        || low.starts_with("fcitx")
-        || low.starts_with("org.fcitx.")
-        || low.starts_with("ibus-")
-        || low.starts_with("blueman-")
-        || low.starts_with("swayosd")
-        || low.starts_with("swaync")
-        || low.starts_with("kbd-layout-viewer")
-        || low.starts_with("gcr-")
-        || low.starts_with("linguist")
-        || low.starts_with("designer")
-        || low.starts_with("assistant")
-        || low.starts_with("qdbusviewer")
+    IGNORED_DESKTOP_PREFIXES.iter().any(|p| low.starts_with(p))
 }
 
 /// Returns true if a persisted/synced `app_key` (e.g. `bin:walker`, `desktop:foot-server`)
@@ -1599,117 +1528,17 @@ pub fn friendly_app_label(
     app.app_label.clone()
 }
 
+fn known_program(lower_bin: &str) -> Option<&'static (&'static str, &'static str, &'static [&'static str])> {
+    KNOWN_PROGRAMS.iter().find(|(_, _, names)| names.contains(&lower_bin))
+}
+
+fn is_terminal(lower_bin: &str) -> bool {
+    known_program(lower_bin).is_some_and(|(category, _, _)| *category == "terminals")
+}
+
 pub fn friendly_binary_label(bin: &str) -> Option<String> {
-    let label = match bin.trim().to_ascii_lowercase().as_str() {
-        "brave" | "brave-browser" => "Brave",
-        "brave-origin" | "brave-origin-beta" | "brave-origin-nightly" => "Brave Origin",
-        "chromium" => "Chromium",
-        "chrome" | "google-chrome" | "google-chrome-stable" => "Google Chrome",
-        "firefox" | "firefox-esr" | "firefox-bin" => "Firefox",
-        "zen-bin" | "zen" => "Zen Browser",
-        "librewolf" | "librewolf-bin" => "LibreWolf",
-        "vivaldi-bin" | "vivaldi-stable" => "Vivaldi",
-        "epiphany" => "GNOME Web",
-        "helium" | "helium-browser" => "Helium",
-        "microsoft-edge" | "msedge" => "Microsoft Edge",
-        "floorp" | "floorp-bin" => "Floorp",
-        "waterfox" | "waterfox-bin" => "Waterfox",
-        "opera" => "Opera",
-        "tor-browser" => "Tor Browser",
-        "steam" => "Steam",
-        "lutris" => "Lutris",
-        "heroic" => "Heroic Games Launcher",
-        "prismlauncher" => "Prism Launcher",
-        "minecraft-launcher" => "Minecraft Launcher",
-        "minecraft" => "Minecraft",
-        "modrinth-app" => "Modrinth App",
-        "atlauncher" => "ATLauncher",
-        "polymc" => "PolyMC",
-        "multimc" => "MultiMC",
-        "retroarch" => "RetroArch",
-        "bottles" => "Bottles",
-        "sober" => "Sober",
-        "vinegar" => "Vinegar",
-        "minetest" | "luanti" => "Luanti",
-        "supertuxkart" => "SuperTuxKart",
-        "supertux2" => "SuperTux",
-        "0ad" | "pyrogenesis" => "0 A.D.",
-        "wesnoth" => "Battle for Wesnoth",
-        "openttd" => "OpenTTD",
-        "dolphin-emu" => "Dolphin Emulator",
-        "pcsx2" | "pcsx2-qt" => "PCSX2",
-        "rpcs3" => "RPCS3",
-        "ryujinx" => "Ryujinx",
-        "duckstation-qt" => "DuckStation",
-        "melonds" => "melonDS",
-        "mgba-qt" => "mGBA",
-        "ppsspp" | "ppssppsdl" => "PPSSPP",
-        "scummvm" => "ScummVM",
-        "dosbox" | "dosbox-x" => "DOSBox",
-        "gzdoom" => "GZDoom",
-        "openmw" => "OpenMW",
-        "mindustry" => "Mindustry",
-        "veloren-voxygen" => "Veloren",
-        "xonotic-glx" | "xonotic-sdl" => "Xonotic",
-        "ddnet" => "DDNet",
-        "hedgewars" => "Hedgewars",
-        "discord" | "discord-canary" | "discord-ptb" | "vesktop" => "Discord",
-        "armcord" => "ArmCord",
-        "legcord" => "Legcord",
-        "webcord" => "WebCord",
-        "equibop" => "Equibop",
-        "signal-desktop" => "Signal",
-        "telegram-desktop" => "Telegram",
-        "element-desktop" => "Element",
-        "slack" => "Slack",
-        "ferdium" => "Ferdium",
-        "beeper" => "Beeper",
-        "zapzap" => "WhatsApp",
-        "alacritty" => "Alacritty",
-        "ghostty" => "Ghostty",
-        "kitty" => "Kitty",
-        "foot" | "footclient" => "Foot",
-        "wezterm-gui" | "wezterm" => "WezTerm",
-        "konsole" => "Konsole",
-        "gnome-terminal" => "GNOME Terminal",
-        "soffice.bin" | "libreoffice" => "LibreOffice",
-        "obsidian" => "Obsidian",
-        "spotify" => "Spotify",
-        "vlc" => "VLC",
-        "mpv" => "mpv",
-        "obs" => "OBS Studio",
-        "kdenlive" => "Kdenlive",
-        "audacity" => "Audacity",
-        "blender" => "Blender",
-        "krita" => "Krita",
-        "gimp" | "gimp-2.10" | "gimp-3.0" => "GIMP",
-        "inkscape" => "Inkscape",
-        "godot" | "godot4" => "Godot",
-        "code" | "code-oss" => "VS Code",
-        "codium" | "vscodium" => "VSCodium",
-        "zed" | "zed-editor" => "Zed",
-        "nautilus" => "Files",
-        "dolphin" => "Dolphin",
-        "thunar" => "Thunar",
-        "omacalc" => "Omacalc",
-        "gnome-calculator" => "Calculator",
-        "anki" => "Anki",
-        "calibre" => "Calibre",
-        "thonny" => "Thonny",
-        "mu-editor" => "Mu Editor",
-        "freetube" => "FreeTube",
-        "turbowarp" => "TurboWarp",
-        "scratch" => "Scratch",
-        "localsend" | "localsend_app" => "LocalSend",
-        "thunderbird" => "Thunderbird",
-        "zoom" => "Zoom",
-        "stellarium" => "Stellarium",
-        "gcompris-qt" => "GCompris",
-        "tuxpaint" => "Tux Paint",
-        "tensaku" => "Tensaku",
-        _ => return None,
-    };
-    Some(label.to_string())
+    let (_, label, _) = known_program(&bin.trim().to_ascii_lowercase())?;
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 pub fn friendly_flatpak_fallback(fp: &str) -> String {
@@ -1834,17 +1663,10 @@ pub fn infer_category(
         return Some("games".to_string());
     }
     let lower = bin_name.to_ascii_lowercase();
-    if GAME_BINARIES.iter().any(|b| *b == lower) {
-        return Some("games".to_string());
-    }
-    if BROWSER_BINARIES.iter().any(|b| *b == lower) {
-        return Some("browsers".to_string());
-    }
-    if TERMINAL_BINARIES.iter().any(|b| *b == lower) {
-        return Some("terminals".to_string());
-    }
-    if CHAT_BINARIES.iter().any(|b| *b == lower) {
-        return Some("chat".to_string());
+    if let Some((category, _, _)) = known_program(&lower)
+        && !category.is_empty()
+    {
+        return Some(category.to_string());
     }
     if let Some(fp) = flatpak_id {
         let fp_low = fp.trim().to_ascii_lowercase();
@@ -1855,37 +1677,14 @@ pub fn infer_category(
             fp_low.as_str(),
             "com.valvesoftware.steam"
                 | "com.valvesoftware.steamlink"
-                | "net.lutris.lutris"
-                | "com.heroicgameslauncher.hgl"
-                | "org.prismlauncher.prismlauncher"
-                | "com.mojang.minecraft"
-                | "com.modrinth.modrinthapp"
-                | "com.atlauncher.atlauncher"
-                | "org.polymc.polymc"
-                | "org.multimc.multimc"
-                | "org.libretro.retroarch"
-                | "org.vinegarhq.sober"
-                | "org.vinegarhq.vinegar"
-                | "com.usebottles.bottles"
-                | "net.minetest.minetest"
-                | "org.luanti.luanti"
-                | "net.supertuxkart.supertuxkart"
-                | "org.supertuxproject.supertux"
                 | "com.play0ad.zeroad"
-                | "org.wesnoth.wesnoth"
-                | "org.openttd.openttd"
-                | "net.veloren.airshipper"
                 | "org.dolphinemu.dolphin-emu"
-                | "net.pcsx2.pcsx2"
-                | "net.rpcs3.rpcs3"
                 | "org.duckstation.duckstation"
                 | "io.mgba.mgba"
                 | "net.kuribo64.melonds"
                 | "org.ppsspp.ppsspp"
                 | "org.scummvm.scummvm"
                 | "io.itch.itch"
-                | "com.github.anuken.mindustry"
-                | "org.xonotic.xonotic"
                 | "org.hedgewars.hedgewars"
                 | "org.ddnet.ddnet"
                 | "io.github.shatteredpixel.shatteredpixeldungeon"
@@ -1925,24 +1724,9 @@ pub fn infer_category(
 
         if matches!(
             fp_low.as_str(),
-            "com.discordapp.discord"
-                | "com.discordapp.discordcanary"
-                | "com.discordapp.discordptb"
-                | "dev.vencord.vesktop"
-                | "xyz.armcord.armcord"
-                | "com.github.legcord.legcord"
-                | "io.github.spacingbat3.webcord"
-                | "io.github.equicord.equibop"
-                | "org.signal.signal"
-                | "org.telegram.desktop"
-                | "io.github.kukuruza.telegram"
+            "org.signal.signal"
                 | "im.riot.riot"
                 | "io.element.element"
-                | "com.slack.slack"
-                | "org.ferdium.ferdium"
-                | "com.beeper.beeper"
-                | "com.rtosta.zapzap"
-                | "io.github.mimbrero.whatsappdesktop"
         ) || has_seg(&[
             "discord",
             "discordapp",
@@ -1964,19 +1748,10 @@ pub fn infer_category(
 
         if matches!(
             fp_low.as_str(),
-            "com.brave.browser"
-                | "com.brave.origin"
-                | "org.mozilla.firefox"
-                | "org.chromium.chromium"
-                | "com.google.chrome"
-                | "com.vivaldi.vivaldi"
+            "com.google.chrome"
                 | "io.github.zen_browser.zen"
                 | "app.zen_browser.zen"
-                | "io.gitlab.librewolf_community"
-                | "org.gnome.epiphany"
                 | "com.microsoft.edge"
-                | "one.ablaze.floorp"
-                | "net.waterfox.waterfox"
                 | "com.opera.opera"
                 | "net.mullvad.mullvadbrowser"
                 | "net.imput.helium"
