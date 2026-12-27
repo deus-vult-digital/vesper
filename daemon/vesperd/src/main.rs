@@ -847,6 +847,21 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        for host in ["alex laptop", "alex;laptop", "-alex", "alex$laptop", "alex\nlaptop"] {
+            let body = serde_json::json!({ "device_id": "alex-laptop", "device_name": "Alex Laptop", "version": "0.18.15", "usage_today": [], "active_users": ["alex"], "ssh_host": host, "lan_ip": host });
+            handle_hub_heartbeat(&hub, serde_json::from_value(body).unwrap(), None).unwrap();
+            match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+                Response::Ok { data: ResponseData::Status { children, .. } } => assert_eq!((children[0].online, children[0].active_ssh_host.as_deref()), (true, None), "{host:?}"),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        // Devices paired earlier keep syncing under any ID they already have.
+        for id in ["alex-laptop-db23a8", "android-9774d56d682e", "alex's laptop"] {
+            let body = serde_json::json!({ "device_id": id, "device_name": "Alex Laptop", "version": "0.18.15", "usage_today": [] });
+            handle_hub_heartbeat(&hub, serde_json::from_value(body).unwrap(), None).unwrap();
+            assert!(hub.lock_store().is_sync_device(id).unwrap(), "{id}");
+            assert!(hub.lock_store().remove_sync_device(id).unwrap());
+        }
         match hub.handle_request(&admin, Request::DiscoverApps) {
             Response::Ok { data: ResponseData::InstalledApps { apps } } => {
                 let hades = apps.iter().find(|a| a.match_value == "1145350").expect("spoke Steam game");

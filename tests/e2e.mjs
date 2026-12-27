@@ -260,7 +260,7 @@ test("a kid's new laptop shows up on the Hub, and can decline a claim", async ()
   kid.ctl('sam', ['setup', 'join', HUB_URL]);
   const dev = await until('kid-pc to appear', waiting);
   assert.deepEqual(dev.candidate_users.map((c) => c.username).sort(), ['alex', 'leo']);
-  assert.match(hub.ctl('pat', ['sync', 'unclaimed']), /kid-pc/);
+  assert.match(hub.ctl('pat', ['sync', 'unclaimed']), process.env.VESPER_HUB_BIN ? /kid-pc/ : /^    Approve: vesperctl sync approve kid-pc\S* <6-digit-code>$/m);
 
   await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: ['alex'], prefer_lan: true });
   const first = await until('claim prompt', () => { const c = kid.json('sam', ['setup', 'pair-code']); return c.code && c.challenge_hub_name && c; });

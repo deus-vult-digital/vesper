@@ -32,6 +32,7 @@ Update the Hub and the children's computers to get these changes. Older Hubs, la
 
 ### Security
 - **Lock screens on GNOME, Cinnamon, Xfce and MATE (`vesperd`)**: screen time now keeps counting while these desktops show their lock screen, because Vesper can't confirm that the screen is really locked. Time a child spends away from a locked laptop counts. At a limit or bedtime Vesper still locks the screen, then leaves its lock screen alone for up to two minutes at a time so there's time to type a password. KDE and Hyprland work as before.
+- **Addresses, IDs and account names that computers report (`vesperd`, `vesperctl`)**: the Hub now checks them, and `vesperctl sync unclaimed` shows the command that approves a computer on its own line. Update the Hub to get this.
 
 ## [0.18.15] — 2026-12-27
 

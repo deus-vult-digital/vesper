@@ -2170,7 +2170,7 @@ fn print_human(data: &ResponseData) {
             println!("Discovered unclaimed computers ({}):", devices.len());
             for d in devices {
                 let users = if d.candidate_users.is_empty() { "none".into() } else { d.candidate_users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>().join(", ") };
-                println!("  {} ({}) | {} | {} {} | accounts: {users} | approve: vesperctl sync approve {} <6-digit-code>", d.hostname, d.device_id, if d.is_omarchy { "Omarchy" } else { d.distro.as_str() }, d.transport, d.address.as_deref().unwrap_or(""), d.device_id);
+                println!("  {} ({}) | {} | {} {} | accounts: {users}\n    Approve: vesperctl sync approve {} <6-digit-code>", d.hostname, d.device_id, if d.is_omarchy { "Omarchy" } else { d.distro.as_str() }, d.transport, d.address.as_deref().unwrap_or(""), d.device_id);
             }
         }
         ResponseData::PairingChallenged { device_id } => println!("Sent pairing challenge to '{device_id}'. Enter the 6-digit code shown on its screen OR click Accept on that PC."),

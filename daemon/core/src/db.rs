@@ -1454,8 +1454,8 @@ impl Store {
                     last_seen,
                     online: (now - last_seen).num_seconds() <= 120,
                     platform: DevicePlatform::parse_str(&platform_raw),
-                    ssh_host: r.get(6)?,
-                    lan_ip: r.get(7)?,
+                    ssh_host: r.get::<_, Option<String>>(6)?.filter(|h| is_plain_host(h)),
+                    lan_ip: r.get::<_, Option<String>>(7)?.filter(|h| is_plain_host(h)),
                     active_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
                     local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     gliff_ready: r.get::<_, i64>(10)? != 0,
@@ -2331,6 +2331,13 @@ fn row_to_web_visit(row: &Row<'_>) -> rusqlite::Result<WebVisitRecord> {
         browser: row.get(4)?,
         visited_at: parse_dt(&row.get::<_, String>(5)?),
     })
+}
+
+/// Whether a name or address that another computer reports is only that.
+pub fn is_plain_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
 fn merge_app_usage_rows(local: Vec<AppUsageDay>, remote: Vec<AppUsageDay>, limit: usize) -> Vec<AppUsageDay> {

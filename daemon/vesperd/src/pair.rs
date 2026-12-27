@@ -11,12 +11,13 @@ pub use vesper_common::crypto::{
     open_pairing_grant, seal_pairing_grant,
 };
 use vesper_common::crypto::generate_random_hex;
+use vesper_common::db::is_plain_host;
 pub use vesper_common::discovery::DISCOVERY_UDP_PORT;
 use vesper_common::discovery::{discover_lan_hubs_tcp, discover_lan_hubs_udp, discover_tailscale_hubs};
 pub use vesper_common::protocol::{
     PairAnnounceBody, PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, SealedGrant,
 };
-use vesper_common::protocol::{DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
+use vesper_common::protocol::{CandidateAccount, DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
 
 use crate::maint::probe_local_maint_status;
 use crate::setup::discover_spoke_accounts;
@@ -112,7 +113,7 @@ impl HubPairingRegistry {
 
     pub fn record_announcement(&mut self, body: PairAnnounceBody) -> Result<(bool, usize), String> {
         let device_id = body.device_id.trim();
-        if device_id.is_empty() || device_id.len() > 96 {
+        if device_id.len() > 96 || !is_plain_host(device_id) {
             return Err("invalid device_id".to_string());
         }
         let commitment = body.commitment.trim().to_string();
@@ -139,8 +140,16 @@ impl HubPairingRegistry {
                 _ => "manual",
             }
             .to_string(),
-            address: body.address,
-            candidate_users: body.candidate_users.into_iter().take(16).collect(),
+            address: body.address.filter(|a| is_plain_host(a)),
+            // Left out rather than shortened, which could turn one child's name into another's. On a tablet a parent
+            // types the name, so it need not be one that Linux allows.
+            candidate_users: body
+                .candidate_users
+                .into_iter()
+                .filter(|u| !u.username.trim().is_empty() && u.username.chars().count() <= 32 && !u.username.chars().any(char::is_control))
+                .map(|u| CandidateAccount { display_name: sanitize_label(&u.display_name, "", 64), ..u })
+                .take(16)
+                .collect(),
             first_seen: now,
             last_seen: now,
             attempts_remaining: MAX_CODE_ATTEMPTS,
@@ -735,7 +744,6 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vesper_common::protocol::CandidateAccount;
 
     #[test]
     fn seal_and_open_grant_authenticates_code_and_detects_tampering() {
@@ -890,6 +898,35 @@ mod tests {
         let (sealed, name, rem) = reg.accept_local("kid-pc-sec", &nonce, fresh_code, grant.clone()).expect("legit accept");
         assert_eq!((name.as_str(), rem), ("Alex Laptop", 0));
         assert_eq!(open_pairing_grant(&nonce, fresh_code, &sealed).expect("open"), grant);
+    }
+
+    #[test]
+    fn checks_ids_and_addresses_of_new_computers() {
+        let mut reg = HubPairingRegistry::default();
+        let mut announce = |device_id: &str, address: &str| {
+            let body = serde_json::json!({ "device_id": device_id, "hostname": "alex-laptop", "version": "0.18.15", "distro": "Arch Linux", "is_omarchy": true,
+                "transport": "lan", "address": address, "candidate_users": [], "nonce": "00112233445566778899aabbccddeeff", "commitment": "" });
+            reg.record_announcement(serde_json::from_value(body).unwrap()).map(|_| reg.list_unclaimed().into_iter().find(|d| d.device_id == device_id).unwrap().address)
+        };
+        // Laptops send their hostname, with six hex digits after it since v0.18.2, and tablets their Android ID.
+        let released = ["alex-laptop", "Alex-Laptop.home.arpa", "alex_pc", "7", "omarchy-host", "alex-laptop-db23a8", "android-9774d56d682e", "android-tablet"];
+        for id in released.map(String::from).into_iter().chain([format!("{}-db23a8", "a".repeat(64))]) {
+            assert_eq!(announce(&id, "192.168.1.8").unwrap().as_deref(), Some("192.168.1.8"), "{id}");
+        }
+        assert_eq!(announce("alex-pc", "alex;laptop").unwrap(), None);
+        for id in ["", "alex laptop", "alex;laptop", "-alex", "alex$laptop", "alex\nlaptop"] {
+            assert!(announce(id, "192.168.1.8").is_err(), "{id:?}");
+        }
+
+        let long = "a".repeat(33);
+        let names = ["alex", "alex.smith", "Zoë", "sam\nalex", "\u{1b}[2Ksam", "", " ", long.as_str(), &long[1..]];
+        let accounts: Vec<_> = names.iter().map(|n| serde_json::json!({ "username": n, "uid": 1001, "display_name": "Alex\nSmith" })).collect();
+        let body = serde_json::json!({ "device_id": "alex-tablet", "hostname": "alex-tablet", "version": "0.18.15", "distro": "android", "is_omarchy": false,
+            "transport": "lan", "address": null, "candidate_users": accounts, "nonce": "00112233445566778899aabbccddeeff", "commitment": "" });
+        reg.record_announcement(serde_json::from_value(body).unwrap()).unwrap();
+        let users = reg.list_unclaimed().into_iter().find(|d| d.device_id == "alex-tablet").unwrap().candidate_users;
+        assert_eq!(users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["alex", "alex.smith", "Zoë", &long[1..]]);
+        assert!(users.iter().all(|u| u.display_name == "AlexSmith"));
     }
 
     #[test]
