@@ -14,8 +14,11 @@ pub struct SessionInfo {
     pub active: bool,
     pub locked: bool,
     pub idle: bool,
-    /// A text console, where no lock screen can show.
+    /// A text console on this computer's screen, where no lock screen can show.
     pub text_console: bool,
+    /// Shown on this computer's screen: graphical, or on a seat. A terminal session without a seat, such as
+    /// SSH, isn't.
+    pub on_screen: bool,
 }
 
 pub trait SessionProvider: Send + Sync {
@@ -171,11 +174,15 @@ fn session_from_props(
     if !(matches!(session_type, "wayland" | "x11" | "tty") || on_user_seat) {
         return None;
     }
+    // SSH sessions are `tty` too, but have no seat.
+    let on_seat = !prop("Seat").is_empty();
+    let text_console = session_type == "tty" && on_seat;
     Some(SessionInfo {
         active: prop("Active") == "yes" || prop("State") == "active",
         locked: prop("LockedHint") == "yes" && locker_running(entry.uid),
         idle: prop("IdleHint") == "yes" && session_type == "tty",
-        text_console: session_type == "tty",
+        text_console,
+        on_screen: on_seat || matches!(session_type, "wayland" | "x11"),
         id: entry.session,
         uid: entry.uid,
         username: entry.user,
@@ -277,8 +284,22 @@ mod tests {
         let with_locker = session_from_props(entry(1001), &desktop, |uid| uid == 1001).unwrap();
         assert!(with_locker.locked, "a running lock screen confirms the lock flag");
 
-        let console = props(&[("Active", "yes"), ("Type", "tty"), ("IdleHint", "yes")]);
-        assert!(session_from_props(entry(1001), &console, |_| false).unwrap().idle, "logind works out tty idleness itself");
+        let console = props(&[("Active", "yes"), ("Type", "tty"), ("Seat", "seat0"), ("IdleHint", "yes")]);
+        let s = session_from_props(entry(1001), &console, |_| false).unwrap();
+        assert!(s.idle, "logind works out tty idleness itself");
+        assert!(s.text_console && s.on_screen);
+    }
+
+    #[test]
+    fn a_terminal_without_a_seat_is_not_on_the_screen() {
+        // SSH, also from this computer, where logind says it isn't remote.
+        for remote in ["yes", "no"] {
+            let ssh = props(&[("Active", "yes"), ("Type", "tty"), ("Remote", remote)]);
+            let s = session_from_props(entry(1001), &ssh, |_| false).unwrap();
+            assert!(!s.text_console && !s.on_screen, "Remote={remote}");
+        }
+        let desktop = props(&[("Active", "yes"), ("Type", "wayland")]);
+        assert!(session_from_props(entry(1001), &desktop, |_| false).unwrap().on_screen);
     }
 
     #[test]

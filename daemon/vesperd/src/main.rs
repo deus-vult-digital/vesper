@@ -311,7 +311,7 @@ mod tests {
     }
 
     fn active_session(id: &str, uid: u32, username: &str) -> SessionInfo {
-        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false, text_console: false }
+        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false, text_console: false, on_screen: true }
     }
 
     async fn raw_unix_http(sock: &Path, req: &str) -> String {
@@ -1285,7 +1285,7 @@ mod tests {
         // and a subsequent tick while over/at limit must accrue 0 active seconds.
         state.lock_store().record_usage(1001, today, 3590, 0).unwrap();
         let sess = FakeProvider::new(vec![SessionInfo {
-            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false, text_console: false,
+            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false, text_console: false, on_screen: true,
         }]);
         let procs = FakeProcessProvider::new(vec![]);
         let now_local = Local::now();
@@ -3552,6 +3552,66 @@ mod tests {
             if matches!(evt, Event::LockOverlay { .. }) { re_emitted += 1; }
         }
         assert_eq!(re_emitted, 1, "unlocking while still blocked should emit one fresh LockOverlay");
+    }
+
+    #[test]
+    fn a_terminal_without_a_seat_never_stands_in_for_the_screen() {
+        const TRAY: i32 = 4242;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+        // Such as SSH. Idle, so time would stop if it stood in for the desktop.
+        let terminal = SessionInfo { on_screen: false, idle: true, ..active_session("p", 1001, "alex") };
+        for terminal_first in [true, false] {
+            let listed = |other: SessionInfo| if terminal_first { vec![terminal.clone(), other] } else { vec![other, terminal.clone()] };
+            let mut state = make_state(15);
+            state.is_omarchy = true;
+            state.started_by_shell = |pid, _| pid == Some(TRAY);
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            set_daily_limit(&state, &admin, "alex", 60);
+            let sess = FakeProvider::new(listed(active_session("d", 1001, "alex")));
+            let procs = FakeProcessProvider::new(vec![]);
+            let today = Local::now().date_naive();
+            let signed_in = |secs: u64| {
+                sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+                state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+                state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+                !sess.sessions.lock().unwrap().is_empty()
+            };
+            let confirm = || assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+            let order = if terminal_first { "terminal first" } else { "desktop first" };
+
+            // Desktop and terminal: time counts from the desktop, and the lock request goes there.
+            state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+            assert_eq!(state.lock_store().active_secs_on_date(1001, today).unwrap(), 5, "{order}");
+            state.lock_store().record_usage(1001, today, 60 * 60, 0).unwrap();
+            confirm();
+            assert!(signed_in(0) && signed_in(16), "{order}");
+            assert_eq!(*sess.locked_ids.lock().unwrap(), ["d"], "{order}");
+            // The lock screen reporting keeps the session, and 120 seconds after the last report it ends.
+            for _ in 0..10 {
+                confirm();
+                assert!(signed_in(30), "{order}");
+            }
+            assert!(signed_in(30) && signed_in(30) && signed_in(29), "{order}");
+            assert!(!signed_in(1), "{order}");
+
+            // A real text console still ends the session, though the desktop's lock screen keeps reporting.
+            *sess.sessions.lock().unwrap() = listed(SessionInfo { text_console: true, ..active_session("t", 1001, "alex") });
+            assert!(signed_in(0) && signed_in(16), "{order}");
+            for _ in 0..3 {
+                confirm();
+                assert!(signed_in(30), "{order}");
+            }
+            assert!(signed_in(28), "{order}");
+            confirm();
+            assert!(!signed_in(1), "{order}");
+
+            // A terminal on its own is still logged out when blocked.
+            // The grace period ended a second before the step of 16, so two minutes run out a step later.
+            *sess.sessions.lock().unwrap() = vec![terminal.clone()];
+            assert!(signed_in(0) && signed_in(16) && signed_in(118), "{order}");
+            assert!(!signed_in(1), "{order}");
+        }
     }
 
     /// On Omarchy Vesper's lock screen is the only lock, so a blocked child whose lock screen stays away for two

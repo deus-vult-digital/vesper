@@ -4540,10 +4540,13 @@ impl DaemonState {
         let delta_secs = clamp_tick_delta(elapsed, self.max_tick_secs);
         let mut by_uid: HashMap<u32, SessionInfo> = HashMap::new();
         for s in provider.list_sessions() {
+            // One in use comes first. Between those, one on the screen beats a terminal without a seat, such as
+            // SSH, whatever order they are listed in.
+            let rank = |s: &SessionInfo| (s.active && !s.locked, s.on_screen);
             by_uid
                 .entry(s.uid)
                 .and_modify(|e| {
-                    if (s.active && !s.locked) && (!e.active || e.locked) {
+                    if rank(&s) > rank(e) {
                         *e = s.clone();
                     }
                 })
