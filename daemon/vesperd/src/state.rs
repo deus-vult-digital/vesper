@@ -4618,7 +4618,11 @@ impl DaemonState {
                 }
                 // A parent's grant waits for this while it holds the store.
                 drop(deadlines);
-                if end_session && logs_out {
+                // Logging out goes by account number, which Linux gives to a new account once the old one is
+                // deleted. Only the child's own account is logged out; any other session with that number only locks.
+                if end_session && logs_out && s.username != child.username {
+                    warn!(session = %s.id, "{}'s account number now belongs to {}, so the screen locks instead", child.username, s.username);
+                } else if end_session && logs_out {
                     match provider.log_out(child.uid) {
                         Ok(()) => {
                             self.logged_out.lock().expect("logged out lock").insert(child.uid);

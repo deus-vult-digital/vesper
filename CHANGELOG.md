@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Log out at bedtime (`vesperd`)**: Vesper logs out only the child's own account. If a deleted child's account number now belongs to another account, that account's screen locks instead.
+
 ## [0.18.10] — 2026-12-27
 
 Update the children's Omarchy laptops to get these fixes. Older Hubs and laptops keep syncing in the meantime.

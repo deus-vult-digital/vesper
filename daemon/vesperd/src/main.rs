@@ -2013,6 +2013,21 @@ mod tests {
     }
 
     #[test]
+    fn bedtime_never_logs_out_another_account_that_got_the_childs_number() {
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        let day = DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: None, allowed_windows: vec![TimeWindow::parse("07:00-20:30").unwrap()] };
+        assert!(matches!(state.handle_request(&admin, Request::SetSchedule { username: "alex".into(), schedules: vec![day] }), Response::Ok { .. }));
+        assert!(matches!(state.handle_request(&admin, Request::SetBedtimeLogout { username: "alex".into(), enabled: true }), Response::Ok { .. }));
+        // Alex's account was deleted, and Linux gave its number to a new account.
+        let sess = FakeProvider::new(vec![active_session("g", 1001, "guest")]);
+        state.tick(&sess, &FakeProcessProvider::new(vec![]), Duration::from_secs(1), Local.with_ymd_and_hms(2026, 1, 7, 20, 31, 0).unwrap());
+        assert_eq!(sess.sessions.lock().unwrap().len(), 1, "the other account keeps its session");
+        assert_eq!(*sess.locked_ids.lock().unwrap(), ["g"], "it only locks, as a session of that number always did");
+    }
+
+    #[test]
     fn bedtime_logout_syncs_and_stays_off_after_a_restore() {
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         let (hub, spoke) = (make_state(15), make_state(15));
