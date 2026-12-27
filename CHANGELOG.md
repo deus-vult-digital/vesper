@@ -24,6 +24,9 @@ Update the Hub and the children's computers to get these changes, then `vesperct
   - Limits follow each child's username, so they never land on somebody else with the same user number on the new computer.
   - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. It stops the new one first. If it can't reach that computer, it takes over anyway, warns you on **Overview**, and stops the other as soon as they reach each other. Until then keep the other one switched off, or both can change rules. **Erase This Old Hub** removes its data, but only while the new one answers and once the old computer is off your Tailscale network. Wipe the disk before you give that computer away.
 
+### Security
+- **Lock screens on GNOME, Cinnamon, Xfce and MATE (`vesperd`)**: screen time now keeps counting while these desktops show their lock screen, because Vesper can't confirm that the screen is really locked. Time a child spends away from a locked laptop counts. At a limit or bedtime Vesper still locks the screen, then leaves its lock screen alone for up to two minutes at a time so there's time to type a password. KDE and Hyprland work as before.
+
 ### Changed
 - **Local AI (`vesperd`, `web/app.js`)**: when you turn Local AI off for a child who had its key, or remove them, Vesper says that a copy they saved keeps working until the key is changed. **Setup → 08 · Local AI** keeps naming those children, with how to change the key, until a different key is shared. Children turned off before this update aren't listed.
 

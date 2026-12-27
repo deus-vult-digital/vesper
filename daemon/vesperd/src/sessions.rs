@@ -19,6 +19,8 @@ pub struct SessionInfo {
     /// Shown on this computer's screen: graphical, or on a seat. A terminal session without a seat, such as
     /// SSH, isn't.
     pub on_screen: bool,
+    /// The desktop says it shows its lock screen, but Vesper can't confirm it (GNOME and similar).
+    pub reports_lock: bool,
 }
 
 pub trait SessionProvider: Send + Sync {
@@ -75,7 +77,9 @@ impl SessionProvider for LogindProvider {
             .into_iter()
             .filter_map(|entry| {
                 let props = show_session_props(&entry.session)?;
-                session_from_props(entry, &props, |uid| trusted_locker_running(proc_root, uid, 0))
+                let mut session = session_from_props(entry, &props, |uid| lock_screen_running(proc_root, uid, 0))?;
+                session.reports_lock = !session.locked && shell_reports_lock(&props, session.uid, proc_root, 0);
+                Some(session)
             })
             .collect()
     }
@@ -158,14 +162,15 @@ const DEDICATED_LOCKERS: &[&str] = &[
     "kscreenlocker_greet",
 ];
 
-/// Lock screens that are part of a program that keeps running after unlock. While one of these
-/// runs, logind's lock flag is used as reported.
+/// Lock screens that are part of a program that keeps running after unlock, so a running one says
+/// nothing about whether the screen is locked. Time counts while they report a lock, and the
+/// report only spaces out repeat locks.
 const SHELL_LOCKERS: &[&str] = &["gnome-shell", "cinnamon", "xfce4-screensaver", "light-locker", "mate-screensaver"];
 
 /// Builds a session from `loginctl show-session` properties, or `None` for sessions Vesper ignores.
 ///
-/// A session counts as locked when logind's lock flag is backed by a known lock screen running as
-/// that user (`locker_running`). Idle is taken from logind only for text consoles, where logind
+/// A session counts as locked when logind's lock flag is backed by a lock screen that runs only
+/// while the screen is locked, running as that user (`locker_running`). Idle is taken from logind only for text consoles, where logind
 /// derives it from terminal input.
 fn session_from_props(
     entry: LoginctlListEntry,
@@ -189,6 +194,7 @@ fn session_from_props(
         idle: prop("IdleHint") == "yes" && session_type == "tty",
         text_console,
         on_screen: on_seat || matches!(session_type, "wayland" | "x11"),
+        reports_lock: false,
         id: entry.session,
         uid: entry.uid,
         username: entry.user,
@@ -205,7 +211,7 @@ pub fn started_by_desktop_shell(pid: Option<i32>, uid: u32) -> bool {
 }
 
 fn started_by_desktop_shell_in(proc_root: &Path, pid: i32, uid: u32, trusted_owner: u32) -> bool {
-    parent_pid(proc_root, pid).is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, &[DESKTOP_SHELLS]))
+    parent_pid(proc_root, pid).is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, DESKTOP_SHELLS))
 }
 
 fn parent_pid(proc_root: &Path, pid: i32) -> Option<u32> {
@@ -228,21 +234,32 @@ fn desktop_shell_session_in(proc_root: &Path, pid: i32) -> Option<String> {
     (!id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_string())
 }
 
-/// True when a known lock screen runs as `uid` from a binary owned by `trusted_owner` (root in
+/// Whether the session's desktop reports a lock while its always-running lock screen program runs
+/// for `uid`.
+fn shell_reports_lock(props: &HashMap<String, String>, uid: u32, proc_root: &Path, trusted_owner: u32) -> bool {
+    props.get("LockedHint").is_some_and(|v| v == "yes") && trusted_locker_running(proc_root, uid, trusted_owner, SHELL_LOCKERS)
+}
+
+/// Whether a lock screen that runs only while the screen is locked runs for `uid`.
+fn lock_screen_running(proc_root: &Path, uid: u32, trusted_owner: u32) -> bool {
+    trusted_locker_running(proc_root, uid, trusted_owner, DEDICATED_LOCKERS)
+}
+
+/// True when one of `lockers` runs as `uid` from a binary owned by `trusted_owner` (root in
 /// production) that nobody else can write.
-fn trusted_locker_running(proc_root: &Path, uid: u32, trusted_owner: u32) -> bool {
+fn trusted_locker_running(proc_root: &Path, uid: u32, trusted_owner: u32, lockers: &[&str]) -> bool {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return false;
     };
     entries.flatten().any(|e| {
         let is_pid = e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        is_pid && runs_trusted_binary(&e.path(), uid, trusted_owner, &[DEDICATED_LOCKERS, SHELL_LOCKERS])
+        is_pid && runs_trusted_binary(&e.path(), uid, trusted_owner, lockers)
     })
 }
 
 /// True when the process at `proc_dir` runs as `uid` from one of `names`, in a binary owned by
 /// `trusted_owner` that nobody else can write.
-fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&[&str]]) -> bool {
+fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&str]) -> bool {
     let real_uid = fs::read_to_string(proc_dir.join("status")).ok().and_then(|status| {
         status
             .lines()
@@ -261,7 +278,7 @@ fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&
     };
     // A binary upgraded while it runs shows " (deleted)"; the owner check below still applies.
     let name = name.strip_suffix(" (deleted)").unwrap_or(name);
-    if !names.iter().any(|list| list.contains(&name)) {
+    if !names.contains(&name) {
         return false;
     }
     // Following the exe link reaches the running binary itself, not whatever its path holds now.
@@ -345,15 +362,48 @@ mod tests {
         let sys = tmp.path().join("usr/bin");
 
         stand_in_process(&proc_root, 10, 1001, &sys.join("hyprlock"), 0o755);
-        assert!(trusted_locker_running(&proc_root, 1001, me));
-        assert!(!trusted_locker_running(&proc_root, 1002, me), "another user's lock screen");
-        assert!(!trusted_locker_running(&proc_root, 1001, other_owner), "a binary with the wrong owner");
+        assert!(lock_screen_running(&proc_root, 1001, me));
+        assert!(!lock_screen_running(&proc_root, 1002, me), "another user's lock screen");
+        assert!(!lock_screen_running(&proc_root, 1001, other_owner), "a binary with the wrong owner");
 
         let others = tmp.path().join("fakes");
         let proc2 = tmp.path().join("proc2");
         stand_in_process(&proc2, 20, 1001, &others.join("a/swaylock"), 0o777);
         stand_in_process(&proc2, 21, 1001, &others.join("b/sleep"), 0o755);
-        assert!(!trusted_locker_running(&proc2, 1001, me), "a writable binary or an unknown program");
+        assert!(!lock_screen_running(&proc2, 1001, me), "a writable binary or an unknown program");
+    }
+
+    /// GNOME, Cinnamon, Xfce and MATE keep their lock screen program running after unlock, so their
+    /// lock flag doesn't stop the clock. It is passed on only as a report.
+    #[test]
+    fn a_desktop_whose_lock_screen_always_runs_doesnt_stop_the_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = fs::metadata(tmp.path()).unwrap().uid();
+        let desktop = props(&[("Active", "yes"), ("Type", "wayland"), ("LockedHint", "yes")]);
+        for (pid, shell) in [(30, "gnome-shell"), (31, "cinnamon"), (32, "xfce4-screensaver"), (33, "light-locker"), (34, "mate-screensaver")] {
+            let proc_root = tmp.path().join(format!("proc-{shell}"));
+            stand_in_process(&proc_root, pid, 1001, &tmp.path().join("usr/bin").join(shell), 0o755);
+            let s = session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
+            assert!(s.active && !s.locked, "{shell}: time counts while it reports a lock");
+            assert!(shell_reports_lock(&desktop, 1001, &proc_root, me), "{shell}: reports a lock");
+            let unlocked = props(&[("LockedHint", "no")]);
+            assert!(!shell_reports_lock(&unlocked, 1001, &proc_root, me), "{shell}: no lock reported");
+        }
+
+        // KDE's and Hyprland's lock screens run only while locked, so they still stop the clock.
+        for (pid, locker) in [(40, "kscreenlocker_greet"), (41, "hyprlock")] {
+            let proc_root = tmp.path().join(format!("proc-{locker}"));
+            stand_in_process(&proc_root, pid, 1001, &tmp.path().join("usr/bin").join(locker), 0o755);
+            let s = session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
+            assert!(s.locked, "{locker}: a real lock still stops the clock");
+            assert!(!shell_reports_lock(&desktop, 1001, &proc_root, me), "{locker}: a confirmed lock, not a report");
+        }
+
+        // A lock flag with no lock screen program at all, as on Omarchy: counted and locked, as before.
+        let none = tmp.path().join("proc-none");
+        fs::create_dir_all(&none).unwrap();
+        assert!(!session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&none, uid, me)).unwrap().locked);
+        assert!(!shell_reports_lock(&desktop, 1001, &none, me));
     }
 
     #[test]

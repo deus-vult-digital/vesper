@@ -100,6 +100,10 @@ const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
 const LOCK_SCREEN_MISSING_SECS: u64 = 120;
 /// How long to wait before trying again to stop a child's programs running on after sign-out.
 const LINGER_RETRY_SECS: u64 = 300;
+/// How long a lock screen that a desktop reports, but Vesper can't confirm, is left alone after
+/// Vesper locked it. Long enough to type a password there, short enough that a false report
+/// doesn't keep a child going.
+const REPORTED_LOCK_RELOCK_SECS: u64 = 120;
 const SIGKILL_RETRY_INTERVAL_SECS: u64 = 30;
 const SETTING_REWARD_PRESETS: &str = "reward_presets_json";
 const SETTING_AUTO_UPDATE_POLICY: &str = "auto_update_policy_json";
@@ -192,6 +196,8 @@ struct CachedRelease {
 struct GraceState {
     deadline: Instant,
     lock_attempted_at: Option<Instant>,
+    /// The session showed as unlocked at some point since the last lock.
+    unlocked_since_lock: bool,
     logs_out: bool,
     /// On Omarchy, seconds in use since the grace period without Vesper's lock screen: on the tray's own desktop
     /// since its last report,
@@ -5110,6 +5116,7 @@ impl DaemonState {
                         deadlines.insert(child.uid, GraceState {
                             deadline: now_mono + Duration::from_secs(self.grace_secs),
                             lock_attempted_at,
+                            unlocked_since_lock: false,
                             logs_out,
                             missing_on_desktop: 0,
                             missing_elsewhere: 0,
@@ -5117,13 +5124,20 @@ impl DaemonState {
                         });
                     }
                     Some(gs) if now_mono >= gs.deadline => {
-                        let should_retry = gs.lock_attempted_at.is_none_or(|t| {
-                            now_mono.saturating_duration_since(t) >= Duration::from_secs(LOCK_RETRY_INTERVAL_SECS)
-                        });
-                        if should_retry {
+                        gs.unlocked_since_lock |= !s.reports_lock;
+                        let since_lock = gs.lock_attempted_at.map(|t| now_mono.saturating_duration_since(t));
+                        let should_retry = since_lock.is_none_or(|d| d >= Duration::from_secs(LOCK_RETRY_INTERVAL_SECS));
+                        // Locking again resets a lock screen someone may be typing at. A desktop's own report
+                        // that it shows one can't be checked, so it only spaces out the locks after Vesper's
+                        // own, and only while the session hasn't shown as unlocked since.
+                        let left_locked = s.reports_lock
+                            && !gs.unlocked_since_lock
+                            && since_lock.is_some_and(|d| d < Duration::from_secs(REPORTED_LOCK_RELOCK_SECS));
+                        if should_retry && !left_locked {
                             info!(user = %child.username, session = %s.id, logs_out, "grace period elapsed; ending the session");
                             end_session = true;
                             gs.lock_attempted_at = Some(now_mono);
+                            gs.unlocked_since_lock = false;
                         }
                     }
                     Some(_) => {}

@@ -332,7 +332,7 @@ mod tests {
     }
 
     fn active_session(id: &str, uid: u32, username: &str) -> SessionInfo {
-        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false, text_console: false, on_screen: true }
+        SessionInfo { id: id.into(), uid, username: username.into(), active: true, locked: false, idle: false, text_console: false, on_screen: true, reports_lock: false }
     }
 
     async fn raw_unix_http(sock: &Path, req: &str) -> String {
@@ -1461,7 +1461,7 @@ mod tests {
         // and a subsequent tick while over/at limit must accrue 0 active seconds.
         state.lock_store().record_usage(1001, today, 3590, 0).unwrap();
         let sess = FakeProvider::new(vec![SessionInfo {
-            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false, text_console: false, on_screen: true,
+            id: "s1".into(), uid: 1001, username: "alex".into(), active: true, locked: false, idle: false, text_console: false, on_screen: true, reports_lock: false,
         }]);
         let procs = FakeProcessProvider::new(vec![]);
         let now_local = Local::now();
@@ -4174,6 +4174,58 @@ mod tests {
             elsewhere.tick(&sess2, &procs, Duration::from_secs(5), Local::now());
         }
         assert_eq!(sess2.sessions.lock().unwrap().len(), 1);
+    }
+
+    /// GNOME and similar desktops can report a lock screen that isn't there. Vesper locks at the limit
+    /// whatever they report, leaves a lock it made alone for a while so a password can be typed, and
+    /// locks again once the session showed as unlocked or that while is over.
+    #[test]
+    fn a_reported_lock_never_keeps_a_child_going_past_the_limit() {
+        struct Desktop { sessions: Mutex<Vec<SessionInfo>>, locks: Mutex<usize> }
+        impl SessionProvider for Desktop {
+            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
+            fn lock_session(&self, _id: &str) -> Result<(), String> {
+                *self.locks.lock().unwrap() += 1;
+                self.sessions.lock().unwrap()[0].reports_lock = true;
+                Ok(())
+            }
+            fn log_out(&self, _uid: u32) -> Result<(), String> { Ok(()) }
+            fn stop_lingering(&self, _username: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 60);
+        state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+        // The child reports a lock before reaching the limit.
+        let sess = Desktop { sessions: Mutex::new(vec![SessionInfo { reports_lock: true, ..active_session("s1", 1001, "alex") }]), locks: Mutex::new(0) };
+        let procs = FakeProcessProvider::new(vec![]);
+        let tick_after = |secs: u64| {
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+            *sess.locks.lock().unwrap()
+        };
+        let report = |locked: bool| sess.sessions.lock().unwrap()[0].reports_lock = locked;
+
+        assert_eq!(tick_after(0), 0, "the child gets the grace period first");
+        assert_eq!(tick_after(16), 1, "the first lock happens whatever the desktop reports");
+        assert_eq!(tick_after(31), 1, "a lock Vesper made is left alone while someone may type there");
+        assert_eq!(tick_after(60), 1);
+        assert_eq!(tick_after(30), 2, "a report Vesper can't check holds off a new lock for two minutes at most");
+
+        // The child unlocks with their own password soon after, then reports a lock again.
+        report(false);
+        assert_eq!(tick_after(10), 2);
+        report(true);
+        assert_eq!(tick_after(21), 3, "seen unlocked since the last lock, so the report is ignored");
+        assert_eq!(tick_after(31), 3, "the new lock is left alone again");
+
+        // A session that reports no lock, as on desktops that report nothing, is locked every 30 seconds as before.
+        report(false);
+        assert_eq!(tick_after(31), 4);
+        report(false);
+        assert_eq!(tick_after(31), 5);
     }
 
     #[test]
