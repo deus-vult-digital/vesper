@@ -440,13 +440,14 @@ pub fn allowed_when_replaced(peer: &PeerIdentity, req: &Request) -> bool {
 }
 
 /// What a stopped Hub still answers: reading, signing in, letting a child in with the Parent PIN on this computer,
-/// and hearing that the lock screen shows, without which it logs the child out.
+/// and hearing from a child's tray that the lock screen shows, without which it logs the child out, and its version.
 pub fn only_reads(req: &Request) -> bool {
     matches!(
         req,
         Request::Ping
             | Request::SubscribeEvents
             | Request::GetStatus { .. }
+            | Request::TrayRunning { .. }
             | Request::CheckLogin { .. }
             | Request::VerifyPinUnlock { .. }
             | Request::LockScreenShown

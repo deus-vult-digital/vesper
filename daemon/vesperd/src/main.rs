@@ -3892,6 +3892,7 @@ mod tests {
         let moved = serde_json::json!({ "computer": "new-hub", "lan_url": "", "tailscale_url": "", "request_id": "", "nonce_hash": "", "term": { "signed": "", "key": "", "sig": "" } });
         state.lock_store().set_setting(crate::hub_move::SETTING_MOVED, &moved.to_string()).unwrap();
         assert!(state.stopped().is_some());
+        assert!(matches!(state.handle_request(&tray, Request::TrayRunning { version: "0.18.14".into() }), Response::Ok { .. }), "and which tray runs");
         assert!((0..20).all(|_| { state.handle_request(&tray, Request::LockScreenShown); signed_in(&state, &sess, 30) }), "the lock screen keeps it");
 
         // Sleep doesn't count: a tick longer than vesperd's longest adds nothing.
