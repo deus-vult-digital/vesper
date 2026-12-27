@@ -1008,6 +1008,10 @@ test('the laptop keeps enforcing with the Hub off, and everything survives a res
   assert.deepEqual(await facts(), before);
   assert.ok(hub.json('pat', ['audit', '--limit', '500']).entries.some((e) => e.id === lastAudit.id && e.action === lastAudit.action), 'the audit log is kept');
   await until('offline PIN unlock reaches the Hub', async () => (await overviewKid('leo')).status.access.allowed);
+  // A laptop paired by code gets its own key; one paired on an older Hub moves to its own after the upgrade.
+  if (!process.env.VESPER_HUB_BIN || process.env.VESPER_UPGRADE_BIN) {
+    await until('the laptop syncs with its own key', () => hub.json('pat', ['sync', 'status']).devices.every((d) => d.own_key));
+  }
 });
 
 test('removing a child or a laptop takes effect', async () => {
