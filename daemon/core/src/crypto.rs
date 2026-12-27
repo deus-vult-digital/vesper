@@ -431,4 +431,31 @@ mod tests {
         assert_eq!(hex_decode("0a😀"), None);
         assert_eq!(hex_decode("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
     }
+
+    // Made with another program from the format each function describes, so they stand for what
+    // earlier versions saved and sent.
+    #[test]
+    fn saved_archives_and_pairing_answers_keep_their_format() {
+        let archive = hex_decode("5653504d30303031000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f7e6a44571adb0f31b39674c001496ffa24ae408ba8f60be63ad92b4e84ea3a3a4592205fd6831cc2d08c10acf861afcf0437109aeba6163e883c82470bbbaab588eb2f2e5cdba6ce20766d99d7be670a2ee7c638a4d8324c86d97bbd3fb7c6453779c8d0cb0eac87a1604a6e").unwrap();
+        let plain = [&b"SQLite format 3\0"[..], &(0..60).collect::<Vec<u8>>()].concat();
+        assert_eq!(open_hub_migration("correct-horse-battery", &archive).unwrap(), plain);
+
+        let (nonce, hub_nonce, code) = ("00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100", "123456");
+        assert_eq!(compute_commitment(nonce, code), "49279ab3156bde6f95ede963dc829c095e369eedafe33d5ef84d30b7299cd472");
+        let payload = PairingGrantPayload {
+            hub_url: "http://hub.example:8480".to_string(),
+            sync_token: "tok".to_string(),
+            device_name: "laptop".to_string(),
+            kids: vec!["leo".to_string()],
+            hub_pin: None,
+        };
+        let sent = SealedGrant {
+            hub_nonce: hub_nonce.to_string(),
+            ciphertext_hex: "42a870f02cac78d905656846244971195e45b89a5e80323a7d0497993d26413c64250a5870216b716a17220b9e0c1679612c55855c6886b8fe3b51981fd4ead4f953f940d20b69138578c3a360a7ececea5da98c95e9c1ff95f3a3eab3d3".to_string(),
+            mac_hex: "172843301b7dacc0961ac0f60d652b70ab5b37c4ea210e9eb74d5691cc9c261f".to_string(),
+        };
+        assert_eq!(open_pairing_grant(nonce, code, &sent).unwrap(), payload);
+        assert_eq!(seal_pairing_grant(nonce, hub_nonce, code, &payload).unwrap(), sent);
+        assert!(open_pairing_grant(nonce, "123457", &sent).is_err());
+    }
 }
