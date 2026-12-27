@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -197,7 +197,8 @@ pub struct DaemonState {
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     web_pin_lock: Mutex<()>,
-    hub_tls: OnceLock<Option<HubTls>>,
+    /// Loaded on first use, and again after a restored Hub backup brings its own key.
+    hub_tls: Mutex<Option<Arc<HubTls>>>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
@@ -265,7 +266,7 @@ impl DaemonState {
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
             web_pin_lock: Mutex::new(()),
-            hub_tls: OnceLock::new(),
+            hub_tls: Mutex::new(None),
             tcp_web_reload,
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
@@ -442,12 +443,15 @@ impl DaemonState {
     }
 
     /// This Hub's own TLS key, made on first use. `None` when it can't be read or saved.
-    pub fn hub_tls(&self) -> Option<&HubTls> {
-        self.hub_tls.get_or_init(|| {
-            crate::tls::load_or_create(&self.lock_store())
+    pub fn hub_tls(&self) -> Option<Arc<HubTls>> {
+        let mut slot = self.hub_tls.lock().expect("hub tls lock");
+        if slot.is_none() {
+            *slot = crate::tls::load_or_create(&self.lock_store())
                 .map_err(|e| warn!("encrypted Home Wi-Fi connections are off: {e}"))
                 .ok()
-        }).as_ref()
+                .map(Arc::new);
+        }
+        slot.clone()
     }
 
     pub fn hub_pin(&self) -> Option<String> {
@@ -576,6 +580,8 @@ impl DaemonState {
         res?;
 
         // Invalidate stale in-memory sessions/tickets and apply restored web/LAN/remote policies.
+        // The backup carries the old Hub's key, which its laptops expect here.
+        *self.hub_tls.lock().expect("hub tls lock") = None;
         self.clear_all_web_sessions();
         self.web_tickets.lock().expect("web tickets lock").clear();
         let web = self.get_web_access_status();

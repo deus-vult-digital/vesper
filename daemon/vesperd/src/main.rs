@@ -3744,6 +3744,8 @@ mod tests {
             Response::Ok { data: ResponseData::GuardianTokenCreated { token, record } } => (token, record),
             other => panic!("expected GuardianTokenCreated, got {other:?}"),
         };
+        // A Hub with laptops already has the key they encrypt their connection with.
+        let old_pin = old_hub.hub_pin().expect("the old Hub's key");
 
         let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let old_addr = old_listener.local_addr().unwrap();
@@ -3772,6 +3774,7 @@ mod tests {
 
         // 2. Import snapshot into a brand-new fresh Hub via POST /api/hub/snapshot.
         let new_hub = Arc::new(make_state(15));
+        assert_ne!(new_hub.hub_pin().as_deref(), Some(old_pin.as_str()), "a fresh Hub has its own key");
         let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new_addr = new_listener.local_addr().unwrap();
         let new_url = format!("http://{new_addr}");
@@ -3814,6 +3817,7 @@ mod tests {
             "migrated Hub must accept original Guardian API token"
         );
         assert_eq!(new_hub.effective_sync_token(), old_hub.effective_sync_token(), "the household key moves with the Hub");
+        assert_eq!(new_hub.hub_pin(), Some(old_pin), "the connection key moves with the Hub, without a restart");
 
         // 3. Dynamically paired Spoke connected to Old Hub verifies redirect before switching.
         let spoke = Arc::new(make_state(15));
