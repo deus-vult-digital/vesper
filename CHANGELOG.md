@@ -4,8 +4,25 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.12] — 2026-12-27
+
+Update the children's Linux computers to get these changes. Older Hubs and laptops keep syncing in the meantime.
+
+**A child's own background services now stop when they sign out**, including any a parent set up under the child's account. If a child's account runs something that should keep going, such as a game server, move it to a parent's account first.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested in virtual machines.
+
+### Added
+- **Activity (`vesperd`, `web/app.js`)**: the Hub now shows when Vesper signed a child out on their computer, at bedtime or because the lock screen didn't show, and when it stopped a child's background services. Only the child's computer needs this update for that.
+
+### Security
+- **Omarchy lock screen (`vesperd`)**: the two minutes without Vesper's lock screen now count only time the child is using the computer. Time in the background or asleep doesn't count. On the desktop, the count starts again whenever the lock screen shows. Time in the child's other sessions adds up until they are allowed again or sign out.
+- **Linux time limits (`vesperd`)**: when a child's time is up, switching between sessions no longer brings a new warning.
+
 ### Changed
-- **Linux sign-out (`vesperd`)**: a child's own background services now stop when they sign out, including any a parent set up under the child's account. Parents' accounts aren't affected.
+- **Linux sign-out (`vesperd`)**: a child's own background services now stop when they sign out. Parents' accounts aren't affected.
 
 ## [0.18.11] — 2026-12-27
 
