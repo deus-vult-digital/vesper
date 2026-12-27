@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::db::Store;
 use vesper_common::http_client::curl_request_raw;
-use vesper_common::protocol::{ErrorCode, HubMove, Response, ResponseData, SignInProof, SignedHubTerm, TrustedHub, is_newer_semver};
+use vesper_common::protocol::{ErrorCode, HubMove, Response, ResponseData, SignInProof, SignedHubTerm, SyncRole, TrustedHub, is_newer_semver};
 
 use crate::hub_move::NewAddress;
 use crate::state::{DaemonState, is_local_admin};
@@ -93,7 +93,7 @@ pub fn start(state: &Arc<DaemonState>, peer: &PeerIdentity, url: &str, key: Opti
     if !is_local_admin(peer) {
         return Response::err(ErrorCode::Forbidden, "only an administrator on this computer can move a Hub here");
     }
-    if !state.is_unclaimed_for_pairing() || state.has_parent_pin() || !state.begin_receiving() {
+    if state.effective_sync_role() == SyncRole::Spoke || !state.is_empty() || state.has_parent_pin() || !state.begin_receiving() {
         return Response::err(ErrorCode::Conflict, "this computer is already set up, so a Hub can't move to it");
     }
     let old = OldHub { url: url.trim().trim_end_matches('/').to_string(), key, proof, to: NewAddress::default() };

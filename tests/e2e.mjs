@@ -1218,7 +1218,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   const machine = async (...args) => { const m = new Machine(...args); movers.push(m); await m.start(); return m; };
   const old = await machine('old-hub', [['pat', 3000, true], ['alex', 3001], ['leo', 3002]], defaultBin, ['--headless']);
   // Number 3001 is somebody else here, and Leo has another number.
-  const next = await machine('new-server', [['pat', 3000, true], ['guest', 3001], ['leo', 3005]], defaultBin, ['--headless'], '192.168.77.2');
+  const next = await machine('new-server', [['pat', 3000, true], ['guest', 3001], ['leo', 3005]], defaultBin, ['--sync-role', 'hub', '--headless', '--device-name', 'new-server'], '192.168.77.2');
   const laptop = await machine('laptop', [['sam', 3000, true], ['alex', 3001]], defaultBin, ['--no-local-web', '--sync-interval-secs', '1']);
   old.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat', '--tailscale-login', OWNER]);
   old.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
@@ -1307,7 +1307,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
 
   // Another try, with a third computer. It stops just before it hears that the old Hub stepped down, and starts
   // again without its network. Giving up now would leave no Hub at all.
-  const third = await machine('third-server', [['pat', 3000, true]], defaultBin, ['--headless'], '192.168.77.3');
+  const third = await machine('third-server', [['pat', 3000, true]], defaultBin, ['--sync-role', 'hub', '--headless', '--device-name', 'third-server'], '192.168.77.3');
   const wrapper = path.join(third.dir, 'bin/curl');
   fs.writeFileSync(wrapper, '#!/bin/sh\ncase "$*" in *step-down*) /usr/bin/curl "$@" >/dev/null; kill -9 $PPID;; *) exec /usr/bin/curl "$@";; esac\n', { mode: 0o755 });
   Object.assign(parent, await session());

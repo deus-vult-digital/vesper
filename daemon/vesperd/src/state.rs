@@ -932,9 +932,11 @@ impl DaemonState {
 
     /// True only on a fresh, unclaimed computer (no owner, no children, not Hub/Spoke).
     pub fn is_unclaimed_for_pairing(&self) -> bool {
-        if self.effective_sync_role() != SyncRole::Standalone {
-            return false;
-        }
+        self.effective_sync_role() == SyncRole::Standalone && self.is_empty()
+    }
+
+    /// No owner and no children. The installer already gives a new Hub its role.
+    pub fn is_empty(&self) -> bool {
         let store = self.lock_store();
         let has_owner = store.get_setting(SETTING_OWNER_RECORD).ok().flatten().is_some_and(|s| !s.trim().is_empty());
         !has_owner && store.list_children().map(|v| v.is_empty()).unwrap_or(false)
