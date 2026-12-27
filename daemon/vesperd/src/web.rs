@@ -1109,6 +1109,10 @@ async fn route_api(
                 Err(refusal) => refuse_without_owner(refusal),
             }
         }
+        ("POST", ["api", "hub", "devices-checked"]) => match state.devices_checked(&admin.username) {
+            Ok(()) => (200, json!({ "ok": true })),
+            Err(e) => (500, json!({ "error": e })),
+        },
         ("POST", ["api", "hub", "erase"]) => {
             let v = json_body!();
             let pin: Option<String> = opt!(v, "pin");
@@ -1555,6 +1559,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "guardian_tokens": state.list_guardian_tokens(),
             "sign_ins": state.list_sign_ins(),
             "moves": state.list_moves(),
+            "restored_at": state.restored_at(),
             "moved": state.moved().map(|m| json!({ "computer": m.computer, "lan_url": m.lan_url, "tailscale_url": m.tailscale_url, "children_here": state.children_here() })),
             "moved_here": state.moved_here_from().map(|from| json!({ "from": from, "since": state.in_charge_since() })),
             "theme": state.get_theme(),

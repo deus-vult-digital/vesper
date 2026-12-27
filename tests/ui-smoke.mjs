@@ -1072,10 +1072,22 @@ async function main() {
     await cdp.waitFor(() => document.querySelector('.hub-following') !== null && document.querySelector('.hub-moved') === null);
     assert.match(await cdp.eval(`document.querySelector('.hub-following').innerText`), /Waiting for leo-tablet/);
     delete overview.moved_here;
+    // After a restore, every device the backup allows is listed until a parent confirms.
+    overview.restored_at = new Date().toISOString();
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-restored') !== null && document.querySelector('.hub-following') === null);
+    assert.match(await cdp.eval(`document.querySelector('.hub-restored').innerText`), /leo-tablet[\s\S]*Remove[\s\S]*These Are All Ours/);
+    await cdp.eval(`document.querySelector('.hub-restored .list-row button').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-restored').textContent.includes('Confirm Remove'));
+    await cdp.eval(`Array.from(document.querySelectorAll('.hub-restored button')).find((b) => b.textContent === 'Cancel').click()`);
+    await cdp.eval(`Array.from(document.querySelectorAll('.hub-restored button')).find((b) => b.textContent === 'These Are All Ours').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Vesper keeps these devices'));
+    assert.ok(sent.some(([p]) => p === 'POST /api/hub/devices-checked'));
+    delete overview.restored_at;
     for (const d of synced) delete d.last_seen;
     delete overview.moves;
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
-    await cdp.waitFor(() => document.querySelector('.hub-following') === null);
+    await cdp.waitFor(() => document.querySelector('.hub-restored') === null);
 
     // A computer asking to sign in as a parent shows its code on Overview, and each button sends that decision.
     overview.sign_ins = [

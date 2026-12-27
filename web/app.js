@@ -272,13 +272,13 @@
   const enc = encodeURIComponent;
   const btn = (label, cls, onClick, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "button", onClick, ...extra }, label);
   const submitBtn = (label, cls, extra) => el("button", { class: cls ? `btn ${cls}` : "btn", type: "submit", ...extra }, label);
-  // A Setup button that asks first. state[key] holds the value being confirmed until it is cancelled or done.
+  // A button that asks first. state[key] holds the value being confirmed until it is cancelled or done.
   const confirmBtn = (key, value, label, cls, confirmLabel, onConfirm, style = "gap:4px;") => state[key] === value
     ? el("div", { class: "btn-row", style },
         btn(confirmLabel, "danger sm", onConfirm),
-        btn("Cancel", "sm", () => { state[key] = ""; renderSettings(); })
+        btn("Cancel", "sm", () => { state[key] = ""; renderCurrentTab(); })
       )
-    : btn(label, cls, () => { state[key] = value; renderSettings(); });
+    : btn(label, cls, () => { state[key] = value; renderCurrentTab(); });
   const field = (label, input) => el("label", { class: "field" }, label, input);
   const makePill = (kind, text) => el("span", { class: kind ? `pill ${kind}` : "pill" }, el("i"), text);
   const makeEyebrow = (lead, rest) => el("div", { class: "eyebrow caps" }, el("b", null, lead), rest ? ` · ${rest}` : "");
@@ -1202,6 +1202,21 @@
         makeEyebrow("Your Hub Moved Here", `${toFollow.length} still to follow`),
         el("div", { class: "row-title" }, `Waiting for ${toFollow.map((d) => d.device_name).join(", ")}`),
         el("div", { class: "kid-sub" }, "Leave the old Hub computer on until this disappears. Computers follow by themselves once they are on, and keep their limits until then. Tablets have to be paired again. Then remove the old entry in Setup → Kid's Computers.")
+      ));
+    }
+
+    // A backup also allows devices that were removed after it was made, such as a lost laptop.
+    const allowed = state.overview.restored_at && !moved && !other ? devices.filter((d) => d.role !== "hub") : [];
+    if (allowed.length) {
+      out.push(el("div", { class: "card hotp hub-restored" },
+        makeEyebrow("Restored From a Backup", "Check your devices"),
+        el("div", { class: "row-title" }, "Do you still use all of these?"),
+        el("div", { class: "kid-sub mb-10" }, "Vesper allows every device it knew when the backup was made, even one you removed since. Remove any that you no longer have or don't recognize. Devices added after the backup have to be paired again."),
+        ...allowed.map((d) => el("div", { class: "list-row" },
+          el("div", null, el("div", { class: "row-title" }, d.device_name), el("div", { class: "kid-sub" }, `Last seen ${fmtAuditTime(d.last_seen)}`)),
+          confirmBtn("confirmRemoveDevice", d.device_id, "Remove", "danger sm", "Confirm Remove",
+            () => act("DELETE", `/api/sync/devices/${enc(d.device_id)}`, undefined, `Removed ${d.device_name}`, { onSuccess: () => { state.confirmRemoveDevice = ""; } })))),
+        el("div", { class: "btn-row mt-10" }, btn("These Are All Ours", "hot", () => act("POST", "/api/hub/devices-checked", {}, "Thanks. Vesper keeps these devices.")))
       ));
     }
 

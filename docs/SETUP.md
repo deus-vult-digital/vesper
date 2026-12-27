@@ -340,7 +340,7 @@ On another computer it also asks for the Parent PIN, and so does `hub import` wh
    ```
    If you forgot the PIN in the backup, choose a new one with `sudo vesperctl pin set`.
 2. **Open its address** with `vesperctl setup tailscale --https-port 8443` or `vesperctl setup lan --enable`.
-3. **Check Setup → 01 · Kid's Computers.** A computer you removed after the backup is allowed again, so remove it again. One you added after the backup has to be paired again.
+3. **Check the devices.** **Overview** lists every device the backup allows, which includes any you removed after it was made. Remove those again, then click **These Are All Ours**. A device you added after the backup has to be paired again.
 4. **Bring back children's computers.** If the new computer has the old one's address, they reconnect by themselves. Otherwise run this on each of them:
    ```bash
    vesperctl --local setup set-hub https://new-hub.your-tailnet.ts.net:8443

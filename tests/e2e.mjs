@@ -1075,9 +1075,8 @@ test('a backup restored on two Hubs: the second asks the parent, then its laptop
   hub.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat']);
   hub.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
   hub.ctl('pat', ['hub', 'import', ...file]);
-  await hub.stop(); // An imported Home Wi-Fi setting applies after a restart.
-  await hub.start();
   await signIn();
+  assert.ok((await web('GET', '/api/overview')).restored_at, 'a parent has to check which devices the backup allows');
   const other = await until('the Hub to hear of the first copy', async () => (await web('GET', '/api/overview')).replaced_by);
   assert.equal(other.device, hub.json('pat', ['sync', 'status']).devices[0].device_name);
   hub.refused('pat', ['unlock', 'alex'], /Another copy of this Hub/);
@@ -1090,6 +1089,8 @@ test('a backup restored on two Hubs: the second asks the parent, then its laptop
   assert.equal((await use('000000')).status, 401);
   await web('POST', '/api/hub/use', { pin: PIN });
   await until('the laptop follows this Hub', () => kidStatus().access.allowed);
+  await web('POST', '/api/hub/devices-checked', {});
+  assert.equal((await web('GET', '/api/overview')).restored_at, null);
   await pauseReaches();
 });
 

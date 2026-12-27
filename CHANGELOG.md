@@ -20,6 +20,7 @@ All notable changes to **Vesper** are documented in this file.
   - If one backup is restored on two computers, the Hub that laptops don't follow stops making changes and alerts parents. **Overview** asks **Is this your Hub now?** Enter the Parent PIN and click **Use This Hub**, and the laptops follow it without pairing again. They keep their limits meanwhile.
   - A Hub without a Parent PIN asks its owner, signed in over Tailscale. While it waits, parents can still remove devices, sign-ins and other parents, but can't restore a backup.
   - After a restore, don't put the Hub back to v0.18.10 or older. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
+- **Checking devices after a restore (`vesperd`, `web/`)**: a backup also allows devices you removed after it was made. After `vesperctl hub import`, every parent gets an alert, and **Overview** lists the devices with a **Remove** button until a parent clicks **These Are All Ours**.
 
 ## [0.18.14] — 2026-12-27
 

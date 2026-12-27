@@ -79,6 +79,8 @@ const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
 const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
 const SETTING_MOVED_FROM: &str = "hub_moved_from";
+/// When a backup with devices was restored, until a parent checked them.
+const SETTING_RESTORED_AT: &str = "hub_restored_at";
 /// Laptop: the address it used before its Hub moved.
 const SETTING_SPOKE_PREVIOUS_HUB: &str = "sync_spoke_previous_hub";
 const SETTING_HUB_REDIRECT_URL: &str = "sync_hub_redirect_url";
@@ -840,7 +842,12 @@ impl DaemonState {
                     store.set_setting(SETTING_MOVED_FROM, from).map_err(failed)?;
                     crate::term::take_over(&store, term)?;
                 }
-                None => crate::term::take_charge(&store, Some(&live), lan_url.as_deref(), tailscale_url.as_deref())?,
+                None => {
+                    crate::term::take_charge(&store, Some(&live), lan_url.as_deref(), tailscale_url.as_deref())?;
+                    if !store.list_sync_devices(Utc::now()).map_err(failed)?.is_empty() {
+                        store.set_setting(SETTING_RESTORED_AT, &Utc::now().to_rfc3339()).map_err(failed)?;
+                    }
+                }
             }
             store.export_sqlite_snapshot(&ready).map_err(failed)?;
             live.restore_sqlite_snapshot(&ready).map_err(failed)
@@ -850,6 +857,21 @@ impl DaemonState {
         res?;
 
         self.use_new_database();
+        if moved.is_none() && self.restored_at().is_some() {
+            self.alert_parents("hub_snapshot_restored", "Vesper was restored from a backup. Open it to check which devices it allows.");
+        }
+        Ok(())
+    }
+
+    pub fn restored_at(&self) -> Option<String> {
+        self.get_setting_str(SETTING_RESTORED_AT)
+    }
+
+    /// A parent went through the devices that the backup allows.
+    pub fn devices_checked(&self, actor: &str) -> Result<(), String> {
+        let store = self.lock_store();
+        store.delete_setting(SETTING_RESTORED_AT).map_err(|e| e.to_string())?;
+        let _ = store.append_audit(AuditSeverity::Info, actor, "restored_devices_checked", "a parent checked the devices that the backup allows");
         Ok(())
     }
 
