@@ -70,7 +70,11 @@ if ! grep -Eq "^[[:space:]]*\[${REPO_NAME}\][[:space:]]*$" /etc/pacman.conf; the
   printf '\n[%s]\nServer = %s/$arch\n' "$REPO_NAME" "$REPO_URL" | $SUDO tee -a /etc/pacman.conf >/dev/null
 fi
 log "Installing Vesper via pacman..."
-$SUDO pacman -Sy --noconfirm --needed vesper
+# The package may start vesperd, which would offer a parent's own computer to the Hub as a kid's computer.
+(( PARENT_MODE == 0 )) || $SUDO systemctl mask --runtime --quiet vesperd.service 2>/dev/null || true
+INSTALLED=1; $SUDO pacman -Sy --noconfirm --needed vesper || INSTALLED=0
+(( PARENT_MODE == 0 )) || $SUDO systemctl unmask --runtime --quiet vesperd.service 2>/dev/null || true
+(( INSTALLED == 1 )) || fail "pacman could not install Vesper. Its message is above."
 
 # Write root-owned secret/config files with 0600 permissions from creation (no 0644 race).
 write_root_secret() {
@@ -175,7 +179,9 @@ if [[ -d "$PLUGIN_SRC" ]]; then
   fi
 fi
 
-if (( PARENT_MODE == 1 )); then
+if (( PARENT_MODE == 1 )) && [[ -z "$HUB_URL" ]] && vesperctl status >/dev/null 2>&1; then
+  log "Vesper is installed, and this computer is already signed in to your Hub."
+elif (( PARENT_MODE == 1 )); then
   log "Vesper is installed. Signing in to your Hub..."
   LOGIN_ARGS=()
   [[ -z "$HUB_URL" ]] || LOGIN_ARGS+=("$HUB_URL")

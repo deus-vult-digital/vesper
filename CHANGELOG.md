@@ -17,6 +17,7 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
   - The computer finds the Hub and shows a 6-digit code. **Overview** shows the same code and the computer's name. Requests last 5 minutes and are limited, and an enrolled child's account can't ask.
   - Each computer gets its own access. **Sign Out** in **Setup → 03 · Access & Security → Parents' Computers** takes it away.
   - Creating a token by hand still works, under **Use a Token Instead (Advanced)**.
+  - The parent's own computer is never offered to the Hub as a kid's computer. Running the installer again keeps the sign-in.
   - Update the Hub first. With an older Hub, `vesperctl login <hub-url>` asks for a token as before.
 
 ### Security
