@@ -281,6 +281,34 @@ pub(crate) fn linger_file_name(username: &str) -> String {
     out
 }
 
+/// Sent with a request to copy or replace a Hub.
+#[derive(Default, serde::Deserialize)]
+pub struct HubProof {
+    pin: Option<String>,
+    ticket: Option<String>,
+}
+
+/// Callers from the console and `/api/rpc` have a `:` in their name (`tailscale:…`, `local:…`, `token:…`), which
+/// account names can't. An account without a name is `uid:…` and doesn't pass either.
+fn is_local_admin(peer: &PeerIdentity) -> bool {
+    peer.is_admin && !peer.username.contains(':')
+}
+
+/// Signed in to the console on this computer or its home network, with the PIN or an administrator's ticket.
+fn is_console_here(peer: &PeerIdentity) -> bool {
+    peer.username.strip_prefix("local:").is_some_and(|actor| !actor.contains(':'))
+}
+
+/// A missing PIN is `InvalidPin` too, because older versions can't read a new code.
+fn owner_refusal((status, message): (u16, String)) -> Response {
+    let code = match status {
+        429 => ErrorCode::RateLimited,
+        403 => ErrorCode::Forbidden,
+        _ => ErrorCode::InvalidPin,
+    };
+    Response::err(code, message)
+}
+
 impl DaemonState {
     pub fn new(store: Store, grace_secs: u64, max_tick_secs: u64) -> Self {
         let _ = store.prune_infra_app_usage(LEGACY_INFRA_APP_KEYS);
@@ -648,7 +676,8 @@ impl DaemonState {
         bytes
     }
 
-    pub fn restore_hub_snapshot_bytes(&self, bytes: &[u8], actor: &str) -> Result<(), String> {
+    /// Call `restore_hub`, which asks for the owner first.
+    pub(crate) fn restore_hub_snapshot_bytes(&self, bytes: &[u8], actor: &str) -> Result<(), String> {
         if self.sync.role == SyncRole::Spoke {
             return Err("cannot restore a Hub snapshot onto a machine pinned to --sync-role spoke".to_string());
         }
@@ -1042,9 +1071,8 @@ impl DaemonState {
         Some((self.create_web_session(&actor), actor))
     }
 
-    /// Whether an administrator on this computer just asked for `ticket`. The console can ask for one too, but
-    /// its peers have a `:` in their name, which accounts can't.
-    pub fn is_local_admin_ticket(&self, ticket: &str) -> bool {
+    /// Whether an administrator on this computer just asked for `ticket`. The console can ask for one too.
+    fn is_local_admin_ticket(&self, ticket: &str) -> bool {
         self.take_web_ticket(ticket).is_some_and(|actor| !actor.contains(':'))
     }
 
@@ -1082,15 +1110,48 @@ impl DaemonState {
         self.get_setting_str(SETTING_PARENT_PIN_HASH).is_some_and(|v| !v.trim().is_empty())
     }
 
-    /// Takes the Parent PIN, or without one the owner's own Tailscale sign-in. Returns the owner's name.
-    pub fn confirm_owner(&self, pin: &str, tailscale_login: Option<&str>) -> Result<String, (u16, String)> {
-        if self.has_parent_pin() {
-            return self.check_parent_pin(pin, None);
+    /// Neither an owner nor a PIN is set, so there is nobody to ask yet.
+    fn is_new_hub(&self) -> bool {
+        self.get_owner().is_none() && !self.has_parent_pin()
+    }
+
+    /// Being signed in isn't enough to copy or replace this Hub, or to change its PIN or owner. That takes the
+    /// Parent PIN, an administrator on this computer, or without a PIN the owner's own Tailscale sign-in.
+    /// Fails with 428 when `pin` is missing, which doesn't count as a wrong one.
+    fn confirm_owner(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
+        if is_local_admin(peer) {
+            return Ok(());
         }
-        self.get_owner()
-            .filter(|o| o.tailscale_login.as_deref().zip(tailscale_login).is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login)))
-            .map(|o| o.username)
-            .ok_or((403, "This Hub has no Parent PIN, so only its owner can do this, over Tailscale. Or run `vesperctl pin set` on the Hub, then use that PIN.".to_string()))
+        if self.has_parent_pin() {
+            let pin = pin.ok_or((428, "This needs the current Parent PIN. If you aren't asked for it, update Vesper on this computer.".to_string()))?;
+            return self.check_parent_pin(pin, None).map(|_| ());
+        }
+        let owner = self.get_owner().and_then(|o| o.tailscale_login);
+        let login = peer.username.strip_prefix("tailscale:");
+        if owner.as_deref().zip(login).is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login.trim())) {
+            return Ok(());
+        }
+        Err((403, "This Hub has no Parent PIN, so only its owner can do this, over Tailscale. Or run `vesperctl pin set` on the Hub, then use that PIN.".to_string()))
+    }
+
+    /// `ticket` is one that `vesperctl` on this computer just got for its administrator.
+    fn confirm_owner_or_ticket(&self, peer: &PeerIdentity, proof: &HubProof) -> Result<(), (u16, String)> {
+        if proof.ticket.as_deref().is_some_and(|t| self.is_local_admin_ticket(t)) {
+            return Ok(());
+        }
+        self.confirm_owner(peer, proof.pin.as_deref())
+    }
+
+    pub fn export_hub(&self, peer: &PeerIdentity, proof: &HubProof) -> Result<Vec<u8>, (u16, String)> {
+        self.confirm_owner_or_ticket(peer, proof)?;
+        self.export_hub_snapshot_bytes().map_err(|e| (500, e))
+    }
+
+    pub fn restore_hub(&self, peer: &PeerIdentity, proof: &HubProof, db: &[u8]) -> Result<(), (u16, String)> {
+        if !self.is_new_hub() {
+            self.confirm_owner_or_ticket(peer, proof)?;
+        }
+        self.restore_hub_snapshot_bytes(db, &peer.username).map_err(|e| (400, e))
     }
 
     /// Checks the Parent PIN and returns the owner's name. Wrong ones count toward the console's lockout.
@@ -1517,7 +1578,7 @@ impl DaemonState {
             Request::ResolveRequest { request_id, approve, override_mins } => {
                 self.handle_resolve_request(peer, &request_id, approve, override_mins)
             }
-            Request::SetParentPin { pin } => self.handle_set_pin(peer, &pin),
+            Request::SetParentPin { pin, current_pin } => self.handle_set_pin(peer, &pin, current_pin.as_deref()),
             Request::GetReport { username, days } => self.with_child(&username, |store, c| {
                 store.usage_report_for_device(&c, days, Some(&self.sync.device_id)).map(ResponseData::Report)
             }),
@@ -1604,8 +1665,8 @@ impl DaemonState {
                 }
                 Err(e) => Response::err(ErrorCode::BadRequest, e),
             },
-            Request::ClaimOwner { display_name, tailscale_login, pin, enable_tailscale, https_port } => {
-                self.handle_claim_owner(peer, display_name, tailscale_login, pin, enable_tailscale, https_port)
+            Request::ClaimOwner { display_name, tailscale_login, pin, enable_tailscale, https_port, current_pin } => {
+                self.handle_claim_owner(peer, display_name, tailscale_login, pin, enable_tailscale.then_some(https_port), current_pin.as_deref())
             }
             Request::GetRemoteStatus => Response::ok(ResponseData::RemoteStatus(Box::new(self.build_remote_status()))),
             Request::AddRemoteKey { label, public_key } => self.handle_add_remote_key(peer, &label, &public_key),
@@ -2441,8 +2502,8 @@ impl DaemonState {
         display_name: Option<String>,
         tailscale_login: Option<String>,
         pin: Option<String>,
-        enable_tailscale: bool,
-        https_port: u16,
+        serve_port: Option<u16>,
+        current_pin: Option<&str>,
     ) -> Response {
         let existing = self.get_owner();
         let caller_ts = peer.username.strip_prefix("tailscale:").map(str::trim);
@@ -2463,7 +2524,26 @@ impl DaemonState {
             Some(raw) => match hash_pin(raw) { Ok(h) => Some(h), Err(e) => return Response::err(ErrorCode::BadRequest, e) },
             None => None,
         };
-        if enable_tailscale
+        let tailscale_login = tailscale_login
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| caller_ts.map(ToOwned::to_owned));
+        let same_login = existing.as_ref().is_some_and(|o| match (&o.tailscale_login, &tailscale_login) {
+            (_, None) => true,
+            (Some(cur), Some(new)) => cur.eq_ignore_ascii_case(new),
+            (None, Some(_)) => false,
+        });
+        let allowed = if hashed_pin.is_some() && same_login {
+            self.confirm_pin_change(peer, current_pin)
+        } else if hashed_pin.is_none() && same_login || self.is_new_hub() {
+            Ok(())
+        } else {
+            self.confirm_owner(peer, current_pin)
+        };
+        if let Err(refusal) = allowed {
+            return owner_refusal(refusal);
+        }
+        if let Some(https_port) = serve_port
             && let Err(e) = configure_tailscale_serve(&self.web_socket_path, https_port, false, self.dry_run)
         {
             return Response::err(ErrorCode::BadRequest, e);
@@ -2471,13 +2551,14 @@ impl DaemonState {
 
         let ts_probe = probe_tailscale(&self.web_socket_path);
         let resolved_ts_login = tailscale_login
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| caller_ts.map(ToOwned::to_owned))
             .or_else(|| existing.as_ref().and_then(|o| o.tailscale_login.clone()))
-            .or(ts_probe.login_name);
+            // A parent's computer can't give an owner without a login this computer's own.
+            .or(ts_probe.login_name.filter(|_| existing.is_none() || is_local_admin(peer) || is_console_here(peer)));
 
-        let (owner_username, owner_uid) = if let Some(local_user) = caller_local {
+        // The console and parents' computers edit the owner they find. Only an account on this computer replaces it.
+        let (owner_username, owner_uid) = if let Some(cur) = existing.as_ref().filter(|_| !is_local_admin(peer)) {
+            (cur.username.clone(), cur.uid)
+        } else if let Some(local_user) = caller_local {
             let resolved_uid = if peer.uid != 0 {
                 peer.uid
             } else {
@@ -2486,8 +2567,6 @@ impl DaemonState {
                     .unwrap_or(0)
             };
             (local_user.to_string(), resolved_uid)
-        } else if let Some(ref cur) = existing {
-            (cur.username.clone(), cur.uid)
         } else {
             let fallback = resolved_ts_login.as_deref().and_then(|s| s.split('@').next()).filter(|s| !s.is_empty()).unwrap_or("guardian");
             (fallback.to_string(), peer.uid)
@@ -4006,8 +4085,21 @@ impl DaemonState {
         Response::ok(ResponseData::MaintBatch { jobs: queued })
     }
 
-    fn handle_set_pin(&self, peer: &PeerIdentity, pin: &str) -> Response {
+    /// Who may set the PIN, from the console or `vesperctl`.
+    fn confirm_pin_change(&self, peer: &PeerIdentity, current_pin: Option<&str>) -> Result<(), (u16, String)> {
+        // Until there is a PIN, only an administrator on this computer can open its console without Tailscale, and
+        // setting up there means claiming the Hub and then choosing the PIN.
+        if self.is_new_hub() || (is_console_here(peer) && !self.has_parent_pin()) {
+            return Ok(());
+        }
+        self.confirm_owner(peer, current_pin)
+    }
+
+    fn handle_set_pin(&self, peer: &PeerIdentity, pin: &str, current_pin: Option<&str>) -> Response {
         let hash = match hash_pin(pin) { Ok(h) => h, Err(m) => return Response::err(ErrorCode::BadRequest, m) };
+        if let Err(refusal) = self.confirm_pin_change(peer, current_pin) {
+            return owner_refusal(refusal);
+        }
         {
             let store = self.lock_store();
             if let Err(e) = store.set_setting(SETTING_PARENT_PIN_HASH, &hash) { return db_err(e); }

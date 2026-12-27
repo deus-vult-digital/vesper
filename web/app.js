@@ -528,8 +528,8 @@
     try { await fn(); } finally { state.busyTailscale = false; renderCurrentTab(); }
   }
 
-  const claimOwner = (displayName, enableTailscale) => withBusyTailscale(() =>
-    act("POST", "/api/setup/claim-owner", { display_name: (displayName || "").trim() || null, enable_tailscale: Boolean(enableTailscale), https_port: 8443 }, "Primary guardian claimed")
+  const claimOwner = (displayName, enableTailscale, currentPin) => withBusyTailscale(() =>
+    act("POST", "/api/setup/claim-owner", { current_pin: currentPin?.value, display_name: (displayName || "").trim() || null, enable_tailscale: Boolean(enableTailscale), https_port: 8443 }, "Primary guardian claimed")
   );
 
   const configureTailscale = (port, disable) => withBusyTailscale(() => {
@@ -853,6 +853,8 @@
     const prog = setupProgress(setup);
     const ownerNameInput = el("input", { type: "text", placeholder: "Your name (e.g. Mom / Dad / Guardian)", value: "" });
     const pinInput = pinInputEl("Choose a Parent PIN (6 or more digits)");
+    // A PIN set before anyone claimed the Hub proves who may claim it.
+    const claimPin = setup.pin_configured ? pinInputEl("Parent PIN") : null;
 
     const stepBox = (num, title, pill, sub, ...body) => el("div", { class: "setup-step" },
       el("div", { class: "step-head" }, el("div", { class: "step-title" }, el("span", { class: "step-num" }, num), title), pill),
@@ -869,8 +871,8 @@
         !prog.ownerDone ? stepBox("1", "Primary Guardian (Owner)",
           makePill("warn", "Unclaimed"),
           "Set yourself as the household owner. Locks this console to your Tailscale identity and prevents accidental self-lockout.",
-          el("form", { class: "inline-form", onSubmit: (e) => { e.preventDefault(); claimOwner(ownerNameInput.value, !ts.serve_active && ts.installed); } },
-            ownerNameInput, submitBtn(state.busyTailscale ? "Claiming..." : "Claim Ownership", "hot", { disabled: state.busyTailscale })
+          el("form", { class: "inline-form", onSubmit: (e) => { e.preventDefault(); claimOwner(ownerNameInput.value, !ts.serve_active && ts.installed, claimPin); } },
+            ownerNameInput, claimPin, submitBtn(state.busyTailscale ? "Claiming..." : "Claim Ownership", "hot", { disabled: state.busyTailscale })
           )
         ) : null,
 
@@ -3480,6 +3482,8 @@
     // 3. Collapsible: Access, Ownership & Parent PIN
     const ownerEdit = el("input", { type: "text", placeholder: "Guardian display name", value: owner ? owner.display_name : "" });
     const pinInput = pinInputEl("New PIN, 6 or more digits");
+    const currentPin = setup.pin_configured ? pinInputEl("Current PIN") : null;
+    const claimPin = !owner && setup.pin_configured ? pinInputEl("Parent PIN") : null;
     const lanPort = el("input", { type: "number", min: "1024", max: "65535", value: String(webAccess.local_port || 8480), style: "max-width:110px;" });
     const portInput = el("input", { type: "number", min: "443", max: "65535", value: String(ts.serve_port || 8443), style: "max-width:110px;" });
     const guardianTokens = state.overview.guardian_tokens || [];
@@ -3495,12 +3499,14 @@
       ),
       accessNeedsAttention,
       el("div", { class: "form-grid two" },
-        el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false); } },
+        el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false, claimPin); } },
           field("Primary Guardian Name", ownerEdit),
+          claimPin ? el("div", { class: "mt-10" }, field("Parent PIN", claimPin)) : null,
           el("div", { class: "btn-row mt-8" }, submitBtn(owner ? "Update Owner" : "Claim Ownership", owner ? "sm" : "hot sm", { disabled: state.busyTailscale }))
         ),
-        el("form", { onSubmit: (e) => { e.preventDefault(); const pin = pinInput.value; pinInput.value = ""; act("POST", "/api/settings/pin", { pin }, "Parent PIN updated"); } },
-          field("Parent PIN (local unlocks & LAN login)", pinInput),
+        el("form", { onSubmit: (e) => { e.preventDefault(); act("POST", "/api/settings/pin", { pin: pinInput.value, current_pin: currentPin?.value }, "Parent PIN updated"); pinInput.value = ""; if (currentPin) currentPin.value = ""; } },
+          currentPin ? field("Current Parent PIN", currentPin) : null,
+          el("div", { class: currentPin ? "mt-10" : "" }, field(currentPin ? "New Parent PIN" : "Parent PIN (local unlocks & LAN login)", pinInput)),
           el("div", { class: "btn-row mt-8" }, submitBtn(setup.pin_configured ? "Rotate PIN" : "Set PIN", setup.pin_configured ? "sm" : "hot sm"))
         )
       ),

@@ -22,7 +22,7 @@ use vesper_common::protocol::{
 use crate::phone_alerts;
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
 use crate::pair::{PairAnnounceBody, PairLocalDecisionBody};
-use crate::state::DaemonState;
+use crate::state::{DaemonState, HubProof};
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -455,7 +455,7 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     // Full Hub SQLite snapshot export / restore for Hub migration. It holds the Hub's key and every setting,
     // so both ask for the Parent PIN.
     if req.path == "/api/hub/snapshot/export" && req.method == "POST" {
-        match export_snapshot(&req, &state, (auth_mode == "tailscale").then_some(parent_actor.as_str())) {
+        match export_snapshot(&req, &state, &admin) {
             Ok(bytes) => {
                 let _ = write_download(&mut write_half, "application/vnd.sqlite3", "vesper-hub.db", &bytes).await;
             }
@@ -470,7 +470,7 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
     if req.method == "POST" && req.path == "/api/hub/snapshot" {
-        let (status, payload) = match restore_snapshot(&req, &state, &admin, (auth_mode == "tailscale").then_some(parent_actor.as_str())) {
+        let (status, payload) = match restore_snapshot(&req, &state, &admin) {
             Ok(()) => (200, json!({ "ok": true })),
             Err(refusal) => refusal,
         };
@@ -571,35 +571,24 @@ fn refuse(status: u16, e: impl Into<String>) -> (u16, Value) {
     (status, json!({ "error": e.into() }))
 }
 
-/// `vesperctl` on the Hub computer sends a `ticket`, which only an administrator there can get. Everyone else
-/// needs the PIN. `pin_required` tells `vesperctl` to ask for it, and doesn't count as a wrong one.
-fn may_copy_hub(proof: &[u8], state: &DaemonState, tailscale_login: Option<&str>) -> Result<(), (u16, Value)> {
-    let v = parse_value(proof).map_err(|e| refuse(400, e))?;
-    let pin: Option<String> = opt_field(&v, "pin").map_err(|e| refuse(400, e))?;
-    let ticket: Option<String> = opt_field(&v, "ticket").map_err(|e| refuse(400, e))?;
-    if ticket.is_some_and(|t| state.is_local_admin_ticket(&t)) {
-        return Ok(());
-    }
-    if pin.is_none() && state.has_parent_pin() {
-        return Err((403, json!({ "error": "Enter the Parent PIN to export or restore this Hub.", "pin_required": true })));
-    }
-    state.confirm_owner(&pin.unwrap_or_default(), tailscale_login).map(|_| ()).map_err(|(status, e)| refuse(status, e))
+/// `pin_required` tells `vesperctl` to ask for the PIN.
+fn refuse_copy((status, e): (u16, String)) -> (u16, Value) {
+    if status == 428 { (403, json!({ "error": e, "pin_required": true })) } else { refuse(status, e) }
 }
 
-fn export_snapshot(req: &HttpRequest, state: &DaemonState, tailscale_login: Option<&str>) -> Result<Vec<u8>, (u16, Value)> {
-    may_copy_hub(&req.body, state, tailscale_login)?;
-    state.export_hub_snapshot_bytes().map_err(|e| refuse(500, e))
+fn parse_proof(raw: &[u8]) -> Result<HubProof, (u16, Value)> {
+    if raw.is_empty() { Ok(HubProof::default()) } else { parse_json(raw).map_err(|e| refuse(400, e)) }
 }
 
-/// The body is the database, or a line with the proof and then the database. A new Hub has no owner
-/// or PIN to ask for.
-fn restore_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity, tailscale_login: Option<&str>) -> Result<(), (u16, Value)> {
+fn export_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity) -> Result<Vec<u8>, (u16, Value)> {
+    state.export_hub(admin, &parse_proof(&req.body)?).map_err(refuse_copy)
+}
+
+/// The body is the database, or a line with the proof and then the database.
+fn restore_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity) -> Result<(), (u16, Value)> {
     let line_end = req.body.iter().position(|b| *b == b'\n').filter(|_| req.body.starts_with(b"{"));
     let (proof, db) = line_end.map_or((&[][..], &req.body[..]), |i| (&req.body[..i], &req.body[i + 1..]));
-    if state.get_owner().is_some() || state.has_parent_pin() {
-        may_copy_hub(proof, state, tailscale_login)?;
-    }
-    state.restore_hub_snapshot_bytes(db, &admin.username).map_err(|e| refuse(400, e))
+    state.restore_hub(admin, &parse_proof(proof)?, db).map_err(refuse_copy)
 }
 
 async fn try_handle_download<W: AsyncWrite + Unpin>(
@@ -1165,7 +1154,7 @@ async fn route_api(
         }
         ("POST", ["api", "settings", "pin"]) => {
             let v = json_body!();
-            run(Request::SetParentPin { pin: field!(v, "pin") })
+            run(Request::SetParentPin { pin: field!(v, "pin"), current_pin: opt!(v, "current_pin") })
         }
         ("GET", ["api", "settings", "notifications"]) => (200, json!(state.get_notification_config())),
         ("PUT", ["api", "settings", "notifications"]) => match parse_json::<NotificationConfig>(&req.body) {
@@ -1222,6 +1211,7 @@ async fn route_api(
                 pin: opt!(v, "pin"),
                 enable_tailscale: def!(v, "enable_tailscale", false),
                 https_port: def!(v, "https_port", 8443),
+                current_pin: opt!(v, "current_pin"),
             })
         }
         ("POST", ["api", "setup", "lan"]) => {
@@ -1985,7 +1975,7 @@ mod tests {
             let resp = state.handle_request(&admin, Request::SetLanWeb { enabled, port: Some(port) });
             assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
         };
-        state.handle_request(&admin, Request::SetParentPin { pin: "482915".into() });
+        state.handle_request(&admin, Request::SetParentPin { pin: "482915".into(), current_pin: None });
         lan(false);
         let config = WebConfig { allowed_parents: vec![], allow_dev_unauth: false };
         let server = tokio::spawn(serve_tcp_web(Arc::clone(&state), Arc::new(config)));

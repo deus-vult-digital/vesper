@@ -2023,7 +2023,7 @@ mod tests {
         hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
         spoke.lock_store().add_child(2001, "alex", "Alex").unwrap();
         let parent = PeerIdentity::synthetic(1000, "pat", true);
-        assert!(matches!(spoke.handle_request(&parent, Request::SetParentPin { pin: "246810".into() }), Response::Ok { .. }));
+        assert!(matches!(spoke.handle_request(&parent, Request::SetParentPin { pin: "246810".into(), current_pin: None }), Response::Ok { .. }));
         let mut events = hub.subscribe();
         let mut alerts = || {
             handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();

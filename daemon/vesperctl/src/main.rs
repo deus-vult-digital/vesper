@@ -15,7 +15,7 @@ use vesper_common::crypto::{open_hub_migration, seal_hub_migration};
 use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
-    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, GrantKind,
+    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind,
     LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
@@ -737,7 +737,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Ok(Request::AddAppRule { username, label: label.unwrap_or(def_label), match_type, match_value, action, daily_limit_mins, allowed_day_mask, allowed_window })
     };
 
-    let req = match cli.command {
+    let mut req = match cli.command {
         Commands::Ping => Request::Ping,
         Commands::Status { user } => Request::GetStatus { username: user },
         Commands::Kid { action } => match action {
@@ -802,7 +802,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             RequestAction::Deny { request_id } => Request::ResolveRequest { request_id, approve: false, override_mins: None },
         },
         Commands::Pin { action } => match action {
-            PinAction::Set => Request::SetParentPin { pin: read_pin_from_stdin("Enter new Parent PIN: ")? },
+            PinAction::Set => Request::SetParentPin { pin: read_pin_from_stdin("Enter new Parent PIN: ")?, current_pin: None },
             PinAction::Unlock { minutes, user, target } => Request::VerifyPinUnlock { pin: read_pin_from_stdin("Enter Parent PIN: ")?, grant_mins: minutes, username: user, target },
         },
         Commands::Report { username, days } => Request::GetReport { username, days },
@@ -852,7 +852,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::Status => Request::GetSetupStatus,
             SetupCliAction::Tailscale { https_port, disable } => Request::ConfigureTailscale { https_port, disable },
             SetupCliAction::ClaimOwner { display_name, tailscale_login, enable_tailscale, https_port } => {
-                Request::ClaimOwner { display_name, tailscale_login, pin: None, enable_tailscale, https_port }
+                Request::ClaimOwner { display_name, tailscale_login, pin: None, enable_tailscale, https_port, current_pin: None }
             }
             SetupCliAction::WebTicket => Request::IssueWebTicket,
             SetupCliAction::Lan { enable, disable, port } => {
@@ -947,6 +947,13 @@ async fn run(cli: Cli) -> Result<(), String> {
     };
 
     let mut resp = send_request(&transport, &req).await?;
+    // Without the current PIN, the Hub answers like this when it needs it.
+    if let Request::SetParentPin { current_pin, .. } = &mut req
+        && matches!(resp, Response::Error { code: ErrorCode::InvalidPin, .. })
+    {
+        *current_pin = Some(read_pin_from_stdin("Current Parent PIN: ")?);
+        resp = send_request(&transport, &req).await?;
+    }
     if matches!(req, Request::GetStatus { .. }) {
         enrich_status_response(&transport, &mut resp).await;
     }

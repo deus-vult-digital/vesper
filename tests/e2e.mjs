@@ -925,6 +925,19 @@ test('exporting or restoring the Hub from another computer needs the Parent PIN'
   await signIn();
 });
 
+test('changing the PIN or the owner from another computer needs the Parent PIN', { skip: process.env.VESPER_HUB_BIN && 'older Hubs change them without it' }, async () => {
+  const { token } = await web('POST', '/api/tokens', { label: 'Den PC' });
+  const remote = ['--hub', 'http://127.0.0.1:8480', '--token', token];
+  hub.refused('pat', [...remote, 'pin', 'set'], /PIN/, { input: '246802\n' });
+  hub.refused('pat', [...remote, 'pin', 'set'], /Incorrect Parent PIN/, { input: '246802\n000000\n' });
+  hub.refused('pat', [...remote, 'setup', 'claim-owner', '--tailscale-login', 'robin@example.com'], /current Parent PIN/);
+  assert.equal(hub.json('pat', ['setup', 'status']).owner.tailscale_login, OWNER);
+  hub.ctl('pat', [...remote, 'pin', 'set'], { input: `246802\n${PIN}\n` });
+  // An administrator on the Hub needs no PIN, so a forgotten one is replaced there.
+  hub.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
+  await signIn();
+});
+
 test('the whole Hub exports to an encrypted file that needs its passphrase', async () => {
   const env = { VESPER_HUB_PASSPHRASE: 'correct horse battery' };
   fs.writeFileSync(path.join(hub.dir, 'home/pat/pass'), 'correct horse battery\n');
@@ -1058,7 +1071,7 @@ test('the console adds children, changes the PIN and Wi-Fi access, and makes a n
   await until('Home Wi-Fi to close', async () => !(await onWifi()));
   const [one, two] = [await web('POST', '/api/sync/rotate-token'), await web('POST', '/api/sync/rotate-token')];
   assert.notEqual(one.sync_token, two.sync_token);
-  await web('POST', '/api/settings/pin', { pin: '135790' });
+  await web('POST', '/api/settings/pin', { pin: '135790', current_pin: PIN });
   const login = (pin) => request('POST', 'http://127.0.0.1:8480/api/auth/login', { body: { pin } });
   assert.equal((await login(PIN)).status, 401, 'the old PIN stops working');
   assert.equal((await login('135790')).status, 200);

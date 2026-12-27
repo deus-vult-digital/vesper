@@ -43,7 +43,7 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     // Tailscale Serve lets everyone on the tailnet in until Vesper knows the parent's login, so save that first.
     let admin = std::env::var("SUDO_USER").ok().filter(|u| u != "root");
     let display_name = Some(admin.map_or_else(|| "Parent".to_string(), |u| capitalize(&u)));
-    send(socket, Request::ClaimOwner { display_name, tailscale_login: login.clone(), pin: None, enable_tailscale: false, https_port }).await?;
+    send(socket, Request::ClaimOwner { display_name, tailscale_login: login.clone(), pin: None, enable_tailscale: false, https_port, current_pin: None }).await?;
 
     if let Some(login) = login.filter(|_| by_tailscale) {
         let served = serve(&status.tailscale.web_socket, https_port);
@@ -93,7 +93,7 @@ async fn choose_pin(socket: &Path) -> Result<bool, String> {
         if pin.is_empty() {
             return Ok(false);
         }
-        match send_request_local(socket, &Request::SetParentPin { pin }).await? {
+        match send_request_local(socket, &Request::SetParentPin { pin, current_pin: None }).await? {
             Response::Ok { .. } => return Ok(true),
             Response::Error { message, .. } if terminal => eprintln!("{message}"),
             Response::Error { message, .. } => return Err(message),

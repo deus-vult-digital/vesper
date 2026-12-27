@@ -1678,8 +1678,11 @@ pub enum Request {
         approve: bool,
         override_mins: Option<u32>,
     },
+    /// Once an owner or a PIN is set, only the owner may change either. See `confirm_owner` in vesperd.
     SetParentPin {
         pin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_pin: Option<String>,
     },
     GetReport {
         username: String,
@@ -1753,6 +1756,8 @@ pub enum Request {
         pin: Option<String>,
         enable_tailscale: bool,
         https_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_pin: Option<String>,
     },
 
     // --- Remote Gliff screen assist ---

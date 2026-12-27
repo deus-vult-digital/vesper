@@ -6,6 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Security
 - **Exporting and restoring a Hub (`vesperd`, `vesperctl`)**: `vesperctl hub export` and `hub import` ask for the Hub's Parent PIN when they run on another computer. Without a PIN, only the owner can do either, signed in over Tailscale. An administrator on the Hub computer needs no PIN, and neither does a new Hub without an owner. Update `vesperctl` on parents' computers before you use either there.
+- **Changing the Parent PIN or the owner (`vesperd`, `vesperctl`, `web/`)**: changing the PIN, or which Tailscale account owns the Hub, asks for the current PIN. An administrator on the Hub computer needs no PIN, so `vesperctl pin set` there replaces a forgotten one. Without a PIN, only the owner can do either, signed in over Tailscale or at the Hub. A new Hub still sets its first PIN and owner without one.
 
 ## [0.18.13] — 2026-12-27
 

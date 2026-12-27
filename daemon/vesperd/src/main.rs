@@ -355,9 +355,9 @@ mod tests {
         let state = make_state(0);
         let (admin, kid) = (PeerIdentity::synthetic(1000, "parent", true), PeerIdentity::synthetic(1001, "leo", false));
 
-        assert!(matches!(state.handle_request(&kid, Request::SetParentPin { pin: "1234".into() }), Response::Error { code: ErrorCode::Forbidden, .. }));
+        assert!(matches!(state.handle_request(&kid, Request::SetParentPin { pin: "1234".into(), current_pin: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
         enroll(&state, &admin, "leo", 1001, "Leo");
-        assert!(matches!(state.handle_request(&admin, Request::SetParentPin { pin: "864297".into() }), Response::Ok { data: ResponseData::PinUpdated }));
+        assert!(matches!(state.handle_request(&admin, Request::SetParentPin { pin: "864297".into(), current_pin: None }), Response::Ok { data: ResponseData::PinUpdated }));
         set_daily_limit(&state, &admin, "leo", 1);
 
         let req_id = match state.handle_request(&kid, Request::SubmitRequest { kind: RequestKind::MoreTime, target: None, requested_mins: 15, note: Some("One more round".into()) }) {
@@ -468,8 +468,8 @@ mod tests {
         let state = make_state(15);
         let (admin1, admin2, kid) = (PeerIdentity::synthetic(1000, "guardian", true), PeerIdentity::synthetic(1005, "otheradmin", true), PeerIdentity::synthetic(1001, "alex", false));
 
-        assert!(matches!(state.handle_request(&kid, Request::ClaimOwner { display_name: None, tailscale_login: None, pin: None, enable_tailscale: false, https_port: 8443 }), Response::Error { code: ErrorCode::Forbidden, .. }));
-        match state.handle_request(&admin1, Request::ClaimOwner { display_name: Some("Primary Guardian".into()), tailscale_login: Some("guardian@example.com".into()), pin: Some("482955".into()), enable_tailscale: false, https_port: 8443 }) {
+        assert!(matches!(state.handle_request(&kid, Request::ClaimOwner { display_name: None, tailscale_login: None, pin: None, enable_tailscale: false, https_port: 8443, current_pin: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
+        match state.handle_request(&admin1, Request::ClaimOwner { display_name: Some("Primary Guardian".into()), tailscale_login: Some("guardian@example.com".into()), pin: Some("482955".into()), enable_tailscale: false, https_port: 8443, current_pin: None }) {
             Response::Ok { data: ResponseData::SetupStatus(st) } => {
                 assert!(st.pin_configured);
                 let o = st.owner.expect("owner set");
@@ -478,7 +478,73 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert!(matches!(state.handle_request(&admin1, Request::AddChild { username: "guardian".into(), uid: Some(1000), display_name: None }), Response::Error { code: ErrorCode::BadRequest, .. }));
-        assert!(matches!(state.handle_request(&admin2, Request::ClaimOwner { display_name: Some("Hijacker".into()), tailscale_login: None, pin: None, enable_tailscale: false, https_port: 8443 }), Response::Error { code: ErrorCode::Forbidden, .. }));
+        assert!(matches!(state.handle_request(&admin2, Request::ClaimOwner { display_name: Some("Hijacker".into()), tailscale_login: None, pin: None, enable_tailscale: false, https_port: 8443, current_pin: None }), Response::Error { code: ErrorCode::Forbidden, .. }));
+    }
+
+    #[tokio::test]
+    async fn being_signed_in_is_not_enough_to_change_the_pin_or_owner() {
+        let state = Arc::new(make_state(15));
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        let peer = |name: &str| PeerIdentity::synthetic(0, name, true);
+        let (owner, other) = (peer("tailscale:guardian@example.com"), peer("tailscale:robin@example.com"));
+        let set_pin = |pin: &str, current: Option<&str>| Request::SetParentPin { pin: pin.into(), current_pin: current.map(Into::into) };
+        let claim = |login: Option<&str>, pin: Option<&str>, current: Option<&str>| Request::ClaimOwner { display_name: Some("Jordan".into()), tailscale_login: login.map(Into::into), pin: pin.map(Into::into), enable_tailscale: false, https_port: 8443, current_pin: current.map(Into::into) };
+        let code = |resp: Response| match resp { Response::Ok { .. } => None, Response::Error { code, .. } => Some(code) };
+        let as_peer = |p: &PeerIdentity, req: Request| code(state.handle_request(p, req));
+
+        let token = match state.handle_request(&admin, Request::CreateGuardianToken { label: "Desk PC".into() }) {
+            Response::Ok { data: ResponseData::GuardianTokenCreated { token, .. } } => token,
+            other => panic!("expected GuardianTokenCreated, got {other:?}"),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(serve_tcp_listener(listener, Arc::clone(&state), Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false })));
+        let auth = format!("Authorization: Bearer {token}\r\n");
+        // What a parent's computer sends.
+        let rpc = async |req: Request| {
+            let resp = raw_tcp_http(addr, &post_json_req("/api/rpc", &auth, &serde_json::to_string(&req).unwrap())).await;
+            code(serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap())
+        };
+
+        // An owner without a PIN: only the owner's own Tailscale login, or somebody at the Hub, counts.
+        assert_eq!(as_peer(&admin, claim(Some("guardian@example.com"), None, None)), None);
+        for req in [set_pin("482910", None), claim(None, Some("482910"), None), claim(Some("robin@example.com"), None, None), set_pin("482910", Some("482910"))] {
+            assert_eq!(rpc(req.clone()).await, Some(ErrorCode::Forbidden), "{req:?}");
+        }
+        for p in [&other, &peer("local:token:Desk PC"), &peer("local:tailscale:robin@example.com")] {
+            assert_eq!(as_peer(p, set_pin("482910", None)), Some(ErrorCode::Forbidden), "{p:?}");
+            assert_eq!(state.export_hub(p, &Default::default()).unwrap_err().0, 403);
+        }
+        assert!(!state.has_parent_pin());
+        assert!(state.export_hub(&owner, &Default::default()).is_ok());
+        assert_eq!(rpc(claim(None, None, None)).await, None, "a new display name needs no proof");
+        let saved = state.get_owner().unwrap();
+        assert_eq!((saved.display_name.as_str(), saved.username.as_str(), saved.tailscale_login.as_deref()), ("Jordan", "guardian", Some("guardian@example.com")));
+        assert_eq!(as_peer(&peer("local:guardian"), set_pin("482910", None)), None, "the console at the Hub chooses the first PIN");
+
+        // With a PIN, everyone away from the Hub needs it. Leaving it out isn't a wrong guess, so it never locks.
+        for _ in 0..2 {
+            for req in [set_pin("111111", None), claim(None, Some("111111"), None), claim(Some("robin@example.com"), None, None)] {
+                assert_eq!(rpc(req.clone()).await, Some(ErrorCode::InvalidPin), "{req:?}");
+            }
+            for p in [&owner, &peer("local:guardian")] {
+                assert_eq!(as_peer(p, set_pin("111111", None)), Some(ErrorCode::InvalidPin), "{p:?}");
+            }
+        }
+        assert_eq!(rpc(set_pin("111111", Some("000000"))).await, Some(ErrorCode::InvalidPin));
+        assert_eq!(rpc(claim(Some("robin@example.com"), None, Some("482910"))).await, None);
+        assert_eq!(state.get_owner().unwrap().tailscale_login.as_deref(), Some("robin@example.com"));
+        assert_eq!(rpc(set_pin("739201", Some("482910"))).await, None);
+        assert!(state.check_parent_pin("739201", None).is_ok());
+        assert_eq!(as_peer(&admin, set_pin("264813", None)), None, "an administrator at the Hub needs no PIN");
+        srv.abort();
+
+        // A new Hub has nobody to ask. Once it has a PIN, claiming it takes that PIN.
+        let new_hub = make_state(15);
+        assert_eq!(code(new_hub.handle_request(&owner, set_pin("482910", None))), None);
+        assert_eq!(code(new_hub.handle_request(&other, claim(None, None, None))), Some(ErrorCode::InvalidPin));
+        assert_eq!(code(new_hub.handle_request(&owner, claim(None, None, Some("482910")))), None);
+        assert_eq!(new_hub.get_owner().unwrap().tailscale_login.as_deref(), Some("guardian@example.com"));
     }
 
     #[test]
@@ -626,7 +692,7 @@ mod tests {
         let r_ok = raw_tcp_http(addr, &ov_req).await;
         assert!(r_ok.starts_with("HTTP/1.1 200 OK") && r_ok.contains("\"auth_mode\":\"cookie\""));
 
-        assert!(matches!(hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into() }), Response::Ok { data: ResponseData::PinUpdated }));
+        assert!(matches!(hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into(), current_pin: None }), Response::Ok { data: ResponseData::PinUpdated }));
         assert!(raw_tcp_http(addr, &ov_req).await.starts_with("HTTP/1.1 401 Unauthorized"));
         assert!(matches!(hub.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }), Response::Ok { data: ResponseData::SetupStatus(st) } if st.web_access.lan_enabled));
         assert!(raw_tcp_http(addr, &post_json_req("/api/auth/login", "", "{\"pin\":\"000000\"}")).await.starts_with("HTTP/1.1 401 Unauthorized"));
@@ -741,7 +807,7 @@ mod tests {
         assert!(matches!(state.handle_request(&admin, Request::SetRewardPresets { presets: vec![RewardPreset { label: "Piano".into(), minutes: 20 }] }), Response::Ok { data: ResponseData::RewardPresetsUpdated { .. } }));
         assert_eq!(state.get_reward_presets()[0].label, "Piano");
 
-        assert!(matches!(state.handle_request(&admin, Request::ClaimOwner { display_name: Some("Dad".into()), tailscale_login: Some("dad@example.com".into()), pin: None, enable_tailscale: false, https_port: 8443 }), Response::Ok { .. }));
+        assert!(matches!(state.handle_request(&admin, Request::ClaimOwner { display_name: Some("Dad".into()), tailscale_login: Some("dad@example.com".into()), pin: None, enable_tailscale: false, https_port: 8443, current_pin: None }), Response::Ok { .. }));
         assert!(matches!(state.handle_request(&admin, Request::AddCoGuardian { login: "mom@example.com".into() }), Response::Ok { data: ResponseData::CoGuardiansUpdated { co_guardians } } if co_guardians == vec!["mom@example.com"]));
 
         let srv = tokio::spawn(serve_web(bind_web_socket(&web_sock).await.unwrap(), Arc::clone(&state), Arc::new(WebConfig { allowed_parents: vec![], allow_dev_unauth: false })));
@@ -816,7 +882,7 @@ mod tests {
     async fn unclaimed_spoke_discovers_hub_and_pairs_with_six_digit_code() {
         let hub = Arc::new(make_state(15));
         let admin = PeerIdentity::synthetic(1000, "parent", true);
-        assert!(matches!(hub.handle_request(&admin, Request::ClaimOwner { display_name: Some("Jordan".into()), tailscale_login: Some("jordan@example.com".into()), pin: Some("482910".into()), enable_tailscale: false, https_port: 8443 }), Response::Ok { .. }));
+        assert!(matches!(hub.handle_request(&admin, Request::ClaimOwner { display_name: Some("Jordan".into()), tailscale_login: Some("jordan@example.com".into()), pin: Some("482910".into()), enable_tailscale: false, https_port: 8443, current_pin: None }), Response::Ok { .. }));
         assert!(matches!(hub.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }), Response::Ok { .. }));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1043,6 +1109,7 @@ mod tests {
                 pin: Some("123498".into()),
                 enable_tailscale: false,
                 https_port: 8443,
+                current_pin: None,
             }),
             Response::Ok { .. }
         ));
@@ -1666,7 +1733,7 @@ mod tests {
         enroll(&hub, &admin, "alex", 900_001, "Alex");
         enroll(&spoke, &admin, "alex", 1001, "Alex");
         assert!(matches!(
-            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into() }),
+            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into(), current_pin: None }),
             Response::Ok { data: ResponseData::PinUpdated }
         ));
         set_daily_limit(&hub, &admin, "alex", 60);
@@ -1830,7 +1897,7 @@ mod tests {
         enroll(&hub, &admin, "alex", 1001, "Alex");
         enroll(&spoke, &admin, "alex", 1001, "Alex");
         assert!(matches!(
-            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into() }),
+            hub.handle_request(&admin, Request::SetParentPin { pin: "482910".into(), current_pin: None }),
             Response::Ok { data: ResponseData::PinUpdated }
         ));
 
@@ -4251,6 +4318,7 @@ mod tests {
             pin: Some("739201".into()),
             enable_tailscale: false,
             https_port: 8443,
+            current_pin: None,
         });
         enroll(&old_hub, &admin, "alex", 1001, "Alex");
         set_daily_limit(&old_hub, &admin, "alex", 90);
@@ -4865,7 +4933,7 @@ mod tests {
         let state = Arc::new(make_state(15));
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         assert!(matches!(
-            state.handle_request(&admin, Request::SetParentPin { pin: "847291".into() }),
+            state.handle_request(&admin, Request::SetParentPin { pin: "847291".into(), current_pin: None }),
             Response::Ok { .. }
         ));
 
@@ -4905,7 +4973,7 @@ mod tests {
     fn wrong_pins_elsewhere_do_not_lock_out_a_device_the_parent_uses() {
         let state = make_state(15);
         let admin = PeerIdentity::synthetic(1000, "parent", true);
-        assert!(matches!(state.handle_request(&admin, Request::SetParentPin { pin: "847291".into() }), Response::Ok { .. }));
+        assert!(matches!(state.handle_request(&admin, Request::SetParentPin { pin: "847291".into(), current_pin: None }), Response::Ok { .. }));
         let sign_in = |pin: &str, last: u8| state.verify_web_pin_login(pin, Some([192, 168, 1, last].into())).map_err(|(code, _)| code);
 
         assert!(sign_in("847291", 10).is_ok());
@@ -4928,7 +4996,7 @@ mod tests {
         let state = make_state(15);
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         assert!(matches!(
-            state.handle_request(&admin, Request::SetParentPin { pin: "111122".into() }),
+            state.handle_request(&admin, Request::SetParentPin { pin: "111122".into(), current_pin: None }),
             Response::Ok { .. }
         ));
         let (session, _) = state.verify_web_pin_login("111122", None).expect("initial pin login");
@@ -4943,6 +5011,7 @@ mod tests {
                     pin: Some("222211".into()),
                     enable_tailscale: false,
                     https_port: 8443,
+                    current_pin: None,
                 }
             ),
             Response::Ok { .. }

@@ -346,6 +346,7 @@ mod tests {
             },
             Request::SetParentPin {
                 pin: "1234".to_string(),
+                current_pin: None,
             },
             Request::GetReport {
                 username: "leo".to_string(),
@@ -364,6 +365,7 @@ mod tests {
                 pin: None,
                 enable_tailscale: false,
                 https_port: 8443,
+                current_pin: None,
             },
             Request::CheckLogin {
                 username: "leo".to_string(),
