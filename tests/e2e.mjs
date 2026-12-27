@@ -922,7 +922,7 @@ test('the whole Hub exports to an encrypted file that needs its passphrase', asy
   await signIn();
 });
 
-test('the Hub warns about a child with an administrator account on it, and changes nothing', async () => {
+test('the Hub warns about a child with an administrator account on it, and changes nothing', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no warning' }, async () => {
   const etc = (f) => path.join(hub.dir, 'etc', f);
   const before = ['passwd', 'group'].map((f) => fs.readFileSync(etc(f), 'utf8'));
   const checks = () => JSON.parse(hub.run('pat', ['vesperctl', '--json', 'doctor']).out).checks.filter((c) => c.name.startsWith('child_isolation:') && !c.ok).map((c) => c.name);
