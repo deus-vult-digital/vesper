@@ -1122,6 +1122,18 @@ pub struct LocalAiAdminStatus {
     pub host: Option<LocalAiHostPublic>,
     pub host_report: Option<LocalAiHostReport>,
     pub children: Vec<ChildLocalAiStatus>,
+    /// Children given a Local AI key that still works, removed children included. A copy they saved
+    /// works until the key is changed, even after their switch is off.
+    #[serde(default)]
+    pub key_holders: Vec<LocalAiKeyHolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAiKeyHolder {
+    pub username: String,
+    pub display_name: String,
+    /// The computer whose key it is.
+    pub host: String,
 }
 
 // --- Remote system & app maintenance ---

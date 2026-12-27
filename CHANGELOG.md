@@ -24,6 +24,9 @@ Update the Hub and the children's computers to get these changes, then `vesperct
   - Limits follow each child's username, so they never land on somebody else with the same user number on the new computer.
   - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. It stops the new one first. If it can't reach that computer, it takes over anyway, warns you on **Overview**, and stops the other as soon as they reach each other. Until then keep the other one switched off, or both can change rules. **Erase This Old Hub** removes its data, but only while the new one answers and once the old computer is off your Tailscale network. Wipe the disk before you give that computer away.
 
+### Changed
+- **Local AI (`vesperd`, `web/app.js`)**: when you turn Local AI off for a child who had its key, or remove them, Vesper says that a copy they saved keeps working until the key is changed. **Setup → 08 · Local AI** keeps naming those children, with how to change the key, until a different key is shared. Children turned off before this update aren't listed.
+
 ### Fixed
 - **Remote screen keys on headless computers (`packaging/install.sh`)**: a headless install left out the folder for remote screen keys, so Vesper could not save them there. Installing or updating Vesper now creates it, also on computers that are already set up.
 - **Restored Hubs open over home Wi-Fi at once (`vesperd`)**: a Hub restored with `vesperctl hub import` kept its home Wi-Fi address closed until Vesper restarted, even when the backup had it on.

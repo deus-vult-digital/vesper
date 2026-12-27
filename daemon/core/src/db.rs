@@ -13,7 +13,7 @@ use crate::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, AppRule, AppUsageDay, ApprovedRequestCooldown,
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildPolicyBundle, ChildRecord,
     DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
-    DeviceKeyRecord, FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle,
+    DeviceKeyRecord, FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle, LocalAiKeyHolder,
     LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
     RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
     UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
@@ -82,6 +82,11 @@ pub struct PinFailureOutcome {
 
 pub struct Store {
     conn: Connection,
+}
+
+/// Tells keys apart without keeping them.
+fn local_ai_key_fingerprint(key: &str) -> String {
+    crate::crypto::blake2b_hex(b"vesper-local-ai-key-fingerprint-v1", key.trim().as_bytes())
 }
 
 impl Store {
@@ -350,6 +355,16 @@ impl Store {
                 preferred_harness TEXT NOT NULL DEFAULT 'auto',
                 omp_auto_approve INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
+            );
+            -- Who was given a Local AI host's key, by name so it outlasts removing the child. Holds a
+            -- fingerprint of the key, never the key.
+            CREATE TABLE IF NOT EXISTS local_ai_key_holders (
+                username TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                key_fingerprint TEXT NOT NULL,
+                given_at TEXT NOT NULL,
+                PRIMARY KEY (username, host)
             );
             "#,
         )?;
@@ -2014,7 +2029,41 @@ impl Store {
                updated_at = excluded.updated_at",
             params![b.host, b.dns, b.key, serde_json::to_string(&b.models)?, b.revision as i64, b.updated_at.to_rfc3339()],
         )?;
+        // A new key on that host makes every saved copy of the old one useless.
+        self.conn.execute(
+            "DELETE FROM local_ai_key_holders WHERE host = ?1 AND key_fingerprint != ?2",
+            params![b.host, local_ai_key_fingerprint(&b.key)],
+        )?;
         Ok(())
+    }
+
+    /// Notes that this child was given the host's key. Writes only when that is new.
+    pub fn record_local_ai_key_holder(&self, username: &str, display_name: &str, host: &LocalAiHostBundle) -> DbResult<()> {
+        let fingerprint = local_ai_key_fingerprint(&host.key);
+        let known = self.query_opt(
+            "SELECT 1 FROM local_ai_key_holders WHERE username = ?1 AND display_name = ?2 AND host = ?3 AND key_fingerprint = ?4",
+            params![username, display_name, host.host, fingerprint],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if known.is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO local_ai_key_holders (username, display_name, host, key_fingerprint, given_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(username, host) DO UPDATE SET display_name = excluded.display_name,
+               key_fingerprint = excluded.key_fingerprint, given_at = excluded.given_at",
+            params![username, display_name, host.host, fingerprint, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Everyone who was given a key that still works: their host has not published a different one since.
+    pub fn local_ai_key_holders(&self) -> DbResult<Vec<LocalAiKeyHolder>> {
+        self.query_vec(
+            "SELECT username, display_name, host FROM local_ai_key_holders ORDER BY display_name, host",
+            [],
+            |r| Ok(LocalAiKeyHolder { username: r.get(0)?, display_name: r.get(1)?, host: r.get(2)? }),
+        )
     }
 
     pub fn clear_local_ai_host(&self) -> DbResult<bool> {

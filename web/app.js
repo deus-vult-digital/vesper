@@ -3570,7 +3570,11 @@
               el("div", { class: "kid-id clickable", onClick: () => navigate(`rules/${enc(c.username)}`), title: `Open rules for ${c.display_name}` }, el("div", { class: "avatar sm" }, initials(c.display_name)),
                 el("div", null, el("div", { class: "kid-name", style: "font-size:14px;" }, c.display_name), el("div", { class: "kid-sub mono" }, c.uid >= 1000000 ? `@${c.username} · remote device` : `@${c.username} · uid ${c.uid}`))),
               confirmBtn("confirmRemoveKid", c.username, "Remove", "danger sm", "Confirm Remove",
-                () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined, `Unenrolled ${c.display_name}`, { onSuccess: () => { state.confirmRemoveKid = ""; } }), null)
+                () => act("DELETE", `/api/kids/${enc(c.username)}`, undefined,
+                  (state.overview.local_ai?.key_holders || []).some((h) => h.username === c.username)
+                    ? `Unenrolled ${c.display_name}. A copy of the Local AI key ${c.display_name} saved keeps working until the key is changed.`
+                    : `Unenrolled ${c.display_name}`,
+                  { onSuccess: () => { state.confirmRemoveKid = ""; } }), null)
             );
           })),
       showAccountDrawer ? el("div", { class: kids.length > 0 ? "divider" : "mt-8" },
@@ -4099,6 +4103,12 @@
     const aiWorst = aiOn.find((s) => s.kind === "warn");
     const aiPill = aiWorst ? makePill("warn", aiWorst.pill) : (aiOn.length > 0 ? makePill("ok", `${aiOn.length} On`) : makePill("mute", "Off"));
     const saveAi = (entry, change, msg) => act("POST", `/api/kids/${enc(entry.username)}/local-ai`, { ...entry.policy, ...change }, msg);
+    // Turning a child off removes the key from their laptop, but not a copy they saved.
+    const aiHolders = localAi.key_holders || [];
+    const aiHadKey = (username) => aiHolders.some((h) => h.username === username);
+    const aiSaved = aiHolders.filter((h) => !aiKids.some((e) => e.username === h.username && e.policy.enabled));
+    const aiSavedHosts = [...new Set(aiSaved.map((h) => h.host))];
+    const aiSavedNote = (name) => `A copy of the key ${name} saved keeps working until the key is changed.`;
 
     const aiAdvanced = (entry) => {
       const pol = entry.policy;
@@ -4150,7 +4160,10 @@
             on.input.setAttribute("role", "switch");
             on.input.addEventListener("change", async () => {
               const want = on.input.checked;
-              const saved = await saveAi(entry, { enabled: want }, `Local AI is ${want ? "on" : "off"} for ${entry.display_name}`);
+              const msg = want || !aiHadKey(entry.username)
+                ? `Local AI is ${want ? "on" : "off"} for ${entry.display_name}`
+                : `Local AI is off for ${entry.display_name}. ${aiSavedNote(entry.display_name)}`;
+              const saved = await saveAi(entry, { enabled: want }, msg);
               if (!saved) on.input.checked = !want;
             });
             return el("div", { class: "list-row", style: "flex-direction:column;align-items:stretch;gap:8px;" },
@@ -4168,6 +4181,14 @@
                 : null
             );
           })),
+      ...aiSavedHosts.map((host) => {
+        const names = aiSaved.filter((h) => h.host === host).map((h) => h.display_name);
+        return el("div", { class: "sub-box", "data-ai-saved-key": "" },
+          el("div", { class: "kid-sub" },
+            `${names.join(", ")} had the key to ${host}'s model. ${aiSavedNote(names.length === 1 ? names[0] : "they")}`),
+          el("div", { class: "kid-sub mt-8", style: "opacity:0.8;" },
+            `To change it, replace ~/.config/omarchy/agent-local/key on ${host} and restart the model there. Children you allow get the new key by themselves.`));
+      }),
       aiHost || aiOn.length > 0
         ? el("div", { class: "btn-row mt-10" },
             btn(state.aiAdvanced ? "Hide Advanced" : "Advanced", "sm", () => { state.aiAdvanced = !state.aiAdvanced; renderSettings(); }))
@@ -4185,8 +4206,6 @@
                 )
               : null,
             ...aiKids.filter((e) => e.policy.enabled).map(aiAdvanced),
-            el("div", { class: "kid-sub mt-10", style: "opacity:0.8;" },
-              "Turning a child off removes the key from their laptop. A child who copied the key earlier keeps it until you replace ~/.config/omarchy/agent-local/key on the computer with the model and restart the model."),
           ]
         : [])
     ));

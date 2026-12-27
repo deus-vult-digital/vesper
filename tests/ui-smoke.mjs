@@ -1028,6 +1028,7 @@ async function main() {
 
     // An empty model list means "all models" to the Hub, so unticking every model must not be saved as one.
     const alexEntry = overview.local_ai.children.find((c) => c.username === 'alex');
+    const savedAiHost = overview.local_ai.host;
     await cdp.eval(`(() => {
       const row = document.querySelector('[data-ai-advanced=alex]');
       row.querySelectorAll('input[type=checkbox]').forEach((b) => { b.checked = false; });
@@ -1035,6 +1036,37 @@ async function main() {
     })()`);
     await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Tick at least one model'));
     assert.deepEqual(alexEntry.policy, { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false });
+
+    // A child who had the key and is turned off may have saved a copy, which keeps working until the key changes.
+    overview.local_ai.key_holders = [{ username: 'alex', display_name: 'Alex', host: 'dad-spark' }, { username: 'maya', display_name: 'Maya', host: 'dad-spark' }];
+    const aiText = () => cdp.eval(`document.getElementById('sec-settings-local_ai')?.textContent || ''`);
+    const flipAi = (name) => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('${name}')).querySelector('input[role=switch]').click()`);
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('[data-ai-advanced=alex]') !== null);
+    assert.equal(await cdp.eval(`document.querySelector('[data-ai-saved-key]')`), null, 'children still allowed need no warning');
+    assert.equal((await aiText()).match(/copied the key|keeps working/g), null, 'the old Advanced note is gone');
+    await flipAi('Alex');
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Local AI is off for Alex. A copy of the key Alex saved keeps working until the key is changed.'));
+    await cdp.waitFor(() => (document.querySelector('[data-ai-saved-key]')?.textContent || '').startsWith('Alex had the key'));
+    // With nobody on and nothing shared, Advanced is hidden, and the warning and how to change the key still show.
+    overview.local_ai.host = null;
+    await flipAi('Maya');
+    await cdp.waitFor(() => (document.querySelector('[data-ai-saved-key]')?.textContent || '').startsWith('Alex, Maya had the key'));
+    assert.equal(await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-local_ai button')).some((b) => b.textContent === 'Advanced')`), false);
+    assert.match(await cdp.eval(`document.querySelector('[data-ai-saved-key]').textContent`), /replace ~\/\.config\/omarchy\/agent-local\/key on dad-spark and restart the model there/);
+    // Each computer's key is changed on that computer.
+    overview.local_ai.key_holders[1].host = 'mom-desk';
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelectorAll('[data-ai-saved-key]').length === 2);
+    assert.match(await cdp.eval(`document.querySelectorAll('[data-ai-saved-key]')[1].textContent`), /^Maya had the key to mom-desk's model.*on mom-desk and restart/);
+    // Older Hubs send no list, and nothing is shown.
+    delete overview.local_ai.key_holders;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('[data-ai-saved-key]') === null);
+    overview.local_ai.host = savedAiHost;
+    alexEntry.policy.enabled = true;
+    overview.local_ai.children[1].policy.enabled = true;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
 
     // Another copy of this Hub took over: Overview asks, and the button sends the PIN.
     overview.replaced_by = { device: "Maya's laptop", url: 'http://192.168.1.20:8480', since: 1796256000 };

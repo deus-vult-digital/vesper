@@ -653,6 +653,11 @@ pub fn handle_hub_heartbeat(
     } else {
         None
     };
+    if let Some(host) = &local_ai_host {
+        for b in bundles.iter().filter(|b| b.local_ai.enabled && req.usage_today.iter().any(|u| u.username == b.username)) {
+            let _ = store.record_local_ai_key_holder(&b.username, &b.display_name, host);
+        }
+    }
     drop(store);
 
     for uid in status_changed_uids {
@@ -1157,7 +1162,7 @@ mod tests {
     use super::*;
     use vesper_common::auth::PeerIdentity;
     use vesper_common::db::{NewAppRule, Store};
-    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, FunTime, Request, Response, ResponseData, WebRuleAction};
+    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, FunTime, LocalAiKeyHolder, Request, Response, ResponseData, WebRuleAction};
 
     /// A Hub on a real port, behind a relay that records every byte a laptop sends to it.
     async fn hub_on_recorded_wifi(token: &str) -> (Arc<DaemonState>, String, Arc<std::sync::Mutex<Vec<u8>>>) {
@@ -2746,5 +2751,33 @@ mod tests {
         set_enabled(1002, true);
         assert!(!has_key_after_sync(&alex_laptop));
         assert!(has_key_after_sync(&maya_laptop));
+
+        // Alex's laptop had the key, so a copy saved there still works. That outlasts removing Alex and
+        // sharing the same key again, and ends only when the host's key changes.
+        let holders = || hub.build_local_ai_admin_status().key_holders.into_iter().map(|h| h.username).collect::<Vec<_>>();
+        assert_eq!(holders(), ["alex", "maya"]);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        assert!(matches!(hub.handle_request(&admin, Request::RemoveChild { username: "alex".into() }), Response::Ok { .. }));
+        let host = hub.lock_store().get_local_ai_host().unwrap().unwrap();
+        hub.lock_store().clear_local_ai_host().unwrap();
+        hub.lock_store().upsert_local_ai_host(&host.host, &host.dns, &host.key, &host.models).unwrap();
+        assert_eq!(hub.build_local_ai_admin_status().key_holders, [
+            LocalAiKeyHolder { username: "alex".into(), display_name: "Alex".into(), host: host.host.clone() },
+            LocalAiKeyHolder { username: "maya".into(), display_name: "Maya".into(), host: host.host.clone() },
+        ]);
+        // Sharing from another computer leaves the first one's key working.
+        hub.lock_store().upsert_local_ai_host("mom-desk", "mom-desk.example.ts.net", "other_host_key_12345", &host.models).unwrap();
+        assert!(has_key_after_sync(&maya_laptop));
+        let on = |h: &str| hub.build_local_ai_admin_status().key_holders.into_iter().filter(|k| k.host == h).map(|k| k.username).collect::<Vec<_>>();
+        assert_eq!((on(&host.host), on("mom-desk")), (vec!["alex".to_string(), "maya".into()], vec!["maya".to_string()]));
+        hub.lock_store().upsert_local_ai_host(&host.host, &host.dns, "new_host_key_0987654321", &host.models).unwrap();
+        assert!(on(&host.host).is_empty(), "a new key ends every saved copy");
+
+        // A child signed in to the Hub computer gets the key without a sync.
+        hub.lock_store().add_child(1003, "sam", "Sam").unwrap();
+        set_enabled(1003, true);
+        let sam = PeerIdentity::synthetic(1003, "sam", false);
+        assert!(matches!(hub.handle_request(&sam, Request::GetMyLocalAiGrant), Response::Ok { data: ResponseData::LocalAiGrant(g) } if g.is_some()));
+        assert_eq!(on(&host.host), ["sam"]);
     }
 }

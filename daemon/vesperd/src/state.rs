@@ -2994,6 +2994,7 @@ impl DaemonState {
             host,
             host_report,
             children,
+            key_holders: store.local_ai_key_holders().unwrap_or_default(),
         }
     }
 
@@ -3212,6 +3213,10 @@ impl DaemonState {
         let policy = store.get_child_local_ai(child.uid).unwrap_or_default();
         let host = store.get_local_ai_host().ok().flatten();
         let grant = build_child_grant(host.as_ref(), &policy);
+        // A child on this computer gets the key here rather than through a sync.
+        if grant.is_some() && let Some(host) = &host {
+            let _ = store.record_local_ai_key_holder(&child.username, &child.display_name, host);
+        }
         Response::ok(ResponseData::LocalAiGrant(Box::new(grant)))
     }
 
