@@ -24,6 +24,11 @@ Update the Hub and the children's computers to get these changes, then `vesperct
   - Limits follow each child's username, so they never land on somebody else with the same user number on the new computer.
   - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. It stops the new one first. If it can't reach that computer, it takes over anyway, warns you on **Overview**, and stops the other as soon as they reach each other. Until then keep the other one switched off, or both can change rules. **Erase This Old Hub** removes its data, but only while the new one answers and once the old computer is off your Tailscale network. Wipe the disk before you give that computer away.
 
+- **A child's laptop joins over home Wi-Fi without commands on the Hub (`vesperd`, `web/app.js`)**: **Turn On Home Wi-Fi** is now next to the install command, and also lets your home network through the Hub's `ufw` firewall. Someone still accepts on the laptop.
+  - Only addresses in private home networks get in, and only to Vesper's port and the one that finds the Hub. Turning Home Wi-Fi off or changing the port removes the rules Vesper added, and no others.
+  - If the firewall already keeps home Wi-Fi out, **Setup** says so and offers **Let Home Wi-Fi In**.
+  - Rules you typed earlier (`sudo ufw allow 8480/tcp`) keep working, but let in every address, not only your home network. To narrow them, run `sudo ufw delete allow 8480/tcp && sudo ufw delete allow 8481/udp`, then click **Let Home Wi-Fi In**.
+
 ### Security
 - **Lock screens on GNOME, Cinnamon, Xfce and MATE (`vesperd`)**: screen time now keeps counting while these desktops show their lock screen, because Vesper can't confirm that the screen is really locked. Time a child spends away from a locked laptop counts. At a limit or bedtime Vesper still locks the screen, then leaves its lock screen alone for up to two minutes at a time so there's time to type a password. KDE and Hyprland work as before.
 
@@ -41,6 +46,9 @@ Update the Hub and the children's computers to get these changes, then `vesperct
   - A Hub without a Parent PIN asks its owner, signed in over Tailscale. While it waits, parents can still remove devices, sign-ins and other parents, but can't restore a backup.
   - After a restore, don't put the Hub back to a version older than this one. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
 - **Checking devices after a restore (`vesperd`, `web/`)**: a backup also allows devices you removed after it was made. After `vesperctl hub import`, every parent gets an alert, and **Overview** lists the devices with a **Remove** button until a parent clicks **These Are All Ours**.
+
+- **Hub import (`vesperd`)**: an imported Hub uses its own Home Wi-Fi setting and port at once. It used to wait for a restart. If another program has that port, the Hub stays on its own and says so in the audit log.
+- **Home Wi-Fi port (`vesperd`)**: Vesper refuses a port that another program uses. It used to save the port and then not work.
 
 ## [0.18.14] — 2026-12-27
 
@@ -146,12 +154,6 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
 - **Signing in a parent's computer over Tailscale (`vesperctl login`, `vesperd`)**: the 6-digit code now also covers the Hub's Tailscale name. Update both the Hub and that computer first: if only one is updated, the codes differ, so don't click **Allow**. Computers already signed in stay signed in, and home Wi-Fi works as before.
 - **Usage reports (`vesperd`)**: the Hub ignores impossible times from a device, and keeps at most 500 websites without a limit per child and day. Websites with a limit always count.
 
-### Added
-- **A child's laptop joins over home Wi-Fi without commands on the Hub (`vesperd`, `web/app.js`)**: **Turn On Home Wi-Fi** is now next to the install command, and also lets your home network through the Hub's `ufw` firewall. Someone still accepts on the laptop.
-  - Only addresses in private home networks get in, and only to Vesper's port and the one that finds the Hub. Turning Home Wi-Fi off or changing the port removes the rules Vesper added, and no others.
-  - If the firewall already keeps home Wi-Fi out, **Setup** says so and offers **Let Home Wi-Fi In**.
-  - Rules you typed earlier (`sudo ufw allow 8480/tcp`) keep working, but let in every address, not only your home network. To narrow them, run `sudo ufw delete allow 8480/tcp && sudo ufw delete allow 8481/udp`, then click **Let Home Wi-Fi In**.
-
 ### Changed
 - **Two laptops with the same name**: if two laptops set up before v0.18.2 share a hostname, one of them stops syncing after the update. **Setup** shows which computer it is and how to pair it again. It keeps enforcing its last limits meanwhile.
 
@@ -161,8 +163,6 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
 - **Pairing a laptop (`vesperd`)**: **Accept & Connect** works after a parent clicks **Claim** a second time.
 - **Phone alerts (`vesperd`)**: wrong PIN tries on a child's laptop send at most one alert per child in ten minutes. It names the child. **Activity** shows which computer it was.
 - **Missed alerts (`vesperd`)**: an alert still arrives when the alert service is slow or a lot happens at once.
-- **Hub import (`vesperd`)**: an imported Hub uses its own Home Wi-Fi setting and port at once. It used to wait for a restart. If another program has that port, the Hub stays on its own and says so in the audit log.
-- **Home Wi-Fi port (`vesperd`)**: Vesper refuses a port that another program uses. It used to save the port and then not work.
 
 ## [0.18.7] — 2026-12-27
 
