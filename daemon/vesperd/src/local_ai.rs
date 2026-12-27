@@ -44,25 +44,9 @@ pub fn validate_dns(raw: &str) -> Result<String, String> {
 /// Validates an Omarchy recipe ID: lowercase alphanumeric components joined by single `.` or `-`.
 pub fn validate_recipe_id(raw: &str) -> Result<String, String> {
     let s = raw.trim();
-    if s.is_empty() || s.len() > 128 {
+    let valid_part = |part: &str| !part.is_empty() && part.bytes().all(is_lower_alnum);
+    if s.len() > 128 || !s.split(['.', '-']).all(valid_part) {
         return Err(format!("invalid recipe ID '{raw}'"));
-    }
-    let bytes = s.as_bytes();
-    if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
-        return Err(format!("invalid recipe ID '{raw}'"));
-    }
-    let mut prev_sep = false;
-    for &b in bytes {
-        if is_lower_alnum(b) {
-            prev_sep = false;
-        } else if b == b'.' || b == b'-' {
-            if prev_sep {
-                return Err(format!("invalid recipe ID '{raw}'"));
-            }
-            prev_sep = true;
-        } else {
-            return Err(format!("invalid recipe ID '{raw}'"));
-        }
     }
     Ok(s.to_string())
 }
@@ -94,22 +78,15 @@ pub fn sanitize_models(raw: &[LocalAiModelInfo]) -> Result<Vec<LocalAiModelInfo>
         let name = sanitize_label(&m.name, &recipe, 96);
         let vendor = sanitize_label(&m.vendor, "", 48);
         let unit = match m.unit.trim() {
-            "active" | "activating" | "inactive" | "deactivating" | "failed" => {
-                m.unit.trim().to_string()
-            }
-            _ => "inactive".to_string(),
-        };
-        let mut input: Vec<String> = m
-            .input
-            .iter()
-            .filter_map(|i| match i.trim() {
-                "text" => Some("text".to_string()),
-                "image" => Some("image".to_string()),
-                _ => None,
-            })
+            known @ ("active" | "activating" | "inactive" | "deactivating" | "failed") => known,
+            _ => "inactive",
+        }
+        .to_string();
+        let mut input: Vec<String> = ["image", "text"]
+            .into_iter()
+            .filter(|kind| m.input.iter().any(|i| i.trim() == *kind))
+            .map(str::to_string)
             .collect();
-        input.sort();
-        input.dedup();
         if input.is_empty() {
             input.push("text".to_string());
         }
@@ -181,37 +158,15 @@ pub fn build_child_summary(
     host: Option<&LocalAiHostBundle>,
     policy: &ChildLocalAiPolicy,
 ) -> LocalAiSummary {
-    if !policy.enabled {
-        return LocalAiSummary {
-            enabled: false,
-            host: None,
-            dns: None,
-            revision: 0,
-            preferred_harness: policy.preferred_harness,
-            omp_auto_approve: policy.omp_auto_approve,
-            models: Vec::new(),
-        };
-    }
-    let Some(h) = host else {
-        return LocalAiSummary {
-            enabled: false,
-            host: None,
-            dns: None,
-            revision: 0,
-            preferred_harness: policy.preferred_harness,
-            omp_auto_approve: policy.omp_auto_approve,
-            models: Vec::new(),
-        };
-    };
-    let models = filter_models_for_child(h, policy);
+    let host = host.filter(|_| policy.enabled);
     LocalAiSummary {
-        enabled: true,
-        host: Some(h.host.clone()),
-        dns: Some(h.dns.clone()),
-        revision: h.revision,
+        enabled: host.is_some(),
+        host: host.map(|h| h.host.clone()),
+        dns: host.map(|h| h.dns.clone()),
+        revision: host.map_or(0, |h| h.revision),
         preferred_harness: policy.preferred_harness,
         omp_auto_approve: policy.omp_auto_approve,
-        models,
+        models: host.map(|h| filter_models_for_child(h, policy)).unwrap_or_default(),
     }
 }
 
@@ -290,16 +245,13 @@ async fn local_tailscale_ip() -> Option<Ipv4Addr> {
 
 /// Checks whether the `omarchy-local-ai` engine is installed on this host.
 pub fn omarchy_local_ai_installed() -> bool {
-    for path in [
+    [
         "/usr/bin/omarchy-local-ai",
         "/usr/local/bin/omarchy-local-ai",
         "/usr/share/omarchy/bin/omarchy-models",
-    ] {
-        if Path::new(path).is_file() {
-            return true;
-        }
-    }
-    false
+    ]
+    .iter()
+    .any(|path| Path::new(path).is_file())
 }
 
 fn is_lower_alnum(b: u8) -> bool {
@@ -307,14 +259,10 @@ fn is_lower_alnum(b: u8) -> bool {
 }
 
 fn is_valid_dns_label(s: &str) -> bool {
-    if s.is_empty() || s.len() > 63 {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    if !is_lower_alnum(bytes[0]) || !is_lower_alnum(bytes[bytes.len() - 1]) {
-        return false;
-    }
-    bytes.iter().all(|&b| is_lower_alnum(b) || b == b'-')
+    (1..=63).contains(&s.len())
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes().all(|b| is_lower_alnum(b) || b == b'-')
 }
 
 pub fn sanitize_label(raw: &str, fallback: &str, max_len: usize) -> String {
