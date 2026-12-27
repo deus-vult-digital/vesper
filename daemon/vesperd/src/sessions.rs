@@ -19,6 +19,8 @@ pub struct SessionInfo {
 pub trait SessionProvider: Send + Sync {
     fn list_sessions(&self) -> Vec<SessionInfo>;
     fn lock_session(&self, session_id: &str) -> Result<(), String>;
+    /// Ends every session of this user, and only theirs.
+    fn log_out(&self, uid: u32) -> Result<(), String>;
 }
 
 /// Real systemd-logind provider using `loginctl` with argv-only invocations.
@@ -72,20 +74,28 @@ impl SessionProvider for LogindProvider {
     }
 
     fn lock_session(&self, session_id: &str) -> Result<(), String> {
+        self.loginctl("lock-session", session_id)
+    }
+
+    fn log_out(&self, uid: u32) -> Result<(), String> {
+        self.loginctl("terminate-user", &uid.to_string())
+    }
+}
+
+impl LogindProvider {
+    fn loginctl(&self, action: &str, target: &str) -> Result<(), String> {
         if self.dry_run {
-            warn!("dry-run: would lock session {session_id}");
+            warn!("dry-run: would run loginctl {action} {target}");
             return Ok(());
         }
         let status = Command::new("loginctl")
-            .args(["lock-session", session_id])
+            .args([action, target])
             .status()
-            .map_err(|e| format!("failed to run loginctl lock-session: {e}"))?;
+            .map_err(|e| format!("failed to run loginctl {action}: {e}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!(
-                "loginctl lock-session {session_id} exited with {status}"
-            ))
+            Err(format!("loginctl {action} {target} exited with {status}"))
         }
     }
 }

@@ -659,6 +659,8 @@ pub struct ChildPolicyBundle {
     #[serde(default)]
     pub local_ai: ChildLocalAiPolicy,
     #[serde(default)]
+    pub bedtime_logout: bool,
+    #[serde(default)]
     pub fun_time: FunTime,
     /// The app and website rules in Fun time. They are sent with today's Fun time as their own limit,
     /// so a device that does not know Fun time still limits each of them.
@@ -1369,6 +1371,8 @@ pub struct ChildStatus {
     pub local_ai: LocalAiSummary,
     #[serde(default)]
     pub fun_time: FunTime,
+    #[serde(default)]
+    pub bedtime_logout: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1686,6 +1690,10 @@ pub enum Request {
     },
     RemoveWebRule {
         rule_id: String,
+    },
+    SetBedtimeLogout {
+        username: String,
+        enabled: bool,
     },
     SetFunTime {
         username: String,
@@ -2179,6 +2187,9 @@ pub enum Event {
         username: String,
         reason: LockReason,
         grace_secs: u64,
+        /// The child is logged out when the grace time ends, instead of locked.
+        #[serde(default)]
+        logs_out: bool,
         message: String,
     },
     RequestCreated {

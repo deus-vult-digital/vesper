@@ -41,6 +41,7 @@ Item {
   property string hubName: ""
   property bool enforced: false
   property int graceRemaining: 0
+  property bool logsOut: false
   property int selectedMinutes: 30
   property bool showPinForm: false
   property string feedbackText: ""
@@ -66,6 +67,7 @@ Item {
     hubName = payload.hubName
     enforced = payload.enforced
     graceRemaining = payload.graceSecs
+    logsOut = payload.logsOut
     showPinForm = (payload.mode === "pin")
     selectedMinutes = 30
     feedbackText = ""
@@ -323,7 +325,7 @@ Item {
                 text: root.mode === "pair_request"
                   ? strings.t("admin.pairCodeHint")
                   : (root.graceRemaining > 0
-                    ? (root.message !== "" ? root.message + " — " : "") + strings.t("lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
+                    ? (root.message !== "" ? root.message + " — " : "") + strings.t(root.logsOut ? "lock.graceLogout" : "lock.grace").arg(Commons.I18n.formatNumber(root.graceRemaining))
                     : root.message)
                 wrapMode: Text.WordWrap
                 color: root.surfaceForeground

@@ -569,6 +569,7 @@ pub fn handle_hub_heartbeat(
             has_pending_request,
             request_cooldown,
             local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
+            bedtime_logout: store.get_bedtime_logout(child.uid),
             fun_time: store.get_fun_time(child.uid),
             fun_time_rule_ids: Vec::new(),
         };

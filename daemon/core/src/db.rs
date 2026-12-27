@@ -347,6 +347,7 @@ impl Store {
             ("children", "request_cooldown_json", "TEXT"),
             ("children", "fun_time_weekday_mins", "INTEGER NOT NULL DEFAULT 60"),
             ("children", "fun_time_weekend_mins", "INTEGER NOT NULL DEFAULT 120"),
+            ("children", "bedtime_logout", "INTEGER NOT NULL DEFAULT 0"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1523,6 +1524,21 @@ impl Store {
             .unwrap_or_default()
     }
 
+    pub fn get_bedtime_logout(&self, child_uid: u32) -> bool {
+        self.query_opt("SELECT bedtime_logout FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0)).ok().flatten().unwrap_or(false)
+    }
+
+    pub fn set_bedtime_logout(&self, child_uid: u32, enabled: bool) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET bedtime_logout = ?1 WHERE uid = ?2", params![enabled, child_uid])?;
+        Ok(())
+    }
+
+    /// A restored backup turns this on for nobody.
+    pub fn turn_off_bedtime_logout(&self) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET bedtime_logout = 0", [])?;
+        Ok(())
+    }
+
     pub fn set_fun_time(&self, child_uid: u32, f: FunTime) -> DbResult<()> {
         self.conn.execute(
             "UPDATE children SET fun_time_weekday_mins = ?1, fun_time_weekend_mins = ?2 WHERE uid = ?3",
@@ -1602,6 +1618,7 @@ impl Store {
         let _ = self.set_web_policy(child_uid, &b.web_policy);
         let _ = self.replace_synced_web_rules(child_uid, &b.web_rules);
         let _ = self.set_fun_time(child_uid, b.fun_time);
+        let _ = self.set_bedtime_logout(child_uid, b.bedtime_logout);
         let _ = self.set_child_focus(child_uid, b.focus_until, b.focus_pause_budget, b.focus_reason.as_deref());
         let _ = self.set_child_holiday_date(child_uid, b.holiday_date.as_deref());
         let _ = self.replace_focus_windows(child_uid, &b.focus_windows);

@@ -149,6 +149,7 @@ struct CachedRelease {
 struct GraceState {
     deadline: Instant,
     lock_attempted_at: Option<Instant>,
+    logs_out: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +174,8 @@ pub struct DaemonState {
     events: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<u32, SessionSnapshot>>,
     grace_deadlines: Mutex<HashMap<u32, GraceState>>,
+    /// Children already logged out this bedtime. Signing in again only locks the screen.
+    logged_out: Mutex<HashSet<u32>>,
     last_warnings: Mutex<HashMap<u32, WarningLevel>>,
     last_app_warnings: Mutex<HashMap<(u32, String), WarningLevel>>,
     term_sent_at: Mutex<HashMap<u32, TermStage>>,
@@ -237,6 +240,7 @@ impl DaemonState {
             events,
             sessions: Mutex::new(HashMap::new()),
             grace_deadlines: Mutex::new(HashMap::new()),
+            logged_out: Mutex::new(HashSet::new()),
             last_warnings: Mutex::new(HashMap::new()),
             last_app_warnings: Mutex::new(HashMap::new()),
             term_sent_at: Mutex::new(HashMap::new()),
@@ -511,6 +515,7 @@ impl DaemonState {
             if r.is_ok() {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
                 let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
+                let _ = store.turn_off_bedtime_logout();
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
                 let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
                 let _ = store.append_audit(
@@ -1331,6 +1336,7 @@ impl DaemonState {
             Request::UpsertWebRule { username, domain, action, daily_limit_mins, pause_mins } => {
                 self.handle_upsert_web_rule(peer, &username, &domain, action, daily_limit_mins, pause_mins)
             }
+            Request::SetBedtimeLogout { username, enabled } => self.handle_set_bedtime_logout(peer, username, enabled),
             Request::SetFunTime { username, fun_time } => self.handle_set_fun_time(peer, username, fun_time),
             Request::RemoveWebRule { rule_id } => {
                 let removed = match self.lock_store().remove_web_rule(&rule_id) {
@@ -1593,6 +1599,19 @@ impl DaemonState {
         Response::ok(ResponseData::WebRule(rule))
     }
 
+    fn handle_set_bedtime_logout(&self, peer: &PeerIdentity, username: String, enabled: bool) -> Response {
+        {
+            let store = self.lock_store();
+            let child = match require_child(&store, &username) { Ok(c) => c, Err(r) => return *r };
+            if let Err(e) = store.set_bedtime_logout(child.uid, enabled) {
+                return db_err(e);
+            }
+            let detail = format!("turned bedtime log-out {} for {username}", if enabled { "on" } else { "off" });
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "bedtime_logout_updated", &detail);
+        }
+        self.handle_get_status(peer, Some(username))
+    }
+
     fn handle_set_fun_time(&self, peer: &PeerIdentity, username: String, fun_time: FunTime) -> Response {
         if fun_time.weekday_mins > 1440 || fun_time.weekend_mins > 1440 {
             return Response::err(ErrorCode::BadRequest, "Fun time must be between 0 and 1440 minutes a day");
@@ -1696,6 +1715,7 @@ impl DaemonState {
             request_eligibility,
             local_ai,
             fun_time: store.get_fun_time(child.uid),
+            bedtime_logout: store.get_bedtime_logout(child.uid),
         })
     }
 
@@ -4384,7 +4404,7 @@ impl DaemonState {
             let snapshot = maybe_session.map_or_else(SessionSnapshot::default, |s| SessionSnapshot { online: true, locked: s.locked, idle: s.idle });
             self.sessions.lock().expect("sessions lock").insert(child.uid, snapshot);
 
-            let (schedules, active_secs, grants, holiday_today) = {
+            let (schedules, active_secs, grants, holiday_today, bedtime_logout) = {
                 let store = self.lock_store();
                 let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 let focus = effective_focus(&store, child.uid, &now_local, holiday);
@@ -4407,12 +4427,16 @@ impl DaemonState {
                 }
                 let active = store.active_secs_on_date(child.uid, today).unwrap_or(0)
                     .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
-                (schedules, active, grants, holiday)
+                (schedules, active, grants, holiday, store.get_bedtime_logout(child.uid))
             };
 
             let decision = evaluate_access_with_holiday(child, &schedules, active_secs, &grants, now_local.clone(), holiday_today);
+            let logs_out = bedtime_logout
+                && decision.lock_reason == Some(LockReason::OutsideAllowedHours)
+                && !self.logged_out.lock().expect("logged out lock").contains(&child.uid);
             if decision.allowed {
                 self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
+                self.logged_out.lock().expect("logged out lock").remove(&child.uid);
                 let session_visible = maybe_session.is_some_and(|s| s.active && !s.locked);
                 let mut last_warn = self.last_warnings.lock().expect("warn lock");
                 let prev = last_warn.get(&child.uid).copied().unwrap_or(WarningLevel::None);
@@ -4421,7 +4445,11 @@ impl DaemonState {
                     if session_visible && decision.warning_level != WarningLevel::None {
                         let rem = decision.remaining_secs.unwrap_or(0);
                         let mins = rem.div_ceil(60);
-                        let message = if decision.limited_by_window {
+                        let bedtime = decision.window_ends_at.as_deref().filter(|_| bedtime_logout);
+                        let message = if let Some(end) = bedtime {
+                            let left = if decision.limited_by_window { "until bedtime" } else { "of screen time remaining" };
+                            format!("{mins} minute(s) {left}. You will be logged out at {end}, so save your work.")
+                        } else if decision.limited_by_window {
                             match decision.window_ends_at.as_deref() {
                                 Some(end) => format!("{mins} minute(s) until bedtime ({end})."),
                                 None => format!("{mins} minute(s) until downtime."),
@@ -4435,23 +4463,28 @@ impl DaemonState {
                         });
                     }
                 }
-            } else if let Some(s) = maybe_session && s.active && !s.locked {
+            } else if let Some(s) = maybe_session && (logs_out || s.active && !s.locked) {
                 let reason = decision.lock_reason.clone().unwrap_or(LockReason::DailyLimitReached);
                 let mut deadlines = self.grace_deadlines.lock().expect("grace lock");
+                if deadlines.get(&child.uid).is_some_and(|gs| gs.logs_out != logs_out) {
+                    deadlines.remove(&child.uid);
+                }
+                let mut end_session = false;
                 match deadlines.get_mut(&child.uid) {
                     None => {
-                        let msg = reason.user_message(decision.next_allowed.as_deref());
-                        self.emit(Event::LockOverlay { child_uid: child.uid, username: child.username.clone(), reason, grace_secs: self.grace_secs, message: msg });
+                        if s.active && !s.locked {
+                            let msg = reason.user_message(decision.next_allowed.as_deref());
+                            self.emit(Event::LockOverlay { child_uid: child.uid, username: child.username.clone(), reason, grace_secs: self.grace_secs, logs_out, message: msg });
+                        }
                         let mut lock_attempted_at = None;
                         if self.grace_secs == 0 {
-                            if let Err(e) = provider.lock_session(&s.id) {
-                                warn!("failed to lock session {}: {e}", s.id);
-                            }
+                            end_session = true;
                             lock_attempted_at = Some(now_mono);
                         }
                         deadlines.insert(child.uid, GraceState {
                             deadline: now_mono + Duration::from_secs(self.grace_secs),
                             lock_attempted_at,
+                            logs_out,
                         });
                     }
                     Some(gs) if now_mono >= gs.deadline => {
@@ -4459,14 +4492,27 @@ impl DaemonState {
                             now_mono.saturating_duration_since(t) >= Duration::from_secs(LOCK_RETRY_INTERVAL_SECS)
                         });
                         if should_retry {
-                            info!(user = %child.username, session = %s.id, "grace period elapsed; enforcing session lock");
-                            if let Err(e) = provider.lock_session(&s.id) {
-                                warn!("failed to lock session {}: {e}", s.id);
-                            }
+                            info!(user = %child.username, session = %s.id, logs_out, "grace period elapsed; ending the session");
+                            end_session = true;
                             gs.lock_attempted_at = Some(now_mono);
                         }
                     }
                     Some(_) => {}
+                }
+                // A parent's grant waits for this while it holds the store.
+                drop(deadlines);
+                if end_session && logs_out {
+                    match provider.log_out(child.uid) {
+                        Ok(()) => {
+                            self.logged_out.lock().expect("logged out lock").insert(child.uid);
+                            let _ = self.lock_store().append_audit(AuditSeverity::Info, "vesperd", "bedtime_logged_out", &format!("logged out {} at bedtime", child.username));
+                            continue;
+                        }
+                        Err(e) => warn!("failed to log out {}, so the screen locks: {e}", child.username),
+                    }
+                }
+                if end_session && let Err(e) = provider.lock_session(&s.id) {
+                    warn!("failed to lock session {}: {e}", s.id);
                 }
             } else {
                 // Session is locked or absent; clear grace state so a later unlock while still

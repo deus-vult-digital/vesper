@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Log out at bedtime (`vesperd`, `web/app.js`, `Overlay.qml`)**: a switch for each child in **Rules → 02 · Daily Schedule & Bedtime** logs them out of Linux computers at bedtime instead of locking the screen. It is off by default, and unsaved work is lost.
+  - The 5-minute warning says when they will be logged out. There are no extra messages.
+  - It happens once each bedtime. If the child signs in again, the screen locks.
+  - Daily limits and a parent's lock still lock the screen. Tablets and older laptops also lock as before.
+
 ### Changed
 - **Tablet warnings**: a tablet now gives one warning, 5 minutes before screen time or bedtime runs out, as laptops do. It used to give three, at 15, 5 and 1 minutes. The Vesper notification still shows the minutes left.
 

@@ -421,6 +421,8 @@ async function startMockServer() {
       if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'schedule' && req.method === 'PUT') {
         const kid = overview.children.find((k) => k.status.child.username === segs[2]);
         if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'bedtime-logout' && req.method === 'PUT') {
+        overview.children.find((k) => k.status.child.username === segs[2]).status.bedtime_logout = body.enabled;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'fun-time' && req.method === 'PUT') {
         overview.children.find((k) => k.status.child.username === segs[2]).status.fun_time = body;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'apps' && req.method === 'POST') {
@@ -749,6 +751,18 @@ async function main() {
     await cdp.eval(`document.querySelector('[aria-label="Remove youtube.com from Fun time"]').click()`);
     await cdp.waitFor(() => !document.getElementById('funTime').textContent.includes('youtube.com'));
     Object.assign(overview.children[0], { app_rules: alexBefore.apps, web_rules: alexBefore.web });
+
+    // Bedtime log-out is saved by its own switch, with its warning beside it, and never with the schedule.
+    const logout = () => cdp.eval(`(() => { const box = document.getElementById('bedtimeLogout'); return { on: box.querySelector('input').checked, text: box.textContent }; })()`);
+    assert.equal((await logout()).on, false);
+    assert.match((await logout()).text, /Unsaved work is lost\..*alex-laptop needs a Vesper update first/);
+    await cdp.eval(`document.querySelector('#bedtimeLogout input').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Alex will be logged out at bedtime'));
+    assert.deepEqual(overview.children.map((k) => Boolean(k.status.bedtime_logout)), overview.children.map((k) => k.status.child.username === 'alex'));
+    assert.equal((await logout()).on, true);
+    await cdp.eval(`document.querySelector('#bedtimeLogout input').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes("Alex's screen will lock at bedtime"));
+    assert.equal(overview.children[0].status.bedtime_logout, false);
 
     // Switch to Maya and apply Open Daytime (Bedtime Only) + 1-click Block Games & Social Media
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya'))?.click()`);

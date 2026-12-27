@@ -222,7 +222,7 @@ mod tests {
     use crate::sessions::{SessionInfo, SessionProvider};
     use crate::sync::{apply_spoke_bundle, build_spoke_heartbeat, handle_hub_heartbeat};
     use crate::web::serve_tcp_listener;
-    use chrono::{DateTime, FixedOffset, TimeZone};
+    use chrono::{DateTime, FixedOffset, TimeZone, Utc};
     use std::net::SocketAddr;
     use std::path::Path;
     use std::sync::Mutex;
@@ -235,7 +235,7 @@ mod tests {
         ALL_DAYS_MASK, AppAction, AppMatchType, CandidateAccount, DaySchedule, ErrorCode, Event,
         GrantKind, InstalledApp, MaintAction, MaintJobStatus, PackageSource, Request, RequestKind,
         Response, ResponseData, RewardPreset, SyncHeartbeatRequest, WEEKDAY_MASK, WEEKEND_MASK,
-        WebFilterPolicy,
+        TimeWindow, WebFilterPolicy,
     };
 
     const DUMMY_SSH_KEY: &str =
@@ -270,6 +270,10 @@ mod tests {
         fn lock_session(&self, session_id: &str) -> Result<(), String> {
             self.locked_ids.lock().unwrap().push(session_id.to_string());
             if let Some(s) = self.sessions.lock().unwrap().iter_mut().find(|s| s.id == session_id) { s.locked = true; }
+            Ok(())
+        }
+        fn log_out(&self, uid: u32) -> Result<(), String> {
+            self.sessions.lock().unwrap().retain(|s| s.uid != uid);
             Ok(())
         }
     }
@@ -1894,6 +1898,126 @@ mod tests {
     }
 
     #[test]
+    fn bedtime_logs_out_only_a_child_with_the_switch_and_only_at_bedtime() {
+        let state = make_state(0);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        enroll(&state, &admin, "maya", 1002, "Maya");
+        let window = |start, end| vec![TimeWindow::parse(&format!("{start}-{end}")).unwrap()];
+        let set_schedule = |mins| for username in ["alex", "maya"] {
+            let schedules = vec![
+                DaySchedule { day_mask: WEEKDAY_MASK, daily_limit_mins: mins, allowed_windows: window("07:00", "20:30") },
+                DaySchedule { day_mask: WEEKEND_MASK, daily_limit_mins: mins, allowed_windows: window("07:00", "21:30") },
+            ];
+            assert!(matches!(state.handle_request(&admin, Request::SetSchedule { username: username.into(), schedules }), Response::Ok { .. }));
+        };
+        let switch = |enabled| assert!(matches!(state.handle_request(&admin, Request::SetBedtimeLogout { username: "alex".into(), enabled }), Response::Ok { .. }));
+        let sessions = || FakeProvider::new(vec![active_session("a", 1001, "alex"), active_session("m", 1002, "maya"), active_session("p", 1000, "parent")]);
+        let at = |sess: &FakeProvider, h, m| {
+            // A Wednesday.
+            state.tick(sess, &FakeProcessProvider::new(vec![]), Duration::from_secs(1), Local.with_ymd_and_hms(2026, 1, 7, h, m, 0).unwrap());
+            let left: Vec<String> = sess.sessions.lock().unwrap().iter().map(|s| s.id.clone()).collect();
+            (left.concat(), sess.locked_ids.lock().unwrap().concat())
+        };
+        set_schedule(None);
+        assert_eq!(at(&sessions(), 20, 31), ("amp".into(), "am".into()), "off by default");
+        at(&sessions(), 12, 0);
+
+        switch(true);
+        let mut rx = state.subscribe();
+        let sess = sessions();
+        assert_eq!(at(&sess, 20, 26), ("amp".into(), String::new()));
+        let warnings: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| match e { Event::Warning { username, message, .. } => Some((username, message)), _ => None }).collect();
+        assert_eq!(warnings, [
+            ("alex".to_string(), "4 minute(s) until bedtime. You will be logged out at 20:30, so save your work.".to_string()),
+            ("maya".to_string(), "4 minute(s) until bedtime (20:30).".to_string()),
+        ]);
+        assert_eq!(at(&sess, 20, 31), ("mp".into(), "m".into()));
+        // Signing in again that night only locks the screen.
+        sess.sessions.lock().unwrap().push(active_session("b", 1001, "alex"));
+        assert_eq!(at(&sess, 20, 32), ("mpb".into(), "mb".into()));
+        // The next bedtime counts again, also for a session that is locked.
+        at(&sessions(), 12, 0);
+        let sess = sessions();
+        sess.sessions.lock().unwrap()[0].locked = true;
+        assert_eq!(at(&sess, 20, 31), ("mp".into(), "m".into()));
+        at(&sessions(), 12, 0);
+
+        // No School Today moves bedtime to the weekend's.
+        state.lock_store().set_child_holiday_date(1001, Some("2026-01-07")).unwrap();
+        assert_eq!(at(&sessions(), 20, 31), ("amp".into(), "m".into()));
+        assert_eq!(at(&sessions(), 21, 31).0, "mp");
+        state.lock_store().set_child_holiday_date(1001, None).unwrap();
+        at(&sessions(), 12, 0);
+
+        // Running out of daily time, or a parent's lock, only locks the screen.
+        set_schedule(Some(0));
+        assert_eq!(at(&sessions(), 15, 0), ("amp".into(), "am".into()));
+        set_schedule(None);
+        at(&sessions(), 12, 0);
+        state.lock_store().set_manual_lock(1001, Some(Utc::now() + chrono::Duration::days(3650))).unwrap();
+        assert_eq!(at(&sessions(), 15, 0), ("amp".into(), "a".into()));
+    }
+
+    #[test]
+    fn a_parent_can_grant_time_while_a_child_is_logged_out() {
+        struct SlowLogout { sessions: FakeProvider, state: Arc<DaemonState>, works: bool }
+        impl SessionProvider for SlowLogout {
+            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.list_sessions() }
+            fn lock_session(&self, id: &str) -> Result<(), String> { self.sessions.lock_session(id) }
+            fn log_out(&self, _uid: u32) -> Result<(), String> {
+                let state = self.state.clone();
+                std::thread::spawn(move || state.handle_request(&PeerIdentity::synthetic(1000, "parent", true), Request::GrantTime {
+                    username: "alex".into(), kind: GrantKind::ScreenTime, minutes: 10, target: None, reason: None,
+                }));
+                std::thread::sleep(Duration::from_millis(300));
+                if self.works { Ok(()) } else { Err("refused".into()) }
+            }
+        }
+        for works in [true, false] {
+            let state = Arc::new(make_state(0));
+            let admin = PeerIdentity::synthetic(1000, "parent", true);
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            let schedules = vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: None, allowed_windows: vec![TimeWindow::parse("07:00-20:30").unwrap()] }];
+            assert!(matches!(state.handle_request(&admin, Request::SetSchedule { username: "alex".into(), schedules }), Response::Ok { .. }));
+            state.lock_store().set_bedtime_logout(1001, true).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let provider = SlowLogout { sessions: FakeProvider::new(vec![active_session("a", 1001, "alex")]), state: state.clone(), works };
+                state.tick(&provider, &FakeProcessProvider::new(vec![]), Duration::from_secs(1), Local.with_ymd_and_hms(2026, 1, 7, 20, 31, 0).unwrap());
+                let _ = tx.send(provider.sessions.locked_ids.lock().unwrap().clone());
+            });
+            let locked = rx.recv_timeout(Duration::from_secs(10)).expect("the check for limits must not freeze");
+            assert_eq!(locked.is_empty(), works, "the screen locks when the log-out fails");
+        }
+    }
+
+    #[test]
+    fn bedtime_logout_syncs_and_stays_off_after_a_restore() {
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let (hub, spoke) = (make_state(15), make_state(15));
+        for s in [&hub, &spoke] {
+            enroll(s, &admin, "alex", 1001, "Alex");
+        }
+        let on = |s: &DaemonState| s.lock_store().get_bedtime_logout(1001);
+        let resp = || handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke)).unwrap();
+        assert!(!on(&hub));
+        assert!(matches!(hub.handle_request(&admin, Request::SetBedtimeLogout { username: "alex".into(), enabled: true }), Response::Ok { .. }));
+        apply_spoke_bundle(&spoke, resp()).unwrap();
+        assert!(on(&spoke));
+
+        // A Hub that does not know the switch does not send it.
+        let mut old = serde_json::to_value(resp()).unwrap();
+        assert!(old["children"][0].as_object_mut().unwrap().remove("bedtime_logout").is_some());
+        apply_spoke_bundle(&spoke, serde_json::from_value(old).unwrap()).unwrap();
+        assert!(!on(&spoke));
+
+        let snapshot = hub.export_hub_snapshot_bytes().unwrap();
+        hub.restore_hub_snapshot_bytes(&snapshot, "parent").unwrap();
+        assert!(!on(&hub));
+    }
+
+    #[test]
     fn unlimited_daytime_enforces_bedtime_apps_web_timebank_and_sync() {
         use chrono::Timelike;
         let mut hub = make_state(0);
@@ -3269,6 +3393,7 @@ mod tests {
                 // Mimic Wayland/Hyprland where `loginctl lock-session` exits 0 without flipping LockedHint.
                 Ok(())
             }
+            fn log_out(&self, _uid: u32) -> Result<(), String> { Ok(()) }
         }
 
         let state = make_state(0);

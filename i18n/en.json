@@ -21,6 +21,7 @@
   "lock.disabled": "Account access is disabled",
   "lock.appBlocked": "%1 is paused",
   "lock.grace": "Session locks in %1s",
+  "lock.graceLogout": "You will be logged out in %1s",
   "request.section": "Ask for more time",
   "request.bedtimeSection": "Ask for later bedtime",
   "request.appTitle": "Ask for %1",

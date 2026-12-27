@@ -157,6 +157,12 @@ Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (o
   - Private windows are not counted. Turn on **Disable Incognito / Private windows** to close that gap.
 - **Combined Activity & Browser URL Tracking**: The **Activity** tab defaults to an **All Children** 7-day view with a per-child filter, screen-time chart, Apps & Games breakdown, Websites & Recent URLs, Audit Trail, and CSV export. Vesper tracks browser histories across Brave, Brave Origin, Chrome, Chromium, Vivaldi, Firefox, Zen, and LibreWolf (native, Flatpak, and Snap).
 
+- **Log out at bedtime (Linux, off by default)**: At bedtime the screen locks. To log a child out instead, turn on **Log … out at bedtime** in **Rules → 02 · Daily Schedule & Bedtime**. **Unsaved work is lost.**
+  - The 5-minute warning tells the child when they will be logged out, and to save. Only that child's sessions end, including one that is locked or in the background.
+  - It happens only at bedtime. When daily time runs out or a parent locks the child, the screen locks as before. Extra time and **No School Today** move it.
+  - If the child signs in again that night, the screen locks. The login gate below refuses the sign-in too.
+  - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a backup never turns this on: after a full Hub restore it is off for everyone.
+
 ## 5. Enable PAM Bedtime & Lockout Login Gate (Recommended)
 
 To prevent a child from logging back into a fresh TTY or display-manager session during bedtime or after daily time expires, run the backup-protected setup:

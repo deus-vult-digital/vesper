@@ -411,7 +411,7 @@ Item {
       refresh()
     } else if (evt.event === "lock_overlay") {
       if (!isParent && isForCurrentChild(evt)) {
-        summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, enforced: true })
+        summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, logsOut: evt.logsOut, enforced: true })
       }
       refresh()
     } else if (evt.event === "security_alert") {

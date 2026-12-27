@@ -104,6 +104,7 @@ TestCase {
     compare(good.message, "iDowntime/i until 07:00")
     compare(good.graceSecs, 300)
     compare(good.enforced, true)
+    compare(good.logsOut, false)
   }
 
   function test_pin_and_event_parsing() {
@@ -117,11 +118,13 @@ TestCase {
       username: "alex",
       reason: "daily_limit_reached",
       grace_secs: 15,
+      logs_out: true,
       message: "Daily limit reached."
     }))
     verify(evt !== null)
     compare(evt.event, "lock_overlay")
     compare(evt.graceSecs, 15)
+    compare(evt.logsOut, true)
 
     var appEvt = Model.parseEventLine(JSON.stringify({
       event: "app_blocked",

@@ -72,6 +72,8 @@
     web_policy_updated: "Web Filter Updated",
     web_rule_updated: "Website Rule Updated",
     fun_time_updated: "Fun Time Updated",
+    bedtime_logout_updated: "Bedtime Log-Out Changed",
+    bedtime_logged_out: "Logged Out at Bedtime",
     web_rule_removed: "Website Rule Removed",
     website_time_incomplete: "Website Time Incomplete",
     pin_unlock_granted: "Parent PIN Unlock",
@@ -2139,6 +2141,30 @@
       )
     );
 
+    // Saved on its own, so it is never part of a preset, a copied schedule or an unsaved form.
+    const kidName = current.status.child.display_name;
+    const logout = makeCheckbox(current.status.bedtime_logout, `Log ${kidName} out at bedtime`);
+    logout.row.classList.add("switch");
+    logout.input.setAttribute("role", "switch");
+    logout.input.setAttribute("aria-describedby", "bedtimeLogoutHint");
+    logout.input.addEventListener("input", (e) => e.stopPropagation());
+    logout.input.addEventListener("change", async () => {
+      const enabled = logout.input.checked;
+      const saved = await act("PUT", `/api/kids/${kidEnc}/bedtime-logout`, { enabled }, enabled ? `${kidName} will be logged out at bedtime` : `${kidName}'s screen will lock at bedtime`);
+      if (!saved) logout.input.checked = !enabled;
+    });
+    const tooOld = (state.overview.sync?.devices || []).filter((d) => (d.platform || "linux") === "linux" && !semverNewer(d.version, "0.18.6")
+      && (d.local_users || []).some((u) => u.username === current.status.child.username));
+    const logoutBox = el("div", { id: "bedtimeLogout", class: "sub-box" },
+      logout.row,
+      el("div", { id: "bedtimeLogoutHint" },
+        el("div", { class: "hint", style: "color:var(--warn);" }, "Unsaved work is lost."),
+        el("div", { class: "hint" }, `Works on Linux computers. Tablets lock as before. ${kidName}'s 5-minute warning says to save.`),
+        el("div", { class: "hint" }, `If ${kidName} signs in again that night, the screen locks. To refuse the sign-in too, run `, el("code", { class: "mono" }, "sudo vesperctl setup pam --enable"), " on that computer.")),
+      hoursSaved ? null : el("div", { class: "hint" }, `${kidName} has no bedtime yet, so this does nothing until you set one.`),
+      tooOld.length ? el("div", { class: "hint" }, `${tooOld.map((d) => d.device_name).join(", ")} ${tooOld.length > 1 ? "need" : "needs"} a Vesper update first. Until then the screen only locks there. `,
+        el("button", { class: "inline-link", type: "button", onClick: () => setTab("settings") }, "Go to updates")) : null);
+
     const schedForm = el("form", {
       id: "sec-rules-schedule",
       class: "card",
@@ -2166,6 +2192,7 @@
         weHoursWrap
       ),
       el("div", { class: "mt-12" }, limitHours.row),
+      logoutBox,
       [wd, we].some((row) => row !== noLimit && (row.daily_limit_mins === null || row.daily_limit_mins === undefined))
         ? el("div", { class: "sub-box" },
             el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
