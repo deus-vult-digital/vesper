@@ -56,8 +56,9 @@ async function until(what, fn, timeoutMs = 25000) {
 }
 
 class Machine {
-  constructor(name, users, binDir, daemonArgs) {
-    Object.assign(this, { name, daemonArgs, dir: path.join(tmp, name) });
+  /** `address` gives it a network of its own, with a cable to this one. */
+  constructor(name, users, binDir, daemonArgs, address) {
+    Object.assign(this, { name, daemonArgs, address, dir: path.join(tmp, name) });
     for (const d of ['bin', 'home', 'lib']) fs.mkdirSync(path.join(this.dir, d), { recursive: true });
     execFileSync('cp', ['-a', '/etc', path.join(this.dir, 'etc')]);
     const accounts = users.map(([u, uid]) => `${u}:x:${uid}:${uid}::/home/${u}:/bin/bash\n`).join('');
@@ -76,7 +77,7 @@ class Machine {
     fs.writeFileSync(path.join(this.dir, 'bin/systemctl'), '#!/bin/sh\n', { mode: 0o755 });
     fs.cpSync(path.join(root, 'packaging'), path.join(this.dir, 'lib/src/packaging'), { recursive: true });
     const setup = `mount --bind ${this.dir}/bin /usr/local/bin && mount --bind ${this.dir}/etc /etc && mount --bind ${this.dir}/lib /var/lib && mount --bind ${this.dir}/home /home && mount -t tmpfs run /run && hostname ${name} && echo $$ > ${this.dir}/pid && exec sleep infinity`;
-    this.keeper = spawn('unshare', ['--mount', '--uts', 'bash', '-c', setup], { stdio: 'inherit' });
+    this.keeper = spawn('unshare', ['--mount', '--uts', ...(address ? ['--net'] : []), 'bash', '-c', setup], { stdio: 'inherit' });
   }
   install(binDir) {
     for (const b of ['vesperd', 'vesperctl', 'vesper-pam-check']) {
@@ -88,10 +89,15 @@ class Machine {
   }
   wrap(user, cmd) {
     const as = user === 'root' ? ['env', 'HOME=/root'] : ['setpriv', `--reuid=${user}`, `--regid=${user}`, '--init-groups', '--reset-env'];
-    return ['nsenter', ['-t', this.pid, '-m', '-u', '--', ...as, ...cmd]];
+    return ['nsenter', ['-t', this.pid, '-m', '-u', '-n', '--', ...as, ...cmd]];
   }
   async start() {
     this.pid ??= await until(`${this.name} to boot`, () => fs.existsSync(`${this.dir}/pid`) && fs.readFileSync(`${this.dir}/pid`, 'utf8').trim());
+    if (this.address && !this.wired) {
+      const inside = `nsenter -t ${this.pid} -n ip`;
+      execFileSync('bash', ['-ec', `ip link add ${this.name} type veth peer name home0 netns ${this.pid}; ip link set ${this.name} up; ip route add ${this.address}/32 dev ${this.name} src ${LAN_IP}; ${inside} link set lo up; ${inside} addr add ${this.address}/24 dev home0; ${inside} link set home0 up`]);
+      this.wired = true;
+    }
     const log = fs.openSync(path.join(this.dir, 'vesperd.log'), 'a');
     this.daemon = spawn(...this.wrap('root', ['vesperd', '--dry-run', '--tick-secs', '1', ...this.daemonArgs]), { stdio: ['ignore', log, log] });
     await until(`${this.name} vesperd`, () => this.run('root', ['vesperctl', '--local', 'ping']).code === 0);
@@ -151,6 +157,7 @@ function request(method, url, { body, headers = {}, socketPath } = {}) {
 }
 
 let hub, kid, cookie, fresh;
+const movers = [];
 /** Guardian Console call with the signed-in parent's session; fails the test unless it succeeds. */
 async function web(method, route, body) {
   const r = await request(method, `http://127.0.0.1:8480${route}`, { body, headers: { Cookie: cookie } });
@@ -172,7 +179,7 @@ before(async () => {
 });
 
 after(() => {
-  for (const m of [hub, kid, fresh]) { m?.daemon?.kill('SIGKILL'); m?.keeper?.kill('SIGKILL'); }
+  for (const m of [hub, kid, fresh, ...movers]) { m?.daemon?.kill('SIGKILL'); m?.keeper?.kill('SIGKILL'); }
   if (process.exitCode && process.env.CI) for (const m of [hub, kid]) console.error(`--- ${m.name}\n${fs.readFileSync(`${m.dir}/vesperd.log`, 'utf8').slice(-4000)}`);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -1201,4 +1208,139 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
   assert.equal(unattended.code, 0, unattended.err);
   assert.match(unattended.out, /as robin@example\.com, open:\s+https:\/\/new-hub[\s\S]*No Parent PIN is set/);
   assert.deepEqual([state().login, state().pin, state().lan], ['robin@example.com', false, false]);
+});
+
+// --- Moving the Hub -----------------------------------------------------------------------------
+
+test('a Hub moves to a new computer with one approval, and its laptop follows without pairing', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions cannot move' }, async () => {
+  for (const m of [hub, fresh]) m?.daemon.kill('SIGKILL');
+  const machine = async (...args) => { const m = new Machine(...args); movers.push(m); await m.start(); return m; };
+  const old = await machine('old-hub', [['pat', 3000, true], ['alex', 3001], ['leo', 3002]], defaultBin, ['--headless']);
+  // Number 3001 is somebody else here, and Leo has another number.
+  const next = await machine('new-server', [['pat', 3000, true], ['guest', 3001], ['leo', 3005]], defaultBin, ['--headless'], '192.168.77.2');
+  const laptop = await machine('laptop', [['sam', 3000, true], ['alex', 3001]], defaultBin, ['--no-local-web', '--sync-interval-secs', '1']);
+  old.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat', '--tailscale-login', OWNER]);
+  old.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
+  old.ctl('pat', ['setup', 'lan', '--enable']);
+  for (const u of ['alex', 'leo']) old.ctl('pat', ['kid', 'add', u]);
+  old.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '45', '--weekend', '45', '--window', '00:00-23:59']);
+
+  const api = (route, body, headers) => request(body ? 'POST' : 'GET', `http://127.0.0.1:8480${route}`, { body, headers });
+  const session = async () => ({ Cookie: (await api('/api/auth/login', { pin: PIN })).headers['set-cookie'][0].split(';')[0] });
+  const parent = await session();
+
+  laptop.ctl('sam', ['setup', 'join', HUB_URL]);
+  const dev = await until('the laptop to appear', () => old.json('pat', ['sync', 'unclaimed']).devices[0]);
+  await api('/api/pair/challenge', { device_id: dev.device_id, kids: ['alex'], prefer_lan: true }, parent);
+  const { code } = await until('its code', () => { const c = laptop.json('sam', ['setup', 'pair-code']); return c.code && c.challenge_hub_name && c; });
+  await until('pairing', () => old.run('pat', ['vesperctl', 'sync', 'approve', dev.device_id, code.replace(/\D/g, ''), '--kid', 'alex', '--lan']).code === 0);
+  const limit = () => laptop.json('sam', ['--local', 'status']).children[0]?.access.daily_limit_secs;
+  await until('limits on the laptop', () => limit() === 2700);
+
+  /** What a parent sees who presses Enter at the PIN question on the new computer. */
+  const move = (to = next) => {
+    const [bin, args] = to.wrap('root', ['script', '-qefc', 'vesperctl setup hub', '/dev/null']);
+    const p = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const m = { out: '', p, done: new Promise((r) => p.on('exit', r)) };
+    p.stdout.on('data', (d) => { m.out += d; });
+    p.stdin.write('\n');
+    return m;
+  };
+  const asked = (m) => until('the request with the same code', async () => {
+    const shown = m.out.match(/(\d{3}) (\d{3})/);
+    const [req] = (await api('/api/overview', undefined, parent)).json.moves;
+    return shown && req && shown[1] + shown[2] === req.code && req;
+  }, 60_000);
+
+  const refused = move();
+  await api(`/api/moves/${(await asked(refused)).request_id}`, { approve: false }, parent);
+  await refused.done;
+  assert.match(refused.out, /refused the move[\s\S]*Nothing is set up yet/);
+  assert.ok(!next.json('pat', ['setup', 'status']).owner);
+  old.ctl('pat', ['kid', 'list']);
+
+  const { token } = (await api('/api/tokens', { label: 'Sam PC' }, parent)).json.data?.payload ?? {};
+  laptop.ctl('sam', ['login', HUB_URL], { input: `${token}\n`, env: { VESPER_GUARDIAN_TOKEN: token } });
+  await old.stop(); await old.start(); // Forgets that this address was just refused.
+  Object.assign(parent, await session());
+  const moving = move();
+  const { request_id } = await asked(moving);
+  const wrong = await api(`/api/moves/${request_id}`, { approve: true }, parent);
+  assert.equal(wrong.status, 403, wrong.text);
+  assert.equal((await api(`/api/moves/${request_id}`, { approve: true, pin: '000000' }, parent)).status, 401);
+  const allowed = await api(`/api/moves/${request_id}`, { approve: true, pin: PIN }, parent);
+  assert.equal(allowed.status, 200, allowed.text);
+  assert.equal(await moving.done, 0, `${moving.out}\n${fs.readFileSync(`${next.dir}/vesperd.log`, 'utf8').slice(-3000)}`);
+  assert.match(moving.out, /This computer is your Vesper Hub now/);
+
+  assert.match(moving.out, /Limits now also apply to these accounts on this computer[^\n]*: leo/);
+  old.refused('pat', ['schedule', 'set', 'alex', '--weekday', '600'], /moved to another computer/);
+  // The old Hub gives out nothing any more: no pairing, no sign-in for another computer, no second move.
+  assert.equal((await api('/api/pair/hub')).status, 404);
+  assert.equal((await api('/api/pair/announce', {})).status, 403);
+  assert.equal((await api('/api/sign-in/start', { commitment: 'a'.repeat(64), computer: 'den-pc', username: 'sam' })).status, 409);
+  // A parent's computer follows on its next command, and remembers.
+  assert.match(laptop.ctl('sam', ['kid', 'list']), /leo/i);
+  assert.equal(JSON.parse(fs.readFileSync(`${laptop.dir}/home/sam/.config/vesper/client.json`, 'utf8')).hub_url, 'http://192.168.77.2:8480');
+  assert.equal(next.json('pat', ['setup', 'status']).owner.tailscale_login, OWNER);
+  const numbers = Object.fromEntries(next.json('pat', ['kid', 'list']).children.map((c) => [c.username, c.uid]));
+  assert.equal(numbers.leo, 3005, "limits follow the account's name");
+  assert.ok(numbers.alex >= 1_000_000, 'and never land on whoever has that number here');
+  next.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '30', '--weekend', '30', '--window', '00:00-23:59']);
+  await until("the laptop to get the new Hub's limits", () => limit() === 1800, 60_000);
+  assert.equal(laptop.json('sam', ['--local', 'sync', 'status']).hub_url, 'http://192.168.77.2:8480');
+
+  // The new computer breaks. A parent takes charge again on the old one, and everything comes back.
+  await next.stop();
+  const again = await session();
+  assert.equal((await api('/api/overview', undefined, again)).json.moved.computer, 'new-server');
+  assert.equal((await api('/api/hub/take-back', {}, again)).status, 403);
+  assert.equal((await api('/api/hub/take-back', { pin: PIN }, again)).status, 200);
+  old.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '20', '--weekend', '20', '--window', '00:00-23:59']);
+  await until('the laptop to come back', () => limit() === 1200, 60_000);
+  // Switched on again, it is no longer in charge, and the laptop stays.
+  await next.start();
+  await sleep(4000);
+  assert.equal(limit(), 1200);
+  await next.stop();
+
+  // Another try, with a third computer. It stops just before it hears that the old Hub stepped down, and starts
+  // again without its network. Giving up now would leave no Hub at all.
+  const third = await machine('third-server', [['pat', 3000, true]], defaultBin, ['--headless'], '192.168.77.3');
+  const wrapper = path.join(third.dir, 'bin/curl');
+  fs.writeFileSync(wrapper, '#!/bin/sh\ncase "$*" in *step-down*) /usr/bin/curl "$@" >/dev/null; kill -9 $PPID;; *) exec /usr/bin/curl "$@";; esac\n', { mode: 0o755 });
+  Object.assign(parent, await session());
+  const last = move(third);
+  const lastAsk = await asked(last);
+  const stopped = new Promise((r) => third.daemon.once('exit', r));
+  assert.equal((await api(`/api/moves/${lastAsk.request_id}`, { approve: true, pin: PIN }, parent)).status, 200);
+  await stopped;
+  fs.rmSync(wrapper);
+  const wifi = (...args) => execFileSync('nsenter', ['-t', third.pid, '-n', 'ip', 'addr', ...args, '192.168.77.3/24', 'dev', 'home0']);
+  wifi('del');
+  await third.start();
+  await sleep(3000);
+  assert.ok(fs.existsSync(path.join(third.dir, 'lib/vesper/incoming-hub.db')), 'it keeps its copy until the old Hub answers');
+  wifi('add');
+  assert.equal(await last.done, 0, last.out);
+  await until('the laptop to follow the third computer', () => laptop.json('sam', ['--local', 'sync', 'status']).hub_url === 'http://192.168.77.3:8480', 60_000);
+  assert.equal(limit(), 1200, 'with the limits it had');
+
+  // Once everything followed, the old computer is emptied and becomes a child's computer like any other.
+  Object.assign(parent, await session());
+  assert.deepEqual((await api('/api/overview', undefined, parent)).json.moved.children_here, ['Alex', 'Leo']);
+  assert.equal((await api('/api/hub/erase', {}, parent)).status, 403);
+  await third.stop();
+  const early = await api('/api/hub/erase', { pin: PIN }, parent);
+  assert.equal(early.status, 409, 'not while it may be the only copy');
+  await third.start();
+  const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
+  assert.match(files(), /key_der/);
+  assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);
+  assert.doesNotMatch(files(), /key_der|parent_pin_hash|hub_moved_to|\balex\b/, "the family's data and the Hub's key are gone");
+  assert.ok(!old.json('pat', ['setup', 'status']).owner);
+  assert.equal(old.json('pat', ['sync', 'status']).role, 'standalone');
+  old.ctl('pat', ['setup', 'join', 'http://192.168.77.3:8480']);
+  const back = await until('the old computer to ask to be connected', () => third.json('pat', ['sync', 'unclaimed']).devices.find((d) => d.hostname === 'old-hub'));
+  assert.ok(back.candidate_users.some((c) => c.username === 'alex'));
 });

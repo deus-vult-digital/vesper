@@ -2554,6 +2554,24 @@ impl Store {
         Ok(())
     }
 
+    /// The database file. `None` in memory.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(Into::into)
+    }
+
+    /// Gives a child another user number, with everything saved under it.
+    pub fn renumber_child(&mut self, from: u32, to: u32) -> DbResult<()> {
+        let tables = self.query_vec("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table' AND c.name = 'child_uid'", [], |r| r.get::<_, String>(0))?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        for table in tables {
+            tx.execute(&format!("UPDATE {table} SET child_uid = ?2 WHERE child_uid = ?1"), params![from, to])?;
+        }
+        tx.execute("UPDATE children SET uid = ?2 WHERE uid = ?1", params![from, to])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Writes a WAL-consistent, self-contained SQLite snapshot of the live store to `dest_path`.
     pub fn export_sqlite_snapshot(&self, dest_path: &Path) -> DbResult<()> {
         if dest_path.exists() {
@@ -2576,6 +2594,11 @@ impl Store {
         // Checkpoint and switch snapshot to DELETE journal mode so a single file is completely portable.
         let _ = dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
         Ok(())
+    }
+
+    /// After a restore, the database's files still hold the old contents until this.
+    pub fn drop_old_pages(&self) -> DbResult<()> {
+        Ok(self.conn.execute_batch("PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)
     }
 
     /// Validates a SQLite snapshot at `src_path` and atomically restores it into this live Store.

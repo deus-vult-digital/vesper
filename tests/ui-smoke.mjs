@@ -1049,6 +1049,34 @@ async function main() {
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.querySelector('.replaced') === null);
 
+    // A new computer asks to become the Hub: Move sends the PIN, and the card names what won't follow by itself.
+    overview.moves = [{ request_id: 'mv-1', computer: 'new-server', address: '192.168.1.60', code: '735102' }];
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-move') !== null);
+    assert.match(await cdp.eval(`document.querySelector('.hub-move').innerText`), /new-server wants to become your Hub[\s\S]*735 102[\s\S]*First update maya-desktop[\s\S]*leo-tablet can't follow by itself/);
+    await cdp.eval(`document.querySelector('.hub-move input').value = '482915'; Array.from(document.querySelectorAll('.hub-move button')).find((b) => b.textContent === 'Move').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Moving to new-server'));
+    assert.deepEqual(sent.filter(([p]) => p.includes('/api/moves/')), [['POST /api/moves/mv-1', { approve: true, pin: '482915' }]]);
+    // Afterwards the old Hub points to the new one, and the new one names the devices still to follow.
+    overview.moves = [];
+    overview.moved = { computer: 'new-server', lan_url: 'http://192.168.1.60:8480', tailscale_url: '', children_here: ['Alex', 'Leo'] };
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-moved') !== null);
+    assert.equal(await cdp.eval(`document.querySelector('.hub-moved a').getAttribute('href')`), 'http://192.168.1.60:8480');
+    assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it/);
+    delete overview.moved;
+    const synced = overview.sync.devices.filter((d) => !d.last_seen);
+    for (const d of synced) d.last_seen = new Date().toISOString();
+    overview.moved_here = { from: 'http://192.168.1.40:8480', since: Math.floor(Date.now() / 1000) - 120 };
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-following') !== null && document.querySelector('.hub-moved') === null);
+    assert.match(await cdp.eval(`document.querySelector('.hub-following').innerText`), /Waiting for leo-tablet/);
+    delete overview.moved_here;
+    for (const d of synced) delete d.last_seen;
+    delete overview.moves;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.hub-following') === null);
+
     // A computer asking to sign in as a parent shows its code on Overview, and each button sends that decision.
     overview.sign_ins = [
       { request_id: 'si-1', computer: 'robin-desktop (robin)', address: '192.168.1.50', code: '048291' },

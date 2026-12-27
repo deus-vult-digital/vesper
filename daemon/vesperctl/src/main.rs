@@ -15,7 +15,7 @@ use vesper_common::crypto::{open_hub_migration, seal_hub_migration};
 use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
-    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind,
+    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo,
     LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
@@ -1134,12 +1134,42 @@ async fn send_request_local(socket: &Path, req: &Request) -> Result<Response, St
 }
 
 async fn send_request_remote(hub_url: &str, token: Option<&str>, hub_key: Option<&str>, req: &Request) -> Result<Response, String> {
+    match post_rpc(hub_url, token, hub_key, req).await? {
+        Ok(resp) => Ok(resp),
+        Err(moved) => {
+            let new_url = follow_move(hub_url, hub_key, &moved)?;
+            post_rpc(&new_url, token, hub_key, req).await?.map_err(|_| "the Hub moved again. Try once more".to_string())
+        }
+    }
+}
+
+/// Uses the Hub's new address from now on. The old Hub proved who it is, and the new one has to hold the same key.
+fn follow_move(hub_url: &str, hub_key: Option<&str>, moved: &HubMovedTo) -> Result<String, String> {
+    let new_url = if hub_key.is_some() { &moved.lan_url } else { &moved.tailscale_url };
+    if new_url.is_empty() || !(hub_key.is_some() || hub_url.starts_with("https://") && new_url.starts_with("https://")) {
+        return Err("your Hub moved to another computer. Sign in there with: vesperctl login".to_string());
+    }
+    if let Some(cfg) = load_client_config().filter(|c| c.hub_url == hub_url) {
+        save_client_config(&ClientConfig { hub_url: new_url.clone(), ..cfg })?;
+        eprintln!("Your Hub moved. This computer uses {new_url} from now on.");
+    }
+    Ok(new_url.clone())
+}
+
+/// The inner error is where the Hub moved.
+async fn post_rpc(hub_url: &str, token: Option<&str>, hub_key: Option<&str>, req: &Request) -> Result<Result<Response, HubMovedTo>, String> {
     let endpoint = format!("{}/api/rpc", hub_address(hub_url, hub_key));
     let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let hdrs = [("Content-Type", "application/json".to_string())];
     let (status, resp_bytes, _) = curl_request_raw("POST", &endpoint, 15, &hdrs, token, None, hub_key, Some(&body)).await.map_err(explain_changed_key)?;
     if status == 200 {
-        return serde_json::from_slice(&resp_bytes).map_err(|e| format!("invalid Hub RPC response: {e}"));
+        return serde_json::from_slice(&resp_bytes).map(Ok).map_err(|e| format!("invalid Hub RPC response: {e}"));
+    }
+    if status == 410
+        && let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+        && let Ok(moved) = serde_json::from_value(v["moved"].take())
+    {
+        return Ok(Err(moved));
     }
     let detail = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
         .ok()
@@ -1311,7 +1341,7 @@ async fn run_login(
     let ask_parent = raw_hub_url.is_none() || std::io::IsTerminal::is_terminal(&io::stdin());
     let hub_url = match raw_hub_url {
         Some(url) => url.trim().trim_end_matches('/').to_string(),
-        None => sign_in::find_hub().await?,
+        None => sign_in::find_hub().await.map_err(|e| format!("{e}. If you know its address, run: vesperctl login <hub address>"))?,
     };
     if !(hub_url.starts_with("https://") || hub_url.starts_with("http://"))
         || hub_url.len() > 256
@@ -2175,6 +2205,7 @@ fn print_human(data: &ResponseData) {
         ResponseData::SpokeUnpaired { children_cleared } => {
             println!("Spoke unpaired from Hub (cleared {children_cleared} synced child account(s)). This machine is now discoverable for fresh pairing.");
         }
+        ResponseData::HubMove(stage) => println!("{stage:?}"),
         ResponseData::GuardianTokenCreated { token, record } => {
             println!(
                 "Created Guardian API token '{}' (id={}).\nSave this token now — it will not be shown again:\n\n  {token}\n\nConnect a parent desktop with:\n  printf '%s\\n' '{token}' | vesperctl login <hub-url>",

@@ -301,40 +301,55 @@ vesperctl token create "Workstation"
 vesperctl token revoke <token-id>
 ```
 
-### Migrating an Existing Hub to a New Server (Zero Spoke Re-Pairing)
+### Moving Your Hub to Another Computer
 
-`vesperctl hub export` creates an **online, passphrase-encrypted full Hub snapshot** (`.vesper`, Argon2id + Blake2b-256 Encrypt-then-MAC) containing your SQLite database, owner and co-guardians, Parent PIN hash, Spoke sync token, Guardian API tokens, Gliff SSH keys, policies, and full activity history, safe to run while `vesperd` is live:
+Leave the old Hub on, and run this in a terminal on the new computer:
 
-1. **Export from the old Hub** (from the old server or remotely via `vesperctl login`):
+```bash
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
+```
+
+1. Press **Enter** when it asks for a Parent PIN. It finds the old Hub and shows a 6-digit code. If Vesper is already installed there, run `sudo vesperctl setup hub` instead.
+2. Open Vesper as usual. **Overview** shows the request with a code.
+3. If the codes match, enter the Parent PIN and click **Move**.
+
+Children, limits, history, paired computers and parents' sign-ins move along. The old Hub stops making changes before the new one starts, so there are never two in charge. If anything goes wrong before that, the old one carries on. Children's computers keep their limits throughout.
+
+- **Children's computers** on this version follow by themselves. The new Hub's **Overview** lists those that still have to. Leave the old computer on until the list is gone. Update older computers before the move, or pair them again after it.
+- **Android tablets** have to be paired again.
+- **Parents' computers** follow on their next command. On a phone, open the new address and sign in with the same PIN.
+- **Children with an account on the new computer** are matched by username. Check that each username belongs to the same child on both computers.
+- **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. Changes made since the move are lost.
+- **When every device has followed**, open the old Hub, choose **Has every device followed?** and click **Erase This Old Hub**. If a child uses that computer, connect it to the new Hub like any other. Until then it applies the limits from before the move, and after erasing it applies none until it is connected.
+
+Both computers need this version, and must reach each other over home Wi-Fi or Tailscale.
+
+### Restoring a Hub From a Backup
+
+Use this when the old Hub is gone. `vesperctl hub export` writes everything the Hub has, including its key, to a file encrypted with a passphrase. Keep it somewhere else:
+
+```bash
+vesperctl hub export vesper-hub.vesper
+```
+
+On another computer it also asks for the Parent PIN, and so does `hub import` when that Hub already has an owner. Without a PIN, both work only on the Hub itself, or for its owner over Tailscale.
+
+1. **Restore it** on the new computer. Install Vesper as above and press **Enter** at the PIN question. It finds no Hub and stops. Then run:
    ```bash
-   vesperctl hub export vesper-hub.vesper
+   sudo vesperctl hub import vesper-hub.vesper
    ```
-   On another computer it also asks for the Parent PIN, and so does `hub import` when that Hub already has an owner. Without a PIN, both work only on the Hub itself, or for its owner over Tailscale.
-2. **Install Vesper as a headless Hub on the new server** and import the archive:
+   If you forgot the PIN in the backup, choose a new one with `sudo vesperctl pin set`.
+2. **Open its address** with `vesperctl setup tailscale --https-port 8443` or `vesperctl setup lan --enable`.
+3. **Check Setup → 01 · Kid's Computers.** A computer you removed after the backup is allowed again, so remove it again. One you added after the backup has to be paired again.
+4. **Bring back children's computers.** If the new computer has the old one's address, they reconnect by themselves. Otherwise run this on each of them:
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
-   vesperctl hub import vesper-hub.vesper
+   vesperctl --local setup set-hub https://new-hub.your-tailnet.ts.net:8443
    ```
-   Press Enter when the installer asks for a PIN: the old Hub's PIN comes with the archive.
-3. **Expose the new Hub** via Tailscale Serve (`vesperctl setup tailscale --https-port 8443`) or Home Wi-Fi LAN (`vesperctl setup lan --enable`), and verify with `vesperctl status`.
-4. **Cut over existing Spokes automatically** (no re-pairing required):
-   - If the new server reuses the old Hub's Tailscale hostname and port, Spokes reconnect automatically.
-   - If the new server has a **new URL**, advertise it from the **old Hub** (or in **Setup → 07 · Advanced → Hub Server Migration & Spoke Cutover**):
-     ```bash
-     # Run on the OLD Hub (or via vesperctl --hub <old-hub-url> ...)
-     vesperctl sync migrate-spokes https://new-hub.your-tailnet.ts.net:8443
-     ```
-     On their next heartbeat, each paired Spoke **verifies** that the new Hub accepts its existing `sync_token` before switching permanently to the new Hub URL, so a typo or offline new server never strands a Spoke. Watch `vesperctl sync status` on the new Hub until every Spoke checks in, then retire the old Hub.
-   - For a Spoke pinned manually via `/etc/vesper/vesperd.env` (or offline during cutover), update it directly on that Spoke with:
-     ```bash
-     vesperctl --local setup set-hub https://new-hub.your-tailnet.ts.net:8443
-     ```
-   - Once a laptop on v0.18.9 or newer has followed the new Hub, it ignores the old one and any other copy of the same archive. To go back to one of those, open its **Overview** and click **Use This Hub**. Don't put a restored Hub back to v0.18.8 or older, because those laptops would then ignore it.
-   - An archive made before v0.18.5 has no Hub key, so the new Hub makes its own. Laptops that remember the old key refuse it and must be paired again.
-5. **Re-point any parent desktop clients** to the new URL (existing Guardian tokens were migrated inside the `.vesper` archive):
-   ```bash
-   vesperctl login https://new-hub.your-tailnet.ts.net:8443
-   ```
+   If the old Hub still runs, `vesperctl sync migrate-spokes <new-address>` on it does this for all of them.
+5. **Sign parents' computers in** at the new address with `vesperctl login <new-address>`.
+
+- Once a laptop on this version has followed a Hub, it ignores the one before it and any other copy of the same backup. To go back to one of those, open its **Overview** and click **Use This Hub**. Don't put a restored or moved Hub back to an older version, because those laptops would then ignore it.
+- A backup made before v0.18.5 has no Hub key, so the new Hub makes its own. Laptops that remember the old key refuse it and must be paired again.
 
 ## 9. Remote Parent Screen View & Assist (Omarchy / Gliff)
 

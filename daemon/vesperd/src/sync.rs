@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use vesper_common::protocol::{
     AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, MaintJobStatus, RequestStatus,
+    ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, HubMovedTo, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
     SyncedRequestResolution, is_newer_semver,
 };
@@ -97,8 +97,8 @@ pub fn handle_hub_heartbeat(
     if let Some(term) = &req.hub_term {
         state.notice_hub_term(term, &req.device_name);
     }
-    if state.replaced_by().is_some() {
-        return Err(crate::term::REPLACED.to_string());
+    if let Some(why) = state.stopped() {
+        return Err(why.message().to_string());
     }
     // A device counts at most the time that passes in one day, and the day clocks go back lasts 25
     // hours. Two days leaves room for that and a clock set back by hand. A larger number would be
@@ -1019,7 +1019,15 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                         continue; // Tell the Hub now, so a parent watching the switch sees the result.
                     }
                 }
-                Err(e) => warn!("hub sync heartbeat failed (continuing offline enforcement): {e}"),
+                Err(e) => {
+                    warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
+                    // Or a parent took charge again on the computer it moved from. Without a higher term from there,
+                    // `try_cutover_spoke_hub` stays with this one.
+                    let moved = where_hub_moved(&state, &hub_url, trusted.as_ref()).await.or_else(|| state.previous_hub_url());
+                    if let Some(new_hub_url) = moved.filter(|u| *u != hub_url) {
+                        try_cutover_spoke_hub(&state, &hub_url, &new_hub_url).await;
+                    }
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
@@ -1080,6 +1088,21 @@ async fn try_cutover_spoke_hub(
             );
         }
     }
+}
+
+/// Asks a Hub that refused this laptop whether it moved. Only over a connection that proves which Hub answers,
+/// and only a move signed with the Hub's own key counts.
+async fn where_hub_moved(state: &DaemonState, hub_url: &str, trusted: Option<&TrustedHub>) -> Option<String> {
+    let base = trusted.map_or_else(|| hub_url.trim_end_matches('/').to_string(), TrustedHub::https_url);
+    if !base.starts_with("https://") {
+        return None;
+    }
+    let reply = vesper_common::http_client::curl_request_ext("GET", &format!("{base}/api/move/moved"), 5, &[], None, None, trusted.map(|t| t.pin.as_str()), None).await.ok()?;
+    let moved: HubMovedTo = serde_json::from_slice(&reply).ok()?;
+    let term = crate::term::verify(&moved.term, &state.known_hub_key().or_else(|| trusted.map(|t| t.pin.clone()))?)?;
+    // The same kind of address as now, because this laptop may not have the other. The signed one counts.
+    let (same, other) = if hub_url.starts_with("https://") { (term.tailscale_url, term.lan_url) } else { (term.lan_url, term.tailscale_url) };
+    Some(if same.is_empty() { other } else { same }).filter(|u| !u.is_empty())
 }
 
 /// Remembers the Hub's key once an encrypted connection with it works. Until then, for example behind

@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
-use vesper_common::protocol::{Request, Response, ResponseData, SetupStatus};
+use vesper_common::protocol::{HubMove, Request, Response, ResponseData, SetupStatus};
 
 /// Private home networks. A firewall rule never opens the Hub to any other address.
 const HOME_NETWORKS: [&str; 3] = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"];
@@ -36,7 +36,10 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     let unattended = tailscale_only && !std::io::stdin().is_terminal();
     let has_pin = status.pin_configured || choose_pin(socket).await?;
     if !has_pin && !unattended {
-        println!("\nNothing is set up yet. Import the old Hub with: vesperctl hub import <file>\nOr start fresh with: sudo vesperctl setup hub");
+        if std::io::stdin().is_terminal() {
+            return move_here(socket, &status, https_port).await;
+        }
+        println!("\nNothing is set up yet. In a terminal, run this to choose a PIN or move your Hub here: sudo vesperctl setup hub\nIf the old Hub is gone, use its backup: sudo vesperctl hub import <file>");
         return Ok(());
     }
 
@@ -73,6 +76,50 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     Ok(())
 }
 
+/// Takes over from the old Hub. Nothing changes on either computer until a parent allows it there.
+async fn move_here(socket: &Path, status: &SetupStatus, https_port: u16) -> Result<(), String> {
+    let nothing = |e: String| format!("{e}\n\nNothing is set up yet. To try the move again or start fresh, run: sudo vesperctl setup hub\nIf the old Hub is gone, use its backup: sudo vesperctl hub import <file>");
+    let hub_url = crate::sign_in::find_hub().await.map_err(nothing)?;
+    let hub_key = if hub_url.starts_with("https://") { None } else { crate::sign_in::offered_key(&hub_url).await };
+    let proof = crate::sign_in::ask_to_move(&hub_url, hub_key.as_deref()).await.map_err(nothing)?;
+
+    // The old Hub checks that it can reach this computer. Not opened earlier, because a Hub without an owner
+    // lets in everyone on the tailnet.
+    let served = status.tailscale.running && !status.tailscale.serve_active && serve(&status.tailscale.web_socket, https_port).is_ok();
+    if hub_key.is_some() && status.web_access.ufw_active {
+        open_firewall(hub_url.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(status.web_access.local_port)).map_err(nothing)?;
+    }
+    let mut reply = send_request_local(socket, &Request::ReceiveHub { hub_url, hub_key, proof }).await;
+    println!("A parent allowed it. Moving...");
+    loop {
+        match reply {
+            Ok(Response::Ok { data: ResponseData::HubMove(HubMove::Done) }) => break,
+            Ok(Response::Ok { data: ResponseData::HubMove(HubMove::Failed { message }) } | Response::Error { message, .. }) => {
+                if served {
+                    let _ = Command::new("tailscale").args(["serve", &format!("--https={https_port}"), "off"]).output();
+                }
+                return Err(nothing(format!("The Hub did not move: {message}. The old one carries on as before.")));
+            }
+            Ok(_) => {}
+            // vesperd may restart meanwhile. It carries on by itself.
+            Err(e) => eprintln!("Waiting for Vesper on this computer: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        reply = send_request_local(socket, &Request::GetHubMove).await;
+    }
+    if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request_local(socket, &Request::ListChildren).await {
+        let accounts = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let here: Vec<String> = children.into_iter().map(|c| c.username).filter(|name| accounts.lines().any(|l| l.split(':').next() == Some(name))).collect();
+        if !here.is_empty() {
+            println!("\nLimits now also apply to these accounts on this computer, because a child has the same username: {}", here.join(", "));
+        }
+    }
+    let status = send(socket, Request::GetSetupStatus).await?;
+    let urls: Vec<String> = status.tailscale.serve_url.into_iter().chain(status.web_access.lan_urls).collect();
+    println!("\nThis computer is your Vesper Hub now. Your children's computers follow by themselves. Open it at:\n\n  {}\n\nSign in as before. Leave the old computer on until Overview no longer lists computers that still have to follow.", urls.join("\n  "));
+    Ok(())
+}
+
 async fn send(socket: &Path, req: Request) -> Result<SetupStatus, String> {
     match send_request_local(socket, &req).await? {
         Response::Ok { data: ResponseData::SetupStatus(s) } => Ok(*s),
@@ -86,7 +133,7 @@ async fn choose_pin(socket: &Path) -> Result<bool, String> {
     let terminal = std::io::stdin().is_terminal();
     if terminal {
         println!("\nChoose a Parent PIN of 6 or more characters. You type it to sign in, and on a child's screen to give extra time.");
-        println!("Moving a Hub to this computer? Press Enter to skip.");
+        println!("Moving your Hub to this computer? Press Enter, and everything on the old one comes along.");
     }
     loop {
         let pin = read_secret_from_stdin("Parent PIN: ", true)?;

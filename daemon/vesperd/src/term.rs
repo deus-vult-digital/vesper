@@ -144,6 +144,13 @@ pub fn take_charge(store: &Store, before: Option<&Store>, lan_url: Option<&str>,
     sign_after(store, held, lan_url, tailscale_url)
 }
 
+/// Saves the term that the old Hub signed for this computer when it stepped down.
+pub fn take_over(store: &Store, term: &SignedHubTerm) -> Result<(), String> {
+    let tls = crate::tls::load_or_create(store)?;
+    verify(term, &tls.pin).ok_or("the old Hub's answer isn't signed with its key")?;
+    save_term(store, SETTING_HUB_TERM, term)
+}
+
 fn sign_after(store: &Store, terms: [Option<SignedHubTerm>; 2], lan_url: Option<&str>, tailscale_url: Option<&str>) -> Result<(), String> {
     let tls = crate::tls::load_or_create(store)?;
     let last = terms
@@ -165,6 +172,26 @@ pub fn forget_hub(store: &Store) -> DbResult<()> {
 impl DaemonState {
     pub fn signed_hub_term(&self) -> Option<SignedHubTerm> {
         read_term(&self.lock_store(), SETTING_HUB_TERM)
+    }
+
+    /// Takes charge with a term after `other` and this Hub's own.
+    pub fn sign_above(&self, other: &SignedHubTerm) -> Result<(), String> {
+        let (tailscale_url, lan_url) = self.probe_hub_urls();
+        let store = self.lock_store();
+        let terms = [read_term(&store, SETTING_HUB_TERM), Some(other.clone())];
+        sign_after(&store, terms, lan_url.as_deref(), tailscale_url.as_deref())
+    }
+
+    /// When this Hub took charge, for what it shows parents.
+    pub fn in_charge_since(&self) -> Option<i64> {
+        self.signed_hub_term().and_then(|t| verify(&t, &self.hub_pin()?)).map(|t| t.signed_at)
+    }
+
+    /// Signs the term after this Hub's own for the computer it moves to, without saving it.
+    pub fn next_term(&self, lan_url: &str, tailscale_url: &str) -> Result<SignedHubTerm, String> {
+        let tls = self.hub_tls().ok_or("this Hub's key can't be read")?;
+        let own = self.signed_hub_term().and_then(|t| verify(&t, &tls.pin)).map(|t| t.number);
+        sign(&HubTerm::after(own, lan_url, tailscale_url)?, &tls.key_der)
     }
 
     /// The other copy of this Hub that a laptop follows, with that laptop's name. While there is one, this
@@ -252,11 +279,20 @@ impl DaemonState {
     }
 }
 
-/// What a Hub that another copy replaced still answers: reading, signing in, letting a child in with the
-/// Parent PIN on this computer, and taking access away. An administrator on the Hub computer can also set
-/// the PIN that choosing this Hub asks for.
+/// What a Hub that another copy replaced still answers, besides what every stopped Hub does: taking access
+/// away. An administrator on the Hub computer can also set the PIN that choosing this Hub asks for.
 pub fn allowed_when_replaced(peer: &PeerIdentity, req: &Request) -> bool {
-    matches!(req, Request::SetParentPin { .. } if is_local_admin(peer)) || matches!(
+    match req {
+        Request::RevokeGuardianToken { .. } | Request::RemoveSyncDevice { .. } | Request::RemoveRemoteKey { .. } | Request::RemoveCoGuardian { .. } => true,
+        Request::SetParentPin { .. } => is_local_admin(peer),
+        _ => only_reads(req),
+    }
+}
+
+/// What a stopped Hub still answers: reading, signing in, and letting a child in with the Parent PIN on this
+/// computer.
+pub fn only_reads(req: &Request) -> bool {
+    matches!(
         req,
         Request::Ping
             | Request::SubscribeEvents
@@ -277,6 +313,7 @@ pub fn allowed_when_replaced(peer: &PeerIdentity, req: &Request) -> bool {
             | Request::ListFocusWindows { .. }
             | Request::SyncStatus
             | Request::GetSetupStatus
+            | Request::GetHubMove
             | Request::GetRemoteStatus
             | Request::GetMaintStatus
             | Request::GetMaintJobLog { .. }
@@ -286,10 +323,6 @@ pub fn allowed_when_replaced(peer: &PeerIdentity, req: &Request) -> bool {
             | Request::ListGuardianTokens
             | Request::IssueWebTicket
             | Request::ExportConfig
-            | Request::RevokeGuardianToken { .. }
-            | Request::RemoveSyncDevice { .. }
-            | Request::RemoveRemoteKey { .. }
-            | Request::RemoveCoGuardian { .. }
     )
 }
 

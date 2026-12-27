@@ -20,6 +20,7 @@ use vesper_common::policy::{
     fun_time_rule, grant_target_matches_app, schedule_for_weekday, window_end_utc,
 };
 use vesper_common::protocol::{
+    HubMove, SignedHubTerm,
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
@@ -50,6 +51,7 @@ use crate::maint::{
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::openpages::{Look, Seen};
+use crate::hub_move::Stopped;
 use crate::sign_in::{Polled, SignIns};
 use crate::pair::{
     ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
@@ -76,6 +78,9 @@ const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
 const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
 const SETTING_HUB_SYNC_TOKEN: &str = "sync_hub_token";
+const SETTING_MOVED_FROM: &str = "hub_moved_from";
+/// Laptop: the address it used before its Hub moved.
+const SETTING_SPOKE_PREVIOUS_HUB: &str = "sync_spoke_previous_hub";
 const SETTING_HUB_REDIRECT_URL: &str = "sync_hub_redirect_url";
 const SETTING_SPOKE_ENABLED: &str = "sync_spoke_enabled";
 const SETTING_SPOKE_HUB_URL: &str = "sync_spoke_hub_url";
@@ -118,6 +123,24 @@ pub fn synthetic_remote_uid(username: &str) -> u32 {
 fn web_binding_of(store: &Store) -> (bool, u16) {
     let get = |key| store.get_setting(key).ok().flatten();
     (get(SETTING_WEB_LAN_ENABLED).as_deref() == Some("true"), get(SETTING_WEB_LOCAL_PORT).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT))
+}
+
+/// Limits apply by user number, and another computer gives the same number to somebody else. Children with an
+/// account of the same name here get its number, and the others one that no account has.
+fn use_accounts_here(store: &mut Store) -> vesper_common::db::DbResult<()> {
+    let children = store.list_children()?;
+    let here = |name: &str| uid_for_username(name).filter(|uid| *uid > 0);
+    // Out of the way first, in case two children swap numbers.
+    for child in children.iter().filter(|c| here(&c.username) != Some(c.uid) && (c.uid < REMOTE_UID_BASE || here(&c.username).is_some())) {
+        let free = next_remote_uid(store, &child.username);
+        store.renumber_child(child.uid, free)?;
+    }
+    for child in store.list_children()? {
+        if let Some(uid) = here(&child.username).filter(|uid| *uid != child.uid) {
+            store.renumber_child(child.uid, uid)?;
+        }
+    }
+    Ok(())
 }
 
 fn next_remote_uid(store: &Store, username: &str) -> u32 {
@@ -246,6 +269,8 @@ pub struct DaemonState {
     local_ssh_host: Mutex<Option<String>>,
     hub_pairing: Mutex<HubPairingRegistry>,
     sign_ins: Mutex<SignIns>,
+    pub moves: Mutex<crate::hub_move::Moves>,
+    receiving: Mutex<Option<HubMove>>,
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
     spoke_sync_wakeup: watch::Sender<u64>,
@@ -378,6 +403,8 @@ impl DaemonState {
             local_ssh_host: Mutex::new(None),
             hub_pairing: Mutex::new(HubPairingRegistry::default()),
             sign_ins: Mutex::default(),
+            moves: Mutex::default(),
+            receiving: Mutex::default(),
             local_pair: Mutex::new(LocalPairSession::fresh()),
             pair_wakeup,
             spoke_sync_wakeup,
@@ -414,7 +441,7 @@ impl DaemonState {
         self.lock_store().get_setting(key).ok().flatten()
     }
 
-    fn get_json_setting<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+    pub(crate) fn get_json_setting<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.get_setting_str(key).and_then(|raw| serde_json::from_str(&raw).ok())
     }
 
@@ -620,6 +647,10 @@ impl DaemonState {
             .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
     }
 
+    pub fn previous_hub_url(&self) -> Option<String> {
+        self.get_setting_str(SETTING_SPOKE_PREVIOUS_HUB).filter(|u| !u.is_empty())
+    }
+
     pub fn persist_spoke_hub_url(
         &self,
         new_hub_url: &str,
@@ -637,6 +668,7 @@ impl DaemonState {
         store
             .set_setting(SETTING_SPOKE_HUB_URL, clean)
             .map_err(|e| e.to_string())?;
+        let _ = store.set_setting(SETTING_SPOKE_PREVIOUS_HUB, old_hub_url);
         let _ = store.append_audit(
             AuditSeverity::Info,
             actor,
@@ -682,13 +714,73 @@ impl DaemonState {
         bytes
     }
 
+    pub fn receiving(&self) -> Option<HubMove> {
+        self.receiving.lock().expect("receiving lock").clone()
+    }
+
+    pub fn set_receiving(&self, stage: HubMove) {
+        *self.receiving.lock().expect("receiving lock") = Some(stage);
+    }
+
+    /// `false` when a Hub is already moving here.
+    pub fn begin_receiving(&self) -> bool {
+        let mut stage = self.receiving.lock().expect("receiving lock");
+        let free = matches!(*stage, None | Some(HubMove::Failed { .. }));
+        if free {
+            *stage = Some(HubMove::Copying);
+        }
+        free
+    }
+
+    /// Next to the database, which only root can read.
+    pub fn incoming_copy(&self) -> std::path::PathBuf {
+        let db = self.lock_store().path();
+        db.map_or_else(|| std::env::temp_dir().join(format!("vesper-incoming-{}.db", self.sync.device_id)), |p| p.with_file_name("incoming-hub.db"))
+    }
+
+    /// Holds the old Hub's key and opens the console port that its settings name, without saving either.
+    pub fn answer_with(&self, tls: HubTls, copy: &Store, home_wifi: bool) -> Result<crate::hub_move::NewAddress, String> {
+        let (lan_on, port) = web_binding_of(copy);
+        let mut to = crate::hub_move::NewAddress { lan_url: String::new(), tailscale_url: probe_tailscale(&self.web_socket_path).serve_url.unwrap_or_default() };
+        if (lan_on || home_wifi) && let Some(ip) = self.lan_address() {
+            to.lan_url = format!("http://{ip}:{port}");
+            self.tcp_web_reload.send_replace((true, port));
+        }
+        if to.lan_url.is_empty() && to.tailscale_url.is_empty() {
+            return Err("this computer has no address that the old Hub and your devices can reach".into());
+        }
+        *self.hub_tls.lock().expect("hub tls lock") = Some(Arc::new(tls));
+        Ok(to)
+    }
+
+    pub fn stop_answering_as_old_hub(&self) {
+        *self.hub_tls.lock().expect("hub tls lock") = None;
+        let binding = web_binding_of(&self.lock_store());
+        self.tcp_web_reload.send_replace(binding);
+    }
+
+    fn lan_address(&self) -> Option<String> {
+        probe_lan_ipv4_addrs().into_iter().next()
+    }
+
     /// Call `restore_hub`, which asks for the owner first.
     pub(crate) fn restore_hub_snapshot_bytes(&self, bytes: &[u8], actor: &str) -> Result<(), String> {
+        if let Some(why) = self.stopped() {
+            return Err(why.message().into());
+        }
+        self.replace_database(bytes, actor, None)
+    }
+
+    /// The old Hub's address, after a move.
+    pub fn moved_here_from(&self) -> Option<String> {
+        self.get_setting_str(SETTING_MOVED_FROM)
+    }
+
+    /// Makes this computer the Hub that `bytes` describes. After a move, `moved` is the term the old Hub signed
+    /// for it, and that Hub's address. After a restore this Hub signs its own.
+    pub(crate) fn replace_database(&self, bytes: &[u8], actor: &str, moved: Option<(&SignedHubTerm, &str)>) -> Result<(), String> {
         if self.sync.role == SyncRole::Spoke {
             return Err("cannot restore a Hub snapshot onto a machine pinned to --sync-role spoke".to_string());
-        }
-        if self.replaced_by().is_some() {
-            return Err(crate::term::REPLACED.into());
         }
         const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
         if bytes.len() < SQLITE_MAGIC.len() || &bytes[..16] != SQLITE_MAGIC {
@@ -728,6 +820,7 @@ impl DaemonState {
                 let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
                 let _ = store.turn_off_bedtime_logout();
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
+                let _ = store.delete_setting(crate::hub_move::SETTING_MOVED);
                 let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
                 let _ = store.append_audit(
                     AuditSeverity::Warn,
@@ -736,13 +829,19 @@ impl DaemonState {
                     "restored full Hub database snapshot (migrated state, policies, and sync credentials)",
                 );
             }
-            let lan_url = store.get_setting(SETTING_WEB_LAN_ENABLED).ok().flatten().filter(|v| v == "true").and_then(|_| probe_lan_ipv4_addrs().into_iter().next()).map(|ip| {
-                let port = store.get_setting(SETTING_WEB_LOCAL_PORT).ok().flatten().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT);
-                format!("http://{ip}:{port}")
-            });
+            use_accounts_here(&mut store).map_err(failed)?;
+            let (lan_on, port) = web_binding_of(&store);
+            let lan_url = self.lan_address().filter(|_| lan_on).map(|ip| format!("http://{ip}:{port}"));
             let tailscale_url = probe_tailscale(&self.web_socket_path).serve_url;
             let mut live = self.lock_store();
-            crate::term::take_charge(&store, Some(&live), lan_url.as_deref(), tailscale_url.as_deref())?;
+            let _ = store.delete_setting(SETTING_MOVED_FROM);
+            match moved {
+                Some((term, from)) => {
+                    store.set_setting(SETTING_MOVED_FROM, from).map_err(failed)?;
+                    crate::term::take_over(&store, term)?;
+                }
+                None => crate::term::take_charge(&store, Some(&live), lan_url.as_deref(), tailscale_url.as_deref())?,
+            }
             store.export_sqlite_snapshot(&ready).map_err(failed)?;
             live.restore_sqlite_snapshot(&ready).map_err(failed)
         })();
@@ -750,7 +849,31 @@ impl DaemonState {
         let _ = std::fs::remove_file(&ready);
         res?;
 
-        // Invalidate stale in-memory sessions/tickets and apply restored web/LAN/remote policies.
+        self.use_new_database();
+        Ok(())
+    }
+
+    /// Leaves this computer as if Vesper was just installed.
+    pub(crate) fn start_over(&self, actor: &str) -> Result<(), String> {
+        let empty = std::env::temp_dir().join(format!("vesper-empty-{}.db", uuid::Uuid::new_v4()));
+        let res = (|| {
+            let store = Store::open_in_memory()?;
+            store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id)?;
+            store.append_audit(AuditSeverity::Warn, actor, "hub_erased", "erased this Hub after it moved to another computer")?;
+            store.export_sqlite_snapshot(&empty)?;
+            let mut live = self.lock_store();
+            live.restore_sqlite_snapshot(&empty)?;
+            live.drop_old_pages()
+        })();
+        let _ = std::fs::remove_file(&empty);
+        res.map_err(|e| format!("failed to erase this Hub: {e}"))?;
+        self.use_new_database();
+        self.wake_pair_loop();
+        Ok(())
+    }
+
+    /// Drops what this process remembers from the database it had before.
+    fn use_new_database(&self) {
         // The backup carries the old Hub's key, which its laptops expect here.
         *self.hub_tls.lock().expect("hub tls lock") = None;
         self.clear_all_web_sessions();
@@ -759,7 +882,11 @@ impl DaemonState {
         self.tcp_web_reload.send_replace(binding);
         self.sync_web_policies();
         self.sync_remote_authorized_keys();
-        Ok(())
+    }
+
+    /// Children with an account on this computer.
+    pub fn children_here(&self) -> Vec<String> {
+        self.lock_store().list_children().unwrap_or_default().into_iter().filter(|c| c.uid < REMOTE_UID_BASE).map(|c| c.display_name).collect()
     }
 
     pub fn effective_device_name(&self) -> String {
@@ -791,8 +918,9 @@ impl DaemonState {
         !has_owner && store.list_children().map(|v| v.is_empty()).unwrap_or(false)
     }
 
+    /// A Hub that isn't in charge gives out no keys: its devices and parents couldn't use them.
     pub fn can_accept_spoke_pairing(&self) -> bool {
-        match self.effective_sync_role() {
+        self.stopped().is_none() && match self.effective_sync_role() {
             SyncRole::Spoke => false,
             SyncRole::Hub => true,
             SyncRole::Standalone => self.get_owner().is_some(),
@@ -858,6 +986,9 @@ impl DaemonState {
 
     /// `hub_key` is this Hub's own key on Home Wi-Fi, and `tailscale_sign_in_key` over Tailscale.
     pub fn start_sign_in(&self, body: SignInStart, address: &str, hub_key: &str) -> Result<SignInStarted, (u16, &'static str)> {
+        if let Some(why) = self.stopped() {
+            return Err((409, why.message()));
+        }
         if !self.can_accept_spoke_pairing() {
             return Err((403, "this computer is not a Vesper Hub"));
         }
@@ -874,6 +1005,10 @@ impl DaemonState {
     }
 
     pub fn poll_sign_in(&self, proof: &SignInProof) -> Result<SignInPoll, (u16, &'static str)> {
+        // One that was allowed just before a move would get a token that the new Hub doesn't know.
+        if let Some(why) = self.stopped() {
+            return Err((409, why.message()));
+        }
         let polled = self.sign_ins().poll(&proof.request_id, &proof.nonce, Instant::now())?;
         Ok(match polled {
             Polled::Waiting => SignInPoll::Waiting,
@@ -1571,8 +1706,11 @@ impl DaemonState {
             warn!(uid = peer.uid, user = %peer.username, "denied unauthorized IPC request: {msg}");
             return Response::err(ErrorCode::Forbidden, msg);
         }
-        if !crate::term::allowed_when_replaced(peer, &req) && self.replaced_by().is_some() {
-            return Response::err(ErrorCode::Conflict, crate::term::REPLACED);
+        if !crate::term::only_reads(&req)
+            && let Some(why) = self.stopped()
+            && !(why == Stopped::Replaced && crate::term::allowed_when_replaced(peer, &req))
+        {
+            return Response::err(ErrorCode::Conflict, why.message());
         }
 
         match req {
@@ -1708,6 +1846,8 @@ impl DaemonState {
                 self.handle_run_maint_job(peer, device_id, action, source, package_name)
             }
             Request::GetMaintJobLog { job_id } => self.handle_get_maint_job_log(&job_id),
+            Request::ReceiveHub { .. } => Response::err(ErrorCode::Forbidden, "run this on the computer that becomes the Hub"),
+            Request::GetHubMove => crate::hub_receive::status(self),
             Request::IssueWebTicket => {
                 let (ticket, url) = self.issue_web_ticket(&peer.username);
                 Response::ok(ResponseData::WebTicket { ticket, url })

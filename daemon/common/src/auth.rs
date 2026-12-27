@@ -253,6 +253,8 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::GetSetupStatus
         | Request::ConfigureTailscale { .. }
         | Request::ClaimOwner { .. }
+        | Request::ReceiveHub { .. }
+        | Request::GetHubMove
         | Request::GetRemoteStatus
         | Request::AddRemoteKey { .. }
         | Request::RemoveRemoteKey { .. }

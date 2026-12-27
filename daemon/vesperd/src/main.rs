@@ -1,4 +1,6 @@
 mod apps;
+mod hub_move;
+mod hub_receive;
 mod local_ai;
 mod maint;
 mod notify;
@@ -108,6 +110,7 @@ async fn main() {
     let state = Arc::new(daemon_state);
     state.sync_web_policies();
     spawn_spoke_sync_loop(Arc::clone(&state));
+    hub_receive::resume(&state);
     let listener = bind_ctl_socket(&args.socket).await.unwrap_or_else(|e| {
         error!(socket = %args.socket.display(), "failed to bind control socket: {e}");
         std::process::exit(1);
@@ -4407,7 +4410,9 @@ mod tests {
         assert!(resp.starts_with(b"HTTP/1.1 200"), "the PIN restores a backup: {}", String::from_utf8_lossy(&resp));
         assert_eq!(old_hub.get_owner().unwrap().claimed_at, owner);
 
-        // 2. Import snapshot into a brand-new fresh Hub via POST /api/hub/snapshot.
+        // 2. Import snapshot into a brand-new fresh Hub via POST /api/hub/snapshot. Exported after that restore:
+        // the same backup on two Hubs would make this one ask a parent which is theirs.
+        let opened = old_hub.export_hub_snapshot_bytes().unwrap();
         let new_hub = Arc::new(make_state(15));
         assert_ne!(new_hub.hub_pin().as_deref(), Some(old_pin.as_str()), "a fresh Hub has its own key");
         let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

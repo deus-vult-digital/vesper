@@ -14,14 +14,15 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
-    ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, DevicePlatform, ErrorCode, FocusWindow, GrantKind,
-    LocalAiHarness, Request, Response, ResponseData, SyncHeartbeatRequest, SyncRole, TimeWindow,
+    ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, DevicePlatform, ErrorCode, FocusWindow, GrantKind, HubMovedTo,
+    LocalAiHarness, Request, Response, ResponseData, SignInProof, SyncHeartbeatRequest, SyncRole, TimeWindow,
     WebFilterPolicy,
 };
 
 use crate::phone_alerts;
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
 use crate::pair::{PairAnnounceBody, PairLocalDecisionBody};
+use crate::hub_move::{Asked, NewAddress, Stopped};
 use crate::state::{DaemonState, HubProof};
 use crate::sync::{constant_time_eq, handle_hub_heartbeat};
 
@@ -346,6 +347,24 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
+    // A new computer asking to become the Hub. Everything here crosses an encrypted connection.
+    if head.path.starts_with("/api/move/") {
+        let from_page = head.headers.contains_key("origin") || head.headers.contains_key("sec-fetch-site");
+        let Some(req) = finish_body(&mut reader, &mut write_half, head, MAX_HTTP_HEADER_BYTES).await else {
+            return;
+        };
+        if from_page || !(encrypted || transport == WebTransport::UnixSocket) {
+            let _ = write_json(&mut write_half, 403, &json!({ "error": "a Hub moves only over an encrypted connection" }), None).await;
+            return;
+        }
+        match handle_move_http(&req, address, &state).await {
+            Ok(MoveReply::Json(v)) => { let _ = write_json(&mut write_half, 200, &v, None).await; }
+            Ok(MoveReply::Copy(bytes)) => { let _ = write_download(&mut write_half, "application/vnd.sqlite3", "vesper-hub.db", &bytes).await; }
+            Err((status, e)) => { let _ = write_json(&mut write_half, status, &json!({ "error": e }), None).await; }
+        }
+        return;
+    }
+
     // On TCP transport, serve static PWA assets before auth so the Sign-In gate renders cleanly.
     if transport == WebTransport::Tcp
         && matches!(head.method.as_str(), "GET" | "HEAD")
@@ -387,6 +406,13 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     debug!(method = %head.method, path = %head.path, actor = %parent_actor, "web request");
+
+    // A parent's computer would show what this Hub knew before it moved. It follows instead.
+    if auth_mode == "token" && let Some(m) = state.moved() {
+        let to = HubMovedTo { lan_url: m.lan_url, tailscale_url: m.tailscale_url, term: m.term };
+        let _ = write_json(&mut write_half, 410, &json!({ "error": Stopped::Moved.message(), "moved": to }), None).await;
+        return;
+    }
 
     if head.method == "GET" && head.path == "/api/events" {
         let headers = head.headers;
@@ -572,7 +598,7 @@ fn refuse(status: u16, e: impl Into<String>) -> (u16, Value) {
 }
 
 /// `pin_required` tells `vesperctl` to ask for the PIN.
-fn refuse_copy((status, e): (u16, String)) -> (u16, Value) {
+fn refuse_without_owner((status, e): (u16, String)) -> (u16, Value) {
     if status == 428 { (403, json!({ "error": e, "pin_required": true })) } else { refuse(status, e) }
 }
 
@@ -581,14 +607,14 @@ fn parse_proof(raw: &[u8]) -> Result<HubProof, (u16, Value)> {
 }
 
 fn export_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity) -> Result<Vec<u8>, (u16, Value)> {
-    state.export_hub(admin, &parse_proof(&req.body)?).map_err(refuse_copy)
+    state.export_hub(admin, &parse_proof(&req.body)?).map_err(refuse_without_owner)
 }
 
 /// The body is the database, or a line with the proof and then the database.
 fn restore_snapshot(req: &HttpRequest, state: &DaemonState, admin: &PeerIdentity) -> Result<(), (u16, Value)> {
     let line_end = req.body.iter().position(|b| *b == b'\n').filter(|_| req.body.starts_with(b"{"));
     let (proof, db) = line_end.map_or((&[][..], &req.body[..]), |i| (&req.body[..i], &req.body[i + 1..]));
-    state.restore_hub(admin, &parse_proof(proof)?, db).map_err(refuse_copy)
+    state.restore_hub(admin, &parse_proof(proof)?, db).map_err(refuse_without_owner)
 }
 
 async fn try_handle_download<W: AsyncWrite + Unpin>(
@@ -1049,14 +1075,21 @@ async fn route_api(
     }
 
     // Another copy of this Hub took over: only choosing this one and taking access away still work.
-    let allowed = matches!(
+    let allowed_when_replaced = matches!(
         (req.method.as_str(), segs.as_slice()),
-        ("GET", _)
-            | ("POST", ["api", "hub", "use"])
-            | ("DELETE", ["api", "tokens" | "remote" | "sync" | "setup" | "settings", ..])
+        ("POST", ["api", "hub", "use"])
+            | ("DELETE", ["api", "tokens", _])
+            | ("DELETE", ["api", "remote", "keys", _])
+            | ("DELETE", ["api", "sync", "devices", _])
+            | ("DELETE", ["api", "setup", "guardians", _])
+            | ("DELETE", ["api", "settings", "notifications", "phones", _])
     );
-    if !allowed && state.replaced_by().is_some() {
-        return (409, json!({ "error": crate::term::REPLACED }));
+    if req.method != "GET"
+        && let Some(why) = state.stopped()
+        && !(why == Stopped::Replaced && allowed_when_replaced)
+        && !(why == Stopped::Moved && matches!(segs.as_slice(), ["api", "hub", "take-back" | "erase"]))
+    {
+        return (409, json!({ "error": why.message() }));
     }
 
     match (req.method.as_str(), segs.as_slice()) {
@@ -1065,7 +1098,43 @@ async fn route_api(
             let pin: String = field!(v, "pin");
             match state.use_this_hub(admin, Some(&pin)) {
                 Ok(()) => (200, json!({ "ok": true })),
-                Err((status, e)) => (status, json!({ "error": e })),
+                Err(refusal) => refuse_without_owner(refusal),
+            }
+        }
+        ("POST", ["api", "hub", "take-back"]) => {
+            let v = json_body!();
+            let pin: Option<String> = opt!(v, "pin");
+            match state.take_charge_again(admin, pin.as_deref()) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(refusal) => refuse_without_owner(refusal),
+            }
+        }
+        ("POST", ["api", "hub", "erase"]) => {
+            let v = json_body!();
+            let pin: Option<String> = opt!(v, "pin");
+            // Read first, because the console may be open through it.
+            let serve_port = crate::setup::probe_tailscale(&state.web_socket_path).serve_port;
+            if let Err(refusal) = state.erase_moved(admin, pin.as_deref()).await {
+                return refuse_without_owner(refusal);
+            }
+            // An empty Hub lets in everyone on the tailnet. Closed after this reply got through.
+            if let Some(port) = serve_port {
+                let (socket, dry_run) = (state.web_socket_path.clone(), state.dry_run);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    if let Err(e) = crate::setup::configure_tailscale_serve(&socket, port, true, dry_run) {
+                        warn!("could not close this computer's Tailscale address: {e}");
+                    }
+                });
+            }
+            (200, json!({ "ok": true }))
+        }
+        ("POST", ["api", "moves", id]) => {
+            let v = json_body!();
+            let (allow, pin): (bool, Option<String>) = (field!(v, "approve"), opt!(v, "pin"));
+            match state.resolve_move(admin, id, allow, pin.as_deref()) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(refusal) => refuse_without_owner(refusal),
             }
         }
         ("GET", ["api", "overview"]) => build_overview_json(state, admin, actor, auth_mode),
@@ -1485,22 +1554,75 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "maint": state.build_maint_overview(),
             "guardian_tokens": state.list_guardian_tokens(),
             "sign_ins": state.list_sign_ins(),
+            "moves": state.list_moves(),
+            "moved": state.moved().map(|m| json!({ "computer": m.computer, "lan_url": m.lan_url, "tailscale_url": m.tailscale_url, "children_here": state.children_here() })),
+            "moved_here": state.moved_here_from().map(|from| json!({ "from": from, "since": state.in_charge_since() })),
             "theme": state.get_theme(),
         }),
     )
 }
 
-/// `address` is `None` over Tailscale, where the proxy names the caller.
+/// Who asks, and what their code covers. `address` is `None` over Tailscale, where the proxy names the caller.
+fn caller_and_key(req: &HttpRequest, address: Option<IpAddr>, state: &DaemonState) -> Result<(String, String), (u16, &'static str)> {
+    Ok(match address {
+        Some(ip) => (ip.to_string(), state.hub_pin().ok_or((503, "this Hub has no key for encrypted connections"))?),
+        None => (
+            req.headers.get("x-forwarded-for").cloned().unwrap_or_else(|| "Tailscale".to_string()),
+            state.tailscale_sign_in_key().ok_or((503, "this Hub can't tell its own Tailscale name"))?,
+        ),
+    })
+}
+
+enum MoveReply {
+    Json(Value),
+    Copy(Vec<u8>),
+}
+
+async fn handle_move_http(req: &HttpRequest, address: Option<IpAddr>, state: &DaemonState) -> Result<MoveReply, (u16, String)> {
+    #[derive(serde::Deserialize)]
+    struct StepDown {
+        #[serde(flatten)]
+        proof: SignInProof,
+        #[serde(flatten)]
+        to: NewAddress,
+    }
+    fn body<T: DeserializeOwned>(req: &HttpRequest) -> Result<T, (u16, String)> {
+        parse_json(&req.body).map_err(|e| (400, e))
+    }
+    let text = |(status, e): (u16, &'static str)| (status, e.to_string());
+    Ok(MoveReply::Json(match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/move/check") => json!({ "hub_pin": state.hub_pin() }),
+        ("POST", "/api/move/version") => json!({ "version": env!("CARGO_PKG_VERSION") }),
+        // Devices and parents' computers ask where the Hub went. A signed term is no secret.
+        ("GET", "/api/move/moved") => match state.moved() {
+            Some(m) => json!(HubMovedTo { lan_url: m.lan_url, tailscale_url: m.tailscale_url, term: m.term }),
+            None => return Err((404, "this Hub has not moved".to_string())),
+        },
+        ("POST", "/api/move/start") => {
+            let start = body(req)?;
+            let (caller, key) = caller_and_key(req, address, state).map_err(text)?;
+            json!(state.start_move(start, &caller, &key).map_err(text)?)
+        }
+        ("POST", "/api/move/confirm") => state.confirm_move(&body(req)?).map(|()| json!({ "ok": true })).map_err(text)?,
+        ("POST", "/api/move/poll") => match state.poll_move(&body(req)?).map_err(text)? {
+            (Asked::Waiting, _) => json!({ "status": "waiting" }),
+            (Asked::Refused, _) => json!({ "status": "refused" }),
+            (Asked::Allowed, term) => json!({ "status": "allowed", "term": term }),
+        },
+        ("POST", "/api/move/copy") => return state.copy_for_move(&body(req)?).map(MoveReply::Copy),
+        ("POST", "/api/move/step-down") => {
+            let StepDown { proof, to } = body(req)?;
+            json!({ "term": state.step_down(&proof, to).await? })
+        }
+        ("POST", "/api/move/cancel") => json!({ "term": state.cancel_move(&body(req)?) }),
+        _ => return Err((404, "not found".to_string())),
+    }))
+}
+
 fn handle_sign_in_http(req: &HttpRequest, address: Option<IpAddr>, state: &DaemonState) -> (u16, Value) {
     let reply = match req.path.as_str() {
         "/api/sign-in/start" => parse_json(&req.body).map(|body| {
-            let (caller, hub_key) = match address {
-                Some(ip) => (ip.to_string(), state.hub_pin().ok_or((503, "this Hub has no key for encrypted connections"))?),
-                None => (
-                    req.headers.get("x-forwarded-for").cloned().unwrap_or_else(|| "Tailscale".to_string()),
-                    state.tailscale_sign_in_key().ok_or((503, "this Hub can't tell its own Tailscale name"))?,
-                ),
-            };
+            let (caller, hub_key) = caller_and_key(req, address, state)?;
             state.start_sign_in(body, &caller, &hub_key).map(|r| json!(r))
         }),
         "/api/sign-in/confirm" => parse_json(&req.body).map(|proof| state.confirm_sign_in(&proof).map(|()| json!({ "ok": true }))),

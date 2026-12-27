@@ -1578,6 +1578,27 @@ pub enum SignInPoll {
     Approved { token: String },
 }
 
+/// How far a new computer is in taking over from the old Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum HubMove {
+    /// Fetching the old Hub's data and checking it.
+    Copying,
+    /// The old Hub is asked to step down. From here on only its answer decides.
+    Asking,
+    Done,
+    /// The old Hub is still in charge, and nothing was kept here.
+    Failed { message: String },
+}
+
+/// Where a Hub moved to, as the old one tells devices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubMovedTo {
+    pub lan_url: String,
+    pub tailscale_url: String,
+    pub term: SignedHubTerm,
+}
+
 /// A sign-in waiting for a parent, as the console shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSignIn {
@@ -1774,6 +1795,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         current_pin: Option<String>,
     },
+
+    /// An administrator on a new computer takes over from the old Hub, once a parent allowed it there.
+    /// Only the control socket on that computer takes it.
+    ReceiveHub {
+        hub_url: String,
+        /// `None` over Tailscale.
+        hub_key: Option<String>,
+        proof: SignInProof,
+    },
+    /// How far `ReceiveHub` is.
+    GetHubMove,
 
     // --- Remote Gliff screen assist ---
     /// Admin queries Gliff remote screen assist readiness, keys, and per-child state.
@@ -2214,6 +2246,7 @@ pub enum ResponseData {
     SpokeUnpaired {
         children_cleared: usize,
     },
+    HubMove(HubMove),
     GuardianTokenCreated {
         token: String,
         record: GuardianTokenRecord,

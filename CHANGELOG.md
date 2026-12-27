@@ -4,6 +4,13 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Moving a Hub (`vesperd`, `vesperctl`, `web/`)**: move your Hub to another computer with one approval. Install Vesper as a Hub on the new computer and press Enter at the PIN question. The old Hub's **Overview** shows the request with a code. Enter the Parent PIN and click **Move**.
+  - Children, limits, history, paired computers and parents' sign-ins move along. Computers follow without pairing again, and keep their limits throughout. Android tablets, and laptops on older versions, have to be paired again.
+  - The copy is encrypted on the way. The old Hub stops making changes before the new one starts, so there are never two in charge. A move that is interrupted ends with one Hub in charge.
+  - Limits follow each child's username, so they never land on somebody else with the same user number on the new computer.
+  - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. **Erase This Old Hub** removes its data, but only while the new one answers.
+
 ### Fixed
 - **Restored Hubs open over home Wi-Fi at once (`vesperd`)**: a Hub restored with `vesperctl hub import` kept its home Wi-Fi address closed until Vesper restarted, even when the backup had it on.
 
@@ -12,7 +19,7 @@ All notable changes to **Vesper** are documented in this file.
 - **One Hub in charge (`vesperd`, `web/app.js`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced.
   - If one backup is restored on two computers, the Hub that laptops don't follow stops making changes and alerts parents. **Overview** asks **Is this your Hub now?** Enter the Parent PIN and click **Use This Hub**, and the laptops follow it without pairing again. They keep their limits meanwhile.
   - A Hub without a Parent PIN asks its owner, signed in over Tailscale. While it waits, parents can still remove devices, sign-ins and other parents, but can't restore a backup.
-  - After a restore, don't put the Hub back to v0.18.8 or older. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
+  - After a restore, don't put the Hub back to v0.18.10 or older. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
 
 ## [0.18.14] — 2026-12-27
 

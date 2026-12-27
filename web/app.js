@@ -1150,6 +1150,61 @@
       ));
     }
 
+    const pinField = () => el("input", { type: "password", inputmode: "numeric", autocomplete: "off", "aria-label": "Parent PIN", placeholder: "Parent PIN", required: "true" });
+    const { moved, moved_here: movedHere } = state.overview;
+    if (moved) {
+      const pin = pinField();
+      const erasePin = pinField();
+      const here = moved.children_here || [];
+      const url = location.protocol === "https:" ? moved.tailscale_url || moved.lan_url : moved.lan_url || moved.tailscale_url;
+      out.push(el("div", { class: "card hotp hub-moved" },
+        makeEyebrow("Your Hub", "Moved"),
+        el("div", { class: "row-title" }, `Vesper has moved to ${moved.computer}`),
+        el("div", { class: "kid-sub" }, "What you see here is from before the move, and this computer makes no changes. Leave it on until Vesper there no longer lists devices that still have to follow."),
+        el("div", { class: "btn-row mt-10" }, el("a", { class: "btn hot", href: url }, "Open Vesper There")),
+        el("details", { class: "mt-10" },
+          el("summary", null, `Is ${moved.computer} broken?`),
+          el("div", { class: "kid-sub mt-8" }, "This computer can be your Hub again. Changes made since the move are lost, and computers come back by themselves."),
+          el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/take-back", { pin: pin.value.trim() }, "This is your Hub again."); } },
+            setup.pin_configured ? pin : null, submitBtn("Take Charge Again", ""))
+        ),
+        el("details", { class: "mt-10" },
+          el("summary", null, "Has every device followed?"),
+          el("div", { class: "kid-sub mt-8" }, `Then you can erase Vesper's data on this computer. It can't be your Hub again after that, and a device that hasn't followed must be paired again.${here.length ? ` ${here.join(" and ")} ${here.length > 1 ? "have" : "has"} an account here, with no limits from when you erase it until you connect this computer in Vesper on ${moved.computer}.` : ""}`),
+          el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/erase", { pin: erasePin.value.trim() }, "Erased. Opening Vesper on its new computer.", { refresh: false, onSuccess: () => { location.href = url; } }); } },
+            setup.pin_configured ? erasePin : null, submitBtn("Erase This Old Hub", "danger"))
+        )
+      ));
+    }
+
+    const devices = state.overview.sync?.devices || [];
+    for (const m of moved ? [] : state.overview.moves || []) {
+      const pin = pinField();
+      const decide = (approve) => act("POST", `/api/moves/${enc(m.request_id)}`, { approve, pin: pin.value.trim() || undefined }, approve ? `Moving to ${m.computer}. This takes about a minute.` : `Refused ${m.computer}`);
+      const tablets = devices.filter((d) => d.platform === "android").map((d) => d.device_name);
+      const old = devices.filter((d) => d.platform !== "android" && d.role !== "hub" && semverNewer(state.overview.version, d.version)).map((d) => d.device_name);
+      out.push(el("div", { class: "card hotp hub-move" },
+        makeEyebrow("Move Your Hub", "Is this you?"),
+        el("div", { class: "row-title" }, `${m.computer} wants to become your Hub`),
+        el("div", { class: "kid-sub" }, "Everything on this computer's Vesper moves there: children, limits, history and sign-ins. Move only if you started this and that computer shows the same code:"),
+        el("div", { class: "sign-in-code mono" }, `${m.code.slice(0, 3)} ${m.code.slice(3)}`),
+        old.length ? el("div", { class: "kid-sub mb-10" }, `First update ${old.join(", ")} in Setup → System Maintenance, or pair ${old.length > 1 ? "them" : "it"} again after the move.`) : null,
+        tablets.length ? el("div", { class: "kid-sub mb-10" }, `${tablets.join(", ")} can't follow by itself yet. Pair ${tablets.length > 1 ? "them" : "it"} again after the move.`) : null,
+        el("form", { class: "inline-form", onSubmit: (e) => { e.preventDefault(); decide(true); } },
+          setup.pin_configured ? pin : null, submitBtn("Move", "hot"), btn("Refuse", "", () => decide(false)))
+      ));
+    }
+
+    // Shown on the new Hub until every device has synced with it.
+    const toFollow = movedHere ? devices.filter((d) => d.role !== "hub" && !(Date.parse(d.last_seen) / 1000 > movedHere.since)) : [];
+    if (toFollow.length) {
+      out.push(el("div", { class: "card hub-following" },
+        makeEyebrow("Your Hub Moved Here", `${toFollow.length} still to follow`),
+        el("div", { class: "row-title" }, `Waiting for ${toFollow.map((d) => d.device_name).join(", ")}`),
+        el("div", { class: "kid-sub" }, "Leave the old Hub computer on until this disappears. Computers follow by themselves once they are on, and keep their limits until then. Tablets have to be paired again. Then remove the old entry in Setup → Kid's Computers.")
+      ));
+    }
+
     for (const s of state.overview.sign_ins || []) {
       const decide = (approve) => act("POST", `/api/sign-ins/${enc(s.request_id)}`, { approve }, approve ? `${s.computer} can now manage Vesper` : `Refused ${s.computer}`);
       out.push(el("div", { class: "card hotp sign-in" },

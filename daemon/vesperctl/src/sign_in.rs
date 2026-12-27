@@ -9,7 +9,7 @@ use std::time::Duration;
 use vesper_common::crypto::{generate_random_hex, sign_in_code, sign_in_commitment};
 use vesper_common::discovery::{discover_lan_hubs_tcp, discover_lan_hubs_udp, discover_tailscale_hubs};
 use vesper_common::http_client::{curl_request_raw, http_get_json};
-use vesper_common::protocol::{SignInPoll, SignInProof, SignInStart, SignInStarted};
+use vesper_common::protocol::{SignInProof, SignInStart, SignInStarted};
 
 const HUB_PORT: u16 = 8480;
 
@@ -28,7 +28,7 @@ pub async fn find_hub() -> Result<String, String> {
         }
     }
     match hubs.as_slice() {
-        [] => Err("no Vesper Hub found on this network or on Tailscale. Turn on Home Wi-Fi in the Hub's console, or run: vesperctl login <hub address>".to_string()),
+        [] => Err("no Vesper Hub found on this network or on Tailscale. Turn on Home Wi-Fi in the Hub's console".to_string()),
         [(url, name)] => {
             eprintln!("Found {name} at {url}");
             Ok(url.clone())
@@ -38,7 +38,7 @@ pub async fn find_hub() -> Result<String, String> {
                 eprintln!("  {}. {name}  {url}", i + 1);
             }
             if !std::io::stdin().is_terminal() {
-                return Err("found several Hubs. Run: vesperctl login <hub address>".to_string());
+                return Err("found several Hubs".to_string());
             }
             eprint!("Which Hub? ");
             let _ = std::io::stderr().flush();
@@ -68,46 +68,74 @@ pub fn code_key(hub_url: &str, hub_key: Option<&str>) -> Option<String> {
 
 /// Returns this computer's own Guardian token. `hub_key` is `None` over Tailscale.
 pub async fn ask(hub_url: &str, hub_key: Option<&str>) -> Result<String, String> {
-    let code_key = code_key(hub_url, hub_key)
-        .ok_or("this address can't be checked, so it may not be your Hub. Use its Tailscale address, or update the Hub")?;
-    let hub = Hub { base: hub_address(hub_url, hub_key), key: hub_key };
     let username = std::env::var("USER").unwrap_or_default();
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let computer: String = format!("{} ({username})", host.trim()).chars().filter(|c| !c.is_control()).take(64).collect();
-    let nonce = generate_random_hex(16);
+    let computer = format!("{} ({username})", host_name());
+    let key = checked_code_key(hub_url, hub_key)?;
+    let hub = Hub { base: hub_address(hub_url, hub_key), key: hub_key, api: "sign-in" };
+    let proof = hub.show_code(&key, &computer, "Allow it").await?;
+    let reply = hub.wait_for_parent(&proof, "a parent refused this sign-in").await?;
+    reply["token"].as_str().map(ToOwned::to_owned).ok_or_else(|| "unexpected reply from the Hub".to_string())
+}
 
-    let start = SignInStart { commitment: sign_in_commitment(&nonce), computer: computer.clone(), username };
-    let SignInStarted { request_id, hub_nonce } = hub.post("start", &start).await?;
-    let proof = SignInProof { request_id, nonce };
-    hub.post::<Value>("confirm", &proof).await?;
+/// Asks the old Hub to move to this computer. Returns the number that proves a parent allowed it.
+pub async fn ask_to_move(hub_url: &str, hub_key: Option<&str>) -> Result<SignInProof, String> {
+    // The prefix keeps this code from passing for a sign-in's. See `hub_move::code_key` in vesperd.
+    let key = format!("move {}", checked_code_key(hub_url, hub_key)?);
+    let hub = Hub { base: hub_address(hub_url, hub_key), key: hub_key, api: "move" };
+    let proof = hub.show_code(&key, &host_name(), "Click Move").await?;
+    hub.wait_for_parent(&proof, "a parent refused the move").await?;
+    Ok(proof)
+}
 
-    let code = sign_in_code(&code_key, &proof.nonce, &hub_nonce, &computer);
-    eprintln!("\nOpen Vesper where you are already signed in, such as on your phone.\nIt asks about {computer}. Allow it only if it shows this code:\n\n    {} {}\n", &code[..3], &code[3..]);
-    eprintln!("Waiting...");
-    let mut failures = 0;
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        match hub.post::<SignInPoll>("poll", &proof).await {
-            Ok(SignInPoll::Approved { token }) => return Ok(token),
-            Ok(SignInPoll::Refused) => return Err("a parent refused this sign-in".to_string()),
-            Ok(_) => failures = 0,
-            // A short Wi-Fi drop must not lose the sign-in.
-            Err(e) if failures == 4 || !e.starts_with("curl:") => return Err(e),
-            Err(_) => failures += 1,
-        }
-    }
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
+}
+
+fn checked_code_key(hub_url: &str, hub_key: Option<&str>) -> Result<String, String> {
+    code_key(hub_url, hub_key).ok_or_else(|| "this address can't be checked, so it may not be your Hub. Use its Tailscale address, or update the Hub".to_string())
 }
 
 struct Hub<'a> {
     base: String,
     key: Option<&'a str>,
+    api: &'static str,
 }
 
 impl Hub<'_> {
+    async fn show_code(&self, key: &str, computer: &str, action: &str) -> Result<SignInProof, String> {
+        let computer: String = computer.chars().filter(|c| !c.is_control()).take(64).collect();
+        let nonce = generate_random_hex(16);
+        let start = SignInStart { commitment: sign_in_commitment(&nonce), computer: computer.clone(), username: std::env::var("USER").unwrap_or_default() };
+        let SignInStarted { request_id, hub_nonce } = self.post("start", &start).await?;
+        let proof = SignInProof { request_id, nonce };
+        self.post::<Value>("confirm", &proof).await?;
+        let code = sign_in_code(key, &proof.nonce, &hub_nonce, &computer);
+        eprintln!("\nOpen Vesper where you are already signed in, such as on your phone.\nIt asks about {computer}. {action} only if it shows this code:\n\n    {} {}\n", &code[..3], &code[3..]);
+        eprintln!("Waiting...");
+        Ok(proof)
+    }
+
+    async fn wait_for_parent(&self, proof: &SignInProof, refused: &str) -> Result<Value, String> {
+        let mut failures = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            match self.post::<Value>("poll", proof).await {
+                Ok(reply) => match reply["status"].as_str() {
+                    Some("approved" | "allowed") => return Ok(reply),
+                    Some("refused") => return Err(refused.to_string()),
+                    _ => failures = 0,
+                },
+                // A short Wi-Fi drop must not lose the request.
+                Err(e) if failures == 4 || !e.starts_with("curl:") => return Err(e),
+                Err(_) => failures += 1,
+            }
+        }
+    }
+
     async fn post<R: DeserializeOwned>(&self, step: &str, body: &impl Serialize) -> Result<R, String> {
         let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let headers = [("Content-Type", "application/json".to_string())];
-        let url = format!("{}/api/sign-in/{step}", self.base);
+        let url = format!("{}/api/{}/{step}", self.base, self.api);
         let (status, reply, _) = curl_request_raw("POST", &url, 10, &headers, None, None, self.key, Some(&body)).await?;
         if status == 200 {
             return serde_json::from_slice(&reply).map_err(|e| format!("unexpected reply from the Hub: {e}"));

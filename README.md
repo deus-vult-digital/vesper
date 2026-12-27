@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
 ```
 
-The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. The parent desktop finds the Hub and shows a code; click **Allow** in Vesper on your phone when both codes match. Migrating an existing Hub? Use `vesperctl hub export` / `import` and `vesperctl sync migrate-spokes` for zero-re-pair cutover ([migration guide](docs/SETUP.md#migrating-an-existing-hub-to-a-new-server-zero-spoke-re-pairing)).
+The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. The parent desktop finds the Hub and shows a code; click **Allow** in Vesper on your phone when both codes match. Moving an existing Hub? Press Enter at the PIN question, then click **Move** in Vesper on the old one ([how it works](docs/SETUP.md#moving-your-hub-to-another-computer)).
 
 **Option B · Desktop Hub** *(single PC or parent-hosted desktop)*:
 
@@ -65,7 +65,7 @@ Enable **Tailscale Serve** or **Home Wi-Fi (LAN)** in **Setup → 03 · Access &
 - **Fun time**: Put games, apps and websites in one shared daily limit, with a longer amount on weekends, and leave the rest of the computer free to use.
 - **Apps, Steam & Android rules**: Block, allow, or cap Steam, Wine/Proton, Lutris, Heroic, Flatpak, desktop, and Android (`android:<pkg>`) apps plus `category:games` and `category:browsers`, with per-game unlock requests and cooldowns.
 - **Web filtering & Activity**: Keep your router DNS or set per-child `nftables` (Linux) and Tailscale-safe **Private DNS** (Android), enforce Website Rules and browser policies, and inspect the **All Children** 7-day Activity view with CSV export.
-- **Headless Hub, assist & updates**: Run headless and sign parents' computers in by comparing a code, migrate Hubs via encrypted `.vesper` snapshots, assist kids over tamper-proof **Gliff** SSH screen viewing, and run remote updates without giving kids `sudo`.
+- **Headless Hub, assist & updates**: Run headless and sign parents' computers in by comparing a code, move a Hub to another computer with one approval, assist kids over tamper-proof **Gliff** SSH screen viewing, and run remote updates without giving kids `sudo`.
 - **Omarchy Local AI sharing (`pi` & `omp`)**: Share local models from a parent Omarchy GPU host to kids' Omarchy laptops over Tailscale without giving kids SSH access, with per-child model allowlists, automatic `pi`/`omp` provisioning, and a 1-click bar launcher.
 - **Native Omarchy integration**: Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) with live dark/light theme syncing across desktop and PWA.
 
