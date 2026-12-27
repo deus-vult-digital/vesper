@@ -2,7 +2,7 @@ use vesper_common::protocol::WebFilterPolicy;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use tracing::{info, warn};
@@ -10,18 +10,13 @@ use tracing::{info, warn};
 const MAX_DOMAINS: usize = 200;
 const MAX_DOMAIN_LEN: usize = 128;
 
-const CHROMIUM_POLICY_PATH: &str = "/etc/chromium/policies/managed/vesper.json";
-const BRAVE_POLICY_PATH: &str = "/etc/brave/policies/managed/vesper.json";
-const CHROME_POLICY_PATH: &str = "/etc/opt/chrome/policies/managed/vesper.json";
-const VIVALDI_POLICY_PATH: &str = "/etc/vivaldi/policies/managed/vesper.json";
-const FIREFOX_POLICY_PATH: &str = "/etc/firefox/policies/policies.json";
-
 const CHROMIUM_FAMILY_POLICY_PATHS: &[&str] = &[
-    CHROMIUM_POLICY_PATH,
-    BRAVE_POLICY_PATH,
-    CHROME_POLICY_PATH,
-    VIVALDI_POLICY_PATH,
+    "/etc/chromium/policies/managed/vesper.json",
+    "/etc/brave/policies/managed/vesper.json",
+    "/etc/opt/chrome/policies/managed/vesper.json",
+    "/etc/vivaldi/policies/managed/vesper.json",
 ];
+const FIREFOX_POLICY_PATH: &str = "/etc/firefox/policies/policies.json";
 
 /// Strictly validates DNS server IPs and domain patterns before persistence or nftables rendering.
 pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
@@ -102,39 +97,21 @@ fn validate_domain(raw: &str) -> Result<(), String> {
 /// Renders an isolated `table inet vesper` nftables ruleset enforcing per-UID DNS
 /// redirection and DoT/DoQ blocking without touching host UFW or other tables.
 pub fn render_nftables_rules(entries: &[(u32, WebFilterPolicy)]) -> Option<String> {
-    let mut nat_rules = Vec::new();
-    let mut filter_rules = Vec::new();
+    let mut nat_rules = String::new();
+    let mut filter_rules = String::new();
 
-    for (uid, pol) in entries {
-        if !pol.enabled {
-            continue;
-        }
-        if let Some(ref raw_dns) = pol.dns_server {
-            let trimmed = raw_dns.trim();
-            if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                match ip {
-                    IpAddr::V4(v4) => {
-                        nat_rules.push(format!(
-                            "    meta skuid {uid} udp dport 53 dnat ip to {v4}:53"
-                        ));
-                        nat_rules.push(format!(
-                            "    meta skuid {uid} tcp dport 53 dnat ip to {v4}:53"
-                        ));
-                    }
-                    IpAddr::V6(v6) => {
-                        nat_rules.push(format!(
-                            "    meta skuid {uid} udp dport 53 dnat ip6 to [{v6}]:53"
-                        ));
-                        nat_rules.push(format!(
-                            "    meta skuid {uid} tcp dport 53 dnat ip6 to [{v6}]:53"
-                        ));
-                    }
-                }
+    for (uid, pol) in entries.iter().filter(|(_, pol)| pol.enabled) {
+        if let Some(Ok(ip)) = pol.dns_server.as_deref().map(|dns| dns.trim().parse::<IpAddr>()) {
+            let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+            let server = SocketAddr::new(ip, 53);
+            for proto in ["udp", "tcp"] {
+                nat_rules += &format!("    meta skuid {uid} {proto} dport 53 dnat {family} to {server}\n");
             }
         }
         if pol.block_doh_dot {
-            filter_rules.push(format!("    meta skuid {uid} tcp dport 853 reject"));
-            filter_rules.push(format!("    meta skuid {uid} udp dport 853 reject"));
+            for proto in ["tcp", "udp"] {
+                filter_rules += &format!("    meta skuid {uid} {proto} dport 853 reject\n");
+            }
         }
     }
 
@@ -143,21 +120,10 @@ pub fn render_nftables_rules(entries: &[(u32, WebFilterPolicy)]) -> Option<Strin
     }
 
     let mut script = String::from("table inet vesper\ndelete table inet vesper\n\ntable inet vesper {\n");
-    if !nat_rules.is_empty() {
-        script.push_str("  chain output_nat {\n    type nat hook output priority -100; policy accept;\n");
-        for line in nat_rules {
-            script.push_str(&line);
-            script.push('\n');
+    for (kind, priority, rules) in [("nat", -100, nat_rules), ("filter", 0, filter_rules)] {
+        if !rules.is_empty() {
+            script += &format!("  chain output_{kind} {{\n    type {kind} hook output priority {priority}; policy accept;\n{rules}  }}\n");
         }
-        script.push_str("  }\n");
-    }
-    if !filter_rules.is_empty() {
-        script.push_str("  chain output_filter {\n    type filter hook output priority 0; policy accept;\n");
-        for line in filter_rules {
-            script.push_str(&line);
-            script.push('\n');
-        }
-        script.push_str("  }\n");
     }
     script.push_str("}\n");
     Some(script)
@@ -180,21 +146,11 @@ pub fn render_chromium_policy(policy: &WebFilterPolicy) -> Value {
     if policy.block_doh_dot {
         obj.insert("DnsOverHttpsMode".to_string(), json!("off"));
     }
-    if !policy.blocked_domains.is_empty() {
-        let list: Vec<String> = policy
-            .blocked_domains
-            .iter()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .collect();
-        obj.insert("URLBlocklist".to_string(), json!(list));
-    }
-    if !policy.allowed_domains.is_empty() {
-        let list: Vec<String> = policy
-            .allowed_domains
-            .iter()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .collect();
-        obj.insert("URLAllowlist".to_string(), json!(list));
+    for (key, domains) in [("URLBlocklist", &policy.blocked_domains), ("URLAllowlist", &policy.allowed_domains)] {
+        if !domains.is_empty() {
+            let list: Vec<String> = domains.iter().map(|d| d.trim().to_ascii_lowercase()).collect();
+            obj.insert(key.to_string(), json!(list));
+        }
     }
     Value::Object(obj)
 }
@@ -214,26 +170,15 @@ pub fn render_firefox_policy(policy: &WebFilterPolicy) -> Value {
             json!({ "Enabled": false, "Locked": true }),
         );
     }
-    if !policy.blocked_domains.is_empty() || !policy.allowed_domains.is_empty() {
-        let mut filter = serde_json::Map::new();
-        if !policy.blocked_domains.is_empty() {
-            let mut blocked: Vec<String> = Vec::new();
-            for d in &policy.blocked_domains {
-                let clean = d.trim().to_ascii_lowercase();
-                blocked.push(format!("*://{clean}/*"));
-                blocked.push(format!("*://*.{clean}/*"));
-            }
-            filter.insert("Block".to_string(), json!(blocked));
+    let mut filter = serde_json::Map::new();
+    for (key, domains) in [("Block", &policy.blocked_domains), ("Exceptions", &policy.allowed_domains)] {
+        if !domains.is_empty() {
+            let clean = domains.iter().map(|d| d.trim().to_ascii_lowercase());
+            let list: Vec<String> = clean.flat_map(|d| [format!("*://{d}/*"), format!("*://*.{d}/*")]).collect();
+            filter.insert(key.to_string(), json!(list));
         }
-        if !policy.allowed_domains.is_empty() {
-            let mut allowed: Vec<String> = Vec::new();
-            for d in &policy.allowed_domains {
-                let clean = d.trim().to_ascii_lowercase();
-                allowed.push(format!("*://{clean}/*"));
-                allowed.push(format!("*://*.{clean}/*"));
-            }
-            filter.insert("Exceptions".to_string(), json!(allowed));
-        }
+    }
+    if !filter.is_empty() {
         policies.insert("WebsiteFilter".to_string(), Value::Object(filter));
     }
     json!({ "policies": Value::Object(policies) })
@@ -285,16 +230,11 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
     let chromium_json = render_chromium_policy(&merged);
     let firefox_json = render_firefox_policy(&merged);
 
-    for path in CHROMIUM_FAMILY_POLICY_PATHS {
-        if let Err(e) = write_json_atomic(Path::new(path), &chromium_json) {
-            warn!(path, "failed to write managed Chromium/Brave/Chrome/Vivaldi policy: {e}");
+    let chromium = CHROMIUM_FAMILY_POLICY_PATHS.iter().map(|path| (*path, &chromium_json));
+    for (path, policy) in chromium.chain([(FIREFOX_POLICY_PATH, &firefox_json)]) {
+        if let Err(e) = write_json_atomic(Path::new(path), policy) {
+            warn!(path, "failed to write managed browser policy: {e}");
         }
-    }
-    if let Err(e) = write_json_atomic(Path::new(FIREFOX_POLICY_PATH), &firefox_json) {
-        warn!(
-            path = FIREFOX_POLICY_PATH,
-            "failed to write managed Firefox policy: {e}"
-        );
     }
 }
 
@@ -320,14 +260,11 @@ fn merge_browser_policies(policies: &[&WebFilterPolicy]) -> WebFilterPolicy {
             out.disable_incognito |= p.disable_incognito;
             out.disable_devtools |= p.disable_devtools;
         }
-        for d in &p.blocked_domains {
-            if !out.blocked_domains.contains(d) {
-                out.blocked_domains.push(d.clone());
-            }
-        }
-        for d in &p.allowed_domains {
-            if !out.allowed_domains.contains(d) {
-                out.allowed_domains.push(d.clone());
+        for (merged, domains) in [(&mut out.blocked_domains, &p.blocked_domains), (&mut out.allowed_domains, &p.allowed_domains)] {
+            for d in domains {
+                if !merged.contains(d) {
+                    merged.push(d.clone());
+                }
             }
         }
     }
@@ -484,7 +421,7 @@ mod tests {
             allowed_domains: vec![],
         };
         assert!(render_nftables_rules(&[(1001, passthrough)]).is_none());
-        assert!(CHROMIUM_FAMILY_POLICY_PATHS.contains(&VIVALDI_POLICY_PATH));
+        assert!(CHROMIUM_FAMILY_POLICY_PATHS.contains(&"/etc/vivaldi/policies/managed/vesper.json"));
     }
 
     #[test]
