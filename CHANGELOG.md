@@ -4,6 +4,14 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.8] — 2026-12-27
+
+Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** signing in a parent's computer over a real Tailscale network, and phone alerts on a real phone.
+
 ### Security
 - **A key for each device (`vesperd`, `web/app.js`)**: each laptop and tablet now syncs with its own key instead of one key shared by the household. A device gets rules and settings only for its own children.
   - Paired laptops move to their own key by themselves once they and the Hub are updated and the connection is encrypted. Nothing has to be paired again.
