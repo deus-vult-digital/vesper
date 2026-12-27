@@ -380,6 +380,11 @@ pub struct DeviceRecord {
     /// Children it reports that a parent has not confirmed for it; it gets only their limits.
     #[serde(default)]
     pub unconfirmed_children: Vec<String>,
+    /// When the Hub last refused another computer syncing under this device's id, in the last day.
+    #[serde(default)]
+    pub refused_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub refused_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

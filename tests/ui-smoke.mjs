@@ -101,7 +101,7 @@ function buildFixture() {
       redirect_hub_url: null,
       devices: [
         { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', version: '0.11.1', online: true, gliff_ready: true, ssh_host: 'alex-laptop.family.ts.net', active_users: ['alex'], local_users: [{ username: 'alex', display_name: 'Alex' }, { username: 'maya', display_name: 'Maya' }], own_key: true, unconfirmed_children: ['maya'] },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }], own_key: true },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', version: '0.11.0', online: true, gliff_ready: true, ssh_host: 'maya-desktop.family.ts.net', active_users: ['maya'], local_users: [{ username: 'maya', display_name: 'Maya' }], own_key: true, refused_at: iso(2), refused_reason: 'another computer at 192.168.1.44 (accounts: maya) also syncs as this one, and rule changes no longer reach it. On that computer, unpair it from the Hub, restart it, and pair it again with a code.' },
         { device_id: 'leo-tablet', device_name: 'leo-tablet', role: 'spoke', platform: 'android', version: '0.11.1', last_seen: iso(3), online: true, gliff_ready: false, active_users: ['leo'], local_users: [{ username: 'leo', display_name: 'Leo' }] },
       ],
       unclaimed: [],
@@ -1272,6 +1272,7 @@ async function main() {
     const computers = await cdp.eval(`document.querySelector('#sec-settings-computers').textContent`);
     assert.match(computers, /1 older device still uses the shared household key: leo-tablet \(v0\.11\.1, last seen /);
     assert.match(computers, /Waiting for your OK: Maya\./);
+    assert.match(computers, /Refused at .*another computer at 192\.168\.1\.44 \(accounts: maya\) also syncs as this one.*pair it again with a code\./);
     assert.deepEqual(await submit('#sec-settings-computers', 'Allow Maya here'), [['POST /api/sync/devices/alex-laptop/children', { username: 'maya' }]]);
     await submit('#sec-settings-computers', 'Manual 1-Line Command (Advanced)');
     await fill('#sec-settings-computers form', { "Kid's machine name": 'study-pc', 'Child Linux username': 'alex, sam' });

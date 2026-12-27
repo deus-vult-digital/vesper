@@ -1548,7 +1548,8 @@ fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState
 /// device it belongs to, and binds on first use when it was printed before the device existed.
 /// The shared key works only for devices the Hub already lists, and stops working for one once
 /// it has synced with its own key or was removed; new devices always arrive with their own key.
-fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &str) -> Result<(), (u16, Value)> {
+fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, hb: &SyncHeartbeatRequest) -> Result<(), (u16, Value)> {
+    let device_id = hb.device_id.trim();
     let store = state.lock_store();
     let refused = |msg: &str| (403, json!({ "error": msg }));
     match caller {
@@ -1560,7 +1561,19 @@ fn authorize_sync_device(state: &DaemonState, caller: &SyncCaller, device_id: &s
         SyncCaller::SharedKey => match (store.is_sync_device(device_id), store.device_left_shared_key(device_id)) {
             (Ok(true), Ok(false)) => Ok(()),
             (Ok(false), _) => Err(refused("pair this device with a code or setup command; the household key only works for devices already paired")),
-            (_, Ok(true)) => Err(refused("this device has its own sync key; the household key no longer works for it")),
+            (_, Ok(true)) => {
+                // Laptops set up before v0.18.2 with the same hostname share an id, and only one of
+                // them moves to its own key. Tell the parent which other computer to pair again.
+                let place = hb.lan_ip.as_deref().map(|ip| format!(" at {ip}")).unwrap_or_default();
+                let users: Vec<&str> = hb.local_users.iter().map(|u| u.username.as_str()).collect();
+                let users = if users.is_empty() { String::new() } else { format!(" (accounts: {})", users.join(", ")) };
+                let reason = format!(
+                    "another computer{place}{users} also syncs as this one, and rule changes no longer reach it. \
+                     On that computer, unpair it from the Hub, restart it, and pair it again with a code."
+                );
+                let _ = store.record_sync_refusal(device_id, &reason, chrono::Utc::now());
+                Err(refused("this device has its own sync key; the household key no longer works for it"))
+            }
             (Err(e), _) | (_, Err(e)) => Err((500, json!({ "error": e.to_string() }))),
         },
     }
@@ -1577,7 +1590,7 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller,
         Err(e) => return (400, json!({ "error": e })),
     };
     let device_id = hb.device_id.trim().to_string();
-    if let Err(refusal) = authorize_sync_device(state, caller, &device_id) {
+    if let Err(refusal) = authorize_sync_device(state, caller, &hb) {
         return refusal;
     }
     let device_name = hb.device_name.trim().to_string();
@@ -1871,6 +1884,43 @@ mod tests {
         assert_eq!(sync(&brief, "laptop-h"), 200);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(sync(&brief, "laptop-h"), 200);
+    }
+
+    /// Two laptops set up before v0.18.2 with one hostname share an id. Once one moved to its own
+    /// key, the other was refused with no word to the parent.
+    #[test]
+    fn a_same_name_laptop_left_on_the_household_key_is_named_in_the_console() {
+        let hub = DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30);
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        assert!(matches!(hub.handle_request(&admin, Request::PrepareHubPairing { device_name: None, kids: vec![] }), Response::Ok { .. }));
+        let shared = hub.effective_sync_token().unwrap();
+        hub.lock_store().upsert_sync_device("omarchy", "omarchy", SyncRole::Spoke, "0.18.1", chrono::Utc::now()).unwrap();
+        let beat = |key: &str, ip: &str, user: &str| -> (u16, Option<String>) {
+            let headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            let caller = match authorize_sync_headers(&headers, &hub) { Ok(c) => c, Err((s, _)) => return (s, None) };
+            let body = json!({ "device_id": "omarchy", "device_name": "omarchy", "version": "0.18.6", "usage_today": [], "lan_ip": ip,
+                               "local_users": [{ "username": user, "uid": 1001, "display_name": user }] });
+            let req = HttpRequest { method: "POST".into(), path: "/api/sync/heartbeat".into(), query: HashMap::new(), headers, body: body.to_string().into_bytes() };
+            let (status, reply) = handle_sync_http(&req, &hub, &caller, true);
+            (status, reply.get("device_sync_key").and_then(Value::as_str).map(str::to_string))
+        };
+        let refusal = || hub.lock_store().list_sync_devices(chrono::Utc::now()).unwrap().into_iter().find(|d| d.device_id == "omarchy").and_then(|d| d.refused_reason);
+
+        assert_eq!(beat(&shared, "192.168.1.43", "alex").0, 200, "both laptops sync before either moves");
+        assert_eq!(beat(&shared, "192.168.1.44", "sam").0, 200);
+        let key = beat(&shared, "192.168.1.43", "alex").1.expect("the first laptop moves to its own key");
+        assert_eq!(beat(&key, "192.168.1.43", "alex").0, 200);
+        assert_eq!(refusal(), None);
+        assert_eq!(beat(&shared, "192.168.1.44", "sam").0, 403);
+        let reason = refusal().expect("the console names the refused computer");
+        assert!(reason.contains("192.168.1.44") && reason.contains("sam") && reason.contains("pair it again"), "{reason}");
+        assert_eq!(beat(&key, "192.168.1.43", "alex").0, 200);
+        assert!(refusal().is_some(), "the other laptop's syncs do not hide the warning");
+
+        // A removed laptop cannot come back with the household key under any id.
+        assert!(matches!(hub.handle_request(&admin, Request::RemoveSyncDevice { device_id: "omarchy".into() }), Response::Ok { .. }));
+        assert_eq!(beat(&key, "192.168.1.43", "alex").0, 403);
+        assert_eq!(beat(&shared, "192.168.1.43", "alex").0, 403);
     }
 
     /// The console restarted its listener whenever Home Wi-Fi changed, which reset or refused the next request.

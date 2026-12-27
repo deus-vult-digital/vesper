@@ -81,7 +81,9 @@ async fn main() {
     });
 
     let host = hostname();
-    let device_id = store.device_id(&host).unwrap_or_else(|e| {
+    let paired = !matches!(args.sync_role, CliSyncRole::Standalone)
+        || ["sync_hub_enabled", "sync_spoke_enabled"].iter().any(|k| store.get_setting(k).ok().flatten().as_deref() == Some("true"));
+    let device_id = store.device_id(&host, paired).unwrap_or_else(|e| {
         error!("failed to read this machine's id: {e}");
         std::process::exit(1);
     });

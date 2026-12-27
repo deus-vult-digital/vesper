@@ -58,6 +58,8 @@ pub struct NewGrant<'a> {
 
 /// This machine's own id. A Hub snapshot restore must not replace it with the old Hub's.
 pub const SETTING_DEVICE_ID: &str = "device_id";
+/// Set while this machine's id is the hostname it was known by before v0.18.2.
+const SETTING_DEVICE_ID_FROM_HOSTNAME: &str = "device_id_from_hostname";
 
 #[derive(Debug, Clone)]
 pub struct NewAppRule<'a> {
@@ -107,16 +109,27 @@ impl Store {
 
     /// This machine's id on the Hub. A new machine stores a unique one, because laptops often share a
     /// hostname. Machines set up before ids were stored keep using their hostname, which the Hub knows.
-    pub fn device_id(&self, hostname: &str) -> DbResult<String> {
-        if let Some(id) = self.get_setting(SETTING_DEVICE_ID)? {
-            return Ok(id);
+    /// This machine's id. It never changes while the machine is a Hub or paired with one. Machines
+    /// set up before v0.18.2 were known by hostname, which a rename changes and two laptops can
+    /// share, so they keep that hostname as their id from now on, and take an id of their own the
+    /// next time they start unpaired.
+    pub fn device_id(&self, hostname: &str, paired: bool) -> DbResult<String> {
+        let stored = self.get_setting(SETTING_DEVICE_ID)?;
+        let from_hostname = self.get_setting(SETTING_DEVICE_ID_FROM_HOSTNAME)?.is_some();
+        if let Some(id) = stored.as_ref().filter(|_| paired || !from_hostname) {
+            return Ok(id.clone());
         }
         let in_use: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM children)", [], |r| r.get(0))?;
-        if in_use {
-            return Ok(hostname.to_string());
-        }
-        let id = format!("{hostname}-{}", crate::crypto::generate_random_hex(3));
-        self.set_setting(SETTING_DEVICE_ID, &id)?;
+        let keep_hostname = stored.is_none() && in_use && paired;
+        let id = if keep_hostname { hostname.to_string() } else { format!("{hostname}-{}", crate::crypto::generate_random_hex(3)) };
+        self.atomically(|| {
+            if keep_hostname {
+                self.set_setting(SETTING_DEVICE_ID_FROM_HOSTNAME, "true")?;
+            } else {
+                self.delete_setting(SETTING_DEVICE_ID_FROM_HOSTNAME)?;
+            }
+            self.set_setting(SETTING_DEVICE_ID, &id)
+        })?;
         Ok(id)
     }
 
@@ -348,6 +361,8 @@ impl Store {
             ("sync_devices", "local_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "gliff_ready", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "installed_apps_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("sync_devices", "refused_at", "TEXT"),
+            ("sync_devices", "refused_reason", "TEXT"),
             ("device_maint_status", "platform", "TEXT NOT NULL DEFAULT 'linux'"),
             ("children", "focus_until", "TEXT"),
             ("children", "focus_pause_budget", "INTEGER NOT NULL DEFAULT 0"),
@@ -1348,6 +1363,15 @@ impl Store {
         Ok(())
     }
 
+    /// Notes why the Hub refused a computer syncing as a device it lists, for the console.
+    pub fn record_sync_refusal(&self, device_id: &str, reason: &str, now: DateTime<Utc>) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE sync_devices SET refused_at = ?2, refused_reason = ?3 WHERE device_id = ?1",
+            params![device_id, now.to_rfc3339(), reason],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_sync_device(&self, device_id: &str) -> DbResult<bool> {
         let affected = self.conn.execute("DELETE FROM sync_devices WHERE device_id = ?1", params![device_id])?;
         let _ = self.conn.execute("DELETE FROM device_maint_status WHERE device_id = ?1", params![device_id]);
@@ -1380,7 +1404,9 @@ impl Store {
 
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
-            "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready FROM sync_devices ORDER BY device_name ASC",
+            "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
+                    refused_at, refused_reason
+             FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
                 let last_seen = parse_dt(&r.get::<_, String>(4)?);
@@ -1398,6 +1424,9 @@ impl Store {
                     active_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
                     local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     gliff_ready: r.get::<_, i64>(10)? != 0,
+                    // A refused computer retries every sync, so an older refusal means it stopped.
+                    refused_at: r.get::<_, Option<String>>(11)?.map(|s| parse_dt(&s)).filter(|t| now - *t < chrono::Duration::days(1)),
+                    refused_reason: r.get(12)?,
                     own_key: false,
                     unconfirmed_children: Vec::new(),
                 })
@@ -2697,19 +2726,27 @@ mod tests {
     #[test]
     fn new_machines_get_unique_ids_and_existing_ones_keep_their_hostname() {
         let (a, b) = (Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap());
-        let (id_a, id_b) = (a.device_id("omarchy").unwrap(), b.device_id("omarchy").unwrap());
+        let (id_a, id_b) = (a.device_id("omarchy", false).unwrap(), b.device_id("omarchy", true).unwrap());
         assert_ne!(id_a, id_b, "two new machines with one hostname must not share an id");
         assert!(id_a.starts_with("omarchy-"));
-        assert_eq!(a.device_id("renamed").unwrap(), id_a);
+        assert_eq!(a.device_id("renamed", false).unwrap(), id_a);
+        assert_eq!(b.device_id("renamed", false).unwrap(), id_b, "an id of its own never changes");
 
-        // Databases from before ids were stored are known to the Hub by hostname.
+        // Databases from before ids were stored are known to the Hub by hostname. A paired machine
+        // keeps that id through renames and restarts, so the Hub and its queued jobs still match.
         let (with_setting, with_child) = (Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap());
         with_setting.set_setting("owner_record", "{}").unwrap();
         with_child.add_child(1001, "alex", "Alex").unwrap();
-        for old in [with_setting, with_child] {
-            assert_eq!(old.device_id("omarchy").unwrap(), "omarchy");
-            assert_eq!(old.device_id("renamed").unwrap(), "renamed");
+        for old in [&with_setting, &with_child] {
+            assert_eq!(old.device_id("omarchy", true).unwrap(), "omarchy");
+            assert_eq!(old.device_id("renamed", true).unwrap(), "omarchy", "a rename does not change a paired machine's id");
         }
+        // Started unpaired, such a machine takes an id of its own, so a second laptop with the
+        // same hostname can pair as itself.
+        let own = with_child.device_id("omarchy", false).unwrap();
+        assert!(own.starts_with("omarchy-"), "{own}");
+        assert_eq!(with_child.device_id("omarchy", true).unwrap(), own);
+        assert_eq!(with_child.device_id("omarchy", false).unwrap(), own);
     }
 
     #[test]

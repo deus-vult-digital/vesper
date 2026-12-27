@@ -3345,6 +3345,7 @@
           const newUsers = (d.local_users || []).filter((u) => u.username && !enrolledNames.has(u.username) && u.username.toLowerCase() !== ownerU);
           return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
             el("div", null, el("div", { class: "row-title" }, d.device_name),
+              d.refused_at ? el("div", { class: "kid-sub", style: "color:var(--danger)" }, `Refused at ${fmtAuditTime(d.refused_at)}: ${d.refused_reason || "another computer syncs as this one"}`) : null,
               d.unconfirmed_children?.length ? el("div", { class: "kid-sub" }, `Waiting for your OK: ${d.unconfirmed_children.map((n) => kids.find((k) => k.status.child.username === n)?.status.child.display_name || n).join(", ")}. Limits already apply here; usage, requests and unlocks from this computer wait until you allow them.`) : null,
               el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.platform && d.platform !== "linux" ? ` · ${d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)}` : ""}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
             el("div", { class: "btn-row gap-6" },

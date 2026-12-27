@@ -2983,6 +2983,8 @@ mod tests {
                             gliff_ready: false,
                             own_key: false,
                             unconfirmed_children: vec![],
+                            refused_at: None,
+                            refused_reason: None,
                         }],
                         redirect_hub_url: None,
                     });
