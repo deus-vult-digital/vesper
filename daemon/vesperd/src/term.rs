@@ -9,10 +9,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+use vesper_common::auth::PeerIdentity;
 use vesper_common::db::{DbResult, Store};
 use vesper_common::protocol::{AuditSeverity, Event, Request, SignedHubTerm, SyncHeartbeatResponse, TrustedHub};
 
-use crate::state::DaemonState;
+use crate::state::{DaemonState, is_local_admin};
 
 /// Hub: its own current term.
 const SETTING_HUB_TERM: &str = "sync_hub_term";
@@ -135,15 +136,18 @@ struct Rival {
     device_name: String,
 }
 
-/// Signs the term after this Hub's last one and after any other copy's, so devices take it for the Hub
-/// that is in charge now. `before` is the database an import replaces: when a parent goes back to a backup
-/// on the same Hub, laptops already follow a later term than the backup's.
+/// Signs the term after the ones this Hub has held. `before` is the database an import replaces: when a
+/// parent goes back to a backup on the same Hub, laptops already follow a later term than the backup's.
+/// It leaves out another copy's term, so a Hub that ranks below one still asks a parent.
 pub fn take_charge(store: &Store, before: Option<&Store>, lan_url: Option<&str>, tailscale_url: Option<&str>) -> Result<(), String> {
+    let held = [read_term(store, SETTING_HUB_TERM), before.and_then(|s| read_term(s, SETTING_HUB_TERM))];
+    sign_after(store, held, lan_url, tailscale_url)
+}
+
+fn sign_after(store: &Store, terms: [Option<SignedHubTerm>; 2], lan_url: Option<&str>, tailscale_url: Option<&str>) -> Result<(), String> {
     let tls = crate::tls::load_or_create(store)?;
-    let last = [Some(store), before]
+    let last = terms
         .into_iter()
-        .flatten()
-        .flat_map(|s| [read_term(s, SETTING_HUB_TERM), read_rival(s).map(|r| r.term)])
         .flatten()
         .filter_map(|t| verify(&t, &tls.pin))
         .map(|t| t.number)
@@ -198,16 +202,18 @@ impl DaemonState {
         self.emit_event(Event::SecurityAlert { child_uid: None, severity: AuditSeverity::Severe, action: "hub_replaced".into(), message: "A computer follows another copy of this Hub. Open Vesper to say which one is yours.".into() });
     }
 
-    /// A parent says this Hub is theirs, with the Parent PIN. Laptops follow it from their next sync.
-    pub fn use_this_hub(&self, pin: &str) -> Result<(), (u16, String)> {
+    /// A parent says this Hub is theirs, with the Parent PIN. Without one, only the owner can say so, over
+    /// Tailscale. Laptops follow it from their next sync.
+    pub fn use_this_hub(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
         if self.replaced_by().is_none() {
             return Err((409, "This Hub is already in charge.".into()));
         }
-        let owner = self.check_parent_pin(pin, None)?;
+        self.confirm_owner(peer, pin)?;
         let (tailscale_url, lan_url) = self.probe_hub_urls();
         let store = self.lock_store();
-        take_charge(&store, None, lan_url.as_deref(), tailscale_url.as_deref()).map_err(|e| (500, e))?;
-        let _ = store.append_audit(AuditSeverity::Warn, &owner, "hub_took_charge", "a parent chose this Hub over another copy of it");
+        let terms = [read_term(&store, SETTING_HUB_TERM), read_rival(&store).map(|r| r.term)];
+        sign_after(&store, terms, lan_url.as_deref(), tailscale_url.as_deref()).map_err(|e| (500, e))?;
+        let _ = store.append_audit(AuditSeverity::Warn, &peer.username, "hub_took_charge", "a parent chose this Hub over another copy of it");
         Ok(())
     }
 
@@ -246,10 +252,11 @@ impl DaemonState {
     }
 }
 
-/// What a Hub that another copy replaced still answers: reading, signing in, and letting a child in with
-/// the Parent PIN on this computer.
-pub fn only_reads(req: &Request) -> bool {
-    matches!(
+/// What a Hub that another copy replaced still answers: reading, signing in, letting a child in with the
+/// Parent PIN on this computer, and taking access away. An administrator on the Hub computer can also set
+/// the PIN that choosing this Hub asks for.
+pub fn allowed_when_replaced(peer: &PeerIdentity, req: &Request) -> bool {
+    matches!(req, Request::SetParentPin { .. } if is_local_admin(peer)) || matches!(
         req,
         Request::Ping
             | Request::SubscribeEvents
@@ -279,6 +286,10 @@ pub fn only_reads(req: &Request) -> bool {
             | Request::ListGuardianTokens
             | Request::IssueWebTicket
             | Request::ExportConfig
+            | Request::RevokeGuardianToken { .. }
+            | Request::RemoveSyncDevice { .. }
+            | Request::RemoveRemoteKey { .. }
+            | Request::RemoveCoGuardian { .. }
     )
 }
 
@@ -288,8 +299,7 @@ pub const REPLACED: &str = "Another copy of this Hub took over, so this one make
 mod tests {
     use super::*;
     use crate::sync::{SyncConfig, build_spoke_heartbeat, handle_hub_heartbeat};
-    use vesper_common::auth::PeerIdentity;
-    use vesper_common::protocol::{Response, SyncHeartbeatRequest, SyncRole};
+    use vesper_common::protocol::{Response, ResponseData, SyncHeartbeatRequest, SyncRole};
 
     struct Hub {
         key: Vec<u8>,
@@ -374,6 +384,15 @@ mod tests {
         laptop.follow_hub_term(url, trusted.as_ref(), &resp).map(|()| resp)
     }
 
+    fn on_tailscale(login: &str) -> PeerIdentity {
+        PeerIdentity::synthetic(0, format!("tailscale:{login}"), true)
+    }
+
+    fn set_owner(hub: &DaemonState) {
+        let owner = serde_json::json!({ "username": "pat", "uid": 1000, "display_name": "Pat", "tailscale_login": "pat@example.com", "claimed_at": "2026-01-01T00:00:00Z" });
+        hub.lock_store().set_setting("owner_record", &owner.to_string()).unwrap();
+    }
+
     fn restored(backup: &[u8], id: &str) -> DaemonState {
         let hub = node(SyncRole::Standalone, id);
         hub.restore_hub_snapshot_bytes(backup, "pat").unwrap();
@@ -418,11 +437,12 @@ mod tests {
     fn a_replaced_hub_changes_nothing_until_a_parent_chooses_it_with_the_pin() {
         const URL: &str = "https://hub.example.ts.net";
         let parent = PeerIdentity::synthetic(1000, "pat", true);
+        let phone = PeerIdentity::synthetic(0, "local:pat", true);
         let pause = || Request::LockChild { username: "alex".into(), minutes: Some(5) };
         let ok = |r: Response| matches!(r, Response::Ok { .. });
         let first = node(SyncRole::Hub, "first");
         first.lock_store().add_child(1001, "alex", "Alex").unwrap();
-        assert!(ok(first.handle_request(&parent, Request::SetParentPin { pin: "482915".into() })));
+        assert!(ok(first.handle_request(&parent, Request::SetParentPin { pin: "482915".into(), current_pin: None })));
         first.hub_pin().expect("a Hub makes its key at its first sync");
         let backup = first.export_hub_snapshot_bytes().unwrap();
         let (one, two) = (restored(&backup, "one"), restored(&backup, "two"));
@@ -440,17 +460,61 @@ mod tests {
         assert!(ok(two.handle_request(&parent, Request::GetStatus { username: None })), "reading still works");
         assert!(handle_hub_heartbeat(&two, build_spoke_heartbeat(&node(SyncRole::Spoke, "other-laptop")), None).is_err(), "no device gets orders from it");
 
-        assert_eq!(two.use_this_hub("111111").unwrap_err().0, 401);
+        assert_eq!(two.use_this_hub(&phone, Some("111111")).unwrap_err().0, 401);
+        // The owner's Tailscale sign-in doesn't stand in for a PIN that is set.
+        set_owner(&two);
+        assert_eq!(two.use_this_hub(&on_tailscale("pat@example.com"), None).unwrap_err().0, 428);
+        // Restoring is no way around the PIN, however often and whichever backup.
+        for bytes in [&backup, &two.export_hub_snapshot_bytes().unwrap()] {
+            assert!(two.restore_hub_snapshot_bytes(bytes, "pat").is_err());
+        }
         assert!(two.replaced_by().is_some());
-        two.use_this_hub("482915").unwrap();
+        two.use_this_hub(&phone, Some("482915")).unwrap();
         assert!(ok(two.handle_request(&parent, pause())));
         sync(&laptop, &two, URL).expect("the laptop follows it without pairing again");
         assert!(sync(&laptop, &one, URL).is_err());
         assert!(one.replaced_by().is_some(), "now the other copy stops");
-        assert_eq!(two.use_this_hub("482915").unwrap_err().0, 409);
+        assert_eq!(two.use_this_hub(&phone, Some("482915")).unwrap_err().0, 409);
 
         two.restore_hub_snapshot_bytes(&backup, "pat").unwrap();
         sync(&laptop, &two, URL).expect("going back to an old backup on the Hub in charge keeps its laptops");
+    }
+
+    #[test]
+    fn a_replaced_hub_without_a_pin_is_chosen_by_its_owner_and_still_takes_access_away() {
+        const URL: &str = "https://hub.example.ts.net";
+        let first = node(SyncRole::Hub, "first");
+        set_owner(&first);
+        let console = on_tailscale("sam@example.com");
+        let (token, record) = match first.handle_request(&console, Request::CreateGuardianToken { label: "old-phone".into() }) {
+            Response::Ok { data: ResponseData::GuardianTokenCreated { token, record } } => (token, record),
+            other => panic!("{other:?}"),
+        };
+        first.hub_pin().unwrap();
+        let backup = first.export_hub_snapshot_bytes().unwrap();
+        let (one, two, three) = (restored(&backup, "one"), restored(&backup, "two"), restored(&backup, "three"));
+        let laptop = node(SyncRole::Spoke, "laptop");
+        sync(&laptop, &one, URL).unwrap();
+        for hub in [&two, &three] {
+            sync(&laptop, hub, URL).unwrap_err();
+        }
+
+        let ok = |r: Response| matches!(r, Response::Ok { .. });
+        assert!(ok(two.handle_request(&console, Request::RevokeGuardianToken { token_id: record.id })));
+        assert!(two.authenticate_guardian_token(&token).is_none());
+        for peer in [&console, &PeerIdentity::synthetic(0, "token:pat@example.com", true)] {
+            assert_eq!(two.use_this_hub(peer, Some("")).unwrap_err().0, 403);
+        }
+        two.use_this_hub(&on_tailscale("Pat@Example.com"), Some("")).unwrap();
+        sync(&laptop, &two, URL).unwrap();
+
+        // Without the owner's sign-in, an administrator on the Hub computer sets the PIN to choose with.
+        let pin = || Request::SetParentPin { pin: "482915".into(), current_pin: None };
+        assert!(!ok(three.handle_request(&console, pin())), "the console can't set the PIN that it is asked for");
+        assert!(ok(three.handle_request(&PeerIdentity::synthetic(1000, "pat", true), pin())));
+        sync(&laptop, &three, URL).unwrap_err();
+        three.use_this_hub(&console, Some("482915")).unwrap();
+        sync(&laptop, &three, URL).unwrap();
     }
 
     #[test]

@@ -1048,7 +1048,14 @@ async fn route_api(
         };
     }
 
-    if req.method != "GET" && segs != ["api", "hub", "use"] && state.replaced_by().is_some() {
+    // Another copy of this Hub took over: only choosing this one and taking access away still work.
+    let allowed = matches!(
+        (req.method.as_str(), segs.as_slice()),
+        ("GET", _)
+            | ("POST", ["api", "hub", "use"])
+            | ("DELETE", ["api", "tokens" | "remote" | "sync" | "setup" | "settings", ..])
+    );
+    if !allowed && state.replaced_by().is_some() {
         return (409, json!({ "error": crate::term::REPLACED }));
     }
 
@@ -1056,7 +1063,7 @@ async fn route_api(
         ("POST", ["api", "hub", "use"]) => {
             let v = json_body!();
             let pin: String = field!(v, "pin");
-            match state.use_this_hub(&pin) {
+            match state.use_this_hub(admin, Some(&pin)) {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err((status, e)) => (status, json!({ "error": e })),
             }

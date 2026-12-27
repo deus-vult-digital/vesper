@@ -1144,8 +1144,9 @@
         el("div", { class: "row-title" }, "Is this your Hub now?"),
         el("div", { class: "kid-sub" }, `${other.device} follows another copy of it${where}, which took over on ${new Date(other.since * 1000).toLocaleDateString()}. Until you choose, this Hub makes no changes, and computers keep the limits they have.`),
         el("div", { class: "kid-sub mt-8" }, "If this is your Hub, switch off or erase the other copy first. If the other one is, leave this as it is."),
+        setup.pin_configured ? null : el("div", { class: "kid-sub mt-8" }, `This Hub has no Parent PIN, so only ${setup.owner?.display_name || "its owner"} can choose it, signed in over Tailscale.`),
         el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/use", { pin: pin.value.trim() }, "This is your Hub. Computers follow it at their next sync."); } },
-          pin, submitBtn("Use This Hub", "hot"))
+          setup.pin_configured ? pin : null, submitBtn("Use This Hub", "hot"))
       ));
     }
 

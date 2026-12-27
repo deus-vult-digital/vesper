@@ -290,7 +290,7 @@ pub struct HubProof {
 
 /// Callers from the console and `/api/rpc` have a `:` in their name (`tailscale:…`, `local:…`, `token:…`), which
 /// account names can't. An account without a name is `uid:…` and doesn't pass either.
-fn is_local_admin(peer: &PeerIdentity) -> bool {
+pub(crate) fn is_local_admin(peer: &PeerIdentity) -> bool {
     peer.is_admin && !peer.username.contains(':')
 }
 
@@ -680,6 +680,9 @@ impl DaemonState {
     pub(crate) fn restore_hub_snapshot_bytes(&self, bytes: &[u8], actor: &str) -> Result<(), String> {
         if self.sync.role == SyncRole::Spoke {
             return Err("cannot restore a Hub snapshot onto a machine pinned to --sync-role spoke".to_string());
+        }
+        if self.replaced_by().is_some() {
+            return Err(crate::term::REPLACED.into());
         }
         const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
         if bytes.len() < SQLITE_MAGIC.len() || &bytes[..16] != SQLITE_MAGIC {
@@ -1137,7 +1140,7 @@ impl DaemonState {
     /// Being signed in isn't enough to copy or replace this Hub, or to change its PIN or owner. That takes the
     /// Parent PIN, an administrator on this computer, or without a PIN the owner's own Tailscale sign-in.
     /// Fails with 428 when `pin` is missing, which doesn't count as a wrong one.
-    fn confirm_owner(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
+    pub(crate) fn confirm_owner(&self, peer: &PeerIdentity, pin: Option<&str>) -> Result<(), (u16, String)> {
         if is_local_admin(peer) {
             return Ok(());
         }
@@ -1562,7 +1565,7 @@ impl DaemonState {
             warn!(uid = peer.uid, user = %peer.username, "denied unauthorized IPC request: {msg}");
             return Response::err(ErrorCode::Forbidden, msg);
         }
-        if !crate::term::only_reads(&req) && self.replaced_by().is_some() {
+        if !crate::term::allowed_when_replaced(peer, &req) && self.replaced_by().is_some() {
             return Response::err(ErrorCode::Conflict, crate::term::REPLACED);
         }
 

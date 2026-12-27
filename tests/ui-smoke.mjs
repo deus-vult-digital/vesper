@@ -1039,6 +1039,12 @@ async function main() {
     await cdp.eval(`document.querySelector('.replaced input').value = '482915'; Array.from(document.querySelectorAll('.replaced button')).find((b) => b.textContent === 'Use This Hub').click()`);
     await cdp.waitFor(() => document.getElementById('toast').textContent.includes('This is your Hub'));
     assert.deepEqual(sent.filter(([p]) => p.endsWith('/api/hub/use')), [['POST /api/hub/use', { pin: '482915' }]]);
+    // Without a Parent PIN there is nothing to type: the owner's Tailscale sign-in decides.
+    overview.setup.pin_configured = false;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.replaced') !== null && document.querySelector('.replaced input') === null);
+    assert.match(await cdp.eval(`document.querySelector('.replaced').innerText`), /no Parent PIN, so only .+ can choose it/);
+    overview.setup.pin_configured = true;
     delete overview.replaced_by;
     await cdp.eval(`document.getElementById('refreshBtn').click()`);
     await cdp.waitFor(() => document.querySelector('.replaced') === null);
