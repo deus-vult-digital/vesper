@@ -208,7 +208,8 @@ struct GraceState {
     missing_on_desktop: u64,
     /// and on any other session, such as a text console, in total.
     missing_elsewhere: u64,
-    /// The lock screen report `missing_on_desktop` counts from.
+    /// The lock screen report `missing_on_desktop` counts from, or when the child was last seen away from that
+    /// desktop. Only a later report starts the count again, so one sent while they were away doesn't.
     last_report: Option<Instant>,
 }
 
@@ -5257,6 +5258,7 @@ impl DaemonState {
                     let mut counted = delta_secs.min(now_mono.saturating_duration_since(gs.deadline).as_secs());
                     if !on_tray_desktop {
                         gs.missing_elsewhere += counted;
+                        gs.last_report = Some(now_mono);
                     } else {
                         if let Some(t) = seen.filter(|t| gs.last_report.is_none_or(|r| *t > r)) {
                             gs.last_report = Some(t);
@@ -5305,6 +5307,8 @@ impl DaemonState {
                 // background, such as while a text console is on the screen, keeps it, so switching back
                 // never brings a new warning or a new grace period.
                 self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
+            } else if let Some(gs) = self.grace_deadlines.lock().expect("grace lock").get_mut(&child.uid) {
+                gs.last_report = Some(now_mono);
             }
         }
 

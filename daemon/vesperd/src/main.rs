@@ -3869,6 +3869,24 @@ mod tests {
         }
         assert!((0..5).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }));
 
+        // Away for a minute, on a console or while a parent uses the computer, with the tray still reporting. Back on
+        // the desktop, the 90 seconds from before still count, until a report sent there.
+        for away in [vec![desktop(false), console(true)], vec![desktop(false)]] {
+            for reports_when_back in [false, true] {
+                let (state, sess) = blocked();
+                assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
+                assert!((0..3).all(|_| signed_in(&state, &sess, 30)));
+                *sess.sessions.lock().unwrap() = away.clone();
+                assert!((0..2).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }), "away");
+                on(&sess, true);
+                assert!(signed_in(&state, &sess, 29), "back, 119 seconds");
+                if reports_when_back {
+                    confirm(&state);
+                }
+                assert_eq!(signed_in(&state, &sess, 1), reports_when_back);
+            }
+        }
+
         // A Hub that moved away still counts the lock screen of a child on its own computer.
         let (state, sess) = blocked();
         let moved = serde_json::json!({ "computer": "new-hub", "lan_url": "", "tailscale_url": "", "request_id": "", "nonce_hash": "", "term": { "signed": "", "key": "", "sig": "" } });
