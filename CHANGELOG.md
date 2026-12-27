@@ -4,8 +4,29 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.17] — 2026-12-27
+
+Update Vesper on the children's Omarchy laptops and on the Hub to get these changes. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Restart every Omarchy laptop once after this update.** Until then it keeps running the tray from before the update, without the lock screen change below.
+
+**The Omarchy lock screen takes the PIN right after you switch back to it.** It could ignore typing after a switch to a text console or another account.
+
+**The Omarchy lock screen is stricter on computers with one screen.** Vesper now counts it as showing only once it also has the keyboard and the pointer. Computers with more screens get this in a later release and work as before until then.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested on Omarchy in a virtual machine.
+
 ### Added
-- **Updates (`vesperd`, `vesperctl`, `web/app.js`)**: the console shows when an Omarchy computer still runs the tray from before an update and needs a restart.
+- **Updates (`vesperd`, `vesperctl`, `web/app.js`)**: the console shows when an Omarchy computer still runs the tray from before an update and needs a restart. It can tell only for trays from this version on.
+
+### Fixed
+- **Typing the PIN after a console switch (`Overlay.qml`)**: when someone switched to a text console or another account and back, the Omarchy lock screen could ignore a typed PIN until the PIN box was clicked, sometimes more than once. It now takes the PIN at once.
+- **Omarchy lock screen colors (`Overlay.qml`)**: the lock screen stays readable with a theme whose menu background is transparent.
+
+### Security
+- **Omarchy lock screen (`Overlay.qml`, `Service.qml`, `vesperd`)**: on a computer with one screen, the lock screen counts as showing only when it is drawn, has the keyboard and is under the pointer. It is checked again after sleep and when the child comes back to the desktop. Time spent away from the desktop no longer restarts the two minutes before a blocked child is logged out.
 
 ## [0.18.16] — 2026-12-27
 
