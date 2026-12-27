@@ -345,6 +345,8 @@ impl RunningApp {
 
 pub trait ProcessProvider: Send + Sync {
     fn list_user_apps(&self, uids: &[u32]) -> Vec<RunningApp>;
+    /// Every process of this user, also those that are not an app.
+    fn list_pids(&self, uid: u32) -> Vec<u32>;
     fn terminate_pid(&self, pid: u32, force: bool) -> Result<(), String>;
 }
 
@@ -359,27 +361,12 @@ impl ProcessProvider for ProcfsProvider {
             return Vec::new();
         }
         let target_uids: HashSet<u32> = uids.iter().copied().collect();
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Vec::new();
-        };
+        proc_pids().filter_map(|pid| inspect_proc_pid(pid, &target_uids)).collect()
+    }
 
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(pid) = name_str.parse::<u32>() else {
-                continue;
-            };
-            if pid <= 1 {
-                continue;
-            }
-            if let Some(app) = inspect_proc_pid(pid, &target_uids) {
-                out.push(app);
-            }
-        }
-        out
+    fn list_pids(&self, uid: u32) -> Vec<u32> {
+        let owner = |pid: u32| parse_real_uid(&fs::read_to_string(format!("/proc/{pid}/status")).ok()?);
+        proc_pids().filter(|pid| owner(*pid) == Some(uid)).collect()
     }
 
     fn terminate_pid(&self, pid: u32, force: bool) -> Result<(), String> {
@@ -430,6 +417,10 @@ fn sandbox_flatpak_id(root: &Path) -> Option<String> {
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).ok()?;
     String::from_utf8_lossy(&raw).lines().find_map(|l| l.strip_prefix("name=")).map(str::to_string)
+}
+
+fn proc_pids() -> impl Iterator<Item = u32> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|pid| *pid > 1)
 }
 
 fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> {

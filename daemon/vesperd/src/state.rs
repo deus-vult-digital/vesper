@@ -4530,7 +4530,7 @@ impl DaemonState {
     /// Counts the websites each child is on or playing, and stops the ones that are blocked.
     /// Returns the children whose Fun time a website used.
     #[allow(clippy::too_many_arguments)]
-    fn tick_websites(&self, children: &[ChildRecord], running: &[RunningApp], sessions_by_uid: &HashMap<u32, SessionInfo>, allowed_active_uids: &HashSet<u32>, delta_secs: u64, today: chrono::NaiveDate, now_mono: Instant) -> HashSet<u32> {
+    fn tick_websites(&self, children: &[ChildRecord], proc_provider: &dyn ProcessProvider, running: &[RunningApp], sessions_by_uid: &HashMap<u32, SessionInfo>, allowed_active_uids: &HashSet<u32>, delta_secs: u64, today: chrono::NaiveDate, now_mono: Instant) -> HashSet<u32> {
         // A Limit may have been reached, a Pause may have ended, or a request may have been approved.
         let (policies, fingerprint) = self.current_web_policies();
         if *self.last_web_blocked_fingerprint.lock().expect("web fp lock") != fingerprint {
@@ -4584,9 +4584,16 @@ impl DaemonState {
                     reading.scanned_signed_out = session.is_none();
                 }
                 if visible || scan {
+                    // Known apps first, so a browser among them is not kept waiting by many other programs.
+                    let mut pids: Vec<u32> = Vec::new();
+                    if visible {
+                        pids.extend(running.iter().filter(|a| a.uid == uid).map(|a| a.pid));
+                        let apps: HashSet<u32> = pids.iter().copied().collect();
+                        pids.extend(proc_provider.list_pids(uid).into_iter().filter(|pid| !apps.contains(pid)));
+                    }
                     let look = Look {
                         uid,
-                        pids: running.iter().filter(|a| visible && a.uid == uid).map(|a| a.pid).collect(),
+                        pids,
                         pause: policy.filter(|_| !self.dry_run).cloned(),
                         history_in: home_dir_for_uid(uid).filter(|_| scan).map(PathBuf::from),
                     };
@@ -4641,7 +4648,7 @@ impl DaemonState {
         let uids: Vec<u32> = children.iter().map(|c| c.uid).collect();
         let mut running = proc_provider.list_user_apps(&uids);
         // Fun time runs once per child however many of its websites and apps are open.
-        let mut fun_time_counted = self.tick_websites(children, &running, sessions_by_uid, allowed_active_uids, delta_secs, today, now_mono);
+        let mut fun_time_counted = self.tick_websites(children, proc_provider, &running, sessions_by_uid, allowed_active_uids, delta_secs, today, now_mono);
         let mut catalog = self.cached_local_installed_catalog();
         if let Ok(synced) = self.lock_store().list_synced_installed_apps()
             && !synced.is_empty()

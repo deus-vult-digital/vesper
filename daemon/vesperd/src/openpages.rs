@@ -30,7 +30,7 @@ const MAX_UNFINISHED: usize = 4;
 /// What to look at for one child.
 pub struct Look {
     pub uid: u32,
-    /// The child's running apps, browsers among them.
+    /// The child's running programs, browsers among them. The first ones are looked at first.
     pub pids: Vec<u32>,
     /// Pauses what plays on the websites this blocks.
     pub pause: Option<WebFilterPolicy>,

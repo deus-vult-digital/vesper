@@ -254,6 +254,7 @@ mod tests {
         fn list_user_apps(&self, uids: &[u32]) -> Vec<RunningApp> {
             self.apps.lock().unwrap().iter().filter(|a| uids.contains(&a.uid)).cloned().collect()
         }
+        fn list_pids(&self, uid: u32) -> Vec<u32> { self.list_user_apps(&[uid]).iter().map(|a| a.pid).collect() }
         fn terminate_pid(&self, pid: u32, force: bool) -> Result<(), String> {
             self.signals.lock().unwrap().push((pid, force));
             Ok(())
@@ -3081,6 +3082,43 @@ mod tests {
             tick(active());
         }
         assert_eq!(used("youtube.com"), 150);
+    }
+
+    #[test]
+    fn website_time_covers_all_of_a_childs_programs() {
+        use std::os::unix::process::CommandExt;
+        let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        let admin = PeerIdentity::synthetic(5000, "parent", true);
+        let kid = unsafe { libc::getuid() };
+        enroll(&state, &admin, "alex", kid, "Alex");
+        set_daily_limit(&state, &admin, "alex", 600);
+
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("History");
+        let at = (Local::now().timestamp() + 60 + 11_644_473_600) * 1_000_000;
+        rusqlite::Connection::open(&history).unwrap().execute_batch(&format!(
+            "CREATE TABLE urls (id, url, title); INSERT INTO urls VALUES (1, 'https://open.example.com/', '');
+             CREATE TABLE visits (url, visit_time, visit_duration, transition); INSERT INTO visits VALUES (1, {at}, 0, 536870912);"
+        )).unwrap();
+        let program = dir.path().join("python3");
+        std::fs::copy("/usr/bin/tail", &program).unwrap();
+        let mut browser = std::process::Command::new(&program).arg0("tail").arg("-f").arg(&history).stdout(std::process::Stdio::null()).spawn().unwrap();
+
+        let now = Local::now();
+        let procs = ProcfsProvider { dry_run: true };
+        let used = || {
+            for _ in 0..2 {
+                state.tick(&FakeProvider::new(vec![active_session("s1", kid, "alex")]), &procs, Duration::from_secs(5), now);
+                state.finish_web_readings();
+            }
+            let store = state.lock_store();
+            store.pooled_web_usage_today_for_domain(&store.get_child_by_uid(kid).unwrap().unwrap(), now.date_naive(), "open.example.com", "")
+        };
+        // It takes a moment to start.
+        let counted = (0..50).any(|_| { std::thread::sleep(Duration::from_millis(20)); used() > 0 });
+        browser.kill().unwrap();
+        browser.wait().unwrap();
+        assert!(counted);
     }
 
     #[test]
