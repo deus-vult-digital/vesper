@@ -498,6 +498,39 @@ mod tests {
     }
 
     #[test]
+    fn parents_hear_when_the_pin_is_replaced_without_the_old_one() {
+        const CHANGED: &str = "The Parent PIN was changed. If that wasn't you, open Vesper now.";
+        const REPLACED: &str = "The Parent PIN was replaced without the old one. If that wasn't you, open Vesper now.";
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        let console = |name: &str| PeerIdentity::synthetic(0, name, true);
+        let (owner, wifi) = (console("tailscale:guardian@example.com"), console("local:guardian"));
+        let set = |pin: &str, current: Option<&str>| Request::SetParentPin { pin: pin.into(), current_pin: current.map(Into::into) };
+        let claim = |pin: &str| Request::ClaimOwner { display_name: None, tailscale_login: Some("guardian@example.com".into()), pin: Some(pin.into()), enable_tailscale: false, https_port: 8443, current_pin: None };
+        let mut alerts = state.subscribe_alerts();
+        // The alerts that parents get, and what Activity says.
+        let mut after = |peer: &PeerIdentity, req: Request| {
+            let ok = matches!(state.handle_request(peer, req), Response::Ok { .. });
+            let told: Vec<String> = std::iter::from_fn(|| alerts.try_recv().ok()).filter_map(|e| match e { Event::SecurityAlert { action, message, .. } if action == "parent_pin_updated" => Some(message), _ => None }).collect();
+            let noted = state.lock_store().recent_audit(1).unwrap().remove(0);
+            (ok, told, noted.action == "parent_pin_updated" && noted.severity == vesper_common::protocol::AuditSeverity::Severe, noted.details)
+        };
+
+        let (ok, told, severe, _) = after(&admin, claim("482910"));
+        assert_eq!((ok, told, severe), (true, vec![], false), "a new Hub's first PIN");
+        for (peer, req) in [(&wifi, set("739201", Some("482910"))), (&owner, set("264813", Some("739201"))), (&admin, set("482910", Some("264813")))] {
+            let (ok, told, severe, _) = after(peer, req);
+            assert_eq!((ok, told, severe), (true, vec![CHANGED.to_string()], false), "with the old PIN, {}", peer.username);
+        }
+        let by_owner = "the owner (guardian@example.com) replaced the Parent PIN over Tailscale without the old one";
+        let by_admin = "an administrator (guardian) replaced the Parent PIN at the Hub computer without the old one";
+        for (peer, req, details) in [(&owner, set("739201", None), by_owner), (&owner, set("264813", Some("000000")), by_owner), (&owner, claim("482910"), by_owner), (&admin, set("739201", None), by_admin), (&admin, claim("264813"), by_admin)] {
+            assert_eq!(after(peer, req), (true, vec![REPLACED.to_string()], true, details.to_string()));
+        }
+        assert_eq!(after(&wifi, set("111111", None)).1, Vec::<String>::new(), "a refused change");
+    }
+
+    #[test]
     fn an_erased_computer_that_stays_a_hub_keeps_its_owner() {
         let admin = PeerIdentity::synthetic(1000, "guardian", true);
         for (role, kept) in [(SyncRole::Hub, true), (SyncRole::Standalone, false)] {

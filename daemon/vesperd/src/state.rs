@@ -2796,15 +2796,10 @@ impl DaemonState {
         if existing.is_some() && !same_login {
             self.alert_parents("owner_claimed", "Vesper has a new owner. If that wasn't you, open Vesper now.");
         }
-        if let Some(hashed) = hashed_pin {
-            let had_pin = self.has_parent_pin();
-            if let Err(e) = self.lock_store().set_setting(SETTING_PARENT_PIN_HASH, &hashed) {
-                return db_err(e);
-            }
-            self.clear_all_web_sessions();
-            if had_pin {
-                self.alert_parents("parent_pin_updated", "The Parent PIN was changed. If that wasn't you, open Vesper now.");
-            }
+        if let Some(hashed) = hashed_pin
+            && let Err(e) = self.save_parent_pin(peer, &hashed, current_pin)
+        {
+            return db_err(e);
         }
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
@@ -4320,17 +4315,32 @@ impl DaemonState {
         if let Err(refusal) = self.confirm_pin_change(peer, current_pin) {
             return owner_refusal(refusal);
         }
-        let had_pin = self.has_parent_pin();
+        self.save_parent_pin(peer, &hash, current_pin).map_or_else(db_err, |()| Response::ok(ResponseData::PinUpdated))
+    }
+
+    /// Saves a PIN that `peer` may set, and tells parents when it replaces another. The owner over Tailscale and an
+    /// administrator on this computer don't need the old one, so a wrong one from them counts as none.
+    fn save_parent_pin(&self, peer: &PeerIdentity, hash: &str, current_pin: Option<&str>) -> Result<(), DbError> {
+        let old = self.get_setting_str(SETTING_PARENT_PIN_HASH).filter(|h| !h.trim().is_empty());
+        let without_old = old.as_deref().is_some_and(|h| !current_pin.is_some_and(|pin| verify_pin(pin, h)));
+        let (severity, details) = if !without_old {
+            (AuditSeverity::Info, "updated Argon2id Parent PIN hash".to_string())
+        } else if self.is_owner_on_tailscale(peer) {
+            (AuditSeverity::Severe, format!("the owner ({}) replaced the Parent PIN over Tailscale without the old one", peer.username.trim_start_matches("tailscale:")))
+        } else {
+            (AuditSeverity::Severe, format!("an administrator ({}) replaced the Parent PIN at the Hub computer without the old one", peer.username))
+        };
         {
             let store = self.lock_store();
-            if let Err(e) = store.set_setting(SETTING_PARENT_PIN_HASH, &hash) { return db_err(e); }
-            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "parent_pin_updated", "updated Argon2id Parent PIN hash");
+            store.set_setting(SETTING_PARENT_PIN_HASH, hash)?;
+            let _ = store.append_audit(severity, &peer.username, "parent_pin_updated", &details);
         }
         self.clear_all_web_sessions();
-        if had_pin {
-            self.alert_parents("parent_pin_updated", "The Parent PIN was changed. If that wasn't you, open Vesper now.");
+        if old.is_some() {
+            let what = if without_old { "replaced without the old one" } else { "changed" };
+            self.alert_parents("parent_pin_updated", &format!("The Parent PIN was {what}. If that wasn't you, open Vesper now."));
         }
-        Response::ok(ResponseData::PinUpdated)
+        Ok(())
     }
 
     fn handle_set_lan_web(&self, peer: &PeerIdentity, enabled: bool, port_opt: Option<u16>) -> Response {
