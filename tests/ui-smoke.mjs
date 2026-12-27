@@ -428,6 +428,8 @@ async function startMockServer() {
         if (kid && Array.isArray(body.schedules)) kid.schedules = body.schedules;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'bedtime-logout' && req.method === 'PUT') {
         overview.children.find((k) => k.status.child.username === segs[2]).status.bedtime_logout = body.enabled;
+      } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'bedtime-no-login' && req.method === 'PUT') {
+        overview.children.find((k) => k.status.child.username === segs[2]).status.bedtime_no_login = body.enabled;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'fun-time' && req.method === 'PUT') {
         overview.children.find((k) => k.status.child.username === segs[2]).status.fun_time = body;
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'apps' && req.method === 'POST') {
@@ -789,6 +791,27 @@ async function main() {
     await cdp.eval(`document.querySelector('#bedtimeLogout input').click()`);
     await cdp.waitFor(() => document.getElementById('toast').textContent.includes("Alex's screen will lock at bedtime"));
     assert.equal(overview.children[0].status.bedtime_logout, false);
+
+    // Stopping sign-ins at bedtime is offered only where a computer of the child's can do it safely.
+    const noLogin = () => cdp.eval(`(() => { const box = document.getElementById('bedtimeNoLogin'); return { on: box.querySelector('input')?.checked ?? null, text: box.textContent }; })()`);
+    const laptop = overview.sync.devices[0];
+    const reload = async (login_gate, admin, text) => {
+      laptop.login_gate = login_gate;
+      laptop.local_users[0].admin = admin;
+      await cdp.eval(`document.getElementById('refreshBtn').click()`);
+      await cdp.waitFor(`() => document.getElementById('bedtimeNoLogin').textContent.includes(${JSON.stringify(text)})`);
+      return noLogin();
+    };
+    assert.equal((await noLogin()).on, null);
+    assert.match((await noLogin()).text, /isn't available yet.*alex-laptop: needs a Vesper update first/);
+    assert.equal((await reload('untested', false, "weren't tested on its system")).on, null);
+    assert.equal((await reload('off', true, 'is an administrator there')).on, null);
+    assert.equal((await reload('off', false, 'Stop Alex signing in at bedtime')).on, false);
+    await cdp.eval(`document.querySelector('#bedtimeNoLogin input').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes("Alex can't sign in at bedtime"));
+    assert.deepEqual(overview.children.map((k) => Boolean(k.status.bedtime_no_login)), overview.children.map((k) => k.status.child.username === 'alex'));
+    assert.match((await noLogin()).text, /alex-laptop: not on yet/);
+    overview.children[0].status.bedtime_no_login = false;
 
     // Switch to Maya and apply Open Daytime (Bedtime Only) + 1-click Block Games & Social Media
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya'))?.click()`);

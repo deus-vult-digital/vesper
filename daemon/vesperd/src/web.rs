@@ -1206,6 +1206,10 @@ async fn route_api(
             let v = json_body!();
             run(Request::SetBedtimeLogout { username: (*u).to_string(), enabled: field!(v, "enabled") })
         }
+        ("PUT", ["api", "kids", u, "bedtime-no-login"]) => {
+            let v = json_body!();
+            run(Request::SetBedtimeNoLogin { username: (*u).to_string(), enabled: field!(v, "enabled") })
+        }
         ("PUT", ["api", "kids", u, "fun-time"]) => match parse_json(&req.body) {
             Ok(fun_time) => run(Request::SetFunTime { username: (*u).to_string(), fun_time }),
             Err(e) => bad(e),

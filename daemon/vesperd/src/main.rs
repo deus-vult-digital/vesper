@@ -3,6 +3,7 @@ mod firewall;
 mod hub_move;
 mod hub_receive;
 mod local_ai;
+mod login_gate;
 mod maint;
 mod notify;
 mod openpages;
@@ -132,6 +133,7 @@ async fn main() {
             let (elapsed, next_from) = tick_elapsed(last_tick, Instant::now(), max_tick_secs);
             last_tick = next_from;
             tracker_state.tick(&provider, &proc_provider, elapsed, Local::now());
+            tell_systemd_still_working();
         }
     });
 
@@ -197,6 +199,16 @@ async fn main() {
     if let Some(h) = tcp_web_handle { h.abort(); }
     let _ = std::fs::remove_file(&args.socket);
     if !args.no_web { let _ = std::fs::remove_file(&args.web_socket); }
+    // Without vesperd, nobody is refused.
+    let _ = std::fs::remove_file(args.web_socket.with_file_name("no-login"));
+}
+
+/// systemd restarts vesperd when this stops for a minute, so a hang neither ends the limits nor keeps
+/// refusing sign-ins. The minute first counts from the first finished check, so a slow start is never cut off.
+fn tell_systemd_still_working() {
+    if let (Some(path), Ok(socket)) = (std::env::var_os("NOTIFY_SOCKET"), std::os::unix::net::UnixDatagram::unbound()) {
+        let _ = socket.send_to(b"WATCHDOG_USEC=60000000\nWATCHDOG=1", path);
+    }
 }
 
 async fn shutdown_signal() {
@@ -836,7 +848,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1015,7 +1027,7 @@ mod tests {
         let announce_idle = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false }],
             nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_idle)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1034,7 +1046,7 @@ mod tests {
         let announce_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into() }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false }],
             nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1072,7 +1084,7 @@ mod tests {
         let ann2 = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false }],
             nonce: nonce2.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1089,7 +1101,7 @@ mod tests {
         let ann2_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into() }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false }],
             nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1243,6 +1255,7 @@ mod tests {
                 username: "kid_remote_test".into(),
                 uid: 1000,
                 display_name: "Kid Remote".into(),
+                admin: false,
             }],
             nonce: nonce.clone(),
             commitment: String::new(),
@@ -1274,6 +1287,7 @@ mod tests {
                 username: "kid_remote_test".into(),
                 uid: 1000,
                 display_name: "Kid Remote".into(),
+                admin: false,
             }],
             nonce: nonce.clone(),
             commitment: compute_commitment(&nonce, code),
@@ -1315,8 +1329,8 @@ mod tests {
             lan_ip: Some("192.168.1.77".into()),
             active_users: vec!["kid_remote_test".into()],
             local_users: vec![
-                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into() },
-                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into() },
+                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false },
+                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false },
             ],
             gliff_ready: false,
             installed_apps: vec![],
@@ -1327,7 +1341,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1370,7 +1384,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1412,7 +1426,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -2223,28 +2237,69 @@ mod tests {
     }
 
     #[test]
-    fn bedtime_logout_syncs_and_stays_off_after_a_restore() {
+    fn only_a_child_with_the_switch_is_on_the_no_login_list_and_only_at_bedtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_state(0);
+        state.web_socket_path = dir.path().join("web.sock");
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        enroll(&state, &admin, "maya", 1002, "Maya");
+        let schedule = |mins| for username in ["alex", "maya"] {
+            let day = DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: mins, allowed_windows: vec![TimeWindow::parse("07:00-20:30").unwrap()] };
+            assert!(matches!(state.handle_request(&admin, Request::SetSchedule { username: username.into(), schedules: vec![day] }), Response::Ok { .. }));
+        };
+        let list = |h, m| {
+            state.tick(&FakeProvider::new(vec![]), &FakeProcessProvider::new(vec![]), Duration::from_secs(1), Local.with_ymd_and_hms(2026, 1, 7, h, m, 0).unwrap());
+            std::fs::read_to_string(dir.path().join("no-login")).unwrap_or_default()
+        };
+        schedule(None);
+        assert_eq!(list(20, 31), "", "off by default");
+        assert!(matches!(state.handle_request(&admin, Request::SetBedtimeNoLogin { username: "alex".into(), enabled: true }), Response::Ok { .. }));
+        assert_eq!([list(20, 29), list(20, 31), list(6, 59), list(7, 1)], ["", "alex\n", "alex\n", ""]);
+        // Running out of daily time or a parent's lock only locks the screen.
+        schedule(Some(0));
+        assert_eq!(list(15, 0), "");
+        schedule(None);
+        state.lock_store().set_manual_lock(1001, Some(Utc::now() + chrono::Duration::days(3650))).unwrap();
+        assert_eq!(list(15, 0), "");
+        state.lock_store().set_manual_lock(1001, None).unwrap();
+        // Extra time opens it again.
+        assert_eq!(list(20, 31), "alex\n");
+        state.lock_store().add_grant(NewGrant {
+            child_uid: 1001, kind: GrantKind::DowntimeBypass, target: None, delta_mins: 30,
+            expires_at: Utc::now() + chrono::Duration::days(3650), granted_by: "parent", reason: None,
+        }).unwrap();
+        assert_eq!(list(20, 32), "");
+    }
+
+    #[test]
+    fn bedtime_switches_sync_and_stay_off_after_a_restore() {
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         let (hub, spoke) = (make_state(15), make_state(15));
         for s in [&hub, &spoke] {
             enroll(s, &admin, "alex", 1001, "Alex");
         }
-        let on = |s: &DaemonState| s.lock_store().get_bedtime_logout(1001);
+        let on = |s: &DaemonState| { let store = s.lock_store(); (store.get_bedtime_logout(1001), store.get_bedtime_no_login(1001)) };
         let resp = || handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap();
-        assert!(!on(&hub));
+        assert_eq!(on(&hub), (false, false));
         assert!(matches!(hub.handle_request(&admin, Request::SetBedtimeLogout { username: "alex".into(), enabled: true }), Response::Ok { .. }));
         apply_spoke_bundle(&spoke, resp()).unwrap();
-        assert!(on(&spoke));
+        assert_eq!(on(&spoke), (true, false));
+        assert!(matches!(hub.handle_request(&admin, Request::SetBedtimeNoLogin { username: "alex".into(), enabled: true }), Response::Ok { .. }));
+        apply_spoke_bundle(&spoke, resp()).unwrap();
+        assert_eq!(on(&spoke), (true, true));
 
-        // A Hub that does not know the switch does not send it.
+        // A Hub that does not know the switches does not send them.
         let mut old = serde_json::to_value(resp()).unwrap();
-        assert!(old["children"][0].as_object_mut().unwrap().remove("bedtime_logout").is_some());
+        for switch in ["bedtime_logout", "bedtime_no_login"] {
+            assert!(old["children"][0].as_object_mut().unwrap().remove(switch).is_some());
+        }
         apply_spoke_bundle(&spoke, serde_json::from_value(old).unwrap()).unwrap();
-        assert!(!on(&spoke));
+        assert_eq!(on(&spoke), (false, false));
 
         let snapshot = hub.export_hub_snapshot_bytes().unwrap();
         hub.restore_hub_snapshot_bytes(&snapshot, "parent").unwrap();
-        assert!(!on(&hub));
+        assert_eq!(on(&hub), (false, false));
     }
 
     #[test]
@@ -2985,7 +3040,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -3461,7 +3516,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
@@ -4931,7 +4986,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -5031,7 +5086,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -5057,7 +5112,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None,
-            hub_term: None,
+            hub_term: None, login_gate: None,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

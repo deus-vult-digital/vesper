@@ -10,6 +10,16 @@ post_install() {
   fi
 }
 
+pre_upgrade() {
+  # The login gate from before the bedtime switch runs vesper-pam-check, and nobody can sign in while pacman
+  # replaces that program. Take it out first. The new vesperd puts in one that runs no program.
+  local files
+  files="$(grep -lsE '^[^#]*pam_exec\.so.*vesper-pam-check' /etc/pam.d/*)" || return 0
+  # shellcheck disable=SC2086
+  sed -i -E '/^[^#]*pam_exec\.so.*vesper-pam-check/d' $files
+  echo old > /etc/vesper/login-gate
+}
+
 post_upgrade() {
   ensure_policy_dirs
   if command -v systemctl >/dev/null 2>&1; then
@@ -19,14 +29,14 @@ post_upgrade() {
 }
 
 pre_remove() {
-  # A login gate that points at a deleted program refuses every login, root included.
-  local file
-  for file in $(grep -ls 'pam_exec\.so.*vesper-pam-check' /etc/pam.d/*); do
-    sed -i '/pam_exec\.so.*vesper-pam-check/d' "$file"
-  done
+  # vesperd first, because it would put the login gate back.
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now vesperd.service >/dev/null 2>&1 || true
   fi
+  local file
+  for file in $(grep -lsE 'pam_exec\.so.*vesper-pam-check|# vesper-login-gate$' /etc/pam.d/*); do
+    sed -i -E '/pam_exec\.so.*vesper-pam-check|# vesper-login-gate$/d' "$file"
+  done
 }
 
 post_remove() {

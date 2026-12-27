@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 use vesper_common::auth::uid_for_username;
 
 use crate::local_ai::check_local_ai_if_due;
+use crate::login_gate;
 use crate::maint::{describe_job_action, probe_local_maint_status};
 use crate::setup::discover_spoke_accounts;
 use crate::state::{DaemonState, end_of_local_day_utc};
@@ -149,6 +150,7 @@ pub fn handle_hub_heartbeat(
         )
         .map_err(|e| e.to_string())?;
     let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
+    let _ = store.set_sync_device_login_gate(req.device_id.trim(), req.login_gate);
     let apps_opt = if req.installed_apps.is_empty() {
         None
     } else {
@@ -627,6 +629,7 @@ pub fn handle_hub_heartbeat(
             request_cooldown,
             local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
             bedtime_logout: store.get_bedtime_logout(child.uid),
+            bedtime_no_login: store.get_bedtime_no_login(child.uid),
             fun_time: store.get_fun_time(child.uid),
             fun_time_rule_ids: Vec::new(),
         };
@@ -962,6 +965,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         pin_unlocks,
         local_ai_check: state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()),
         hub_term,
+        login_gate: Some(login_gate::status()),
     }
 }
 
@@ -1760,7 +1764,7 @@ mod tests {
         let key = hub.lock_store().active_device_key("laptop-a").unwrap().unwrap();
         assert!(hub.lock_store().confirm_device_key(&key.id, "laptop-a", Utc::now()).unwrap());
         let mut beat = build_spoke_heartbeat(&spoke);
-        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into() }];
+        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into(), admin: false }];
         handle_hub_heartbeat(&hub, beat.clone(), Some(&key.children)).unwrap();
         let waiting = || {
             let devices = hub.lock_store().list_sync_devices(Utc::now()).unwrap();

@@ -76,6 +76,7 @@
     bedtime_logged_out: "Logged Out at Bedtime",
     logged_out_no_lock_screen: "Logged Out: No Lock Screen",
     lingering_stopped: "Background Services Stopped",
+    bedtime_no_login_updated: "Bedtime Sign-In Changed",
     web_rule_removed: "Website Rule Removed",
     website_time_incomplete: "Website Time Incomplete",
     pin_unlock_granted: "Parent PIN Unlock",
@@ -2304,10 +2305,42 @@
       el("div", { id: "bedtimeLogoutHint" },
         el("div", { class: "hint", style: "color:var(--warn);" }, "Unsaved work is lost."),
         el("div", { class: "hint" }, `Works on Linux computers. Tablets lock as before. ${kidName}'s 5-minute warning says to save.`),
-        el("div", { class: "hint" }, `If ${kidName} signs in again that night, the screen locks. To refuse the sign-in too, run `, el("code", { class: "mono" }, "sudo vesperctl setup pam --enable"), " on that computer.")),
+        el("div", { class: "hint" }, `If ${kidName} signs in again that night, the screen locks.`)),
       hoursSaved ? null : el("div", { class: "hint" }, `${kidName} has no bedtime yet, so this does nothing until you set one.`),
       tooOld.length ? el("div", { class: "hint" }, `${tooOld.map((d) => d.device_name).join(", ")} ${tooOld.length > 1 ? "need" : "needs"} a Vesper update first. Until then the screen only locks there. `,
         el("button", { class: "inline-link", type: "button", onClick: () => setTab("settings") }, "Go to updates")) : null);
+
+    // The login check is only offered on systems where real sign-ins were tested.
+    const computers = (state.overview.sync?.devices || []).filter((d) => (d.platform || "linux") === "linux").flatMap((d) => {
+      const account = (d.local_users || []).find((u) => u.username === current.status.child.username);
+      return account ? [{ name: d.device_name, gate: d.login_gate, admin: account.admin }] : [];
+    });
+    if (current.status.child.uid < 1000000) computers.push({ name: "The Hub computer", gate: state.overview.setup?.pam?.gate, admin: current.hub_admin });
+    const works = (c) => !c.admin && (c.gate === "off" || c.gate === "on");
+    const names = (list) => list.map((c) => c.name).join(", ");
+    const noLoginOn = current.status.bedtime_no_login;
+    const noLogin = makeCheckbox(noLoginOn, `Stop ${kidName} signing in at bedtime`);
+    noLogin.row.classList.add("switch");
+    noLogin.input.setAttribute("role", "switch");
+    noLogin.input.setAttribute("aria-describedby", "bedtimeNoLoginHint");
+    noLogin.input.addEventListener("input", (e) => e.stopPropagation());
+    noLogin.input.addEventListener("change", async () => {
+      const enabled = noLogin.input.checked;
+      const saved = await act("PUT", `/api/kids/${kidEnc}/bedtime-no-login`, { enabled }, enabled ? `${kidName} can't sign in at bedtime` : `${kidName} can sign in at any time`);
+      if (!saved) noLogin.input.checked = !enabled;
+    });
+    const noLoginNote = (list, text) => list.length ? el("div", { class: "hint" }, `${names(list)}: ${text}`) : null;
+    const noLoginBox = el("div", { id: "bedtimeNoLogin", class: "sub-box" },
+      computers.some(works) || noLoginOn ? noLogin.row : el("div", { class: "row-title" }, `Stopping ${kidName} from signing in at bedtime isn't available yet`),
+      el("div", { id: "bedtimeNoLoginHint" },
+        el("div", { class: "hint" }, "Parents and administrators can always sign in. If Vesper stops working, everyone can within about a minute."),
+        el("div", { class: "hint" }, `If a computer signs ${kidName} in automatically, as Omarchy does when it starts, Vesper locks the screen instead.`),
+        el("div", { class: "hint" }, `On GNOME, ${kidName} can still unlock a screen that was already locked. Vesper soon locks it again.`),
+        el("div", { class: "hint" }, "Works on Linux computers. Tablets lock as before."),
+        noLoginNote(computers.filter((c) => !c.gate), "needs a Vesper update first. Until then only the screen locks."),
+        noLoginNote(computers.filter((c) => c.gate && c.admin), `${kidName} is an administrator there, so sign-ins are never stopped.`),
+        noLoginNote(computers.filter((c) => c.gate === "untested" && !c.admin), "stays off, because sign-ins weren't tested on its system."),
+        noLoginOn ? noLoginNote(computers.filter((c) => works(c) && c.gate === "off"), "not on yet. It takes about a minute while the computer is online.") : null));
 
     const schedForm = el("form", {
       id: "sec-rules-schedule",
@@ -2337,6 +2370,7 @@
       ),
       el("div", { class: "mt-12" }, limitHours.row),
       logoutBox,
+      noLoginBox,
       [wd, we].some((row) => row !== noLimit && (row.daily_limit_mins === null || row.daily_limit_mins === undefined))
         ? el("div", { class: "sub-box" },
             el("div", { class: "list-row", style: "padding:0;border:0;flex-wrap:wrap;gap:8px;" },
@@ -3838,12 +3872,11 @@
       )
     ));
 
-    // 7. Collapsible: Advanced (Co-Guardians, Rewards, PAM Login Gate & Backup)
+    // 7. Collapsible: Advanced (Co-Guardians, Rewards & Backup)
     const coGuardians = setup.co_guardians || [];
     const coGuardianInput = el("input", { type: "email", placeholder: "parent2@example.com (Tailscale login)" });
     const currentPresets = setup.reward_presets || [{ label: "Chores", minutes: 30 }, { label: "Reading", minutes: 30 }, { label: "Homework", minutes: 15 }];
     const presetsInput = el("input", { type: "text", value: currentPresets.map((p) => `${p.label}:${p.minutes}`).join(", "), placeholder: "Chores:30, Reading:30, Homework:15" });
-    const pamInfo = setup.pam || { installed: false, target_file: null };
     const importInput = el("input", { type: "file", accept: ".json,application/json", style: "display:none;" });
     importInput.addEventListener("change", async () => {
       const file = importInput.files?.[0];
@@ -3855,8 +3888,8 @@
         refreshOverview();
       } catch (err) { showToast(`Import failed: ${err.message}`); } finally { importInput.value = ""; }
     });
-    out.push(collapsibleCard("advanced", "07 · Advanced", "Co-Guardians · Rewards · PAM · Backup · Migration", "Household & Security Options",
-      makePill(pamInfo.installed ? "ok" : "", pamInfo.installed ? "PAM Active" : "Optional"),
+    out.push(collapsibleCard("advanced", "07 · Advanced", "Co-Guardians · Rewards · Backup · Migration", "Household & Security Options",
+      makePill("", "Optional"),
       false,
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Co-Guardians (Additional Tailscale Logins)"),
       ...(coGuardians.length === 0
@@ -3882,14 +3915,6 @@
           act("PUT", "/api/settings/rewards", { presets: parsed }, "Quick-grant reward presets saved");
         },
       }, field("Overview Quick-Grant Reward Presets (Label:Minutes)", presetsInput), el("div", { class: "btn-row mt-8" }, submitBtn("Save Reward Presets", "sm"))),
-      el("div", { class: "divider" },
-        el("div", { class: "card-head", style: "margin-bottom:6px;" },
-          el("div", null, el("div", { class: "row-title" }, "PAM Bedtime & Lockout Login Gate"),
-            el("div", { class: "kid-sub mono" }, pamInfo.installed ? `Active in ${pamInfo.target_file || "/etc/pam.d"}` : `Not enabled yet${pamInfo.target_file ? ` (target: ${pamInfo.target_file})` : ""}`)),
-          makePill(pamInfo.installed ? "ok" : "warn", pamInfo.installed ? "Active" : "Optional")
-        ),
-        !pamInfo.installed ? codeLine("sudo vesperctl setup pam --enable", "PAM setup command copied") : null
-      ),
       el("div", { class: "divider" },
         el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Portable Config Backup & Restore"),
         el("div", { class: "kid-sub mb-8" }, "Export or restore schedules, app rules, web filters, Co-Guardians, and reward presets (never includes PINs or tokens)."),

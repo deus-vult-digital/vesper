@@ -4,6 +4,13 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Stop sign-ins at bedtime (`vesperd`, `web/app.js`)**: a switch for each child, next to **Log out at bedtime**, refuses their sign-in on Linux computers at bedtime. It replaces the command typed on each computer, and is off by default.
+  - It is offered on Omarchy, Arch, Debian 13, Ubuntu 24.04 and Fedora 45. On other systems it stays off, and the console says so.
+  - Parents, administrators and `root` can always sign in. If Vesper stops, crashes or is removed, everyone can. If it hangs, the computer now restarts it within about a minute.
+  - If a computer signs the child in automatically, as Omarchy does when it starts, Vesper locks the screen instead. On GNOME, a child can still unlock a screen that was already locked. Vesper soon locks it again.
+  - If you turned the login gate on with `sudo vesperctl setup pam --enable`, updating replaces it with the new one. It still refuses every locked child, until you turn a child's switch on. From then on only the switches count. Refused sign-ins no longer appear in the Audit Trail.
+
 ### Fixed
 - **Hub names from the network (`vesperd`, `vesperctl`)**: `vesperctl login` and `vesperctl setup pair-code` printed names and addresses from other devices on the home network as they came. A device could use that to change what the terminal shows. Vesper now removes control characters from names, and ignores addresses that contain them.
 - **The Omarchy bar on an old Hub's own computer (`vesperd`, `vesperctl`, `Panel.qml`, `Service.qml`)**: after a move it said "All good" and showed the numbers from before it. It now says where the Hub moved. **Sign In** opens a terminal with the code to allow on the new Hub, as `vesperctl login` does. **Open the Old Hub** leads to **Take Charge Again** and **Erase This Old Hub**, also after you sign in and while the new Hub is off. When you take charge again, the bar goes back to this computer by itself.

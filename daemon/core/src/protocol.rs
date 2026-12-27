@@ -385,6 +385,19 @@ pub struct DeviceRecord {
     pub refused_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub refused_reason: Option<String>,
+    /// `None` on laptops from before this setting.
+    pub login_gate: Option<LoginGate>,
+}
+
+/// Whether this computer refuses a child's sign-in at bedtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginGate {
+    /// Real sign-ins were never tested on this system, so it is not offered here.
+    #[default]
+    Untested,
+    Off,
+    On,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +437,8 @@ pub struct RewardPreset {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PamStatus {
+    #[serde(default)]
+    pub gate: LoginGate,
     pub installed: bool,
     pub helper_present: bool,
     pub target_file: Option<String>,
@@ -672,6 +687,8 @@ pub struct ChildPolicyBundle {
     #[serde(default)]
     pub bedtime_logout: bool,
     #[serde(default)]
+    pub bedtime_no_login: bool,
+    #[serde(default)]
     pub fun_time: FunTime,
     /// The app and website rules in Fun time. They are sent with today's Fun time as their own limit,
     /// so a device that does not know Fun time still limits each of them.
@@ -748,6 +765,7 @@ pub struct SyncHeartbeatRequest {
     /// The newest Hub term this device has followed, sent back unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_term: Option<SignedHubTerm>,
+    pub login_gate: Option<LoginGate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1447,8 @@ pub struct ChildStatus {
     pub fun_time: FunTime,
     #[serde(default)]
     pub bedtime_logout: bool,
+    #[serde(default)]
+    pub bedtime_no_login: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1469,6 +1489,9 @@ pub struct CandidateAccount {
     pub username: String,
     pub uid: u32,
     pub display_name: String,
+    /// The only account on that computer, so also its administrator.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1799,6 +1822,10 @@ pub enum Request {
         rule_id: String,
     },
     SetBedtimeLogout {
+        username: String,
+        enabled: bool,
+    },
+    SetBedtimeNoLogin {
         username: String,
         enabled: bool,
     },

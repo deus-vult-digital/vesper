@@ -14,7 +14,7 @@ use crate::protocol::{
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildPolicyBundle, ChildRecord,
     DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
     DeviceKeyRecord, FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle, LocalAiKeyHolder,
-    LocalAiModelInfo, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
+    LocalAiModelInfo, LoginGate, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
     RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
     UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
 };
@@ -391,6 +391,8 @@ impl Store {
             ("children", "fun_time_weekend_mins", "INTEGER NOT NULL DEFAULT 120"),
             ("children", "bedtime_logout", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "tray_confirms_lock", "INTEGER NOT NULL DEFAULT 0"),
+            ("children", "bedtime_no_login", "INTEGER NOT NULL DEFAULT 0"),
+            ("sync_devices", "login_gate", "TEXT"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1438,10 +1440,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_sync_device_login_gate(&self, device_id: &str, gate: Option<LoginGate>) -> DbResult<()> {
+        let gate = gate.map(|g| serde_json::to_string(&g)).transpose()?;
+        self.conn.execute("UPDATE sync_devices SET login_gate = ?2 WHERE device_id = ?1", params![device_id, gate])?;
+        Ok(())
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason
+                    refused_at, refused_reason, login_gate
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1465,6 +1473,7 @@ impl Store {
                     refused_reason: r.get(12)?,
                     own_key: false,
                     unconfirmed_children: Vec::new(),
+                    login_gate: r.get::<_, Option<String>>(13)?.and_then(|g| serde_json::from_str(&g).ok()),
                 })
             },
         )?;
@@ -1629,10 +1638,19 @@ impl Store {
         Ok(())
     }
 
-    /// A restored backup turns this on for nobody.
-    pub fn turn_off_bedtime_logout(&self) -> DbResult<()> {
+    pub fn get_bedtime_no_login(&self, child_uid: u32) -> bool {
+        self.query_opt("SELECT bedtime_no_login FROM children WHERE uid = ?1", params![child_uid], |r| r.get(0)).ok().flatten().unwrap_or(false)
+    }
+
+    pub fn set_bedtime_no_login(&self, child_uid: u32, enabled: bool) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET bedtime_no_login = ?1 WHERE uid = ?2", params![enabled, child_uid])?;
+        Ok(())
+    }
+
+    /// A restored backup turns these on for nobody.
+    pub fn turn_off_bedtime_switches(&self) -> DbResult<()> {
         // Which trays confirm the lock screen belongs to the computer that saw them, not to a backup.
-        self.conn.execute("UPDATE children SET bedtime_logout = 0, tray_confirms_lock = 0", [])?;
+        self.conn.execute("UPDATE children SET bedtime_logout = 0, bedtime_no_login = 0, tray_confirms_lock = 0", [])?;
         Ok(())
     }
 
@@ -1716,6 +1734,7 @@ impl Store {
         let _ = self.replace_synced_web_rules(child_uid, &b.web_rules);
         let _ = self.set_fun_time(child_uid, b.fun_time);
         let _ = self.set_bedtime_logout(child_uid, b.bedtime_logout);
+        let _ = self.set_bedtime_no_login(child_uid, b.bedtime_no_login);
         let _ = self.set_child_focus(child_uid, b.focus_until, b.focus_pause_budget, b.focus_reason.as_deref());
         let _ = self.set_child_holiday_date(child_uid, b.holiday_date.as_deref());
         let _ = self.replace_focus_windows(child_uid, &b.focus_windows);

@@ -11,8 +11,14 @@ RuntimeDirectoryMode=0755
 StateDirectory=vesper
 StateDirectoryMode=0700
 ExecStart=/usr/bin/vesperd --socket /run/vesper/ctl.sock --web-socket /run/vesper/web.sock --db /var/lib/vesper/state.db $VESPERD_EXTRA_ARGS
+# Without vesperd, nobody is refused a sign-in. Some systemd versions keep /run/vesper while they restart a crashed service.
+ExecStopPost=-/usr/bin/rm -f /run/vesper/no-login
 Restart=on-failure
 RestartSec=3
+# If vesperd hangs, restart it. It asks for this itself after its first check, so a slow start or a long
+# database update is never cut off.
+NotifyAccess=main
+WatchdogSignal=SIGKILL
 
 # Hardening (keeps root access needed for loginctl, /proc inspection, kill, nftables, and 0600 sockets)
 LimitNOFILE=4096

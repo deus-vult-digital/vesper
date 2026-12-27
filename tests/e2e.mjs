@@ -982,29 +982,67 @@ test('the Hub warns about a child with an administrator account on it, and chang
   assert.deepEqual(await seen(), []);
 });
 
-test('the bedtime login gate blocks only a locked child, and removing it or Vesper locks nobody out', async () => {
+test('a child is refused at sign-in only while they should be, and removing the login gate or Vesper refuses nobody', async () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const original = fs.readFileSync(pam, 'utf8');
   const everyone = () => Object.fromEntries(['root', 'sam', 'alex', 'leo'].map((u) => [u, kid.pamLogin(u) === 0]));
   const open = { root: true, sam: true, alex: true, leo: true };
+  const settles = (what, expected) => until(what, () => JSON.stringify(everyone()) === JSON.stringify(expected));
+  const gate = (...args) => kid.ctl('root', ['--local', 'setup', 'pam', ...args]);
   // The laptop may still hold the pause that the test above undid on the Hub.
   await until('both kids allowed on the laptop', () => kidStatus('alex').access.allowed && kidStatus('leo').access.allowed);
   assert.deepEqual(everyone(), open, 'before the gate');
-  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
+
+  // Turned on by hand, it refuses every locked child, whatever the reason.
+  gate('--enable');
   assert.equal(kid.json('sam', ['--local', 'setup', 'status']).pam.installed, true);
   assert.deepEqual(everyone(), open, 'the gate lets everyone in while nobody is locked');
   hub.ctl('pat', ['lock', 'alex', '--minutes', '30']);
-  await until('lock on laptop', () => !kidStatus().access.allowed);
-  assert.deepEqual(everyone(), { ...open, alex: false });
+  await settles('only alex refused', { ...open, alex: false });
   hub.ctl('pat', ['unlock', 'alex']);
-  await until('unlock on laptop', () => kidStatus().access.allowed);
-  kid.ctl('root', ['--local', 'setup', 'pam', '--disable']);
+  await settles('alex allowed again', open);
+  gate('--disable');
   assert.equal(fs.readFileSync(pam, 'utf8'), original);
+  if (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) return; // older versions have no switch
 
-  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
-  const removed = kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']);
-  assert.equal(removed.code, 0, removed.err);
-  assert.equal(fs.readFileSync(pam, 'utf8'), original, 'the Arch package removes its gate');
+  // Turned on by a child's switch, it refuses that child, and only at bedtime. The laptop is a dry run
+  // here, so the test makes the change to the login files that vesperd would start. Alex still has extra
+  // time from an earlier test, so this uses Leo.
+  fs.rmSync(path.join(kid.dir, 'etc/vesper/login-gate'));
+  gate('--enable', '--for-switch');
+  const before = (await web('GET', '/api/overview')).children.find((c) => c.status.child.username === 'leo').schedules;
+  await web('PUT', '/api/kids/leo/bedtime-no-login', { enabled: true });
+  hub.ctl('pat', ['lock', 'leo', '--minutes', '30']);
+  await until('lock on laptop', () => !kidStatus('leo').access.allowed);
+  await sleep(2500);
+  assert.deepEqual(everyone(), open, 'a lock is not bedtime');
+  hub.ctl('pat', ['unlock', 'leo']);
+  const bedtime = [{ day_mask: 127, daily_limit_mins: null, allowed_windows: [{ start: '00:00:00', end: '00:01:00' }] }];
+  for (const u of ['alex', 'leo']) await web('PUT', `/api/kids/${u}/schedule`, { schedules: bedtime });
+  await settles('Leo refused at bedtime', { ...open, leo: false });
+  await kid.stop();
+  assert.deepEqual(everyone(), open, 'without vesperd everyone gets in');
+  await kid.start();
+  await settles('refused again', { ...open, leo: false });
+  await web('PUT', '/api/kids/leo/bedtime-no-login', { enabled: false });
+  await settles('the switch is off', open);
+  for (const u of ['alex', 'leo']) await web('PUT', `/api/kids/${u}/schedule`, { schedules: before });
+  await until('both kids allowed again', () => kidStatus('alex').access.allowed && kidStatus('leo').access.allowed);
+
+  // Updating takes out the gate from before the switch before its program is replaced, and vesperd puts the
+  // new one in. Removing the Arch package removes either.
+  const old = original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check # vesper-pam-gate\naccount');
+  const script = (step) => { const r = kid.run('root', ['bash', '-c', `. /var/lib/src/packaging/vesper.install && ${step}`]); assert.equal(r.code, 0, r.err); };
+  fs.writeFileSync(pam, old);
+  script('pre_upgrade');
+  assert.equal(fs.readFileSync(pam, 'utf8'), original);
+  gate('--enable', '--for-switch');
+  assert.equal(fs.readFileSync(path.join(kid.dir, 'etc/vesper/login-gate'), 'utf8'), 'old\n', 'it keeps refusing every locked child');
+  for (const text of [fs.readFileSync(pam, 'utf8'), old]) {
+    fs.writeFileSync(pam, text);
+    script('pre_remove');
+    assert.equal(fs.readFileSync(pam, 'utf8'), original);
+  }
 });
 
 test('laptops can be pointed at a new Hub address, and tokens rotated', async () => {
@@ -1140,19 +1178,20 @@ test('a headless install or update makes the folder for remote screen keys befor
   assert.equal(fs.readFileSync(path.join(kid.dir, 'lib/keys-at-start'), 'utf8'), 'root 755\n');
 });
 
-test('uninstalling Vesper removes the login gate first', () => {
+test('uninstalling Vesper removes the login gate, and stops at an old one it cannot remove', () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
-  kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
+  const original = fs.readFileSync(pam, 'utf8');
+  fs.writeFileSync(pam, original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check\naccount'));
   const vesperctl = path.join(kid.dir, 'bin/vesperctl');
   fs.renameSync(vesperctl, `${vesperctl}.off`);
-  assert.notEqual(uninstall().code, 0, 'stops when the gate cannot be removed');
-  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes nothing');
+  assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
+  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
   fs.renameSync(`${vesperctl}.off`, vesperctl);
   const r = uninstall();
   assert.equal(r.code, 0, r.err);
   assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
-  assert.doesNotMatch(fs.readFileSync(pam, 'utf8'), /vesper-pam-check/);
+  assert.equal(fs.readFileSync(pam, 'utf8'), original);
   for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
 });
 

@@ -34,7 +34,7 @@ curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash && vesperctl setup claim-ow
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash && vesperctl setup claim-owner
 ```
 
-Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN, enroll any local non-admin child account, and optionally enable bedtime login gating (`sudo vesperctl setup pam --enable`).
+Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN, and enroll any local non-admin child account.
 
 ### 2. Add kids' devices (Spokes)
 

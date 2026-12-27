@@ -402,6 +402,7 @@ impl SpokeEngine {
                 username: u.to_string(),
                 uid: synthetic_mobile_uid(u),
                 display_name: disp,
+                admin: false,
             });
         }
         let body = PairAnnounceBody {
@@ -561,6 +562,7 @@ impl SpokeEngine {
                     username: child.username.clone(),
                     uid: child.uid,
                     display_name: child.display_name.clone(),
+                    admin: false,
                 });
             }
             let recent_events = store
@@ -681,6 +683,7 @@ impl SpokeEngine {
             pin_unlocks,
             local_ai_check: None,
             hub_term: None,
+            login_gate: None,
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();
@@ -1857,6 +1860,7 @@ mod tests {
                 other_devices_app_usage: vec![],
                 fun_time: Default::default(),
                 bedtime_logout: false,
+                bedtime_no_login: false,
                 fun_time_rule_ids: vec![],
                 has_pending_request: false,
                 request_cooldown: None,
@@ -2080,6 +2084,7 @@ mod tests {
                 other_devices_app_usage: vec![],
                 fun_time: Default::default(),
                 bedtime_logout: false,
+                bedtime_no_login: false,
                 fun_time_rule_ids: vec![],
                 has_pending_request: false,
                 request_cooldown: None,

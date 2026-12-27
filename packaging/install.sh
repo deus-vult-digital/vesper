@@ -45,20 +45,20 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-has_login_gate() { grep -Eqs '^[^#]*pam_exec\.so.*vesper-pam-check' /etc/pam.d/*; }
+# The login gate from before the bedtime switch runs a Vesper program, so without that program nobody can sign in.
+has_old_login_gate() { grep -Eqs '^[^#]*pam_exec\.so.*vesper-pam-check' /etc/pam.d/*; }
 
 if [[ "$ACTION" == "uninstall" ]]; then
-  # A login gate that points at a deleted program refuses every login, root included.
-  if has_login_gate; then
-    "$BIN_DIR/vesperctl" --local setup pam --disable || true
-    if has_login_gate; then
-      echo "Vesper's bedtime login gate is still in /etc/pam.d, and removing Vesper now would lock everyone out." >&2
-      echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. Nothing was removed." >&2
-      exit 1
-    fi
-  fi
+  # vesperd first, because it would put the login gate back.
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now vesperd.service 2>/dev/null || true
+  fi
+  # An older vesperctl does not know --for-switch.
+  "$BIN_DIR/vesperctl" --local setup pam --disable --for-switch >/dev/null 2>&1 || "$BIN_DIR/vesperctl" --local setup pam --disable >/dev/null || true
+  if has_old_login_gate; then
+    echo "Vesper's bedtime login gate is still in /etc/pam.d, and removing Vesper now would lock everyone out." >&2
+    echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. No files were removed." >&2
+    exit 1
   fi
   rm -f \
     "$BIN_DIR/vesperd" \
@@ -98,6 +98,9 @@ for bin in "${REQ_BINS[@]}"; do
   fi
 done
 
+# Replace the old gate first: nobody could sign in while its program is being replaced.
+! has_old_login_gate || "$TARGET/vesperctl" --local setup pam --enable --for-switch || echo "Could not check the bedtime login gate. Run: sudo vesperctl setup pam --enable" >&2
+
 install -Dm755 "$TARGET/vesperd" "$BIN_DIR/vesperd"
 install -Dm755 "$TARGET/vesperctl" "$BIN_DIR/vesperctl"
 install -Dm755 "$ROOT/packaging/vesper-maint-runner" "$BIN_DIR/vesper-maint-runner"
@@ -107,8 +110,6 @@ install -d -m755 /etc/vesper /etc/vesper/authorized_keys
 
 if (( HEADLESS == 0 )); then
   install -Dm755 "$TARGET/vesper-pam-check" "$BIN_DIR/vesper-pam-check"
-  # Versions before 0.18.2 put the gate where Debian and Ubuntu skip it, which blocked every login.
-  ! has_login_gate || "$BIN_DIR/vesperctl" --local setup pam --enable || echo "Could not check the bedtime login gate. Run: sudo vesperctl setup pam --enable" >&2
   install -Dm755 "$ROOT/packaging/vesper-console" "$BIN_DIR/vesper-console"
   install -Dm755 "$ROOT/packaging/vesper-remote-gliff" "$BIN_DIR/vesper-remote-gliff"
   install -Dm644 "$ROOT/packaging/vesper.desktop" "$SHARE_DIR/applications/vesper.desktop"

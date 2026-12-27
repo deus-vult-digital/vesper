@@ -43,7 +43,7 @@ High-priority security issues include:
 - **Authentication & authorization bypass**: Bypassing kernel `SO_PEERCRED` checks, Parent PIN Argon2id verification or 3-strikes rate limiting, `Tailscale-User-Login` / Primary Guardian enforcement, or constant-time Hub/Spoke sync Bearer token verification.
 - **Injection & web vulnerabilities**: Command injection, SQL injection, path traversal, `nftables` rule injection, XSS, or CSRF in `vesperd` or the Guardian Console PWA.
 - **Data or network exposure**: Unintended exposure of `/var/lib/vesper/state.db`, PIN hashes, sync tokens, or binding of unexpected TCP/UDP listeners.
-- **Lockout defects**: `vesper-pam-check` blocking `root` or unmanaged accounts.
+- **Lockout defects**: the login gate or `vesper-pam-check` blocking `root` or unmanaged accounts.
 
 ### Out of Scope
 

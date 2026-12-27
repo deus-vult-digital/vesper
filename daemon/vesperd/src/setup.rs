@@ -105,7 +105,7 @@ pub fn configure_tailscale_serve(
     Ok(probe_tailscale(web_socket))
 }
 
-/// Probes whether Vesper's PAM login gate (`vesper-pam-check`) is configured on this system.
+/// Probes whether Vesper's PAM login gate is configured on this system.
 pub fn probe_pam_status() -> PamStatus {
     probe_pam_status_in(
         Path::new("/etc/pam.d"),
@@ -118,6 +118,7 @@ pub fn probe_pam_status_in(pam_dir: &Path, helper_bin: &Path) -> PamStatus {
         || Path::new("/usr/local/bin/vesper-pam-check").exists();
     let files = login_gate_files(pam_dir);
     PamStatus {
+        gate: crate::login_gate::status(),
         installed: !files.is_empty() && files.iter().all(|f| has_login_gate(f)),
         helper_present,
         target_file: files.first().map(|f| f.display().to_string()),
@@ -147,7 +148,9 @@ pub fn discover_spoke_accounts(enrolled_usernames: &HashSet<String>) -> Vec<Cand
     if !non_admin.is_empty() {
         return non_admin;
     }
-    parse_passwd_candidates(&passwd, enrolled_usernames, |_| false)
+    let mut only = parse_passwd_candidates(&passwd, enrolled_usernames, |_| false);
+    only.iter_mut().for_each(|c| c.admin = true);
+    only
 }
 
 fn parse_tailscale_status_json(val: &Value, info: &mut TailscaleInfo) {
@@ -270,6 +273,7 @@ where
             username: username.to_string(),
             uid,
             display_name,
+            admin: false,
         });
     }
     out.sort_by(|a, b| a.username.cmp(&b.username));
@@ -375,7 +379,7 @@ svc:x:1003:1003:Service:/var/lib/svc:/usr/bin/nologin
 
         std::fs::write(
             &pam_file,
-            "account required pam_unix.so\naccount required pam_exec.so quiet stdout /usr/bin/vesper-pam-check\n",
+            "account requisite pam_deny.so # vesper-login-gate\naccount required pam_unix.so\n",
         )
         .unwrap();
         let after = probe_pam_status_in(dir.path(), &helper);

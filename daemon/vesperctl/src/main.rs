@@ -20,9 +20,8 @@ use vesper_common::protocol::{
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
-use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, has_login_gate, login_gate_files};
+use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, LOGIN_GATE_MARKER, LOGIN_GATE_MODE_FILE, has_login_gate, is_old_login_gate, login_gate_files};
 
-const PAM_MARKER: &str = "# vesper-pam-gate";
 
 fn lan_problem_text(problem: LanProblem) -> &'static str {
     match problem {
@@ -339,7 +338,12 @@ enum SetupCliAction {
     Lan { #[arg(long, conflicts_with = "disable")] enable: bool, #[arg(long, conflicts_with = "enable")] disable: bool, #[arg(long)] port: Option<u16> },
     PairSpoke { #[arg(long, default_value = "kids-pc")] name: String, #[arg(long = "kid")] kids: Vec<String>, #[arg(long)] lan: bool },
     Guardian { #[command(subcommand)] action: GuardianCliAction },
-    Pam { #[arg(long, conflicts_with = "disable")] enable: bool, #[arg(long, conflicts_with = "enable")] disable: bool },
+    Pam {
+        #[arg(long, conflicts_with = "disable")] enable: bool,
+        #[arg(long, conflicts_with = "enable")] disable: bool,
+        /// Used by Vesper itself: does not change what an earlier --enable or --disable decided.
+        #[arg(long, hide = true)] for_switch: bool,
+    },
     PairCode { #[arg(long)] refresh: bool },
     PairAccept,
     PairReject,
@@ -708,9 +712,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Remote { action: RemoteCliAction::View { target, host, video } } => {
             return run_remote_view(&transport, &target, host.as_deref(), video.as_deref()).await;
         }
-        Commands::Setup { action: SetupCliAction::Pam { enable, disable } } => {
+        Commands::Setup { action: SetupCliAction::Pam { enable, disable, for_switch } } => {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
-            return run_setup_pam(enable, cli.json);
+            return run_setup_pam(enable, for_switch, cli.json);
         }
         Commands::Setup { action: SetupCliAction::Hub { owner, tailscale, https_port } } => {
             let Transport::Local(socket) = &transport else { return Err("run this on the Hub itself, without --hub".to_string()) };
@@ -1798,7 +1802,7 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
         } else {
             checks.push(json!({
                 "name": "pam_login_gate", "ok": pam_ok,
-                "detail": if pam_ok { format!("vesper-pam-check active in {}", pam_target) }
+                "detail": if pam_ok { format!("active in {pam_target}") }
                     else { format!("not enabled yet (run `sudo vesperctl setup pam --enable` to block bedtime TTY/DM logins; target: {})", if pam_target.is_empty() { "none found" } else { &pam_target }) }
             }));
         }
@@ -2591,19 +2595,36 @@ fn run_ai_harnesses(as_json: bool) -> Result<(), String> {
 }
 
 /// Adds the login gate to one PAM file, or removes it. Returns the backup's path when the file changed.
-fn set_login_gate(pam_file: &Path, backup_dir: &Path, helper_bin: &Path, enable: bool) -> Result<Option<PathBuf>, String> {
+fn set_login_gate(pam_file: &Path, backup_dir: &Path, enable: bool) -> Result<Option<PathBuf>, String> {
     // Fedora links these files elsewhere, so change the real file and keep the link.
     let target = std::fs::canonicalize(pam_file).map_err(|e| format!("failed to find {}: {e}", pam_file.display()))?;
     let original = std::fs::read_to_string(&target).map_err(|e| format!("failed to read {} (run with sudo): {e}", target.display()))?;
 
     let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
-    lines.retain(|l| !(l.contains("pam_exec.so") && l.contains("vesper-pam-check")));
+    lines.retain(|l| !l.ends_with(LOGIN_GATE_MARKER) && !is_old_login_gate(l));
     if enable {
-        // The gate must come before every other account line: Debian's pam_unix line skips the line
-        // after it, so a gate placed there is skipped and logins fall through to pam_deny.
-        let is_account = |l: &String| l.trim_start().trim_start_matches('-').starts_with("account");
-        let at = lines.iter().position(is_account).unwrap_or(lines.len());
-        lines.insert(at, format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}", helper_bin.display()));
+        // Root skips the rest whatever the list says. After that, only a name on the list goes on to the
+        // refusal. `onerr=fail` looks backwards but is right: "fail" means "not on the list", so a missing or
+        // broken list lets everyone in. `onerr=succeed` would refuse everyone.
+        // Automatic sign-in skips it too, and vesperd locks the child's screen instead: when it is refused, GDM and
+        // greetd never show their login screen. greetd uses one service name for automatic and typed sign-in, so
+        // GREETD_GATE refuses the typed one, in the `auth` step that automatic sign-in doesn't have. That line
+        // must not jump: pam_setcred also walks the `auth` lines, and a jump there breaks automatic sign-in.
+        // `systemd-user` starts the background services of someone already let in, and desktops need them.
+        const GATE: [&str; 5] = [
+            "account [success=4 default=ignore] pam_succeed_if.so quiet uid eq 0",
+            "account [success=3 default=ignore] pam_succeed_if.so quiet service in sddm-autologin:gdm-autologin:lightdm-autologin:greetd:omarchy-login:systemd-user",
+            "account [success=ignore default=2] pam_listfile.so item=user sense=allow file=/run/vesper/no-login onerr=fail quiet",
+            "account optional pam_echo.so Screen time is over for now. Ask a parent for more.",
+            "account requisite pam_deny.so",
+        ];
+        const GREETD_GATE: [&str; 1] = ["auth requisite pam_listfile.so item=user sense=deny file=/run/vesper/no-login onerr=succeed quiet"];
+        let (kind, gate) = if pam_file.ends_with("greetd") { ("auth", &GREETD_GATE[..]) } else { ("account", &GATE[..]) };
+        // It comes before every other line of its kind: Debian's pam_unix line skips the line after it. Above
+        // this comment, Debian's own tool keeps the gate and still updates the rest of the file.
+        let is_start = |l: &String| l.starts_with("# here are the per-package modules") || l.trim_start().trim_start_matches('-').starts_with(kind);
+        let at = lines.iter().position(is_start).unwrap_or(lines.len());
+        lines.splice(at..at, gate.iter().map(|l| format!("{l} {LOGIN_GATE_MARKER}")));
     }
     let updated = format!("{}\n", lines.join("\n"));
     if updated.trim_end() == original.trim_end() { return Ok(None); }
@@ -2621,14 +2642,22 @@ fn set_login_gate(pam_file: &Path, backup_dir: &Path, helper_bin: &Path, enable:
     Ok(Some(backup_path))
 }
 
-fn run_setup_pam(enable: bool, as_json: bool) -> Result<(), String> {
-    let helper = if Path::new("/usr/bin/vesper-pam-check").is_file() { Path::new("/usr/bin/vesper-pam-check") } else { Path::new("/usr/local/bin/vesper-pam-check") };
-    if enable && !helper.is_file() { return Err(format!("PAM helper binary not found at {}", helper.display())); }
+fn run_setup_pam(enable: bool, for_switch: bool, as_json: bool) -> Result<(), String> {
     let files = login_gate_files(Path::new("/etc/pam.d"));
     if files.is_empty() { return Err("no supported PAM account file found in /etc/pam.d".to_string()); }
+    // The gate from before the switch refused every locked child, so replacing it keeps doing that.
+    let had_old = files.iter().any(|f| std::fs::read_to_string(f).is_ok_and(|raw| raw.lines().any(is_old_login_gate)));
+    // vesperd asks again with the gate already in place once a switch is on, which ends that. So does removing it.
+    if for_switch && !had_old && (!enable || files.iter().all(|f| has_login_gate(f))) && std::fs::read_to_string(LOGIN_GATE_MODE_FILE).is_ok_and(|m| m.trim() == "old") {
+        std::fs::remove_file(LOGIN_GATE_MODE_FILE).map_err(|e| format!("failed to remove {LOGIN_GATE_MODE_FILE}: {e} (run with sudo)"))?;
+    }
+    if !for_switch || enable && had_old {
+        let mode = if for_switch { "old\n" } else if enable { "all\n" } else { "off\n" };
+        std::fs::create_dir_all("/etc/vesper").and_then(|()| std::fs::write(LOGIN_GATE_MODE_FILE, mode)).map_err(|e| format!("failed to write {LOGIN_GATE_MODE_FILE}: {e} (run with sudo)"))?;
+    }
     let mut results = Vec::new();
     for file in files {
-        let backup = set_login_gate(&file, Path::new("/var/lib/vesper/pam-backups"), helper, enable)?;
+        let backup = set_login_gate(&file, Path::new("/var/lib/vesper/pam-backups"), enable)?;
         if !as_json {
             match &backup {
                 None => println!("PAM login gate already {} in {}.", if enable { "enabled" } else { "disabled" }, file.display()),
@@ -2721,9 +2750,8 @@ mod tests {
     #[test]
     fn pam_configure_backs_up_inserts_and_removes_cleanly() {
         let base = std::env::temp_dir().join(format!("vesper-pam-test-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
-        let (pam_dir, backup_dir, helper) = (base.join("pam.d"), base.join("backups"), base.join("vesper-pam-check"));
+        let (pam_dir, backup_dir) = (base.join("pam.d"), base.join("backups"));
         std::fs::create_dir_all(&pam_dir).unwrap();
-        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::write(pam_dir.join("system-auth"), "auth required pam_unix.so\naccount required pam_unix.so\nsession optional pam_systemd.so\n").unwrap();
 
         // Fedora: both files need the gate, and they are links into another folder.
@@ -2734,12 +2762,12 @@ mod tests {
         let files = login_gate_files(&pam_dir);
         assert_eq!(files, [pam_dir.join("system-auth"), pam_dir.join("password-auth")]);
 
-        let set = |file: &Path, enable| set_login_gate(file, &backup_dir, &helper, enable).expect("set the gate");
+        let set = |file: &Path, enable| set_login_gate(file, &backup_dir, enable).expect("set the gate");
         let first_account = |s: &str| s.lines().find(|l| l.trim_start_matches('-').starts_with("account")).unwrap().to_string();
         for file in &files {
             assert!(!has_login_gate(file));
             assert!(set(file, true).expect("backup created").is_file() && has_login_gate(file));
-            assert!(first_account(&std::fs::read_to_string(file).unwrap()).contains("vesper-pam-check"));
+            assert!(first_account(&std::fs::read_to_string(file).unwrap()).contains("pam_succeed_if.so quiet uid eq 0"));
             assert!(set(file, true).is_none(), "enabling twice changes nothing");
         }
         assert!(pam_dir.join("password-auth").is_symlink() && has_login_gate(&real.join("password-auth")));
@@ -2750,21 +2778,37 @@ mod tests {
 
         // Debian and Ubuntu: `success=1` skips the next account line, so a gate right after pam_unix
         // would be skipped and every login, root included, would land on pam_deny.
-        let debian = "# local modules\naccount\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so \naccount\trequisite\t\t\tpam_deny.so\naccount\trequired\t\t\tpam_permit.so\n";
-        let gate = format!("account    required   pam_exec.so quiet stdout {} {PAM_MARKER}\n", helper.display());
-        let expected = debian.replacen("account\t[success=1", &format!("{gate}account\t[success=1"), 1);
+        let comment = "# here are the per-package modules (the \"Primary\" block)\n";
+        let debian = format!("# local modules\n{comment}account\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so \naccount\trequisite\t\t\tpam_deny.so\naccount\trequired\t\t\tpam_permit.so\n");
         let common = pam_dir.join("common-account");
-        std::fs::write(&common, debian).unwrap();
+        std::fs::write(&common, &debian).unwrap();
         assert_eq!(login_gate_files(&pam_dir), std::slice::from_ref(&common));
         set(&common, true);
-        assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
+        let gated = std::fs::read_to_string(&common).unwrap();
+        let (before, after) = gated.split_once(comment).unwrap();
+        assert_eq!(before.lines().filter(|l| l.ends_with(LOGIN_GATE_MARKER)).count(), 5);
+        assert!(!after.contains(LOGIN_GATE_MARKER));
 
-        // Enabling again repairs a gate that an older Vesper put in the skipped position.
-        std::fs::write(&common, debian.replacen("account\trequisite", &format!("{gate}account\trequisite"), 1)).unwrap();
-        assert!(set(&common, true).is_some());
-        assert_eq!(std::fs::read_to_string(&common).unwrap(), expected);
+        // The gate from before the switch is replaced, also where an even older Vesper put it.
+        for place in ["account\t[success=1", "account\trequisite"] {
+            let old = format!("account    required   pam_exec.so quiet stdout /usr/bin/vesper-pam-check # vesper-pam-gate\n{place}");
+            std::fs::write(&common, debian.replacen(place, &old, 1)).unwrap();
+            assert!(set(&common, true).is_some());
+            assert_eq!(std::fs::read_to_string(&common).unwrap(), gated);
+        }
         set(&common, false);
         assert_eq!(std::fs::read_to_string(&common).unwrap(), debian);
+
+        // Omarchy: greetd's own file refuses only a typed sign-in, before the password is asked.
+        let greetd = pam_dir.join("greetd");
+        let plain = "#%PAM-1.0\nauth required pam_securetty.so\naccount include system-login\n";
+        std::fs::write(&greetd, plain).unwrap();
+        assert_eq!(login_gate_files(&pam_dir), [common, greetd.clone()]);
+        set(&greetd, true);
+        let gated: Vec<String> = std::fs::read_to_string(&greetd).unwrap().lines().filter(|l| l.ends_with(LOGIN_GATE_MARKER)).map(str::to_string).collect();
+        assert!(gated.len() == 1 && gated[0].starts_with("auth requisite pam_listfile.so") && gated[0].contains("onerr=succeed"), "{gated:?}");
+        set(&greetd, false);
+        assert_eq!(std::fs::read_to_string(&greetd).unwrap(), plain);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3095,6 +3139,7 @@ mod tests {
                             unconfirmed_children: vec![],
                             refused_at: None,
                             refused_reason: None,
+                            login_gate: None,
                         }],
                         redirect_hub_url: None,
                     });

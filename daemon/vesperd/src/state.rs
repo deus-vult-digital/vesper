@@ -41,6 +41,7 @@ use crate::apps::{
     find_matching_rule, is_game_launcher, is_generic_game_store, is_steam_client,
     is_trackable_user_app_with_index,
 };
+use crate::login_gate;
 use crate::local_ai::{
     build_child_grant, build_child_summary, omarchy_local_ai_installed, sanitize_label, sanitize_models,
     to_public_host, validate_child_policy, validate_dns, validate_host, validate_host_key,
@@ -869,7 +870,7 @@ impl DaemonState {
             {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
                 let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
-                let _ = store.turn_off_bedtime_logout();
+                let _ = store.turn_off_bedtime_switches();
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
                 let _ = store.delete_setting(crate::hub_move::SETTING_MOVED);
                 let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);
@@ -1885,6 +1886,7 @@ impl DaemonState {
                 self.handle_upsert_web_rule(peer, &username, &domain, action, daily_limit_mins, pause_mins)
             }
             Request::SetBedtimeLogout { username, enabled } => self.handle_set_bedtime_logout(peer, username, enabled),
+            Request::SetBedtimeNoLogin { username, enabled } => self.handle_set_bedtime_no_login(peer, username, enabled),
             Request::SetFunTime { username, fun_time } => self.handle_set_fun_time(peer, username, fun_time),
             Request::RemoveWebRule { rule_id } => {
                 let removed = match self.lock_store().remove_web_rule(&rule_id) {
@@ -2207,6 +2209,19 @@ impl DaemonState {
         self.handle_get_status(peer, Some(username))
     }
 
+    fn handle_set_bedtime_no_login(&self, peer: &PeerIdentity, username: String, enabled: bool) -> Response {
+        {
+            let store = self.lock_store();
+            let child = match require_child(&store, &username) { Ok(c) => c, Err(r) => return *r };
+            if let Err(e) = store.set_bedtime_no_login(child.uid, enabled) {
+                return db_err(e);
+            }
+            let detail = format!("turned stopping {username} from signing in at bedtime {}", if enabled { "on" } else { "off" });
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "bedtime_no_login_updated", &detail);
+        }
+        self.handle_get_status(peer, Some(username))
+    }
+
     fn handle_set_fun_time(&self, peer: &PeerIdentity, username: String, fun_time: FunTime) -> Response {
         if fun_time.weekday_mins > 1440 || fun_time.weekend_mins > 1440 {
             return Response::err(ErrorCode::BadRequest, "Fun time must be between 0 and 1440 minutes a day");
@@ -2311,6 +2326,7 @@ impl DaemonState {
             local_ai,
             fun_time: store.get_fun_time(child.uid),
             bedtime_logout: store.get_bedtime_logout(child.uid),
+            bedtime_no_login: store.get_bedtime_no_login(child.uid),
         })
     }
 
@@ -5126,19 +5142,27 @@ impl DaemonState {
 
         let children = match self.lock_store().list_children() {
             Ok(list) => list,
-            Err(e) => { warn!("failed to list children on tick: {e}"); return; }
+            Err(e) => {
+                warn!("failed to list children on tick: {e}");
+                // Without its rules, Vesper refuses nobody's sign-in.
+                login_gate::write_list(&self.web_socket_path.with_file_name("no-login"), &[]);
+                return;
+            }
         };
         let (today, now_utc, now_mono) = (now_local.date_naive(), now_local.to_utc(), Instant::now());
         let today_s = today.format("%Y-%m-%d").to_string();
         self.stop_children_lingering(provider, &children, now_mono, today);
         let mut allowed_active_uids: HashSet<u32> = HashSet::new();
+        let gate_mode = login_gate::mode();
+        let all_locks = matches!(gate_mode, login_gate::Mode::AllLocks | login_gate::Mode::OldAllLocks);
+        let (mut switch_on, mut no_login) = (false, Vec::new());
 
         for child in &children {
             let maybe_session = by_uid.get(&child.uid);
             let snapshot = maybe_session.map_or_else(SessionSnapshot::default, |s| SessionSnapshot { online: true, locked: s.locked, idle: s.idle });
             self.sessions.lock().expect("sessions lock").insert(child.uid, snapshot);
 
-            let (schedules, active_secs, grants, holiday_today, bedtime_logout) = {
+            let (schedules, active_secs, grants, holiday_today, bedtime_logout, bedtime_no_login) = {
                 let store = self.lock_store();
                 let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
                 let focus = effective_focus(&store, child.uid, &now_local, holiday);
@@ -5161,10 +5185,18 @@ impl DaemonState {
                 }
                 let active = store.active_secs_on_date(child.uid, today).unwrap_or(0)
                     .saturating_add(store.other_devices_active_secs(&child.username, &self.sync.device_id, today).unwrap_or(0));
-                (schedules, active, grants, holiday, store.get_bedtime_logout(child.uid))
+                (schedules, active, grants, holiday, store.get_bedtime_logout(child.uid), store.get_bedtime_no_login(child.uid))
             };
 
             let decision = evaluate_access_with_holiday(child, &schedules, active_secs, &grants, now_local.clone(), holiday_today);
+            if child.uid < REMOTE_UID_BASE {
+                switch_on |= bedtime_no_login;
+                if all_locks && !decision.allowed
+                    || bedtime_no_login && decision.lock_reason == Some(LockReason::OutsideAllowedHours)
+                {
+                    no_login.push(child.username.as_str());
+                }
+            }
             let logs_out = bedtime_logout
                 && decision.lock_reason == Some(LockReason::OutsideAllowedHours)
                 && !self.logged_out.lock().expect("logged out lock").contains(&child.uid);
@@ -5313,6 +5345,10 @@ impl DaemonState {
             }
         }
 
+        login_gate::write_list(&self.web_socket_path.with_file_name("no-login"), &no_login);
+        if !self.dry_run {
+            login_gate::apply(gate_mode, switch_on);
+        }
         self.tick_apps(&children, &by_uid, &allowed_active_uids, proc_provider, delta_secs, today, now_local, now_mono);
     }
 

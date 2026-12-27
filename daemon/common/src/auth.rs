@@ -249,6 +249,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::RemoveWebRule { .. }
         | Request::SetFunTime { .. }
         | Request::SetBedtimeLogout { .. }
+        | Request::SetBedtimeNoLogin { .. }
         | Request::GetWebActivity { .. }
         | Request::SyncStatus
         | Request::GetSetupStatus

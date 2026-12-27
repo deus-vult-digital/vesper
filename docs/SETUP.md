@@ -162,21 +162,31 @@ Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (o
 - **Log out at bedtime (Linux, off by default)**: At bedtime the screen locks. To log a child out instead, turn on **Log … out at bedtime** in **Rules → 02 · Daily Schedule & Bedtime**. **Unsaved work is lost.**
   - The 5-minute warning tells the child when they will be logged out, and to save. Only that child's sessions end, including one that is locked or in the background.
   - It happens only at bedtime. When daily time runs out or a parent locks the child, the screen locks as before. Extra time and **No School Today** move it.
-  - If the child signs in again that night, the screen locks. The login gate below refuses the sign-in too.
+  - If the child signs in again that night, the screen locks. To refuse the sign-in too, turn on the switch below it (section 5).
   - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a backup never turns this on: after a full Hub restore, or a move to another computer, it is off for everyone until you turn it on again.
 
-## 5. Enable PAM Bedtime & Lockout Login Gate (Recommended)
+## 5. Stop Sign-Ins at Bedtime (Linux, off by default)
 
-To prevent a child from logging back into a fresh TTY or display-manager session during bedtime or after daily time expires, run the backup-protected setup:
+Turn on **Stop … signing in at bedtime** in **Rules → 02 · Daily Schedule & Bedtime**. The child's computers change their own login files within about a minute, and change them back when no child there needs it.
+
+- It is offered on Omarchy, Arch, Debian 13, Ubuntu 24.04 and Fedora 45, where real sign-ins were tested. On other systems it stays off, and the console says so.
+- **Parents, administrators and `root` can always sign in.** So a child who is an administrator on a computer is never refused there.
+- **If Vesper stops, crashes or is removed, everyone can sign in.** If it hangs, that takes about a minute, until the computer restarts it. The login programs only read a list of the children to refuse now. They run nothing of Vesper's, and without the list they refuse nobody.
+- **If the computer signs the child in automatically, Vesper locks the screen instead.** Omarchy does this each time it starts, for one account. Refusing it would leave a black screen. The parent PIN opens the lock screen as usual. If the child logs out and types their password, the sign-in is refused.
+- **To reach a parent's account on an Omarchy laptop that signs the child in**, press Ctrl+Alt+F3 and sign in there. For the desktop, then run `/usr/share/omarchy/default/splash/login-session`. Ctrl+Alt+F1 goes back to the child's screen. Omarchy's own login screen offers only one account.
+- On GNOME, a child can still unlock a screen that was already locked. Vesper locks it again within about two minutes. A refused sign-in shows no reason on GNOME's or Omarchy's login screen.
+- Laptops on 0.18.17 or older, and tablets, only lock the screen. Restoring a full Hub backup, or moving the Hub to another computer, turns the switch off for everyone.
+- A copy of each changed login file is kept in `/var/lib/vesper/pam-backups/`.
+
+To refuse a child whenever they are locked, also when daily time runs out, run this on the computer itself. It works on other systems too, where it is untested:
 
 ```bash
 sudo vesperctl setup pam --enable
 ```
 
-- On Fedora, changes both `system-auth` and `password-auth`, which together cover text and desktop logins.
-- Automatically backs up your PAM file to `/var/lib/vesper/pam-backups/` before inserting `account required pam_exec.so quiet stdout` pointing to `/usr/bin/vesper-pam-check` (or `/usr/local/bin/vesper-pam-check` on source/tarball installs) before the other `account` lines. Uninstalling Vesper removes the line first.
-- `vesper-pam-check` **never** blocks `root` or unmanaged/admin accounts.
-- Roll back anytime with `sudo vesperctl setup pam --disable`.
+`sudo vesperctl setup pam --disable` takes the check out and keeps it out on that computer, whatever the switches say.
+
+If you ran `--enable` on 0.18.17 or older, it keeps refusing every locked child after the update, until you turn on a switch for a child on that computer. From then on only the switches count, so turning them off removes the check.
 
 ## 6. Hardening Checklist
 
