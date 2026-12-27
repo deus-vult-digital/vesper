@@ -971,6 +971,21 @@ Item {
       overlay.destroy()
     }
 
+    function test_covers_wait_until_the_monitors_are_known() {
+      Quickshell.screens = [{ name: "one" }, { name: "two" }]
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false }) } }) })
+      findChild(overlay, "overlayWindow").screen = { name: "one" }
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      var covers = Array.from(overlay.resources).find(item => item.count === 2 && item.objectAt(0).objectName === "cover")
+      compare(covers.objectAt(1).shown, false)
+      findChild(overlay, "answerTimer").triggered()
+      compare(covers.objectAt(1).shown, true, "no answer")
+      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
+      compare(covers.objectAt(1).shown, false, "several real monitors")
+      overlay.destroy()
+    }
+
     function test_the_helper_waits_for_the_lock_and_never_stays() {
       var overlay = lockedOverlay(["one", "two"])
       var timer = findChild(overlay, "proveTimer")

@@ -73,7 +73,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; readsWithoutInputs = 0; deskWatch.running = held }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; deskWatch.running = held }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -300,7 +300,15 @@ Item {
     }
   }
 
-  // The form is on one monitor. Unless several are real, every other output gets a plain cover.
+  // The form is on one monitor. Unless several are real, every other output gets a plain cover. How many are real is
+  // known after the first answer, so the covers wait for it, but not for long.
+  property bool answerLate: false
+  Timer {
+    objectName: "answerTimer"
+    interval: 5000
+    running: root.held && root.desk === null
+    onTriggered: root.answerLate = true
+  }
   Variants {
     model: Quickshell.screens
     Ui.OverlayWindow {
@@ -308,7 +316,8 @@ Item {
       required property var modelData
       objectName: "cover"
       screen: modelData
-      shown: root.held && !root.severalMonitors && (modelData.name !== root.formScreen || !overlayWindow.backingWindowVisible)
+      shown: root.held && (root.desk !== null || root.answerLate) && !root.severalMonitors
+        && (modelData.name !== root.formScreen || !overlayWindow.backingWindowVisible)
       shownKeyboardFocus: WlrKeyboardFocus.Exclusive
       Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-cover"
 
