@@ -11,6 +11,46 @@ use tokio::sync::Semaphore;
 
 pub const DISCOVERY_UDP_PORT: u16 = 8481;
 
+/// What `program` printed, or `None` when it is missing or fails.
+async fn output_of(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(program).args(args).output().await.ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn is_hub(answer: &Value) -> bool {
+    answer.get("vesper_hub").and_then(Value::as_bool) == Some(true)
+}
+
+fn hub_name(answer: &Value, fallback: &str) -> String {
+    answer.get("device_name").and_then(Value::as_str).unwrap_or(fallback).to_string()
+}
+
+async fn ask_hub(base: &str, timeout_secs: u64) -> Option<Value> {
+    crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), timeout_secs).await.ok().filter(is_hub)
+}
+
+/// Runs the probes, at most `limit` at once, and returns the Hubs they found in the same order.
+async fn probe_all<F>(probes: impl Iterator<Item = F>, limit: usize) -> Vec<(String, String)>
+where
+    F: Future<Output = Option<(String, String)>> + Send + 'static,
+{
+    let sem = Arc::new(Semaphore::new(limit));
+    let tasks: Vec<_> = probes
+        .map(|probe| {
+            let sem = Arc::clone(&sem);
+            tokio::spawn(async move {
+                let _permit = sem.acquire().await.ok()?;
+                probe.await
+            })
+        })
+        .collect();
+    let mut found = Vec::new();
+    for task in tasks {
+        found.extend(task.await.ok().flatten());
+    }
+    found
+}
+
 pub async fn discover_lan_hubs_udp() -> Vec<(String, String)> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return Vec::new();
@@ -42,17 +82,12 @@ pub async fn discover_lan_hubs_udp() -> Vec<(String, String)> {
         match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
             Ok(Ok((len, _))) => {
                 if let Ok(val) = serde_json::from_slice::<Value>(&buf[..len])
-                    && val.get("vesper_hub").and_then(Value::as_bool) == Some(true)
+                    && is_hub(&val)
                     && let Some(url) = val.get("hub_url").and_then(Value::as_str)
                     && (url.starts_with("http://") || url.starts_with("https://"))
                     && seen.insert(url.to_string())
                 {
-                    let name = val
-                        .get("device_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Vesper Hub")
-                        .to_string();
-                    out.push((url.to_string(), name));
+                    out.push((url.to_string(), hub_name(&val, "Vesper Hub")));
                 }
             }
             _ => break,
@@ -68,29 +103,15 @@ fn is_rfc1918_lan(ip: Ipv4Addr) -> bool {
 
 fn is_ignored_lan_iface(iface: &str) -> bool {
     iface == "lo"
-        || iface.starts_with("tailscale")
-        || iface.starts_with("docker")
-        || iface.starts_with("br-")
-        || iface.starts_with("virbr")
-        || iface.starts_with("veth")
-        || iface.starts_with("cni")
-        || iface.starts_with("podman")
-        || iface.starts_with("wg")
+        || ["tailscale", "docker", "br-", "virbr", "veth", "cni", "podman", "wg"].iter().any(|prefix| iface.starts_with(prefix))
 }
 
 /// Returns `(local_ip, optional_broadcast_ip)` for each global RFC1918 LAN interface.
 async fn local_lan_ipv4_subnets() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
-    let Ok(output) = Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "scope", "global"])
-        .output()
-        .await
-    else {
+    let Some(output) = output_of("ip", &["-4", "-o", "addr", "show", "scope", "global"]).await else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&output);
     let mut out = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -122,10 +143,8 @@ pub async fn discover_lan_hubs_tcp(port: u16) -> Vec<(String, String)> {
 
     // Pass 1: Fast probe of active ARP/neighbor table entries (~100ms).
     let mut neigh_ips = Vec::new();
-    if let Ok(output) = Command::new("ip").args(["-4", "neigh", "show"]).output().await
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(output) = output_of("ip", &["-4", "neigh", "show"]).await {
+        let text = String::from_utf8_lossy(&output);
         for line in text.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             let Some(ip_s) = cols.first() else { continue };
@@ -176,118 +195,81 @@ pub async fn discover_lan_hubs_tcp(port: u16) -> Vec<(String, String)> {
 }
 
 async fn probe_lan_tcp_candidates(ips: &[Ipv4Addr], port: u16) -> Vec<(String, String)> {
-    if ips.is_empty() {
-        return Vec::new();
-    }
-    let sem = Arc::new(Semaphore::new(64));
-    let mut handles = Vec::with_capacity(ips.len());
-    for &ip in ips {
-        let permit_sem = Arc::clone(&sem);
-        handles.push(tokio::spawn(async move {
-            let _permit = permit_sem.acquire().await.ok()?;
-            let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-            let stream = tokio::time::timeout(Duration::from_millis(220), TcpStream::connect(addr))
-                .await
-                .ok()?
-                .ok()?;
-            drop(stream);
-            let base = format!("http://{ip}:{port}");
-            let info = crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 2)
-                .await
-                .ok()?;
-            if info.get("vesper_hub").and_then(Value::as_bool) == Some(true) {
-                let name = info
-                    .get("device_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Vesper Hub")
-                    .to_string();
-                Some((base, name))
-            } else {
-                None
-            }
-        }));
-    }
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for h in handles {
-        if let Ok(Some((url, name))) = h.await
-            && seen.insert(url.clone())
-        {
-            out.push((url, name));
-        }
-    }
-    out
+    let probes = ips.iter().copied().map(|ip| async move {
+        let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+        drop(tokio::time::timeout(Duration::from_millis(220), TcpStream::connect(addr)).await.ok()?.ok()?);
+        let base = format!("http://{ip}:{port}");
+        let answer = ask_hub(&base, 2).await?;
+        Some((base, hub_name(&answer, "Vesper Hub")))
+    });
+    probe_all(probes, 64).await
+}
+
+/// Online Tailscale computers to ask, at most 64.
+fn online_tailscale_hosts(status: &Value) -> Vec<String> {
+    let peers = status.get("Peer").and_then(Value::as_object);
+    peers
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| peer.get("Online").and_then(Value::as_bool) == Some(true))
+        .filter_map(|peer| peer.get("DNSName")?.as_str())
+        .map(|dns| dns.trim().trim_end_matches('.').to_string())
+        .filter(|host| !host.is_empty())
+        .take(64)
+        .collect()
 }
 
 pub async fn discover_tailscale_hubs() -> Vec<(String, String)> {
-    let Ok(output) = Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
-        return Vec::new();
-    };
-    let Some(peers) = val.get("Peer").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut candidates = Vec::new();
-    for peer in peers.values() {
-        if peer.get("Online").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if let Some(dns) = peer.get("DNSName").and_then(Value::as_str) {
-            let host = dns.trim().trim_end_matches('.');
-            if !host.is_empty() {
-                candidates.push(host.to_string());
+    let status = output_of("tailscale", &["status", "--json"]).await.and_then(|out| serde_json::from_slice::<Value>(&out).ok());
+    let hosts = status.map(|status| online_tailscale_hosts(&status)).unwrap_or_default();
+    let probes = hosts.into_iter().map(|host| async move {
+        for base in [format!("https://{host}:8443"), format!("https://{host}")] {
+            if let Some(answer) = ask_hub(&base, 3).await {
+                let url = answer.get("hub_url").and_then(Value::as_str).filter(|u| u.starts_with("https://")).unwrap_or(&base);
+                return Some((url.to_string(), hub_name(&answer, &host)));
             }
         }
-        if candidates.len() >= 64 {
-            break;
-        }
-    }
+        None
+    });
+    probe_all(probes, 8).await
+}
 
-    let sem = Arc::new(Semaphore::new(8));
-    let mut tasks = Vec::with_capacity(candidates.len());
-    for host in candidates {
-        let sem = Arc::clone(&sem);
-        tasks.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return None;
-            };
-            for base in [format!("https://{host}:8443"), format!("https://{host}")] {
-                if let Ok(info) =
-                    crate::http_client::http_get_json::<Value>(&format!("{base}/api/pair/hub"), 3).await
-                    && info.get("vesper_hub").and_then(Value::as_bool) == Some(true)
-                {
-                    let name = info
-                        .get("device_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&host)
-                        .to_string();
-                    let hub_url = info
-                        .get("hub_url")
-                        .and_then(Value::as_str)
-                        .filter(|u| u.starts_with("https://"))
-                        .unwrap_or(&base)
-                        .to_string();
-                    return Some((hub_url, name));
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn finds_only_hubs_among_the_computers_on_the_network() {
+        let answer = |ip: &str| match ip {
+            "127.0.0.2" => r#"{"vesper_hub":true,"device_name":"Den"}"#,
+            "127.0.0.3" => r#"{"vesper_hub":true}"#,
+            "127.0.0.4" => r#"{"vesper_hub":false,"device_name":"Kid's laptop"}"#,
+            _ => "a printer",
+        };
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = answer(&sock.local_addr().unwrap().ip().to_string());
+                let _ = sock.read(&mut [0; 1024]).await;
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
-            None
-        }));
+        });
+        let ips: Vec<Ipv4Addr> = (2..=5).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
+        let hub = |ip: &str, name: &str| (format!("http://{ip}:{port}"), name.to_string());
+        assert_eq!(probe_lan_tcp_candidates(&ips, port).await, [hub("127.0.0.2", "Den"), hub("127.0.0.3", "Vesper Hub")]);
     }
 
-    let mut found = Vec::new();
-    for task in tasks {
-        if let Ok(Some(item)) = task.await {
-            found.push(item);
-        }
+    #[test]
+    fn asks_only_tailscale_computers_that_are_online() {
+        let status = serde_json::json!({ "Peer": {
+            "a": { "DNSName": "hub.example.ts.net.", "Online": true },
+            "b": { "DNSName": "laptop.example.ts.net.", "Online": false },
+            "c": { "DNSName": "", "Online": true },
+            "d": { "Online": true },
+        } });
+        assert_eq!(online_tailscale_hosts(&status), ["hub.example.ts.net"]);
+        assert!(online_tailscale_hosts(&serde_json::json!({ "Peer": null })).is_empty());
     }
-    found
 }
