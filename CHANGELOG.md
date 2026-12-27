@@ -6,6 +6,8 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Hub names from the network (`vesperd`, `vesperctl`)**: `vesperctl login` and `vesperctl setup pair-code` printed names and addresses from other devices on the home network as they came. A device could use that to change what the terminal shows. Vesper now removes control characters from names, and ignores addresses that contain them.
+- **The Omarchy bar on an old Hub's own computer (`vesperd`, `vesperctl`, `Panel.qml`, `Service.qml`)**: after a move it said "All good" and showed the numbers from before it. It now says where the Hub moved. **Sign In** opens a terminal with the code to allow on the new Hub, as `vesperctl login` does. **Open the Old Hub** leads to **Take Charge Again** and **Erase This Old Hub**, also after you sign in and while the new Hub is off. When you take charge again, the bar goes back to this computer by itself.
+- **An open bar panel on a new Hub (`Service.qml`)**: it went on offering **Set Up as Primary Guardian** after a Hub moved to the computer. It now notices that the computer has an owner.
 
 ## [0.18.17] — 2026-12-28
 

@@ -38,11 +38,17 @@ if [[ "${1:-}" == vesper:* ]]; then
   exit "$code"
 fi
 
+cmd=(vesperctl console-url)
+# The tray opens this computer's own old Hub, also for a parent who is signed in to the new one.
+if [[ "${1:-}" == --local ]]; then
+  cmd=(vesperctl --local console-url)
+  shift
+fi
+
 route="${1:-}"
 route="${route#\#}"
 route="${route#/}"
 
-cmd=(vesperctl console-url)
 if [[ -n "$route" && "$route" =~ ^[A-Za-z0-9/_-]{1,96}$ ]]; then
   cmd+=(--route "$route")
 fi

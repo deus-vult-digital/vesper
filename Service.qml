@@ -75,6 +75,9 @@ Item {
   property var localAiHost: Model.parseLocalAiHost("")
   readonly property bool localAiHostBusy: aiHostProc.running
 
+  // Where this computer's Hub moved, also once this parent is signed in to the new one.
+  property string hubMovedTo: ""
+
   signal statusUpdated(var nextState)
   signal requestSent(bool ok, string message)
   signal pinUnlockFinished(bool ok, string message)
@@ -128,10 +131,25 @@ Item {
     statusProc.running = true
   }
 
+  // This account signed in to another Hub, or out of it.
+  function followHub() {
+    root.refreshSetup()
+    root.reconnectBackoffMs = 120
+    watchProc.running = false
+  }
+
   // Returns whether the answer is about this account, rather than a reason to ask the Hub.
   function checkAccount(answer) {
     const wasLocal = root.childHere || !root.accountChecked
-    if (!answer.errorMessage) root.childHere = answer.managed && !Model.isParentView(answer)
+    if (!answer.errorMessage) {
+      root.childHere = answer.managed && !Model.isParentView(answer)
+      // A parent took charge again here, so this account no longer belongs with the other Hub.
+      if (root.hubMovedTo !== "" && answer.managed) {
+        logoutProc.command = ctlArgs(["logout"])
+        logoutProc.running = true
+      }
+      root.hubMovedTo = answer.movedTo
+    }
     root.accountChecked = true
     if (root.childHere !== wasLocal && watchProc.running) {
       root.reconnectBackoffMs = 120
@@ -173,6 +191,22 @@ Item {
     openProc.usedFallback = false
     openProc.command = safeRoute ? ["env", "vesper-console", safeRoute] : ["env", "vesper-console"]
     openProc.running = true
+    return true
+  }
+
+  function openOldHub() {
+    if (openProc.running) return false
+    openProc.fallbackUrl = ""
+    openProc.command = ["env", "vesper-console", "--local", "overview"]
+    openProc.running = true
+    return true
+  }
+
+  // Signing in shows a code to compare, so it runs in a terminal.
+  function signInToHub() {
+    if (signInProc.running) return false
+    signInProc.command = ["omarchy-launch-floating-terminal-with-presentation", "vesperctl login"]
+    signInProc.running = true
     return true
   }
 
@@ -538,7 +572,9 @@ Item {
         let wasBlocked = root.familyState && root.familyState.managed && !root.familyState.allowed
         if (root.pluginSourceDir !== "") diskManifestFile.reread()
         if (next.errorMessage) { root.statusFailed(next); return }
+        const hubChanged = root.accountKnown && next.remoteHub !== root.familyState.remoteHub
         root.familyState = next
+        if (hubChanged) root.followHub()
         root.statusUpdated(next)
         if (Model.isParentView(next)) {
           next.pendingRequestItems.forEach(root.notifyRequest)
@@ -796,6 +832,9 @@ Item {
       }
     }
   }
+
+  Process { id: signInProc; objectName: "signInProc"; onExited: root.refresh() }
+  Process { id: logoutProc; objectName: "logoutProc"; onExited: root.refresh() } // The terminal above may still be open.
 
   // runningChanged, unlike exited, also fires when notify-send can't start.
   Process { id: notifyProc; objectName: "notifyProc"; onRunningChanged: root.showNextToast() }

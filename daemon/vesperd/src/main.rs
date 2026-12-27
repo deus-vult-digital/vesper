@@ -3893,6 +3893,11 @@ mod tests {
         state.lock_store().set_setting(crate::hub_move::SETTING_MOVED, &moved.to_string()).unwrap();
         assert!(state.stopped().is_some());
         assert!(matches!(state.handle_request(&tray, Request::TrayRunning { version: "0.18.14".into() }), Response::Ok { .. }), "and which tray runs");
+        let moved_to = |peer| match state.handle_request(peer, Request::GetStatus { username: None }) {
+            Response::Ok { data: ResponseData::Status { moved_to, .. } } => moved_to,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((moved_to(&admin).as_deref(), moved_to(&tray)), (Some("new-hub"), None), "only parents hear where it went");
         assert!((0..20).all(|_| { state.handle_request(&tray, Request::LockScreenShown); signed_in(&state, &sess, 30) }), "the lock screen keeps it");
 
         // Sleep doesn't count: a tick longer than vesperd's longest adds nothing.

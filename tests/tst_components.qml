@@ -726,6 +726,65 @@ Item {
       svc.destroy()
     }
 
+    function test_the_old_hubs_own_tray_after_a_move() {
+      var kids = [{ child: { username: "alex", display_name: "Alex" }, access: { allowed: true, daily_limit_secs: 3600, remaining_secs: 600 }, online: true }]
+      var charge = { managed: true, is_admin: true, caller_is_child: false, children: kids }
+      var moved = Object.assign({ moved_to: "study-pc", local_ai_wanted: true, pending_requests: [{ id: "8a2f74fa-8679-4dff-8579-34b18201be6e", username: "alex", status: "pending", requested_mins: 15 }] }, charge)
+      var there = Object.assign({}, charge, { remote_hub: true })
+      var svc = create("Service.qml")
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      var access = findChild(svc, "signInProc"), logout = findChild(svc, "logoutProc"), watch = findChild(svc, "watchProc")
+      var section = findChild(panel, "movedSection"), signIn = findChild(panel, "signInToHubBtn"), openOld = findChild(panel, "openOldHubBtn")
+      var shows = (text) => itemsWhere(panel, item => item.visible && item.text === text).length > 0
+      var poll = (local, hub) => { svc.refresh(); answer(svc, local); answer(svc, hub) }
+
+      answerAll(svc, charge)
+      svc.setupState = Object.assign({}, svc.setupState, { loaded: true, ownerClaimed: true, pinConfigured: true, childCount: 1 })
+      verify(!section.visible && shows("Alex") && shows("admin.openDashboard"))
+
+      // Moved, and this parent is not signed in to the new Hub: nothing old, and nothing that would be refused.
+      poll(moved, moved)
+      verify(section.visible && signIn.visible && openOld.visible && shows("moved.subtitle"))
+      for (const old of ["Alex", "+15m", "parent.approve", "admin.openDashboard", "admin.pauseDinner"]) verify(!shows(old), old)
+      compare(itemsWhere(panel, item => item.slotSize !== undefined)[0].tooltipText, "tooltip.moved")
+      verify(!findChild(svc, "aiHostProc").running, "a model isn't shared with the old Hub")
+      signIn.clicked()
+      compare(access.command, ["omarchy-launch-floating-terminal-with-presentation", "vesperctl login"])
+
+      // Signed in, with the terminal still open: the new Hub's household, its events, and still a way to the old Hub.
+      watch.running = true
+      poll(moved, there)
+      verify(!watch.running, "it listens to the new Hub from now on")
+      verify(shows("Alex") && shows("admin.openDashboard") && !signIn.visible && openOld.visible && !shows("moved.section"))
+      poll(moved, null)
+      verify(openOld.visible, "the new Hub is off, which is when it is needed")
+      openOld.clicked()
+      compare(findChild(svc, "openProc").command, ["env", "vesper-console", "--local", "overview"])
+
+      // Erased: the sign-in stays. Taken charge of again: it goes.
+      svc.refresh(); answer(svc, { managed: false, is_admin: true, children: [] })
+      verify(!logout.running && !section.visible)
+      answer(svc, there)
+      poll(moved, there)
+      svc.refresh(); answer(svc, charge)
+      verify(logout.running && !section.visible)
+      compare(asked(logout), ["--json", "logout"])
+
+      // The shell starts while the new Hub is off, so nothing is known about the household.
+      var fresh = create("Service.qml")
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": fresh }) })
+      var late = create("Panel.qml", { bar: fakeBar })
+      answer(fresh, moved)
+      answer(fresh, null)
+      verify(findChild(late, "openOldHubBtn").visible && !findChild(late, "signInToHubBtn").visible)
+      late.destroy()
+      fresh.destroy()
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
+
     function test_an_event_during_a_poll_polls_again() {
       var svc = create("Service.qml")
       var statusProc = findChild(svc, "statusProc")

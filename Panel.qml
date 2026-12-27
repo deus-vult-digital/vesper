@@ -238,6 +238,7 @@ Ui.Panel {
     if (opened) return ""
     if (!famState.daemonReachable) return strings.t("tooltip.offline")
     if (isParentView) {
+      if (famState.movedTo !== "") return strings.t("tooltip.moved").arg(famState.movedTo)
       if (famState.pendingRequests > 0) return pendingLabel()
       if (needsShellReload) return strings.t("tooltip.reloadShell").arg(famService.targetReloadVersion)
       if (hasUpstreamUpdate) return updateSummary.tooltipText
@@ -357,6 +358,7 @@ Ui.Panel {
               text: {
                 if (!root.famState.daemonReachable) return strings.t("status.offline")
                 if (root.isParentView) {
+                  if (root.famState.movedTo !== "") return strings.t("moved.subtitle").arg(root.famState.movedTo)
                   if (root.famState.pendingRequests > 0) return root.pendingLabel()
                   if (root.setupState.loaded && !root.setupState.ownerClaimed) return strings.t("admin.onboardingReady")
                   if (root.famState.activeCount > 0) return strings.t("parent.allGoodActive").arg(Commons.I18n.formatNumber(root.famState.activeCount))
@@ -934,7 +936,7 @@ Ui.Panel {
 
         // Guardian console & onboarding (parent/admin sessions only; hidden from kids)
         Section {
-          visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView
+          visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView && root.famState.movedTo === ""
 
           SectionHeader {
             text: (root.setupState.loaded && !root.setupState.ownerClaimed) ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
@@ -1044,6 +1046,34 @@ Ui.Panel {
           }
 
           BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
+        }
+
+        // This computer was the Hub. After signing in to the new one, and while that one is off, the old one can
+        // still be opened: to take charge again or to erase it.
+        Section {
+          objectName: "movedSection"
+          visible: root.famService !== null && root.famService.hubMovedTo !== ""
+
+          SectionHeader { visible: root.famState.movedTo !== ""; text: strings.t("moved.section") }
+          BodyLabel {
+            visible: root.famState.movedTo !== ""
+            opacity: 0.76
+            text: strings.t("moved.hint").arg(root.famState.movedTo)
+          }
+          ActionBtn {
+            objectName: "signInToHubBtn"
+            visible: root.famState.movedTo !== ""
+            width: parent.width
+            active: true
+            text: strings.t("moved.signIn").arg(root.famState.movedTo)
+            onClicked: { if (root.famService.signInToHub()) root.close() }
+          }
+          ActionBtn {
+            objectName: "openOldHubBtn"
+            width: parent.width
+            text: strings.t("moved.openOld")
+            onClicked: { if (root.famService.openOldHub()) root.close() }
+          }
         }
 
         // Footer actions (kid view: Parent unlock button only when locked; parent view: clean Refresh button)

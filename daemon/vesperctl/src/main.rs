@@ -1923,7 +1923,10 @@ fn format_status_update_lines(
 fn print_human(data: &ResponseData) {
     match data {
         ResponseData::Pong { version, uptime_secs } => println!("vesperd {version} (uptime {uptime_secs}s)"),
-        ResponseData::Status { managed, daemon_version, client_version, remote_hub, children, release, .. } => {
+        ResponseData::Status { managed, daemon_version, client_version, remote_hub, moved_to, children, release, .. } => {
+            if let Some(computer) = moved_to {
+                println!("Your Hub moved to {}. What follows is from before the move. To manage Vesper from here, run: vesperctl login", computer.escape_debug());
+            }
             if !managed || children.is_empty() {
                 println!("No managed child accounts.");
             } else {
@@ -3118,6 +3121,7 @@ mod tests {
             daemon_version: Some("0.15.2".into()),
             client_version: None,
             remote_hub: false,
+            moved_to: None,
             children: vec![],
             pending_requests: vec![],
             release: Some(Box::new(VesperReleaseInfo {

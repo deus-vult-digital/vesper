@@ -2108,6 +2108,9 @@ pub enum ResponseData {
         client_version: Option<String>,
         #[serde(default)]
         remote_hub: bool,
+        /// The computer this Hub moved to. Only parents hear it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
         children: Vec<ChildStatus>,
         #[serde(default)]
         pending_requests: Vec<TimeRequest>,
