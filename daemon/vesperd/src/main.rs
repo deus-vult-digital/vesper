@@ -1,4 +1,5 @@
 mod apps;
+mod firewall;
 mod hub_move;
 mod hub_receive;
 mod local_ai;

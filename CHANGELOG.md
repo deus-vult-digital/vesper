@@ -146,6 +146,12 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
 - **Signing in a parent's computer over Tailscale (`vesperctl login`, `vesperd`)**: the 6-digit code now also covers the Hub's Tailscale name. Update both the Hub and that computer first: if only one is updated, the codes differ, so don't click **Allow**. Computers already signed in stay signed in, and home Wi-Fi works as before.
 - **Usage reports (`vesperd`)**: the Hub ignores impossible times from a device, and keeps at most 500 websites without a limit per child and day. Websites with a limit always count.
 
+### Added
+- **A child's laptop joins over home Wi-Fi without commands on the Hub (`vesperd`, `web/app.js`)**: **Turn On Home Wi-Fi** is now next to the install command, and also lets your home network through the Hub's `ufw` firewall. Someone still accepts on the laptop.
+  - Only addresses in private home networks get in, and only to Vesper's port and the one that finds the Hub. Turning Home Wi-Fi off or changing the port removes the rules Vesper added, and no others.
+  - If the firewall already keeps home Wi-Fi out, **Setup** says so and offers **Let Home Wi-Fi In**.
+  - Rules you typed earlier (`sudo ufw allow 8480/tcp`) keep working, but let in every address, not only your home network. To narrow them, run `sudo ufw delete allow 8480/tcp && sudo ufw delete allow 8481/udp`, then click **Let Home Wi-Fi In**.
+
 ### Changed
 - **Two laptops with the same name**: if two laptops set up before v0.18.2 share a hostname, one of them stops syncing after the update. **Setup** shows which computer it is and how to pair it again. It keeps enforcing its last limits meanwhile.
 
@@ -155,6 +161,8 @@ Update the Hub first, then the children's laptops and parents' own computers. Ol
 - **Pairing a laptop (`vesperd`)**: **Accept & Connect** works after a parent clicks **Claim** a second time.
 - **Phone alerts (`vesperd`)**: wrong PIN tries on a child's laptop send at most one alert per child in ten minutes. It names the child. **Activity** shows which computer it was.
 - **Missed alerts (`vesperd`)**: an alert still arrives when the alert service is slow or a lot happens at once.
+- **Hub import (`vesperd`)**: an imported Hub uses its own Home Wi-Fi setting and port at once. It used to wait for a restart. If another program has that port, the Hub stays on its own and says so in the audit log.
+- **Home Wi-Fi port (`vesperd`)**: Vesper refuses a port that another program uses. It used to save the port and then not work.
 
 ## [0.18.7] — 2026-12-27
 

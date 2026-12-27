@@ -15,7 +15,7 @@ use vesper_common::crypto::{open_hub_migration, seal_hub_migration};
 use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
-    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo,
+    ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
     LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
@@ -23,6 +23,13 @@ use vesper_common::protocol::{
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, has_login_gate, login_gate_files};
 
 const PAM_MARKER: &str = "# vesper-pam-gate";
+
+fn lan_problem_text(problem: LanProblem) -> &'static str {
+    match problem {
+        LanProblem::Firewall => "Home Wi-Fi:     this computer's firewall keeps phones and laptops out. To let your home network in, run: vesperctl setup lan --enable",
+        LanProblem::PortInUse => "Home Wi-Fi:     another program uses this port. Choose another one with: vesperctl setup lan --enable --port <port>",
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientConfig {
@@ -2082,6 +2089,7 @@ fn print_human(data: &ResponseData) {
             println!("PAM login gate: {}", if s.pam.installed { format!("enabled ({})", s.pam.target_file.as_deref().unwrap_or("/etc/pam.d")) } else { "not enabled (run `sudo vesperctl setup pam --enable`)".into() });
             let lan_str = if s.web_access.lan_enabled { if s.web_access.lan_urls.is_empty() { "enabled".into() } else { s.web_access.lan_urls.join(", ") } } else { "disabled (loopback only)".into() };
             println!("Enrolled kids:  {}\nLocal console:  {} (LAN: {lan_str})\nTailscale:      installed={} running={} serve_active={}", s.child_count, s.web_access.local_url, s.tailscale.installed, s.tailscale.running, s.tailscale.serve_active);
+            if let Some(problem) = s.web_access.lan_problem { println!("{}", lan_problem_text(problem)); }
             if let Some(url) = &s.tailscale.serve_url { println!("Parent PWA URL: {url}"); }
             if !s.candidate_accounts.is_empty() {
                 println!("Candidate Linux accounts:");

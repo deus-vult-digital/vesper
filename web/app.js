@@ -512,6 +512,42 @@
     }
   }
 
+  async function setHomeWifi(enabled, port) {
+    if (state.busyWifi) return;
+    state.busyWifi = true;
+    renderCurrentTab();
+    await act("POST", "/api/setup/lan", { enabled, port }, (res) =>
+      !enabled ? "Home Wi-Fi is off. Only this computer can open Vesper here"
+        : res.data?.payload?.web_access?.lan_problem ? "Home Wi-Fi is on, but other devices can't reach this computer yet" : "Home Wi-Fi is on",
+      { refresh: false });
+    await refreshOverview();
+    state.busyWifi = false;
+    renderCurrentTab();
+  }
+
+  /** What keeps a computer on home Wi-Fi from finding this Hub, with the button that fixes it. */
+  function homeWifiHelp(setup) {
+    const wifi = setup.web_access || {};
+    const say = (text, ...actions) => el("div", { class: "home-wifi mb-10" },
+      el("div", { class: "kid-sub" }, text), el("div", { class: "btn-row mt-8" }, ...actions));
+    const access = (label) => btn(label, "sm", () => navigate("settings/access"));
+    if (!wifi.lan_enabled) {
+      const why = setup.tailscale?.serve_active
+        ? "Computers on your Tailscale appear by themselves. For one that only uses home Wi-Fi, turn on Home Wi-Fi."
+        : "Turn on Home Wi-Fi so the computer can find this Hub.";
+      return setup.pin_configured
+        ? say(why, btn(state.busyWifi ? "Turning On…" : "Turn On Home Wi-Fi", setup.tailscale?.serve_active ? "sm" : "hot sm", () => setHomeWifi(true, wifi.local_port), { disabled: state.busyWifi }))
+        : say(`${why} It needs a Parent PIN first.`, access("Set a Parent PIN"));
+    }
+    if (wifi.lan_problem === "firewall") {
+      return say("This computer's firewall keeps phones and laptops on home Wi-Fi out.", btn(state.busyWifi ? "Letting It In…" : "Let Home Wi-Fi In", "hot sm", () => setHomeWifi(true, wifi.local_port), { disabled: state.busyWifi }));
+    }
+    if (wifi.lan_problem === "port_in_use") {
+      return say(`Another program on this computer uses port ${wifi.local_port}, so Home Wi-Fi doesn't work. Choose another port.`, access("Change the Port"));
+    }
+    return null;
+  }
+
   function setupProgress(setup) {
     const ownerDone = Boolean(setup && setup.owner && setup.owner.username);
     const tsDone = Boolean(setup && setup.tailscale && setup.tailscale.serve_active);
@@ -1095,9 +1131,9 @@
     if (unclaimed.length > 0) {
       showToast(`Found ${unclaimed.length} unclaimed computer${unclaimed.length === 1 ? "" : "s"} — click Claim!`);
     } else if (!lanOn && tsOn) {
-      showToast("None found yet — Tailscale discovery is ON; enable Home Wi-Fi (LAN) below if the kid's PC isn't on Tailscale");
+      showToast("None found yet — Tailscale discovery is ON; turn on Home Wi-Fi below if the kid's PC isn't on Tailscale");
     } else if (!lanOn && !tsOn) {
-      showToast("Enable Tailscale Serve or Home Wi-Fi (LAN) first so kid PCs can find this Hub");
+      showToast("Turn on Home Wi-Fi or Tailscale first so kid PCs can find this Hub");
     } else {
       showToast("Scanned — waiting for an unclaimed kid's PC to announce");
     }
@@ -1397,7 +1433,8 @@
           makePill(tsOn ? "ok" : "", tsOn ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
           makePill(lanOn ? "ok" : "warn", lanOn ? "Home Wi-Fi Discovery: ON" : "Home Wi-Fi Discovery: OFF"),
           btn("Configure in Setup →", "sm ml-auto", () => navigate("settings/access"))
-        )
+        ),
+        homeWifiHelp(setup)
       ));
     }
     const needsCoreSetup = !prog.ownerDone || !prog.pinDone || (!prog.tsDone && !setup.web_access?.lan_enabled);
@@ -3396,7 +3433,7 @@
     const out = [];
     const setup = state.overview.setup || { tailscale: {}, candidate_accounts: [] };
     const ts = setup.tailscale || {}, owner = setup.owner || null, kids = state.overview.children || [];
-    const webAccess = setup.web_access || { local_port: 8480, local_url: "http://127.0.0.1:8480", lan_enabled: false, lan_urls: [], ufw_active: false };
+    const webAccess = setup.web_access || { local_port: 8480, local_url: "http://127.0.0.1:8480", lan_enabled: false, lan_urls: [] };
     const pwaUrl = ts.serve_url || (webAccess.lan_enabled && webAccess.lan_urls?.[0]) || window.location.origin;
 
     const collapsibleCard = (key, eyebrowLead, eyebrowRest, title, summaryRight, defaultOpen, ...bodyNodes) => {
@@ -3486,14 +3523,7 @@
           makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),
           makePill(webAccess.lan_enabled ? "ok" : "warn", webAccess.lan_enabled ? "Home Wi-Fi Discovery: ON" : "Home Wi-Fi Discovery: OFF")
         ),
-        !webAccess.lan_enabled ? el("div", { class: "kid-sub mb-8" },
-          ts.serve_active
-            ? "Tip: Kid PCs on your Tailscale appear automatically. For non-Tailscale PCs on Home Wi-Fi, enable Home Wi-Fi (LAN) under "
-            : "Enable Tailscale Serve or Home Wi-Fi (LAN) under ",
-          el("button", { type: "button", class: "inline-link", onClick: () => navigate("settings/access") }, "Access & Security"),
-          "."
-        ) : null,
-        webAccess.ufw_active ? codeLine(`sudo ufw allow ${webAccess.local_port || 8480}/tcp && sudo ufw allow 8481/udp`, "UFW LAN discovery command copied", "Copy UFW (Home Wi-Fi)", "mb-10") : null,
+        homeWifiHelp(setup),
         unclaimed.length === 0
           ? el("div", { class: "empty", style: "margin:6px 0;" }, "Waiting for an unclaimed Vesper computer on Tailscale or Home Wi-Fi…")
           : el("div", null, ...unclaimed.map((u) => renderUnclaimedRow(u, renderSettings))),
@@ -3627,11 +3657,11 @@
           el("div", { class: "btn-row gap-6" },
             lanPort,
             btn(webAccess.lan_enabled ? "Disable LAN" : "Enable LAN", webAccess.lan_enabled ? "danger sm" : "hot sm", () =>
-              act("POST", "/api/setup/lan", { enabled: !webAccess.lan_enabled, port: Number(lanPort.value) || 8480 },
-                !webAccess.lan_enabled ? "Home Wi-Fi (LAN) enabled" : "LAN disabled (loopback only)")),
+              setHomeWifi(!webAccess.lan_enabled, Number(lanPort.value) || 8480), { disabled: state.busyWifi }),
             state.overview.auth_mode === "cookie" ? btn("Sign Out", "sm", () => act("POST", "/api/auth/logout", {}, null, { refresh: false, onSuccess: signedOut })) : null
           )
-        )
+        ),
+        webAccess.lan_problem === "firewall" ? homeWifiHelp(setup) : null
       ),
       el("div", { class: "divider" },
         el("div", { class: "card-head", style: "margin-bottom:6px;" },

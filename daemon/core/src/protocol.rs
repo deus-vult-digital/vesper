@@ -1536,8 +1536,18 @@ pub struct WebAccessStatus {
     pub lan_enabled: bool,
     #[serde(default)]
     pub lan_urls: Vec<String>,
-    #[serde(default)]
-    pub ufw_active: bool,
+    /// Why Home Wi-Fi doesn't work although it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_problem: Option<LanProblem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanProblem {
+    /// This computer's firewall keeps home networks out.
+    Firewall,
+    /// Another program uses the port.
+    PortInUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

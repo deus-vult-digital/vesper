@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use vesper_common::protocol::{
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
-    TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus,
+    TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus, LanProblem,
     WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -128,7 +129,8 @@ pub fn synthetic_remote_uid(username: &str) -> u32 {
 /// Home Wi-Fi access and the console's port, as saved.
 fn web_binding_of(store: &Store) -> (bool, u16) {
     let get = |key| store.get_setting(key).ok().flatten();
-    (get(SETTING_WEB_LAN_ENABLED).as_deref() == Some("true"), get(SETTING_WEB_LOCAL_PORT).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT))
+    let port = get(SETTING_WEB_LOCAL_PORT).and_then(|p| p.parse().ok()).filter(|&p| p >= 1024 || p == 80);
+    (get(SETTING_WEB_LAN_ENABLED).as_deref() == Some("true"), port.unwrap_or(DEFAULT_LOCAL_WEB_PORT))
 }
 
 /// Limits apply by user number, and another computer gives the same number to somebody else. Children with an
@@ -265,6 +267,8 @@ pub struct DaemonState {
     linger_retry: Mutex<HashMap<u32, Instant>>,
     /// The day each child's turning off was last written to the audit log, which takes one entry a day.
     linger_logged: Mutex<HashMap<u32, chrono::NaiveDate>>,
+    /// Another program has the Home Wi-Fi port.
+    pub lan_port_taken: AtomicBool,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
@@ -356,15 +360,7 @@ impl DaemonState {
         let (events, _) = broadcast::channel(256);
         let (alerts, _) = broadcast::channel(256);
         let initial_theme = load_active_omarchy_theme(None);
-        let initial_lan = store.get_setting(SETTING_WEB_LAN_ENABLED).ok().flatten().is_some_and(|v| v == "true");
-        let initial_port = store
-            .get_setting(SETTING_WEB_LOCAL_PORT)
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<u16>().ok())
-            .filter(|&p| p >= 1024 || p == 80)
-            .unwrap_or(DEFAULT_LOCAL_WEB_PORT);
-        let (tcp_web_reload, _) = watch::channel((initial_lan, initial_port));
+        let (tcp_web_reload, _) = watch::channel(web_binding_of(&store));
         let (pair_wakeup, _) = watch::channel(0u64);
         let (spoke_sync_wakeup, _) = watch::channel(0u64);
         let (release_wakeup, _) = watch::channel(0u64);
@@ -401,6 +397,7 @@ impl DaemonState {
             account_name: username_for_uid,
             linger_retry: Mutex::new(HashMap::new()),
             linger_logged: Mutex::new(HashMap::new()),
+            lan_port_taken: AtomicBool::new(false),
             remote_sessions: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
@@ -748,13 +745,15 @@ impl DaemonState {
         db.map_or_else(|| std::env::temp_dir().join(format!("vesper-incoming-{}.db", self.sync.device_id)), |p| p.with_file_name("incoming-hub.db"))
     }
 
-    /// Holds the old Hub's key and opens the console port that its settings name, without saving either.
+    /// Holds the old Hub's key and opens the console port that its settings name, also in the firewall, without
+    /// saving either.
     pub fn answer_with(&self, tls: HubTls, copy: &Store, home_wifi: bool) -> Result<crate::hub_move::NewAddress, String> {
         let (lan_on, port) = web_binding_of(copy);
         let mut to = crate::hub_move::NewAddress { lan_url: String::new(), tailscale_url: probe_tailscale(&self.web_socket_path).serve_url.unwrap_or_default() };
         if (lan_on || home_wifi) && let Some(ip) = self.lan_address() {
             to.lan_url = format!("http://{ip}:{port}");
             self.tcp_web_reload.send_replace((true, port));
+            self.open_firewall("move", port);
         }
         if to.lan_url.is_empty() && to.tailscale_url.is_empty() {
             return Err("this computer has no address that the old Hub and your devices can reach".into());
@@ -765,8 +764,19 @@ impl DaemonState {
 
     pub fn stop_answering_as_old_hub(&self) {
         *self.hub_tls.lock().expect("hub tls lock") = None;
-        let binding = web_binding_of(&self.lock_store());
-        self.tcp_web_reload.send_replace(binding);
+        self.apply_web_binding("move", self.tcp_web_binding());
+    }
+
+    /// Moves the console and Vesper's firewall rules from the old port to the saved one.
+    fn apply_web_binding(&self, actor: &str, (old_lan, old_port): (bool, u16)) {
+        let (lan_on, port) = web_binding_of(&self.lock_store());
+        self.tcp_web_reload.send_replace((lan_on, port));
+        if old_lan && (!lan_on || port != old_port) {
+            self.close_firewall(actor, old_port);
+        }
+        if lan_on {
+            self.open_firewall(actor, port);
+        }
     }
 
     fn lan_address(&self) -> Option<String> {
@@ -792,6 +802,7 @@ impl DaemonState {
         if self.sync.role == SyncRole::Spoke {
             return Err("cannot restore a Hub snapshot onto a machine pinned to --sync-role spoke".to_string());
         }
+        let old_binding = web_binding_of(&self.lock_store());
         const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
         if bytes.len() < SQLITE_MAGIC.len() || &bytes[..16] != SQLITE_MAGIC {
             return Err("uploaded file is not a valid SQLite database".to_string());
@@ -840,7 +851,14 @@ impl DaemonState {
                 );
             }
             use_accounts_here(&mut store).map_err(failed)?;
-            let (lan_on, port) = web_binding_of(&store);
+            let (lan_on, mut port) = web_binding_of(&store);
+            // Stay where the console works, and say why there. It doesn't undo the restore. After a move, the old Hub
+            // has checked the address already.
+            if moved.is_none() && port != old_binding.1 && !port_is_free(port) {
+                store.set_setting(SETTING_WEB_LOCAL_PORT, &old_binding.1.to_string()).map_err(failed)?;
+                let _ = store.append_audit(AuditSeverity::Warn, actor, "web_port_kept", &format!("the imported Hub used port {port}, but another program has it here, so Vesper stays on port {}", old_binding.1));
+                port = old_binding.1;
+            }
             let lan_url = self.lan_address().filter(|_| lan_on).map(|ip| format!("http://{ip}:{port}"));
             let tailscale_url = probe_tailscale(&self.web_socket_path).serve_url;
             let mut live = self.lock_store();
@@ -864,7 +882,7 @@ impl DaemonState {
         let _ = std::fs::remove_file(&ready);
         res?;
 
-        self.use_new_database();
+        self.use_new_database(actor, old_binding);
         if moved.is_none() && self.restored_at().is_some() {
             self.alert_parents("hub_snapshot_restored", "Vesper was restored from a backup. Open it to check which devices it allows.");
         }
@@ -891,6 +909,7 @@ impl DaemonState {
     /// Leaves this computer as if Vesper was just installed. One that stays a Hub keeps its owner and PIN, because
     /// a Hub without an owner lets in everyone on the tailnet.
     pub(crate) fn start_over(&self, actor: &str) -> Result<(), String> {
+        let old_binding = web_binding_of(&self.lock_store());
         let empty = std::env::temp_dir().join(format!("vesper-empty-{}.db", uuid::Uuid::new_v4()));
         let res = (|| {
             let store = Store::open_in_memory()?;
@@ -908,19 +927,18 @@ impl DaemonState {
         })();
         let _ = std::fs::remove_file(&empty);
         res.map_err(|e| format!("failed to erase this Hub: {e}"))?;
-        self.use_new_database();
+        self.use_new_database(actor, old_binding);
         self.wake_pair_loop();
         Ok(())
     }
 
     /// Drops what this process remembers from the database it had before.
-    fn use_new_database(&self) {
+    fn use_new_database(&self, actor: &str, old_binding: (bool, u16)) {
         // The backup carries the old Hub's key, which its laptops expect here.
         *self.hub_tls.lock().expect("hub tls lock") = None;
         self.clear_all_web_sessions();
         self.web_tickets.lock().expect("web tickets lock").clear();
-        let binding = web_binding_of(&self.lock_store());
-        self.tcp_web_reload.send_replace(binding);
+        self.apply_web_binding(actor, old_binding);
         self.sync_web_policies();
         self.sync_remote_authorized_keys();
     }
@@ -1237,12 +1255,19 @@ impl DaemonState {
         if lan_urls.is_empty() && self.dry_run && lan_enabled {
             lan_urls.push(format!("http://127.0.0.1:{local_port}"));
         }
+        let lan_problem = if !lan_enabled {
+            None
+        } else if self.lan_port_taken.load(Ordering::Relaxed) {
+            Some(LanProblem::PortInUse)
+        } else {
+            crate::firewall::blocks_home_wifi(local_port).then_some(LanProblem::Firewall)
+        };
         WebAccessStatus {
             local_port,
             local_url: format!("http://127.0.0.1:{local_port}"),
             lan_enabled,
             lan_urls,
-            ufw_active: probe_ufw_active(),
+            lan_problem,
         }
     }
 
@@ -4356,11 +4381,38 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Only a Hub needs to be reached by other computers. If another program has the port, opening it would
+    /// let home networks into that program instead.
+    fn open_firewall(&self, actor: &str, port: u16) {
+        if self.effective_sync_role() != SyncRole::Spoke && port_is_free(port) {
+            self.audit_firewall(actor, port, "firewall_opened", "let home networks through the firewall to", crate::firewall::open(port));
+        }
+    }
+
+    fn close_firewall(&self, actor: &str, port: u16) {
+        self.audit_firewall(actor, port, "firewall_closed", "removed Vesper's firewall rules for", crate::firewall::close(port));
+    }
+
+    fn audit_firewall(&self, actor: &str, port: u16, action: &str, what: &str, done: Result<usize, String>) {
+        let (severity, action, detail) = match done {
+            Ok(0) => return,
+            Ok(n) => (AuditSeverity::Info, action, format!("{what} port {port} ({n} rules)")),
+            Err(e) => {
+                warn!("firewall change for port {port} failed: {e}");
+                (AuditSeverity::Warn, "firewall_failed", format!("could not change the firewall for port {port}: {e}"))
+            }
+        };
+        let _ = self.lock_store().append_audit(severity, actor, action, &detail);
+    }
+
     fn handle_set_lan_web(&self, peer: &PeerIdentity, enabled: bool, port_opt: Option<u16>) -> Response {
-        let (_, cur_port) = self.tcp_web_binding();
-        let next_port = port_opt.unwrap_or(cur_port);
+        let old_binding = self.tcp_web_binding();
+        let next_port = port_opt.unwrap_or(old_binding.1);
         if next_port < 1024 && next_port != 80 {
             return Response::err(ErrorCode::BadRequest, "LAN port must be 80 or between 1024 and 65535");
+        }
+        if next_port != old_binding.1 && !port_is_free(next_port) {
+            return Response::err(ErrorCode::BadRequest, format!("Port {next_port} is used by another program on this computer. Choose another one."));
         }
         {
             let store = self.lock_store();
@@ -4376,7 +4428,7 @@ impl DaemonState {
                 &format!("{} Home Wi-Fi (LAN) web console on port {next_port}", if enabled { "enabled" } else { "disabled" }),
             );
         }
-        self.tcp_web_reload.send_replace((enabled, next_port));
+        self.apply_web_binding(&peer.username, old_binding);
         Response::ok(ResponseData::SetupStatus(Box::new(self.build_setup_status_for(Some(&peer.username)))))
     }
 
@@ -5718,8 +5770,13 @@ fn probe_lan_ipv4_addrs() -> Vec<String> {
     out
 }
 
-fn probe_ufw_active() -> bool {
-    std::fs::read_to_string("/etc/ufw/ufw.conf")
-        .ok()
-        .is_some_and(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes")))
+/// Whether this Hub has the port or could have it. Uses the console's own socket options, so its own listener doesn't count.
+fn port_is_free(port: u16) -> bool {
+    let bind = || {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.set_reuseport(true)?;
+        socket.bind((Ipv4Addr::UNSPECIFIED, port).into())
+    };
+    bind().is_ok()
 }

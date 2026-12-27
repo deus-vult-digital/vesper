@@ -1,15 +1,12 @@
 //! `vesperctl setup hub`: asks a new Hub's only question, the Parent PIN, then prints the address to open.
 //! Runs in the terminal that installs the Hub, so no setup link or code exists that someone else could use.
 
-use crate::{read_secret_from_stdin, send_request_local};
+use crate::{lan_problem_text, read_secret_from_stdin, send_request_local};
 use std::io::IsTerminal;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use vesper_common::protocol::{HubMove, Request, Response, ResponseData, SetupStatus};
-
-/// Private home networks. A firewall rule never opens the Hub to any other address.
-const HOME_NETWORKS: [&str; 3] = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"];
 
 pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, https_port: u16) -> Result<(), String> {
     if !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
@@ -66,10 +63,8 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     }
 
     status = send(socket, Request::SetLanWeb { enabled: true, port: None }).await?;
-    if status.web_access.ufw_active
-        && let Err(e) = open_firewall(status.web_access.local_port)
-    {
-        eprintln!("{e}");
+    if let Some(problem) = status.web_access.lan_problem {
+        eprintln!("{}", lan_problem_text(problem));
     }
     let urls = status.web_access.lan_urls.join("\n  ");
     println!("\nYour Vesper Hub is ready. On a phone or computer on your home Wi-Fi, open:\n\n  {urls}\n\nSign in with your Parent PIN.");
@@ -86,9 +81,6 @@ async fn move_here(socket: &Path, status: &SetupStatus, https_port: u16) -> Resu
     // The old Hub checks that it can reach this computer. Not opened earlier, because a Hub without an owner
     // lets in everyone on the tailnet.
     let served = status.tailscale.running && !status.tailscale.serve_active && serve(&status.tailscale.web_socket, https_port).is_ok();
-    if hub_key.is_some() && status.web_access.ufw_active {
-        open_firewall(hub_url.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(status.web_access.local_port)).map_err(nothing)?;
-    }
     let mut reply = send_request_local(socket, &Request::ReceiveHub { hub_url, hub_key, proof }).await;
     println!("A parent allowed it. Moving...");
     loop {
@@ -157,19 +149,6 @@ fn serve(web_socket: &str, https_port: u16) -> Result<(), String> {
         .status()
         .map_err(|e| e.to_string())?;
     if status.success() { Ok(()) } else { Err("its message is above".to_string()) }
-}
-
-fn open_firewall(port: u16) -> Result<(), String> {
-    for network in HOME_NETWORKS {
-        for (port, proto) in [(port, "tcp"), (8481, "udp")] {
-            let rule = format!("allow proto {proto} from {network} to any port {port}");
-            let out = Command::new("ufw").args(rule.split(' ')).output().map_err(|e| format!("failed to run ufw: {e}"))?;
-            if !out.status.success() {
-                return Err(format!("the firewall still blocks home Wi-Fi: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn capitalize(s: &str) -> String {

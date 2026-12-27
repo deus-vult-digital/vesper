@@ -186,6 +186,12 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 - Keep `/var/lib/vesper` (`0700 root:root`), `/run/vesper/web.sock` (`0600 root:root`), and `/etc/vesper/vesperd.env` (`0600 root:root`).
 - Turn on phone alerts for time requests, repeated wrong PINs and the optional weekly summary in **Setup → 06 · Alerts**. See [Phone alerts](#phone-alerts).
 
+### Firewall
+
+While Home Wi-Fi is on, a Hub with `ufw` adds rules for its own port (8480/tcp) and for finding the Hub (8481/udp), from 192.168.0.0/16, 10.0.0.0/8 and 172.16.0.0/12 only. They carry the comment `Vesper Home Wi-Fi`. Turning Home Wi-Fi off or changing the port removes them. Vesper never removes a rule without that comment, so rules you typed yourself, or that v0.18.6 or v0.18.7 added when it installed the Hub, stay until you delete them. Each change is in the audit log.
+
+If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a port below 1024. Before you uninstall Vesper, turn Home Wi-Fi off to remove the rules.
+
 ### Phone alerts
 
 Open Vesper on your phone over Tailscale, go to **Setup → 06 · Alerts**, tap **Get Alerts on This Phone** and allow notifications. On an iPhone or iPad, first add Vesper to the Home Screen from Safari's Share menu and open it from there. Alerts can't have an Approve button on iPhones, so tapping one opens the request.
@@ -220,7 +226,7 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    - Finish pairing either by clicking **Accept & Connect** directly on the kid's PC or by entering the 6-digit code on your Hub.
    - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
 3. **Automatic Child Creation**: On approval, Vesper creates the child account on **both** the Hub (remote-only child accounts do not need to exist in the Hub's `/etc/passwd`) and the kid's Spoke, and begins syncing policies immediately. Any additional unenrolled users on a paired Spoke appear with a 1-click **+ Enroll** button.
-4. *(Home Wi-Fi with `ufw` on the Hub)*: Enable **Home Wi-Fi (LAN)** in **Setup → 03 · Access & Security** and run `sudo ufw allow 8480/tcp && sudo ufw allow 8481/udp` on the **Hub** only; kid machines connect outbound and need zero inbound firewall rules.
+4. *(Home Wi-Fi)*: Click **Turn On Home Wi-Fi** above the list of computers. It needs a Parent PIN. If the Hub's `ufw` firewall is on, Vesper lets your home network through it. See [Firewall](#firewall). Kids' computers need no firewall rules.
 5. *(Home Wi-Fi)*: The laptop's sync with the Hub is encrypted. The Hub makes its own key, the laptop receives it during pairing, and it connects only to a Hub that has it. Moving the Hub with `vesperctl hub export` moves the key too.
 6. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
 7. Manage or unpair machines anytime:
@@ -256,7 +262,7 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 The installer asks for a Parent PIN and prints the address to open on your phone:
 
 - **Tailscale**, when the server is signed in to it. The parent whose account it is signed in with is let in without a password, so don't sign a child's device in with that account. The first time, Tailscale may print a link to turn on HTTPS and wait until you click it.
-- **Home Wi-Fi**, when Tailscale isn't running. You sign in with the PIN. If `ufw` is on, the installer opens ports 8480/tcp and 8481/udp to private home networks only. A phone's browser isn't encrypted on Home Wi-Fi, so prefer Tailscale.
+- **Home Wi-Fi**, when Tailscale isn't running. You sign in with the PIN. If `ufw` is on, Vesper lets [private home networks only](#firewall) through it. A phone's browser isn't encrypted on Home Wi-Fi, so prefer Tailscale.
 
 If the installer stops before the Hub has an owner, run `sudo vesperctl setup hub` to finish. It refuses to run on a Hub that already has one. To add Tailscale later, run `vesperctl setup tailscale`.
 

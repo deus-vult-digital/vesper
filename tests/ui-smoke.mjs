@@ -90,7 +90,7 @@ function buildFixture() {
       pin_configured: true,
       child_count: 5,
       tailscale: { installed: true, running: true, serve_active: true, serve_port: 8443, serve_url: 'https://hub.family.ts.net:8443', dns_name: 'hub.family.ts.net' },
-      web_access: { local_port: 8480, local_url: 'http://127.0.0.1:8480', lan_enabled: true, lan_urls: ['http://192.168.1.40:8480'], ufw_active: false },
+      web_access: { local_port: 8480, local_url: 'http://127.0.0.1:8480', lan_enabled: true, lan_urls: ['http://192.168.1.40:8480'] },
       candidate_accounts: [],
       co_guardians: ['sam@example.com'],
       reward_presets: [{ label: 'Chores', minutes: 30 }, { label: 'Reading', minutes: 30 }],
@@ -1400,6 +1400,22 @@ async function main() {
     assert.match(pairingText.sync_token, /^vsk_mock_setup_key_/);
     assert.match(tablet, /adb shell dpm set-device-owner dev\.deusvult\.vesper\/\.dpc\.VesperAdminReceiver/);
     await submit('#sec-settings-computers', 'Hide Manual 1-Line Command');
+    // Home Wi-Fi that a laptop can't use yet comes with the button that fixes it.
+    const wifi = overview.setup.web_access, turnOn = ['POST /api/setup/lan', { enabled: true, port: 8480 }];
+    for (const [changes, text, label, request] of [
+      [{ lan_enabled: false }, 'For one that only uses home Wi-Fi', 'Turn On Home Wi-Fi', turnOn],
+      [{ lan_enabled: true, lan_problem: 'firewall' }, 'firewall keeps phones and laptops', 'Let Home Wi-Fi In', turnOn],
+      [{ lan_problem: 'port_in_use' }, 'Another program on this computer uses port 8480', 'Change the Port'],
+    ]) {
+      Object.assign(wifi, changes);
+      await cdp.eval(`document.getElementById('refreshBtn').click()`);
+      await cdp.waitFor(`() => document.querySelector('#sec-settings-computers .home-wifi')?.textContent.includes(${JSON.stringify(text)})`);
+      if (request) assert.deepEqual(await submit('#sec-settings-computers', label), [request]);
+      else await cdp.eval(`if (!Array.from(document.querySelectorAll('.home-wifi button')).some((b) => b.textContent === '${label}')) throw new Error('no button')`);
+    }
+    delete wifi.lan_problem;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => !document.querySelector('.home-wifi'));
     for (const [scope, label, confirm, request] of [
       ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
       ['#sec-settings-computers', 'Rotate Sync Token', 'Confirm Rotate Token', ['POST /api/sync/rotate-token', {}]],

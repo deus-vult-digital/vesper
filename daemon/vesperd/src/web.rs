@@ -199,7 +199,9 @@ pub async fn serve_tcp_web(state: Arc<DaemonState>, config: Arc<WebConfig>) {
     loop {
         let (lan_enabled, port) = *reload_rx.borrow_and_update();
         let local_ok = local.set(Ipv4Addr::LOCALHOST, Some(port));
-        let bound = lan.set(Ipv4Addr::UNSPECIFIED, lan_enabled.then_some(port)) && local_ok;
+        let lan_ok = lan.set(Ipv4Addr::UNSPECIFIED, lan_enabled.then_some(port));
+        state.lan_port_taken.store(!lan_ok, std::sync::atomic::Ordering::Relaxed);
+        let bound = lan_ok && local_ok;
         loop {
             let accepted = tokio::select! {
                 accepted = local.accept() => accepted,

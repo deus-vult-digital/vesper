@@ -1156,6 +1156,28 @@ test('uninstalling Vesper removes the login gate first', () => {
   for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
 });
 
+/** Saves rules the way `ufw` does. `systemd-run` runs it here directly, as there is no systemd. */
+const FAKE_UFW = `#!/usr/bin/env python3
+import os, sys
+path, args = '/etc/ufw/user.rules', sys.argv[1:]
+if os.path.exists('/etc/ufw/broken'): sys.exit('ERROR: broken')
+delete = args[0] == 'delete'
+_, _, proto, _, net, _, _, _, port, *rest = args[delete:]
+rule = f'### tuple ### allow {proto} {port} 0.0.0.0/0 any {net} in'
+rules = [r for r in open(path).read().splitlines() if not (r + ' ').startswith(rule + ' ')]
+if not delete: rules.append(rule + (f' comment={rest[1].encode().hex()}' if rest else ''))
+open(path, 'w').write(''.join(r + chr(10) for r in rules))
+`;
+function addFirewall(machine, rules = []) {
+  const etc = path.join(machine.dir, 'etc/ufw');
+  fs.mkdirSync(etc, { recursive: true });
+  fs.writeFileSync(path.join(etc, 'ufw.conf'), 'ENABLED=yes\n');
+  fs.writeFileSync(path.join(etc, 'user.rules'), rules.map((x) => `${x}\n`).join(''));
+  fs.writeFileSync(path.join(machine.dir, 'bin/ufw'), FAKE_UFW, { mode: 0o755 });
+  fs.writeFileSync(path.join(machine.dir, 'bin/systemd-run'), '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n', { mode: 0o755 });
+  return () => fs.readFileSync(path.join(etc, 'user.rules'), 'utf8').trim().split('\n').filter(Boolean);
+}
+
 const FAKE_TAILSCALE = `#!/bin/sh
 on=/var/lib/serve-on
 case "$*" in
@@ -1179,9 +1201,7 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
   const state = () => { const s = fresh.json('pat', ['setup', 'status']); return { owner: s.owner?.display_name, pin: s.pin_configured, lan: s.web_access.lan_enabled, login: s.owner?.tailscale_login, guardians: s.co_guardians }; };
 
   await start('new-hub');
-  fs.mkdirSync(path.join(fresh.dir, 'etc/ufw'), { recursive: true });
-  fs.writeFileSync(path.join(fresh.dir, 'etc/ufw/ufw.conf'), 'ENABLED=yes\n');
-  fs.writeFileSync(path.join(fresh.dir, 'bin/ufw'), '#!/bin/sh\necho "$*" >> /var/lib/ufw.log\n', { mode: 0o755 });
+  const firewall = addFirewall(fresh);
   const untouched = state();
   assert.equal(untouched.owner, undefined);
   for (const u of ['alex', 'pat']) fresh.refused(u, ['setup', 'hub'], /sudo vesperctl setup hub/);
@@ -1194,9 +1214,8 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
   assert.equal(wifi.code, 0, wifi.err);
   assert.ok(wifi.out.includes(HUB_URL), wifi.out);
   await until('the new Hub on Home Wi-Fi', async () => (await request('POST', `${HUB_URL}/api/auth/login`, { body: { pin: PIN } })).status === 200);
-  const rules = fs.readFileSync(path.join(fresh.dir, 'lib/ufw.log'), 'utf8').trim().split('\n');
-  assert.equal(rules.length, 6);
-  for (const r of rules) assert.match(r, /^allow proto (tcp|udp) from (192\.168\.0\.0\/16|10\.0\.0\.0\/8|172\.16\.0\.0\/12) to any port (8480|8481)$/);
+  assert.equal(firewall().length, 6, 'its firewall lets home Wi-Fi in');
+  assert.doesNotMatch(wifi.err, /firewall/);
   const claimed = state();
   assert.deepEqual([claimed.owner, claimed.guardians], ['Pat', []]);
   fs.writeFileSync(path.join(fresh.dir, 'bin/tailscale'), FAKE_TAILSCALE, { mode: 0o755 });
@@ -1222,6 +1241,69 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
   assert.equal(unattended.code, 0, unattended.err);
   assert.match(unattended.out, /as robin@example\.com, open:\s+https:\/\/new-hub[\s\S]*No Parent PIN is set/);
   assert.deepEqual([state().login, state().pin, state().lan], ['robin@example.com', false, false]);
+});
+
+test('turning on Home Wi-Fi opens the firewall to home networks only, and turning it off closes it', async () => {
+  if (hub.daemon.exitCode === null) await hub.stop(); // It has the same port. The test above stops it, but is skipped for older Hubs.
+  fresh?.daemon.kill('SIGKILL');
+  fresh?.keeper.kill('SIGKILL');
+  fresh = new Machine('firewall-hub', [['pat', 3000, true], ['alex', 3001]], defaultBin, ['--headless']);
+  await fresh.start();
+  const mine = ['### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in', '### tuple ### allow tcp 8480 0.0.0.0/0 any 10.0.0.0/8 in'];
+  const firewall = addFirewall(fresh, mine);
+  const added = () => firewall().filter((x) => !mine.includes(x));
+  const problem = () => fresh.json('pat', ['setup', 'status']).web_access.lan_problem;
+  fresh.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat']);
+  fresh.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
+
+  fresh.refused('alex', ['setup', 'lan', '--enable'], /parent|admin|allowed|permission/i);
+  assert.deepEqual(firewall(), mine, 'a child cannot open it');
+
+  fresh.ctl('pat', ['setup', 'lan', '--enable']);
+  const tag = `comment=${Buffer.from('Vesper Home Wi-Fi').toString('hex')}`;
+  const rule = (proto, port, net) => `### tuple ### allow ${proto} ${port} 0.0.0.0/0 any ${net} in ${tag}`;
+  const nets = ['192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12'];
+  const all = (port) => nets.flatMap((n) => [rule('tcp', port, n), rule('udp', 8481, n)]).sort();
+  assert.deepEqual(added().sort(), all(8480).filter((x) => x !== rule('tcp', 8480, '10.0.0.0/8')), 'and a rule the parent already has stays theirs');
+  assert.equal(problem(), undefined);
+  fresh.ctl('pat', ['setup', 'lan', '--enable', '--port', '8490']);
+  assert.deepEqual(added().sort(), all(8490).sort(), 'the rules move with the port');
+
+  // A parent's own block wins, and Vesper says so instead of removing it.
+  const rulesFile = path.join(fresh.dir, 'etc/ufw/user.rules');
+  fs.writeFileSync(rulesFile, `### tuple ### deny tcp 8490 0.0.0.0/0 any 0.0.0.0/0 in\n${firewall().join('\n')}\n`);
+  assert.equal(problem(), 'firewall');
+  assert.match(fresh.ctl('pat', ['setup', 'lan', '--enable']), /firewall keeps phones and laptops out/);
+  assert.match(firewall()[0], /deny/);
+  fs.writeFileSync(rulesFile, `${firewall().slice(1).join('\n')}\n`);
+
+  const pass = path.join(fresh.dir, 'home/pat/pass');
+  fs.writeFileSync(pass, 'correct horse battery\n', { mode: 0o600 });
+  fs.chownSync(pass, 3000, 3000);
+  fresh.ctl('pat', ['hub', 'export', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass']);
+  fresh.ctl('pat', ['setup', 'lan', '--disable', '--port', '8480']);
+  assert.deepEqual(firewall(), mine, 'only the rules Vesper added are removed');
+
+  // Another program has the port: Vesper opens nothing for it.
+  const other = http.createServer((_, res) => res.end('another program'));
+  await new Promise((resolve) => other.listen(8490, '0.0.0.0', resolve));
+  try {
+    fresh.refused('pat', ['setup', 'lan', '--enable', '--port', '8490'], /another program/);
+    fresh.ctl('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass']);
+    assert.equal(fresh.json('pat', ['setup', 'status']).web_access.local_port, 8480, 'an import stays on a port that works');
+    assert.ok(!firewall().some((x) => x.includes('8490')));
+    assert.match(fresh.ctl('pat', ['audit', '--limit', '20']), /used port 8490, but another program has it/);
+  } finally { other.closeAllConnections(); await new Promise((resolve) => other.close(resolve)); }
+  fresh.ctl('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass']);
+  assert.deepEqual(added().sort(), all(8490).sort(), 'an import opens the port it brings');
+  assert.equal(problem(), undefined);
+
+  fs.writeFileSync(path.join(fresh.dir, 'etc/ufw/broken'), '');
+  fresh.ctl('pat', ['setup', 'lan', '--enable', '--port', '8492']);
+  assert.equal(problem(), 'firewall');
+  const audit = fresh.json('pat', ['audit', '--limit', '50']).entries.filter((e) => e.action.startsWith('firewall_'));
+  assert.ok(audit.some((e) => e.action === 'firewall_opened' && e.actor === 'pat') && audit.some((e) => e.action === 'firewall_closed'), JSON.stringify(audit));
+  assert.ok(audit.some((e) => e.action === 'firewall_failed'), JSON.stringify(audit));
 });
 
 // --- Moving the Hub -----------------------------------------------------------------------------
@@ -1280,9 +1362,12 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   // Sam's tray listens for requests all the time.
   const listen = (seen = { out: '' }) => { const p = spawn(...laptop.wrap('sam', ['vesperctl', 'watch'])); p.stdout.on('data', (d) => { seen.out += d; }); return Object.assign(seen, { p }); };
   const listening = listen();
+  // Its firewall opens before the old Hub checks that it can reach it.
+  const firewall = addFirewall(next);
   const moving = move();
   const { request_id } = await asked(moving);
   assert.equal(listening.p.exitCode, null);
+  assert.deepEqual(firewall(), [], 'not before a parent allows the move');
   const wrong = await api(`/api/moves/${request_id}`, { approve: true }, parent);
   assert.equal(wrong.status, 403, wrong.text);
   assert.equal((await api(`/api/moves/${request_id}`, { approve: true, pin: '000000' }, parent)).status, 401);
@@ -1290,6 +1375,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.equal(allowed.status, 200, allowed.text);
   assert.equal(await moving.done, 0, `${moving.out}\n${fs.readFileSync(`${next.dir}/vesperd.log`, 'utf8').slice(-3000)}`);
   assert.match(moving.out, /This computer is your Vesper Hub now/);
+  assert.equal(firewall().filter((x) => /^### tuple ### allow (tcp 8480|udp 8481) .* in comment=/.test(x)).length, 6, firewall().join('\n'));
 
   assert.match(moving.out, /Limits now also apply to these accounts on this computer[^\n]*: leo/);
   old.refused('pat', ['schedule', 'set', 'alex', '--weekday', '600'], /moved to another computer/);
@@ -1421,8 +1507,11 @@ esac
   tailscale('touch /run/ts-off');
   const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
   assert.match(files(), /key_der/);
+  const oldFirewall = addFirewall(old, firewall());
+  assert.equal(oldFirewall().length, 6);
   assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);
   assert.ok(old.run('root', ['test', '-e', '/run/ts-off']).code === 0, 'the Tailscale address is closed');
+  assert.deepEqual(oldFirewall(), [], 'and the firewall');
   assert.doesNotMatch(files(), /key_der|parent_pin_hash|hub_moved_to|\balex\b/, "the family's data and the Hub's key are gone");
   assert.ok(!old.json('pat', ['setup', 'status']).owner);
   assert.equal(old.json('pat', ['sync', 'status']).role, 'standalone');
