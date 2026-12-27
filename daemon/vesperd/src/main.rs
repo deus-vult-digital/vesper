@@ -3817,6 +3817,13 @@ mod tests {
         }
         assert!((0..5).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }));
 
+        // A Hub that moved away still counts the lock screen of a child on its own computer.
+        let (state, sess) = blocked();
+        let moved = serde_json::json!({ "computer": "new-hub", "lan_url": "", "tailscale_url": "", "request_id": "", "nonce_hash": "", "term": { "signed": "", "key": "", "sig": "" } });
+        state.lock_store().set_setting(crate::hub_move::SETTING_MOVED, &moved.to_string()).unwrap();
+        assert!(state.stopped().is_some());
+        assert!((0..20).all(|_| { state.handle_request(&tray, Request::LockScreenShown); signed_in(&state, &sess, 30) }), "the lock screen keeps it");
+
         // Sleep doesn't count: a tick longer than vesperd's longest adds nothing.
         let (state, sess) = blocked();
         assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
