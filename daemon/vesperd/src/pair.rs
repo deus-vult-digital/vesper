@@ -598,6 +598,24 @@ pub fn spawn_hub_udp_responder(state: Arc<DaemonState>) {
     });
 }
 
+/// Opens the grant that a Hub sealed with this computer's code, and starts syncing with that Hub.
+fn join_hub(state: &DaemonState, nonce: &str, code: &str, sealed: &SealedGrant) -> bool {
+    let grant = match open_pairing_grant(nonce, code, sealed) {
+        Ok(grant) => grant,
+        Err(e) => {
+            warn!("rejected invalid pairing grant: {e}");
+            return false;
+        }
+    };
+    info!(hub = %grant.hub_url, name = %grant.device_name, kids = ?grant.kids, "received authenticated pairing grant from Hub; activating Spoke mode");
+    if let Err(e) = state.activate_paired_spoke(&grant) {
+        warn!("failed to activate paired Spoke: {e}");
+        return false;
+    }
+    state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
+    true
+}
+
 /// Background task running on an unclaimed machine that discovers Hubs on Home Wi-Fi (LAN)
 /// and Tailscale, announces its commitment + candidate accounts, and polls until approved.
 pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
@@ -638,19 +656,8 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                             .await
                             {
                                 Ok(resp) if resp.status == "approved" => {
-                                    if let Some(sealed) = resp.grant {
-                                        match open_pairing_grant(&nonce, &code_digits, &sealed) {
-                                            Ok(grant) => {
-                                                info!(hub = %grant.hub_url, name = %grant.device_name, "locally accepted Hub pairing; activating Spoke mode");
-                                                if let Err(e) = state.activate_paired_spoke(&grant) {
-                                                    warn!("failed to activate paired Spoke: {e}");
-                                                } else {
-                                                    state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
-                                                    continue;
-                                                }
-                                            }
-                                            Err(e) => warn!("rejected invalid grant after local accept: {e}"),
-                                        }
+                                    if resp.grant.is_some_and(|sealed| join_hub(&state, &nonce, &code_digits, &sealed)) {
+                                        continue;
                                     }
                                 }
                                 Ok(resp) => warn!("local accept returned status={}", resp.status),
@@ -676,14 +683,18 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
 
             let (code_digits_opt, nonce, manual_urls) = state.local_pair_params();
 
-            let mut targets: Vec<(String, String, String)> = Vec::new(); // (url, transport, label)
+            let mut targets: Vec<(String, &str, String)> = Vec::new(); // (url, transport, label)
             let mut seen_urls: HashSet<String> = HashSet::new();
+            let mut add_target = |url: &str, transport, name: Option<&str>, via: &str| {
+                let clean = url.trim_end_matches('/').to_string();
+                if seen_urls.insert(clean.clone()) {
+                    let label = format!("{} ({via})", name.unwrap_or(&clean));
+                    targets.push((clean, transport, label));
+                }
+            };
 
             for u in manual_urls {
-                let clean = u.trim_end_matches('/').to_string();
-                if seen_urls.insert(clean.clone()) {
-                    targets.push((clean.clone(), "manual".to_string(), format!("{clean} (Manual)")));
-                }
+                add_target(&u, "manual", None, "Manual");
             }
 
             // 1. Home Wi-Fi (LAN) discovery: UDP broadcast (fast when no client UFW) + UFW-safe outbound TCP :8480 probe.
@@ -697,15 +708,8 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
             } else {
                 cached_lan_sweep = (Instant::now(), lan_hubs.clone());
             }
-            for (hub_url, hub_name) in lan_hubs {
-                let clean = hub_url.trim_end_matches('/').to_string();
-                if seen_urls.insert(clean.clone()) {
-                    targets.push((
-                        clean,
-                        "lan".to_string(),
-                        format!("{hub_name} (Home Wi-Fi)"),
-                    ));
-                }
+            for (hub_url, hub_name) in &lan_hubs {
+                add_target(hub_url, "lan", Some(hub_name), "Home Wi-Fi");
             }
 
             // 2. Tailscale peer Hub discovery (refreshed every 30s)
@@ -714,14 +718,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                 cached_ts_hubs = (Instant::now(), found);
             }
             for (hub_url, hub_name) in &cached_ts_hubs.1 {
-                let clean = hub_url.trim_end_matches('/').to_string();
-                if seen_urls.insert(clean.clone()) {
-                    targets.push((
-                        clean,
-                        "tailscale".to_string(),
-                        format!("{hub_name} (Tailscale)"),
-                    ));
-                }
+                add_target(hub_url, "tailscale", Some(hub_name), "Tailscale");
             }
 
             let labels: Vec<String> = targets.iter().map(|(_, _, l)| l.clone()).collect();
@@ -749,7 +746,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                 };
 
                 for (hub_url, transport, _) in &targets {
-                    let addr = if transport == "tailscale" {
+                    let addr = if *transport == "tailscale" {
                         ssh_host.clone().or_else(|| lan_ip.clone())
                     } else {
                         lan_ip.clone().or_else(|| ssh_host.clone())
@@ -761,7 +758,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         distro: maint.distro.clone(),
                         is_omarchy: maint.is_omarchy,
                         platform: DevicePlatform::Linux,
-                        transport: transport.clone(),
+                        transport: transport.to_string(),
                         address: addr.clone(),
                         candidate_users: candidates.clone(),
                         nonce: nonce.clone(),
@@ -811,24 +808,9 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         } else if poll.status == "approved"
                             && let Some(sealed) = poll.grant
                             && let Some(ref code_digits) = active_code
+                            && join_hub(&state, &nonce, code_digits, &sealed)
                         {
-                            match open_pairing_grant(&nonce, code_digits, &sealed) {
-                                Ok(grant) => {
-                                    info!(
-                                        hub = %grant.hub_url,
-                                        name = %grant.device_name,
-                                        kids = ?grant.kids,
-                                        "received authenticated pairing grant from Hub; activating Spoke mode"
-                                    );
-                                    if let Err(e) = state.activate_paired_spoke(&grant) {
-                                        warn!("failed to activate paired Spoke: {e}");
-                                    } else {
-                                        state.emit_event(Event::UnclaimedDevicesChanged { count: 0 });
-                                        break;
-                                    }
-                                }
-                                Err(e) => warn!("rejected invalid pairing grant from {hub_url}: {e}"),
-                            }
+                            break;
                         }
                     }
                 }
