@@ -260,6 +260,18 @@ Item {
     notifyProc.running = true
   }
 
+  function reportAction(ok, message) {
+    actionOk = ok
+    actionStatus = message
+    requestSent(ok, message)
+  }
+
+  function reportPin(ok, message) {
+    actionOk = ok
+    actionStatus = message
+    pinUnlockFinished(ok, message)
+  }
+
   function runAction(kind, extra) {
     if (actionProc.running) return false
     actionBusy = true
@@ -383,8 +395,7 @@ Item {
   function submitPinUnlock(pin, grantMins, targetUser, targetApp) {
     if (pinProc.running) return false
     if (!Model.validatePinInput(pin)) {
-      actionOk = false; actionStatus = "PIN must be 4-32 characters"
-      pinUnlockFinished(false, actionStatus)
+      reportPin(false, "PIN must be 4-32 characters")
       return false
     }
     let args = ["pin", "unlock", "--minutes", String(Model.clampMinutes(grantMins))]
@@ -444,14 +455,8 @@ Item {
       if (isParent && evt.computer) sendNotification("Vesper Parent Sign-In", evt.computer + " wants to manage Vesper. Open Vesper to compare the code and allow it.", "normal", "security")
     } else if (evt.event === "request_created") {
       if (isParent) {
-        let who = evt.username || "Child"
-        const kids = root.familyState && Array.isArray(root.familyState.children) ? root.familyState.children : []
-        for (let i = 0; i < kids.length; i++) {
-          if (kids[i] && kids[i].username === evt.username && kids[i].displayName) {
-            who = kids[i].displayName
-            break
-          }
-        }
+        const kid = Model.listOf(root.familyState.children).find(k => k && k.username === evt.username && k.displayName)
+        const who = kid ? kid.displayName : (evt.username || "Child")
         const ask = evt.requestKind === "unlock_app" && evt.requestTarget
           ? ("to unlock " + Model.formatAppTarget(evt.requestTarget, root.familyState) + " (+" + evt.requestMins + "m)")
           : (evt.requestKind === "downtime_bypass"
@@ -639,8 +644,7 @@ Item {
             msg = Model.sanitizePlainText(parsed.message, 160)
           }
         } catch (e) { msg = "Unexpected daemon response" }
-        root.actionOk = ok; root.actionStatus = msg
-        root.requestSent(ok, msg)
+        root.reportAction(ok, msg)
         root.refresh()
       }
     }
@@ -648,7 +652,7 @@ Item {
       actionTimeout.stop()
       if (root.actionBusy) {
         root.actionBusy = false
-        if (exitCode !== 0) { root.actionOk = false; root.actionStatus = "Request failed"; root.requestSent(false, root.actionStatus) }
+        if (exitCode !== 0) root.reportAction(false, "Request failed")
       }
     }
   }
@@ -658,8 +662,7 @@ Item {
     onTriggered: {
       root.actionBusy = false
       if (actionProc.running) actionProc.signal(9)
-      root.actionOk = false; root.actionStatus = "Request timed out"
-      root.requestSent(false, root.actionStatus)
+      root.reportAction(false, "Request timed out")
     }
   }
 
@@ -685,8 +688,7 @@ Item {
           if (parsed && parsed.type === "ok") { ok = true; msg = "Session unlocked" }
           else if (parsed && parsed.message) { msg = Model.sanitizePlainText(parsed.message, 160) }
         } catch (e) { msg = "Unable to verify PIN" }
-        root.actionOk = ok; root.actionStatus = msg
-        root.pinUnlockFinished(ok, msg)
+        root.reportPin(ok, msg)
         if (ok) { root.hideOverlay(); root.refresh() }
       }
     }
@@ -699,9 +701,7 @@ Item {
       pinTimeout.stop(); pinProc.pendingPin = ""; pinProc.stdinEnabled = true
       if (root.actionBusy) {
         root.actionBusy = false
-        var msg = pinProc.lastStderr !== "" ? pinProc.lastStderr : "Unable to verify PIN"
-        root.actionOk = false; root.actionStatus = msg
-        root.pinUnlockFinished(false, msg)
+        root.reportPin(false, pinProc.lastStderr || "Unable to verify PIN")
       }
     }
   }
@@ -711,8 +711,7 @@ Item {
     onTriggered: {
       pinProc.pendingPin = ""; root.actionBusy = false
       if (pinProc.running) pinProc.signal(9)
-      root.actionOk = false; root.actionStatus = "PIN verification timed out"
-      root.pinUnlockFinished(false, root.actionStatus)
+      root.reportPin(false, "PIN verification timed out")
     }
   }
 
@@ -841,9 +840,7 @@ Item {
       if (exitCode !== 0) {
         shellRestartTimeout.stop()
         root.shellRestarting = false
-        root.actionOk = false
-        root.actionStatus = "Could not restart Omarchy shell"
-        root.requestSent(false, root.actionStatus)
+        root.reportAction(false, "Could not restart Omarchy shell")
       }
     }
   }
@@ -856,10 +853,8 @@ Item {
     stderr: StdioCollector { id: selfUpdateErr }
     onExited: function(exitCode) {
       const output = (exitCode === 0 ? selfUpdateOut.text : selfUpdateErr.text).trim().split("\n")
-      root.actionOk = exitCode === 0
-      root.actionStatus = Model.sanitizePlainText(output[output.length - 1], 200)
-        || (exitCode === 0 ? "Vesper is up to date" : "Could not update Vesper on this PC")
-      root.requestSent(root.actionOk, root.actionStatus)
+      root.reportAction(exitCode === 0, Model.sanitizePlainText(output[output.length - 1], 200)
+        || (exitCode === 0 ? "Vesper is up to date" : "Could not update Vesper on this PC"))
       if (root.actionOk && root.actionStatus.startsWith("Vesper updated ")) {
         // Load the tray that was just installed.
         root.restartOmarchyShell()
