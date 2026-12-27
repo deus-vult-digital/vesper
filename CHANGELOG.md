@@ -4,8 +4,14 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.9] — 2026-12-27
+
+Update the children's Omarchy laptops to get this fix. Older Hubs and laptops keep syncing in the meantime.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
 ### Fixed
-- **Lock screen (`Service.qml`)**: the lock screen comes back after the desktop restarts.
+- **Omarchy (`Service.qml`)**: the lock screen now comes back after the desktop restarts.
 
 ## [0.18.8] — 2026-12-27
 
