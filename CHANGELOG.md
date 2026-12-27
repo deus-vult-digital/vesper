@@ -4,6 +4,19 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.13] — 2026-12-27
+
+Update Vesper on the children's Omarchy laptops to get this change. Only the tray changed. Older Hubs and laptops keep syncing in the meantime.
+
+**On Omarchy, the lock screen now has a solid background.** It used to show the desktop dimmed behind it. Nothing a child has open is closed or changed.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** this change on a real laptop. It was tested on Omarchy in a virtual machine.
+
+### Security
+- **Omarchy lock screen (`Overlay.qml`)**: the background is now solid in every theme, instead of showing the desktop dimmed. A notice that one app is paused still dims the desktop.
+
 ## [0.18.12] — 2026-12-27
 
 Update the children's Linux computers to get these changes. Older Hubs and laptops keep syncing in the meantime.
