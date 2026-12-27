@@ -40,6 +40,7 @@ Item {
   property string pairCode: ""
   property string hubName: ""
   property bool enforced: false
+  readonly property bool held: opened && enforced && famState.managed && !famState.allowed
   property int graceRemaining: 0
   property bool logsOut: false
   property int selectedMinutes: 30
@@ -56,7 +57,7 @@ Item {
   function open(payloadJson) {
     var payload = Model.parseOverlayPayload(payloadJson)
     // A lock screen stays until the child may continue. Nothing they can close may take its place.
-    if (opened && enforced && !payload.enforced) return
+    if (opened && enforced && (!payload.enforced || payload.onlyIfClosed)) return
     mode = payload.mode
     reason = payload.reason
     appKey = payload.appKey
@@ -86,7 +87,9 @@ Item {
     })
   }
 
+  // The shell calls this too.
   function close() {
+    if (held) return
     opened = false
     graceTimer.stop()
     pinInput.text = ""
@@ -95,7 +98,7 @@ Item {
   }
 
   function dismiss() {
-    if (enforced && famState.managed && !famState.allowed) return
+    if (held) return
     close()
     if (root.shell && typeof root.shell.hide === "function") {
       root.shell.hide(root.pluginId)
@@ -159,7 +162,10 @@ Item {
     function onPinUnlockFinished(ok, msg) {
       root.feedbackOk = ok
       root.feedbackText = Model.sanitizePlainText(msg, 140)
-      if (ok) root.close()
+      if (ok) {
+        root.enforced = false
+        root.close()
+      }
     }
   }
 

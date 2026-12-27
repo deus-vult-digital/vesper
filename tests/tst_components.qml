@@ -486,9 +486,10 @@ Item {
 
     function test_the_lock_screen_comes_back_after_the_desktop_restarts() {
       var ready = true
-      var overlay = create("Overlay.qml")
+      var overlay = null
       var start = function() {
-        overlay.close()
+        if (overlay) overlay.destroy()
+        overlay = create("Overlay.qml")
         var svc = create("Service.qml", { shell: ({
           summon: function(id, json) { if (ready) overlay.open(json); return ready },
           hide: function(id) { overlay.close() }
@@ -531,6 +532,17 @@ Item {
       compare(overlay.showPinForm, true)
       poll(svc, alex())
       compare(overlay.opened, false)
+      // A correct PIN closes it at once, and a poll from before the PIN does not bring it back.
+      poll(svc, alex("daily_limit_reached"))
+      svc.refresh()
+      svc.actionBusy = true
+      var pin = findChild(svc, "pinProc")
+      pin.stdout.text = JSON.stringify({ type: "ok" })
+      pin.stdout.streamFinished()
+      compare(overlay.opened, false)
+      poll(svc, alex("daily_limit_reached"))
+      compare(overlay.opened, false)
+      poll(svc, alex())
       // A later lockout whose announcement was missed shows too.
       poll(svc, alex("outside_allowed_hours", "tomorrow 07:00"))
       verify(overlay.opened)
@@ -644,8 +656,10 @@ Item {
 
       svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: "steam:1", app_label: "Game" }))
       compare(overlay.mode, "lock")
-      Array.from(svc.resources).find(item => item.target === svc.pluginId).showOverlay()
+      var ipc = Array.from(svc.resources).find(item => item.target === svc.pluginId)
+      ipc.showOverlay()
       compare(overlay.mode, "lock")
+      ipc.hideOverlay()
       overlay.dismiss()
       verify(overlay.opened, "the child must not be able to close the lock screen")
 
@@ -653,6 +667,7 @@ Item {
       svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "manual_lock", grace_secs: 0 }))
       compare(overlay.reason, "manual_lock")
       overlay.selectedMinutes = 60
+      svc.familyState = Object.assign({}, svc.familyState, { allowed: true })
       svc.hideOverlay()
       svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: "steam:1", app_label: "Game" }))
       compare(overlay.mode, "app_blocked")

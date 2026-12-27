@@ -58,7 +58,6 @@ Item {
   // Whether a status has ever said whose account this is. Failed polls keep the last answer.
   readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
   property var heldWatchLines: []
-  property bool lockScreenShown: false
   property var setupState: Model.defaultSetupState()
   property bool actionBusy: false
   property bool setupBusy: false
@@ -191,15 +190,15 @@ Item {
 
   function summonOverlay(payloadObj) {
     if (!root.shell || typeof root.shell.summon !== "function") return false
-    return root.shell.summon(root.pluginId, JSON.stringify(payloadObj || ({ mode: "status" }))) !== false
+    root.shell.summon(root.pluginId, JSON.stringify(payloadObj || ({ mode: "status" })))
+    return true
   }
 
-  // vesperd announces a lockout once. A tray that missed it, as when either was restarting, takes the lock screen
-  // from the status instead. Once shown, statuses leave it alone, as they would wipe its countdown.
+  // vesperd announces a lockout once, so every status asks for the lock screen too. An open one stays as it is.
   function checkLockScreen() {
     const s = root.familyState
-    if (root.lockScreenShown || !s.daemonReachable || Model.isParentView(s) || !s.managed || s.allowed) return
-    root.lockScreenShown = summonOverlay({ mode: "lock", reason: s.lockReason, message: Model.lockMessage(s), graceSecs: 0, enforced: true })
+    if (!s.daemonReachable || Model.isParentView(s) || !s.managed || s.allowed) return
+    summonOverlay({ mode: "lock", reason: s.lockReason, message: Model.lockMessage(s), graceSecs: 0, enforced: true, onlyIfClosed: true })
   }
 
   function hideOverlay() {
@@ -418,9 +417,8 @@ Item {
       }
       refresh()
     } else if (evt.event === "lock_overlay") {
-      if (!isParent && isForCurrentChild(evt)
-          && summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, logsOut: evt.logsOut, enforced: true })) {
-        root.lockScreenShown = true
+      if (!isParent && isForCurrentChild(evt)) {
+        summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, logsOut: evt.logsOut, enforced: true })
       }
       refresh()
     } else if (evt.event === "security_alert") {
@@ -537,7 +535,6 @@ Item {
           }
         } else {
           if (wasBlocked && next.managed && next.allowed) {
-            root.lockScreenShown = false
             root.hideOverlay()
           }
           if (next.daemonReachable && next.managed) {
@@ -560,9 +557,10 @@ Item {
       }
       if (root.accountKnown) {
         for (const held of root.heldWatchLines.splice(0)) root.handleWatchLine(held)
-        checkLockScreen()
       }
       if (root.refreshAgain && !statusProc.running) root.refresh()
+      // While another poll runs, this one may be from before a parent's PIN.
+      if (!statusProc.running) checkLockScreen()
     }
   }
 

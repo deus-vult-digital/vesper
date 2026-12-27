@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Omarchy (`Overlay.qml`, `Service.qml`)**: the lock screen stays until the child may continue.
+
 ## [0.18.9] — 2026-12-27
 
 Update the children's Omarchy laptops to get this fix. Older Hubs and laptops keep syncing in the meantime.
