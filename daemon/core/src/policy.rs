@@ -2,7 +2,7 @@ use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc, Weekday};
 use std::time::Duration;
 
 use crate::protocol::{
-    AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppRule, ApprovedRequestCooldown,
+    AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppMatchType, AppRule, ApprovedRequestCooldown,
     ChildRecord, DaySchedule, FUN_TIME, FocusWindow, FunTime, Grant, GrantKind, LockReason, RequestBlockReason,
     RequestEligibility, RequestKind, TimeRequest, TimeWindow, WarningLevel, WEEKDAY_MASK,
     WEEKEND_MASK,
@@ -11,24 +11,15 @@ use crate::protocol::{
 /// Default schedules assigned when a child is enrolled:
 /// Weekdays: 2h/day (07:00-20:00), Weekends: 4h/day (07:00-21:00).
 pub fn default_schedules() -> Vec<DaySchedule> {
-    vec![
-        DaySchedule {
-            day_mask: WEEKDAY_MASK,
-            daily_limit_mins: Some(120),
-            allowed_windows: vec![TimeWindow {
-                start: NaiveTime::from_hms_opt(7, 0, 0).expect("valid time"),
-                end: NaiveTime::from_hms_opt(20, 0, 0).expect("valid time"),
-            }],
-        },
-        DaySchedule {
-            day_mask: WEEKEND_MASK,
-            daily_limit_mins: Some(240),
-            allowed_windows: vec![TimeWindow {
-                start: NaiveTime::from_hms_opt(7, 0, 0).expect("valid time"),
-                end: NaiveTime::from_hms_opt(21, 0, 0).expect("valid time"),
-            }],
-        },
-    ]
+    let until = |day_mask, daily_limit_mins, end_hour| DaySchedule {
+        day_mask,
+        daily_limit_mins: Some(daily_limit_mins),
+        allowed_windows: vec![TimeWindow {
+            start: NaiveTime::from_hms_opt(7, 0, 0).expect("valid time"),
+            end: NaiveTime::from_hms_opt(end_hour, 0, 0).expect("valid time"),
+        }],
+    };
+    vec![until(WEEKDAY_MASK, 120, 20), until(WEEKEND_MASK, 240, 21)]
 }
 
 pub fn weekday_bit(weekday: Weekday) -> u8 {
@@ -41,6 +32,25 @@ pub fn weekday_bit(weekday: Weekday) -> u8 {
         Weekday::Sat => 1 << 5,
         Weekday::Sun => 1 << 6,
     }
+}
+
+/// The weekday whose rules apply today: Saturday's on a "No School Today" holiday.
+fn rules_day<Tz: TimeZone>(now_local: &DateTime<Tz>, holiday_today: bool) -> Weekday {
+    if holiday_today { Weekday::Sat } else { now_local.weekday() }
+}
+
+/// Seconds from `now` until `then`, or 0 once it has passed.
+fn secs_until(then: DateTime<Utc>, now: DateTime<Utc>) -> u64 {
+    (then - now).num_seconds().max(0) as u64
+}
+
+/// The grants of one kind that have not run out.
+fn current_grants(grants: &[Grant], kind: GrantKind, now: DateTime<Utc>) -> impl Iterator<Item = &Grant> {
+    grants.iter().filter(move |g| g.kind == kind && g.expires_at > now)
+}
+
+fn bonus_screen_secs(grants: &[Grant], now: DateTime<Utc>) -> u64 {
+    current_grants(grants, GrantKind::ScreenTime, now).map(|g| u64::from(g.delta_mins) * 60).sum()
 }
 
 /// Selects the schedule matching `weekday`. If multiple match, the more specific mask wins.
@@ -83,34 +93,32 @@ pub fn warning_level_for(remaining_secs: Option<u64>) -> WarningLevel {
 
 /// Seconds and formatted end time ("HH:MM") until the end of the currently active allowed window, if any.
 fn active_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<(u64, String)> {
-    let mut best: Option<(u64, String)> = None;
-    for w in windows {
-        if w.contains(now) {
-            let secs = if w.start < w.end {
-                (w.end - now).num_seconds().max(0) as u64
-            } else if now >= w.start {
-                let to_midnight = (NaiveTime::from_hms_opt(23, 59, 59).unwrap() - now)
-                    .num_seconds()
-                    .max(0) as u64
-                    + 1;
-                let after_midnight =
-                    (w.end - NaiveTime::from_hms_opt(0, 0, 0).unwrap()).num_seconds().max(0) as u64;
-                to_midnight + after_midnight
-            } else {
-                (w.end - now).num_seconds().max(0) as u64
-            };
-            let label = w.end.format("%H:%M").to_string();
-            if best.as_ref().is_none_or(|(prev, _)| secs > *prev) {
-                best = Some((secs, label));
-            }
-        }
-    }
-    best
+    let end = windows.iter().filter(|w| w.contains(now)).map(|w| {
+        let secs = if w.start < w.end || now < w.start {
+            (w.end - now).num_seconds()
+        } else {
+            let to_midnight = (NaiveTime::from_hms_opt(23, 59, 59).unwrap() - now).num_seconds().max(0) + 1;
+            to_midnight + (w.end - NaiveTime::MIN).num_seconds()
+        };
+        (secs.max(0) as u64, w.end)
+    });
+    // On a tie, the first window in the list.
+    end.min_by_key(|(secs, _)| std::cmp::Reverse(*secs)).map(|(secs, end)| (secs, end.format("%H:%M").to_string()))
 }
 
 /// Seconds until the end of the currently active allowed window, if any.
 fn secs_until_window_end(now: NaiveTime, windows: &[TimeWindow]) -> Option<u64> {
     active_window_end(now, windows).map(|(s, _)| s)
+}
+
+/// Seconds and end time ("HH:MM") of today's allowed hours or an active `DowntimeBypass` grant,
+/// whichever lasts longer. `None` when the child is outside both.
+fn allowed_hours_end<Tz: TimeZone>(windows: &[TimeWindow], active_grants: &[Grant], now_local: &DateTime<Tz>) -> Option<(u64, String)> {
+    let now_utc = now_local.to_utc();
+    let bypass = current_grants(active_grants, GrantKind::DowntimeBypass, now_utc).map(|g| g.expires_at).max().map(|until| {
+        (secs_until(until, now_utc), until.with_timezone(&now_local.timezone()).time().format("%H:%M").to_string())
+    });
+    [bypass, active_window_end(now_local.time(), windows)].into_iter().flatten().max_by_key(|(secs, _)| *secs)
 }
 
 /// Returns the effective remaining seconds until bedtime/downtime (combining today's
@@ -122,24 +130,11 @@ pub fn effective_window_remaining_secs<Tz: TimeZone>(
     now_local: DateTime<Tz>,
     holiday_today: bool,
 ) -> Option<u64> {
-    let now_utc: DateTime<Utc> = now_local.to_utc();
-    let effective_weekday = if holiday_today { Weekday::Sat } else { now_local.weekday() };
-    let sched = schedule_for_weekday(schedules, effective_weekday)?;
+    let sched = schedule_for_weekday(schedules, rules_day(&now_local, holiday_today))?;
     if sched.allowed_windows.is_empty() {
         return None;
     }
-    let window_secs = active_window_end(now_local.time(), &sched.allowed_windows).map(|(s, _)| s);
-    let bypass_secs = active_grants
-        .iter()
-        .filter(|g| g.kind == GrantKind::DowntimeBypass && g.expires_at > now_utc)
-        .map(|g| (g.expires_at - now_utc).num_seconds().max(0) as u64)
-        .max();
-    Some(match (window_secs, bypass_secs) {
-        (Some(w), Some(b)) => w.max(b),
-        (Some(w), None) => w,
-        (None, Some(b)) => b,
-        (None, None) => 0,
-    })
+    Some(allowed_hours_end(&sched.allowed_windows, active_grants, &now_local).map_or(0, |(secs, _)| secs))
 }
 
 /// Finds a human-friendly next-allowed time label ("07:00" or "Tomorrow 07:00").
@@ -162,19 +157,8 @@ fn next_allowed_label<Tz: TimeZone>(
     let mut weekday = now_local.weekday().succ();
     for day_offset in 1..=7 {
         if let Some(sched) = schedule_for_weekday(schedules, weekday) {
-            if let Some(first) = sched.allowed_windows.iter().min_by_key(|w| w.start) {
-                let time_str = first.start.format("%H:%M");
-                if day_offset == 1 {
-                    return Some(format!("tomorrow {time_str}"));
-                }
-                return Some(format!("{weekday} {time_str}"));
-            }
-            if sched.allowed_windows.is_empty() {
-                if day_offset == 1 {
-                    return Some("tomorrow 00:00".to_string());
-                }
-                return Some(format!("{weekday} 00:00"));
-            }
+            let first = sched.allowed_windows.iter().map(|w| w.start).min().unwrap_or(NaiveTime::MIN).format("%H:%M");
+            return Some(if day_offset == 1 { format!("tomorrow {first}") } else { format!("{weekday} {first}") });
         }
         weekday = weekday.succ();
     }
@@ -192,28 +176,8 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
     holiday_today: bool,
 ) -> AccessDecision {
     let now_utc: DateTime<Utc> = now_local.to_utc();
-    let local_time = now_local.time();
-
-    // Bonus screen time accumulated from grants valid today/now.
-    let bonus_secs_today: u64 = active_grants
-        .iter()
-        .filter(|g| g.kind == GrantKind::ScreenTime && g.expires_at > now_utc)
-        .map(|g| u64::from(g.delta_mins) * 60)
-        .sum();
-
-    // Active downtime bypass grant extends access outside scheduled windows.
-    let downtime_bypass_until = active_grants
-        .iter()
-        .filter(|g| g.kind == GrantKind::DowntimeBypass && g.expires_at > now_utc)
-        .map(|g| g.expires_at)
-        .max();
-
-    let effective_weekday = if holiday_today {
-        Weekday::Sat
-    } else {
-        now_local.weekday()
-    };
-    let today_sched = schedule_for_weekday(schedules, effective_weekday);
+    let bonus_secs_today = bonus_screen_secs(active_grants, now_utc);
+    let today_sched = schedule_for_weekday(schedules, rules_day(&now_local, holiday_today));
     let daily_limit_secs = today_sched
         .and_then(|s| s.daily_limit_mins)
         .map(|m| u64::from(m) * 60);
@@ -244,29 +208,12 @@ pub fn evaluate_access_with_holiday<Tz: TimeZone>(
     }
 
     // 3. Allowed hours / downtime check (combined with any active downtime bypass grant).
-    let bypass_info = downtime_bypass_until.map(|u| {
-        let secs = (u - now_utc).num_seconds().max(0) as u64;
-        let label = u.with_timezone(&now_local.timezone()).time().format("%H:%M").to_string();
-        (secs, label)
-    });
-    let (window_remaining, window_ends_at) = if let Some(sched) = today_sched {
-        if sched.allowed_windows.is_empty() {
-            (None, None)
-        } else {
-            let scheduled = active_window_end(local_time, &sched.allowed_windows);
-            match (scheduled, bypass_info) {
-                (Some((ws, wl)), Some((bs, bl))) => {
-                    if bs > ws { (Some(bs), Some(bl)) } else { (Some(ws), Some(wl)) }
-                }
-                (Some((ws, wl)), None) => (Some(ws), Some(wl)),
-                (None, Some((bs, bl))) => (Some(bs), Some(bl)),
-                (None, None) => {
-                    return deny(LockReason::OutsideAllowedHours, next_allowed_label(&now_local, schedules), true, None);
-                }
-            }
-        }
-    } else {
-        (None, None)
+    let (window_remaining, window_ends_at) = match today_sched.filter(|s| !s.allowed_windows.is_empty()) {
+        None => (None, None),
+        Some(sched) => match allowed_hours_end(&sched.allowed_windows, active_grants, &now_local) {
+            Some((secs, ends_at)) => (Some(secs), Some(ends_at)),
+            None => return deny(LockReason::OutsideAllowedHours, next_allowed_label(&now_local, schedules), true, None),
+        },
     };
 
     // 4. Daily budget check (base limit + bonus grants).
@@ -308,8 +255,7 @@ pub fn active_focus_window<'a, Tz: TimeZone>(
     now_local: &DateTime<Tz>,
     holiday_today: bool,
 ) -> Option<&'a FocusWindow> {
-    let day = if holiday_today { Weekday::Sat } else { now_local.weekday() };
-    let bit = weekday_bit(day);
+    let bit = weekday_bit(rules_day(now_local, holiday_today));
     let now_time = now_local.time();
     windows.iter().find(|fw| (fw.day_mask & bit) != 0 && fw.window.contains(now_time))
 }
@@ -323,7 +269,7 @@ pub fn window_end_utc<Tz: TimeZone>(now_local: &DateTime<Tz>, window: &TimeWindo
 /// Fun time itself as a rule, for the websites in it and the child's list of rules.
 pub fn fun_time_rule() -> AppRule {
     AppRule {
-        id: String::new(), child_uid: 0, label: "Fun time".to_string(), match_type: crate::protocol::AppMatchType::Category,
+        id: String::new(), child_uid: 0, label: "Fun time".to_string(), match_type: AppMatchType::Category,
         match_value: FUN_TIME.to_string(), action: AppAction::Limit, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
     }
 }
@@ -338,56 +284,34 @@ pub fn grant_target_matches_app(target: &str, app_key: &str, rule: Option<&AppRu
     if t.eq_ignore_ascii_case(app_key) {
         return true;
     }
+    fn after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+        s.strip_prefix(prefix).or_else(|| s.strip_prefix(prefix.to_ascii_uppercase().as_str()))
+    }
+    let is = |name: Option<&str>, value: &str| name.is_some_and(|n| n.eq_ignore_ascii_case(value));
     // Allow a `desktop:org.example.App` unlock grant to match a running `bin:app` process
     // (and vice versa) when launched with or without GIO_LAUNCHED_DESKTOP_FILE.
-    fn strip_desktop(s: &str) -> Option<&str> {
-        s.strip_prefix("desktop:").or_else(|| s.strip_prefix("DESKTOP:"))
-    }
-    fn strip_bin(s: &str) -> Option<&str> {
-        s.strip_prefix("bin:").or_else(|| s.strip_prefix("BIN:"))
-    }
-    if let Some((dt, bin)) = strip_desktop(t)
-        .zip(strip_bin(app_key))
-        .or_else(|| strip_desktop(app_key).zip(strip_bin(t)))
+    if let Some((dt, bin)) = after(t, "desktop:")
+        .zip(after(app_key, "bin:"))
+        .or_else(|| after(app_key, "desktop:").zip(after(t, "bin:")))
     {
         let dt_clean = dt.trim().trim_end_matches(".desktop");
-        let dt_tail = dt_clean.rsplit('.').next().unwrap_or(dt_clean);
-        if dt_clean.eq_ignore_ascii_case(bin) || dt_tail.eq_ignore_ascii_case(bin) {
+        if dt_clean.eq_ignore_ascii_case(bin) || is(dt_clean.rsplit('.').next(), bin) {
             return true;
         }
     }
-    let t_cat = t.strip_prefix("category:").or_else(|| t.strip_prefix("CATEGORY:"));
-    let t_android = t.strip_prefix("android:").or_else(|| t.strip_prefix("ANDROID:"));
-    let t_ios = t.strip_prefix("ios:").or_else(|| t.strip_prefix("IOS:"));
+    let t_cat = after(t, "category:");
     if let Some(r) = rule {
-        if r.in_fun_time() && t_cat.is_some_and(|c| c.eq_ignore_ascii_case(FUN_TIME)) {
-            return true;
-        }
-        if t == r.id || t.eq_ignore_ascii_case(&r.match_value) {
-            return true;
-        }
-        if r.match_type == crate::protocol::AppMatchType::Category
-            && t_cat.is_some_and(|c| c.eq_ignore_ascii_case(&r.match_value))
-        {
-            return true;
-        }
-        if r.match_type == crate::protocol::AppMatchType::AndroidPackage
-            && t_android.is_some_and(|p| p.eq_ignore_ascii_case(&r.match_value))
-        {
-            return true;
-        }
-        if r.match_type == crate::protocol::AppMatchType::AppleBundleId
-            && t_ios.is_some_and(|p| p.eq_ignore_ascii_case(&r.match_value))
-        {
+        let t_name = match r.match_type {
+            AppMatchType::Category => t_cat,
+            AppMatchType::AndroidPackage => after(t, "android:"),
+            AppMatchType::AppleBundleId => after(t, "ios:"),
+            _ => None,
+        };
+        if t == r.id || t.eq_ignore_ascii_case(&r.match_value) || is(t_name, &r.match_value) || r.in_fun_time() && is(t_cat, FUN_TIME) {
             return true;
         }
     }
-    if let Some(cat) = category
-        && (t.eq_ignore_ascii_case(cat) || t_cat.is_some_and(|c| c.eq_ignore_ascii_case(cat)))
-    {
-        return true;
-    }
-    false
+    category.is_some_and(|cat| t.eq_ignore_ascii_case(cat) || is(t_cat, cat))
 }
 
 /// Evaluates a matched per-app rule including optional per-app allowed days/time window.
@@ -401,124 +325,69 @@ pub fn evaluate_app_rule_at<Tz: TimeZone>(
     fun_time: FunTime,
 ) -> AppDecision {
     let now_utc = now_local.to_utc();
-    let eff_day = if holiday_today { Weekday::Sat } else { now_local.weekday() };
-    let rule_cat = (rule.match_type == crate::protocol::AppMatchType::Category)
-        .then_some(rule.match_value.as_str());
-    let matches_target = |g: &Grant| -> bool {
-        g.target
-            .as_deref()
-            .is_some_and(|t| grant_target_matches_app(t, app_key, Some(rule), rule_cat))
+    let eff_day = rules_day(&now_local, holiday_today);
+    let rule_cat = (rule.match_type == AppMatchType::Category).then_some(rule.match_value.as_str());
+    let grants_of = |kind| {
+        current_grants(active_grants, kind, now_utc)
+            .filter(|g| g.target.as_deref().is_some_and(|t| grant_target_matches_app(t, app_key, Some(rule), rule_cat)))
+    };
+    let unlock_secs = grants_of(GrantKind::AppUnlock).map(|g| secs_until(g.expires_at, now_utc)).max();
+    let bonus_app_secs: u64 = grants_of(GrantKind::AppTime).map(|g| u64::from(g.delta_mins) * 60).sum();
+
+    let allow = |remaining_secs| AppDecision {
+        allowed: true,
+        remaining_secs,
+        warning_level: warning_level_for(remaining_secs),
+        reason: None,
+    };
+    let deny = |reason| AppDecision {
+        allowed: false,
+        remaining_secs: Some(0),
+        warning_level: WarningLevel::None,
+        reason: Some(reason),
     };
 
-    let unlocked_until = active_grants
-        .iter()
-        .filter(|g| g.kind == GrantKind::AppUnlock && g.expires_at > now_utc && matches_target(g))
-        .map(|g| g.expires_at)
-        .max();
-
-    let bonus_app_secs: u64 = active_grants
-        .iter()
-        .filter(|g| g.kind == GrantKind::AppTime && g.expires_at > now_utc && matches_target(g))
-        .map(|g| u64::from(g.delta_mins) * 60)
-        .sum();
+    if rule.action == AppAction::Block {
+        return match unlock_secs {
+            Some(_) => allow(unlock_secs),
+            None => deny(format!("{} is blocked by parent policy.", rule.label)),
+        };
+    }
 
     let mut window_rem: Option<u64> = None;
     let mut outside_schedule_reason: Option<String> = None;
-    if rule.action != AppAction::Block {
-        if rule.allowed_day_mask.is_some_and(|mask| (mask & weekday_bit(eff_day)) == 0) {
-            outside_schedule_reason = Some(format!("{} is not allowed on this day.", rule.label));
+    if rule.allowed_day_mask.is_some_and(|mask| (mask & weekday_bit(eff_day)) == 0) {
+        outside_schedule_reason = Some(format!("{} is not allowed on this day.", rule.label));
+    } else if let Some(win) = &rule.allowed_window {
+        window_rem = secs_until_window_end(now_local.time(), std::slice::from_ref(win));
+        if window_rem.is_none() {
+            outside_schedule_reason = Some(format!("{} is only allowed during {}.", rule.label, win.format_range()));
         }
-        if outside_schedule_reason.is_none()
-            && let Some(win) = &rule.allowed_window
-        {
-            if let Some(rem) = secs_until_window_end(now_local.time(), std::slice::from_ref(win)) {
-                window_rem = Some(rem);
-            } else {
-                outside_schedule_reason = Some(format!("{} is only allowed during {}.", rule.label, win.format_range()));
-            }
-        }
-        if let Some(reason) = outside_schedule_reason.as_ref()
-            && unlocked_until.is_none()
-        {
-            return AppDecision {
-                allowed: false,
-                remaining_secs: Some(0),
-                warning_level: WarningLevel::None,
-                reason: Some(reason.clone()),
-            };
-        }
+    }
+    if let Some(reason) = outside_schedule_reason {
+        // Outside allowed days/hours: only the active AppUnlock grant time applies.
+        return match unlock_secs {
+            None => deny(reason),
+            Some(0) if rule.action == AppAction::Limit => deny(limit_reached(rule)),
+            Some(_) => allow(unlock_secs),
+        };
     }
 
-    match rule.action {
-        AppAction::Allow => {
-            let rem = if outside_schedule_reason.is_some() {
-                unlocked_until.map(|u| (u - now_utc).num_seconds().max(0) as u64)
-            } else {
-                match (window_rem, unlocked_until.map(|u| (u - now_utc).num_seconds().max(0) as u64)) {
-                    (Some(w), Some(u)) => Some(w.max(u)),
-                    (Some(w), None) => Some(w),
-                    (None, _) => None,
-                }
-            };
-            AppDecision {
-                allowed: true,
-                remaining_secs: rem,
-                warning_level: warning_level_for(rem),
-                reason: None,
-            }
-        }
-        AppAction::Block => {
-            if let Some(until) = unlocked_until {
-                let rem = (until - now_utc).num_seconds().max(0) as u64;
-                AppDecision {
-                    allowed: true,
-                    remaining_secs: Some(rem),
-                    warning_level: warning_level_for(Some(rem)),
-                    reason: None,
-                }
-            } else {
-                AppDecision {
-                    allowed: false,
-                    remaining_secs: Some(0),
-                    warning_level: WarningLevel::None,
-                    reason: Some(format!("{} is blocked by parent policy.", rule.label)),
-                }
-            }
-        }
-        AppAction::Limit => {
-            let unlock_secs = unlocked_until
-                .map(|u| (u - now_utc).num_seconds().max(0) as u64)
-                .unwrap_or(0);
-            let effective_rem = if outside_schedule_reason.is_some() {
-                // Outside allowed days/hours: only the active AppUnlock grant time applies.
-                unlock_secs
-            } else {
-                let base_secs = u64::from(rule.daily_limit_mins.unwrap_or_else(|| fun_time.mins_on(eff_day))) * 60;
-                let total_budget = base_secs.saturating_add(bonus_app_secs);
-                let budget_rem = total_budget.saturating_sub(used_secs_today);
-                let mut rem = budget_rem.max(unlock_secs);
-                if let Some(wr) = window_rem {
-                    rem = rem.min(wr.max(unlock_secs));
-                }
-                rem
-            };
-            if effective_rem == 0 {
-                AppDecision {
-                    allowed: false,
-                    remaining_secs: Some(0),
-                    warning_level: WarningLevel::None,
-                    reason: Some(format!("Daily limit reached for {}.", if rule.in_fun_time() { "Fun time" } else { &rule.label })),
-                }
-            } else {
-                AppDecision {
-                    allowed: true,
-                    remaining_secs: Some(effective_rem),
-                    warning_level: warning_level_for(Some(effective_rem)),
-                    reason: None,
-                }
-            }
-        }
+    let unlock = unlock_secs.unwrap_or(0);
+    let window_rem = window_rem.map(|w| w.max(unlock));
+    if rule.action == AppAction::Allow {
+        return allow(window_rem);
     }
+    let base_secs = u64::from(rule.daily_limit_mins.unwrap_or_else(|| fun_time.mins_on(eff_day))) * 60;
+    let budget_rem = base_secs.saturating_add(bonus_app_secs).saturating_sub(used_secs_today).max(unlock);
+    match window_rem.map_or(budget_rem, |w| budget_rem.min(w)) {
+        0 => deny(limit_reached(rule)),
+        rem => allow(Some(rem)),
+    }
+}
+
+fn limit_reached(rule: &AppRule) -> String {
+    format!("Daily limit reached for {}.", if rule.in_fun_time() { "Fun time" } else { &rule.label })
 }
 
 /// Validates a list of schedules before saving them to SQLite.
@@ -592,6 +461,20 @@ pub fn evaluate_request_eligibility<Tz: TimeZone>(
 
     let now_utc: DateTime<Utc> = now_local.to_utc();
     let reask_window = crate::REQUEST_REASK_WINDOW_SECS;
+    let wait = |wait_secs, retry_at: Option<DateTime<Utc>>, grant_expires_at| {
+        let wait_lbl = format_wait_duration_compact(wait_secs);
+        let when = if retry_at.is_some() { format!("in {wait_lbl}") } else { format!("after {wait_lbl} of screen time") };
+        RequestEligibility {
+            allowed: false,
+            reason: Some(RequestBlockReason::ApprovedCooldown),
+            wait_secs,
+            retry_at,
+            grant_expires_at,
+            active_kind: Some(cd.kind),
+            active_target: cd.target.clone(),
+            message: Some(format!("You can request again {when} (10m before your approved time expires).")),
+        }
+    };
 
     // Capped daily screen-time grants (`MoreTime` with a daily budget) tick down with active usage
     // and are also bounded by any bedtime/downtime window or end-of-day expiry.
@@ -607,74 +490,27 @@ pub fn evaluate_request_eligibility<Tz: TimeZone>(
             return RequestEligibility::default();
         }
 
-        let effective_weekday = if holiday_today {
-            Weekday::Sat
-        } else {
-            now_local.weekday()
-        };
-        let today_sched = schedule_for_weekday(schedules, effective_weekday);
-        let bonus_secs_today: u64 = active_grants
-            .iter()
-            .filter(|g| g.kind == GrantKind::ScreenTime && g.expires_at > now_utc)
-            .map(|g| u64::from(g.delta_mins) * 60)
-            .sum();
-        let schedule_budget_rem = today_sched.and_then(|s| s.daily_limit_mins).map(|m| {
-            (u64::from(m) * 60)
-                .saturating_add(bonus_secs_today)
-                .saturating_sub(active_secs_today)
-        });
-        let budget_rem = match schedule_budget_rem {
-            Some(sr) => approved_budget_rem.min(sr),
-            None => approved_budget_rem,
-        };
+        let bonus_secs_today = bonus_screen_secs(active_grants, now_utc);
+        let schedule_budget_rem = schedule_for_weekday(schedules, rules_day(&now_local, holiday_today))
+            .and_then(|s| s.daily_limit_mins)
+            .map(|m| (u64::from(m) * 60).saturating_add(bonus_secs_today).saturating_sub(active_secs_today));
+        let budget_rem = schedule_budget_rem.map_or(approved_budget_rem, |rem| rem.min(approved_budget_rem));
 
         let wall_rem_ms = (cd.expires_at - now_utc).num_milliseconds().max(0) as u64;
         let wall_rem_secs = wall_rem_ms.div_ceil(1000);
-        let window_rem_secs =
-            effective_window_remaining_secs(schedules, active_grants, now_local, holiday_today);
-        let clock_cap_secs = match window_rem_secs {
-            Some(w) => w.min(wall_rem_secs),
-            None => wall_rem_secs,
-        };
+        let clock_cap_secs = effective_window_remaining_secs(schedules, active_grants, now_local, holiday_today)
+            .map_or(wall_rem_secs, |secs| secs.min(wall_rem_secs));
 
         let effective_rem_secs = budget_rem.min(clock_cap_secs);
         if effective_rem_secs <= reask_window {
             return RequestEligibility::default();
         }
-
         let wait_secs = effective_rem_secs - reask_window;
-        let wait_lbl = format_wait_duration_compact(wait_secs);
-        let limited_by_clock = clock_cap_secs < budget_rem;
-        let (retry_at, grant_expires_at, message) = if limited_by_clock {
-            let exp = now_utc + chrono::Duration::seconds(clock_cap_secs.min(i64::MAX as u64) as i64);
-            let retry = now_utc + chrono::Duration::seconds(wait_secs.min(i64::MAX as u64) as i64);
-            (
-                Some(retry),
-                Some(exp),
-                format!(
-                    "You can request again in {wait_lbl} (10m before your approved time expires)."
-                ),
-            )
-        } else {
-            (
-                None,
-                None,
-                format!(
-                    "You can request again after {wait_lbl} of screen time (10m before your approved time expires)."
-                ),
-            )
-        };
-
-        return RequestEligibility {
-            allowed: false,
-            reason: Some(RequestBlockReason::ApprovedCooldown),
-            wait_secs,
-            retry_at,
-            grant_expires_at,
-            active_kind: Some(cd.kind),
-            active_target: cd.target.clone(),
-            message: Some(message),
-        };
+        if clock_cap_secs < budget_rem {
+            let after = |secs: u64| Some(now_utc + chrono::Duration::seconds(secs as i64));
+            return wait(wait_secs, after(wait_secs), after(clock_cap_secs));
+        }
+        return wait(wait_secs, None, None);
     }
 
     // Wall-clock grants (`DowntimeBypass`, `UnlockApp`, or unlimited-daytime `MoreTime`).
@@ -684,20 +520,7 @@ pub fn evaluate_request_eligibility<Tz: TimeZone>(
     if wait_ms <= 0 {
         return RequestEligibility::default();
     }
-    let wait_secs = (wait_ms as u64).div_ceil(1000);
-    let wait_lbl = format_wait_duration_compact(wait_secs);
-    RequestEligibility {
-        allowed: false,
-        reason: Some(RequestBlockReason::ApprovedCooldown),
-        wait_secs,
-        retry_at: Some(retry_at),
-        grant_expires_at: Some(cd.expires_at),
-        active_kind: Some(cd.kind),
-        active_target: cd.target.clone(),
-        message: Some(format!(
-            "You can request again in {wait_lbl} (10m before your approved time expires)."
-        )),
-    }
+    wait((wait_ms as u64).div_ceil(1000), Some(retry_at), Some(cd.expires_at))
 }
 
 #[cfg(test)]
