@@ -329,7 +329,8 @@ vesperctl token revoke <token-id>
      ```bash
      vesperctl --local setup set-hub https://new-hub.your-tailnet.ts.net:8443
      ```
-   - Once a laptop on v0.18.9 or newer has followed the new Hub, it ignores the old one and any other copy of the same archive. To go back, pair the laptop again. Don't put the new Hub back to v0.18.8 or older, because those laptops would then ignore it too.
+   - Once a laptop on v0.18.9 or newer has followed the new Hub, it ignores the old one and any other copy of the same archive. To go back to one of those, open its **Overview** and click **Use This Hub**. Don't put a restored Hub back to v0.18.8 or older, because those laptops would then ignore it.
+   - An archive made before v0.18.5 has no Hub key, so the new Hub makes its own. Laptops that remember the old key refuse it and must be paired again.
 5. **Re-point any parent desktop clients** to the new URL (existing Guardian tokens were migrated inside the `.vesper` archive):
    ```bash
    vesperctl login https://new-hub.your-tailnet.ts.net:8443

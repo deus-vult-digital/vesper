@@ -500,7 +500,7 @@ impl DaemonState {
         }
     }
 
-    fn probe_hub_urls(&self) -> (Option<String>, Option<String>) {
+    pub fn probe_hub_urls(&self) -> (Option<String>, Option<String>) {
         let ts = probe_tailscale(&self.web_socket_path);
         let web = self.get_web_access_status();
         let lan_url = web.lan_enabled.then(|| web.lan_urls.first().cloned()).flatten();
@@ -731,9 +731,11 @@ impl DaemonState {
                 let port = store.get_setting(SETTING_WEB_LOCAL_PORT).ok().flatten().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT);
                 format!("http://{ip}:{port}")
             });
-            crate::term::take_charge(&store, lan_url.as_deref(), probe_tailscale(&self.web_socket_path).serve_url.as_deref())?;
+            let tailscale_url = probe_tailscale(&self.web_socket_path).serve_url;
+            let mut live = self.lock_store();
+            crate::term::take_charge(&store, Some(&live), lan_url.as_deref(), tailscale_url.as_deref())?;
             store.export_sqlite_snapshot(&ready).map_err(failed)?;
-            self.lock_store().restore_sqlite_snapshot(&ready).map_err(failed)
+            live.restore_sqlite_snapshot(&ready).map_err(failed)
         })();
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&ready);
@@ -1559,6 +1561,9 @@ impl DaemonState {
         if let Err(msg) = authorize(peer, &req) {
             warn!(uid = peer.uid, user = %peer.username, "denied unauthorized IPC request: {msg}");
             return Response::err(ErrorCode::Forbidden, msg);
+        }
+        if !crate::term::only_reads(&req) && self.replaced_by().is_some() {
+            return Response::err(ErrorCode::Conflict, crate::term::REPLACED);
         }
 
         match req {

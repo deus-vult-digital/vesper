@@ -1048,7 +1048,19 @@ async fn route_api(
         };
     }
 
+    if req.method != "GET" && segs != ["api", "hub", "use"] && state.replaced_by().is_some() {
+        return (409, json!({ "error": crate::term::REPLACED }));
+    }
+
     match (req.method.as_str(), segs.as_slice()) {
+        ("POST", ["api", "hub", "use"]) => {
+            let v = json_body!();
+            let pin: String = field!(v, "pin");
+            match state.use_this_hub(&pin) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err((status, e)) => (status, json!({ "error": e })),
+            }
+        }
         ("GET", ["api", "overview"]) => build_overview_json(state, admin, actor, auth_mode),
 
         ("POST", ["api", "kids"]) => {
@@ -1455,6 +1467,11 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "notifications": state.get_notification_config(),
             "alert_phones": phone_alerts::list(state),
             "sync": sync_info,
+            "replaced_by": state.replaced_by().map(|(term, device)| json!({
+                "device": device,
+                "url": if term.lan_url.is_empty() { term.tailscale_url } else { term.lan_url },
+                "since": term.signed_at,
+            })),
             "setup": state.build_setup_status(),
             "remote": state.build_remote_status(),
             "local_ai": state.build_local_ai_admin_status(),

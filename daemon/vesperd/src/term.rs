@@ -7,13 +7,17 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
 use vesper_common::db::{DbResult, Store};
-use vesper_common::protocol::{SignedHubTerm, SyncHeartbeatResponse, TrustedHub};
+use vesper_common::protocol::{AuditSeverity, Event, Request, SignedHubTerm, SyncHeartbeatResponse, TrustedHub};
 
 use crate::state::DaemonState;
 
 /// Hub: its own current term.
 const SETTING_HUB_TERM: &str = "sync_hub_term";
+/// Hub: the newest term of another copy of it that a laptop has followed.
+const SETTING_RIVAL_TERM: &str = "sync_hub_rival";
 /// Laptop: the Hub's key, and the newest term it has followed. Pairing again clears both.
 const SETTING_KNOWN_HUB_KEY: &str = "sync_spoke_hub_key";
 const SETTING_FOLLOWED_TERM: &str = "sync_spoke_hub_term";
@@ -116,14 +120,34 @@ fn read_term(store: &Store, setting: &str) -> Option<SignedHubTerm> {
     store.get_setting(setting).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
+fn read_rival(store: &Store) -> Option<Rival> {
+    store.get_setting(SETTING_RIVAL_TERM).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
 fn save_term(store: &Store, setting: &str, term: &SignedHubTerm) -> Result<(), String> {
     store.set_setting(setting, &serde_json::json!(term).to_string()).map_err(|e| e.to_string())
 }
 
-/// Signs the term after this Hub's last one, so devices take it for the Hub that is in charge now.
-pub fn take_charge(store: &Store, lan_url: Option<&str>, tailscale_url: Option<&str>) -> Result<(), String> {
+/// Another copy of this Hub that a laptop has followed instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Rival {
+    term: SignedHubTerm,
+    device_name: String,
+}
+
+/// Signs the term after this Hub's last one and after any other copy's, so devices take it for the Hub
+/// that is in charge now. `before` is the database an import replaces: when a parent goes back to a backup
+/// on the same Hub, laptops already follow a later term than the backup's.
+pub fn take_charge(store: &Store, before: Option<&Store>, lan_url: Option<&str>, tailscale_url: Option<&str>) -> Result<(), String> {
     let tls = crate::tls::load_or_create(store)?;
-    let last = read_term(store, SETTING_HUB_TERM).and_then(|t| verify(&t, &tls.pin)).map(|t| t.number);
+    let last = [Some(store), before]
+        .into_iter()
+        .flatten()
+        .flat_map(|s| [read_term(s, SETTING_HUB_TERM), read_rival(s).map(|r| r.term)])
+        .flatten()
+        .filter_map(|t| verify(&t, &tls.pin))
+        .map(|t| t.number)
+        .max();
     let term = HubTerm::after(last, lan_url.unwrap_or(""), tailscale_url.unwrap_or(""))?;
     save_term(store, SETTING_HUB_TERM, &sign(&term, &tls.key_der)?)
 }
@@ -137,6 +161,54 @@ pub fn forget_hub(store: &Store) -> DbResult<()> {
 impl DaemonState {
     pub fn signed_hub_term(&self) -> Option<SignedHubTerm> {
         read_term(&self.lock_store(), SETTING_HUB_TERM)
+    }
+
+    /// The other copy of this Hub that a laptop follows, with that laptop's name. While there is one, this
+    /// Hub changes nothing until a parent says which is theirs: two Hubs giving orders is worse than none.
+    pub fn replaced_by(&self) -> Option<(HubTerm, String)> {
+        let rival = read_rival(&self.lock_store())?;
+        let pin = self.hub_pin()?;
+        let term = verify(&rival.term, &pin)?;
+        let own = self.signed_hub_term().and_then(|t| verify(&t, &pin));
+        term.outranks(own.as_ref()).then_some((term, rival.device_name))
+    }
+
+    /// A laptop sent back the term it follows. Only one signed with this Hub's own key counts.
+    pub fn notice_hub_term(&self, seen: &SignedHubTerm, device_name: &str) {
+        let Some(pin) = self.hub_pin() else { return };
+        let Some(term) = verify(seen, &pin) else {
+            debug!(device = %device_name, "ignored a Hub term this Hub didn't sign");
+            return;
+        };
+        let own = self.signed_hub_term().and_then(|t| verify(&t, &pin));
+        let known = self.replaced_by().map(|(t, _)| t);
+        if !term.outranks(own.as_ref()) || known.is_some_and(|k| !term.outranks(Some(&k))) {
+            return;
+        }
+        let device_name: String = device_name.trim().chars().take(64).collect();
+        {
+            let store = self.lock_store();
+            let rival = Rival { term: seen.clone(), device_name };
+            if let Err(e) = store.set_setting(SETTING_RIVAL_TERM, &serde_json::json!(rival).to_string()) {
+                warn!("could not save which Hub is in charge: {e}");
+                return;
+            }
+            let _ = store.append_audit(AuditSeverity::Severe, "sync", "hub_replaced", &format!("{} follows another copy of this Hub, so this one stopped making changes", rival.device_name));
+        }
+        self.emit_event(Event::SecurityAlert { child_uid: None, severity: AuditSeverity::Severe, action: "hub_replaced".into(), message: "A computer follows another copy of this Hub. Open Vesper to say which one is yours.".into() });
+    }
+
+    /// A parent says this Hub is theirs, with the Parent PIN. Laptops follow it from their next sync.
+    pub fn use_this_hub(&self, pin: &str) -> Result<(), (u16, String)> {
+        if self.replaced_by().is_none() {
+            return Err((409, "This Hub is already in charge.".into()));
+        }
+        let owner = self.check_parent_pin(pin, None)?;
+        let (tailscale_url, lan_url) = self.probe_hub_urls();
+        let store = self.lock_store();
+        take_charge(&store, None, lan_url.as_deref(), tailscale_url.as_deref()).map_err(|e| (500, e))?;
+        let _ = store.append_audit(AuditSeverity::Warn, &owner, "hub_took_charge", "a parent chose this Hub over another copy of it");
+        Ok(())
     }
 
     pub fn followed_hub_term(&self) -> Option<SignedHubTerm> {
@@ -174,11 +246,50 @@ impl DaemonState {
     }
 }
 
+/// What a Hub that another copy replaced still answers: reading, signing in, and letting a child in with
+/// the Parent PIN on this computer.
+pub fn only_reads(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Ping
+            | Request::SubscribeEvents
+            | Request::GetStatus { .. }
+            | Request::CheckLogin { .. }
+            | Request::VerifyPinUnlock { .. }
+            | Request::ListChildren
+            | Request::GetSchedule { .. }
+            | Request::ListRequests { .. }
+            | Request::GetReport { .. }
+            | Request::GetAudit { .. }
+            | Request::ListAppRules { .. }
+            | Request::GetAppUsage { .. }
+            | Request::DiscoverApps
+            | Request::GetWebPolicy { .. }
+            | Request::ListWebRules { .. }
+            | Request::GetWebActivity { .. }
+            | Request::ListFocusWindows { .. }
+            | Request::SyncStatus
+            | Request::GetSetupStatus
+            | Request::GetRemoteStatus
+            | Request::GetMaintStatus
+            | Request::GetMaintJobLog { .. }
+            | Request::GetLocalAiAdminStatus
+            | Request::GetMyLocalAiGrant
+            | Request::ListUnclaimedDevices
+            | Request::ListGuardianTokens
+            | Request::IssueWebTicket
+            | Request::ExportConfig
+    )
+}
+
+pub const REPLACED: &str = "Another copy of this Hub took over, so this one makes no changes. Open Overview in Vesper to say which one is yours.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync::{SyncConfig, build_spoke_heartbeat, handle_hub_heartbeat};
-    use vesper_common::protocol::SyncRole;
+    use vesper_common::auth::PeerIdentity;
+    use vesper_common::protocol::{Response, SyncHeartbeatRequest, SyncRole};
 
     struct Hub {
         key: Vec<u8>,
@@ -258,7 +369,7 @@ mod tests {
 
     /// What the Hub answers when this laptop syncs, unless the laptop refuses it.
     fn sync(laptop: &DaemonState, hub: &DaemonState, url: &str) -> Result<SyncHeartbeatResponse, String> {
-        let resp = handle_hub_heartbeat(hub, build_spoke_heartbeat(laptop), None).unwrap();
+        let resp = handle_hub_heartbeat(hub, build_spoke_heartbeat(laptop), None)?;
         let trusted = laptop.trusted_hub(url);
         laptop.follow_hub_term(url, trusted.as_ref(), &resp).map(|()| resp)
     }
@@ -291,6 +402,8 @@ mod tests {
         // The same backup restored a second time has the same number, but is another copy.
         let copy = restored(&backup, "copy");
         assert!(sync(&laptop, &copy, URL).is_err());
+        // Both of them heard from the laptop which Hub it follows.
+        assert!(old.replaced_by().is_some() && copy.replaced_by().is_some());
         // A later backup of the Hub in charge is one above it.
         let newer = restored(&new.export_hub_snapshot_bytes().unwrap(), "newer-hub");
         sync(&laptop, &newer, URL).unwrap();
@@ -298,7 +411,63 @@ mod tests {
         assert_eq!(laptop.followed_hub_term(), newer.signed_hub_term(), "a refused Hub changes nothing");
 
         forget_hub(&laptop.lock_store()).unwrap();
-        sync(&laptop, &old, URL).expect("pairing again lets a laptop follow any Hub");
+        sync(&laptop, &node(SyncRole::Hub, "another-hub"), URL).expect("pairing again lets a laptop follow any Hub");
+    }
+
+    #[test]
+    fn a_replaced_hub_changes_nothing_until_a_parent_chooses_it_with_the_pin() {
+        const URL: &str = "https://hub.example.ts.net";
+        let parent = PeerIdentity::synthetic(1000, "pat", true);
+        let pause = || Request::LockChild { username: "alex".into(), minutes: Some(5) };
+        let ok = |r: Response| matches!(r, Response::Ok { .. });
+        let first = node(SyncRole::Hub, "first");
+        first.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        assert!(ok(first.handle_request(&parent, Request::SetParentPin { pin: "482915".into() })));
+        first.hub_pin().expect("a Hub makes its key at its first sync");
+        let backup = first.export_hub_snapshot_bytes().unwrap();
+        let (one, two) = (restored(&backup, "one"), restored(&backup, "two"));
+        let laptop = node(SyncRole::Spoke, "laptop");
+        sync(&laptop, &one, URL).unwrap();
+
+        assert!(ok(two.handle_request(&parent, pause())), "nobody has told it about the other copy yet");
+        let mut alerts = two.subscribe_alerts();
+        for _ in 0..3 {
+            assert!(sync(&laptop, &two, URL).is_err());
+        }
+        assert!(matches!(alerts.try_recv(), Ok(Event::SecurityAlert { .. })));
+        assert!(alerts.try_recv().is_err(), "parents are told once");
+        assert!(!ok(two.handle_request(&parent, pause())));
+        assert!(ok(two.handle_request(&parent, Request::GetStatus { username: None })), "reading still works");
+        assert!(handle_hub_heartbeat(&two, build_spoke_heartbeat(&node(SyncRole::Spoke, "other-laptop")), None).is_err(), "no device gets orders from it");
+
+        assert_eq!(two.use_this_hub("111111").unwrap_err().0, 401);
+        assert!(two.replaced_by().is_some());
+        two.use_this_hub("482915").unwrap();
+        assert!(ok(two.handle_request(&parent, pause())));
+        sync(&laptop, &two, URL).expect("the laptop follows it without pairing again");
+        assert!(sync(&laptop, &one, URL).is_err());
+        assert!(one.replaced_by().is_some(), "now the other copy stops");
+        assert_eq!(two.use_this_hub("482915").unwrap_err().0, 409);
+
+        two.restore_hub_snapshot_bytes(&backup, "pat").unwrap();
+        sync(&laptop, &two, URL).expect("going back to an old backup on the Hub in charge keeps its laptops");
+    }
+
+    #[test]
+    fn only_a_term_the_hub_signed_itself_can_stop_it() {
+        let hub = node(SyncRole::Hub, "hub");
+        let fake = node(SyncRole::Hub, "fake");
+        take_charge(&fake.lock_store(), None, None, None).unwrap();
+        let hb = |term: SignedHubTerm| SyncHeartbeatRequest { hub_term: Some(term), ..build_spoke_heartbeat(&node(SyncRole::Spoke, "laptop")) };
+        let theirs = fake.signed_hub_term().unwrap();
+        handle_hub_heartbeat(&hub, hb(theirs.clone()), None).unwrap();
+        let mut unsigned = sign(&HubTerm::after(Some(u64::MAX - 1), "", "").unwrap(), &hub.hub_tls().unwrap().key_der).unwrap();
+        unsigned.sig = theirs.sig;
+        handle_hub_heartbeat(&hub, hb(unsigned), None).unwrap();
+        assert!(hub.replaced_by().is_none());
+
+        let replaced = restored(&hub.export_hub_snapshot_bytes().unwrap(), "hub-2").signed_hub_term().unwrap();
+        assert!(handle_hub_heartbeat(&hub, hb(replaced), None).is_err());
     }
 
     #[test]
@@ -308,7 +477,7 @@ mod tests {
         let fake = node(SyncRole::Hub, "fake");
         {
             let store = fake.lock_store();
-            (0..50).for_each(|_| take_charge(&store, None, None).unwrap());
+            (0..50).for_each(|_| take_charge(&store, None, None, None).unwrap());
         }
 
         let laptop = node(SyncRole::Spoke, "laptop");

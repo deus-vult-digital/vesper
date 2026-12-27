@@ -5,7 +5,8 @@ All notable changes to **Vesper** are documented in this file.
 ## [Unreleased]
 
 ### Security
-- **One Hub in charge (`vesperd`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced, and any other copy of the same backup, until they are paired again.
+- **One Hub in charge (`vesperd`, `web/app.js`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced.
+  - If one backup is restored on two computers, the Hub that laptops don't follow stops making changes and alerts parents. **Overview** asks **Is this your Hub now?** Enter the Parent PIN and click **Use This Hub**, and the laptops follow it without pairing again. They keep their limits meanwhile.
   - After a restore, don't put the Hub back to v0.18.8 or older. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
 
 ## [0.18.14] — 2026-12-27

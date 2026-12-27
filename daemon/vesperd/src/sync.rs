@@ -94,6 +94,12 @@ pub fn handle_hub_heartbeat(
     if req.device_id.trim().is_empty() || req.device_id.len() > 96 {
         return Err("invalid device_id".to_string());
     }
+    if let Some(term) = &req.hub_term {
+        state.notice_hub_term(term, &req.device_name);
+    }
+    if state.replaced_by().is_some() {
+        return Err(crate::term::REPLACED.to_string());
+    }
     // A device counts at most the time that passes in one day, and the day clocks go back lasts 25
     // hours. Two days leaves room for that and a clock set back by hand. A larger number would be
     // stored as a negative one and cancel the time other devices reported.

@@ -1031,6 +1031,18 @@ async function main() {
     await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Tick at least one model'));
     assert.deepEqual(alexEntry.policy, { enabled: true, allowed_recipes: ['qwen3.8-27b-gufo'], preferred_harness: 'auto', omp_auto_approve: false });
 
+    // Another copy of this Hub took over: Overview asks, and the button sends the PIN.
+    overview.replaced_by = { device: "Maya's laptop", url: 'http://192.168.1.20:8480', since: 1796256000 };
+    await cdp.eval(`window.location.hash = '#overview'; document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.replaced') !== null);
+    assert.match(await cdp.eval(`document.querySelector('.replaced').innerText`), /Is this your Hub now\?\s+Maya's laptop follows another copy of it at 192\.168\.1\.20:8480/);
+    await cdp.eval(`document.querySelector('.replaced input').value = '482915'; Array.from(document.querySelectorAll('.replaced button')).find((b) => b.textContent === 'Use This Hub').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('This is your Hub'));
+    assert.deepEqual(sent.filter(([p]) => p.endsWith('/api/hub/use')), [['POST /api/hub/use', { pin: '482915' }]]);
+    delete overview.replaced_by;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelector('.replaced') === null);
+
     // A computer asking to sign in as a parent shows its code on Overview, and each button sends that decision.
     overview.sign_ins = [
       { request_id: 'si-1', computer: 'robin-desktop (robin)', address: '192.168.1.50', code: '048291' },

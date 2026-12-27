@@ -1135,6 +1135,20 @@
             `font-size:16px;padding-top:4px;color:${tailscaleReady ? "var(--ok)" : "var(--o1)"};`, "clickable", () => navigate("settings/access"))
     ));
 
+    const other = state.overview.replaced_by;
+    if (other) {
+      const pin = el("input", { type: "password", inputmode: "numeric", autocomplete: "off", "aria-label": "Parent PIN", placeholder: "Parent PIN" });
+      const where = other.url ? ` at ${other.url.replace(/^https?:\/\//, "")}` : "";
+      out.push(el("div", { class: "card hotp replaced" },
+        makeEyebrow("Two Copies of This Hub", "Waiting for you"),
+        el("div", { class: "row-title" }, "Is this your Hub now?"),
+        el("div", { class: "kid-sub" }, `${other.device} follows another copy of it${where}, which took over on ${new Date(other.since * 1000).toLocaleDateString()}. Until you choose, this Hub makes no changes, and computers keep the limits they have.`),
+        el("div", { class: "kid-sub mt-8" }, "If this is your Hub, switch off or erase the other copy first. If the other one is, leave this as it is."),
+        el("form", { class: "inline-form mt-8", onSubmit: (e) => { e.preventDefault(); act("POST", "/api/hub/use", { pin: pin.value.trim() }, "This is your Hub. Computers follow it at their next sync."); } },
+          pin, submitBtn("Use This Hub", "hot"))
+      ));
+    }
+
     for (const s of state.overview.sign_ins || []) {
       const decide = (approve) => act("POST", `/api/sign-ins/${enc(s.request_id)}`, { approve }, approve ? `${s.computer} can now manage Vesper` : `Refused ${s.computer}`);
       out.push(el("div", { class: "card hotp sign-in" },

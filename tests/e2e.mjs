@@ -1044,6 +1044,45 @@ test('the laptop keeps enforcing with the Hub off, and everything survives a res
   }
 });
 
+test('a backup restored on two Hubs: the second asks the parent, then its laptop follows without pairing', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions do not know which Hub is in charge' }, async () => {
+  const file = ['/home/pat/twice.vesper', '--passphrase-file', '/home/pat/pass'];
+  const pauseReaches = async () => {
+    hub.ctl('pat', ['lock', 'alex', '--minutes', '30']);
+    await until('pause on the laptop', () => !kidStatus().access.allowed);
+    hub.ctl('pat', ['unlock', 'alex']);
+    await until('unpause on the laptop', () => kidStatus().access.allowed);
+  };
+  hub.ctl('pat', ['hub', 'export', ...file]);
+  hub.ctl('pat', ['hub', 'import', ...file]);
+  await pauseReaches();
+  hub.ctl('pat', ['lock', 'alex', '--minutes', '30']);
+  await until('pause on the laptop', () => !kidStatus().access.allowed);
+
+  // The same backup on an empty computer at the same address, which knows nothing of the first copy.
+  await hub.stop();
+  fs.rmSync(path.join(hub.dir, 'lib/vesper'), { recursive: true });
+  await hub.start();
+  hub.ctl('pat', ['setup', 'claim-owner', '--display-name', 'Pat']);
+  hub.ctl('pat', ['pin', 'set'], { input: `${PIN}\n` });
+  hub.ctl('pat', ['hub', 'import', ...file]);
+  await hub.stop(); // An imported Home Wi-Fi setting applies after a restart.
+  await hub.start();
+  await signIn();
+  const other = await until('the Hub to hear of the first copy', async () => (await web('GET', '/api/overview')).replaced_by);
+  assert.equal(other.device, hub.json('pat', ['sync', 'status']).devices[0].device_name);
+  hub.refused('pat', ['unlock', 'alex'], /Another copy of this Hub/);
+  const refused = await request('PUT', 'http://127.0.0.1:8480/api/settings/notifications', { body: {}, headers: { Cookie: cookie } });
+  assert.equal(refused.status, 409);
+  await sleep(2500);
+  assert.equal(kidStatus().access.allowed, false, 'the laptop keeps the limits it had');
+
+  const use = (pin) => request('POST', 'http://127.0.0.1:8480/api/hub/use', { body: { pin }, headers: { Cookie: cookie } });
+  assert.equal((await use('000000')).status, 401);
+  await web('POST', '/api/hub/use', { pin: PIN });
+  await until('the laptop follows this Hub', () => kidStatus().access.allowed);
+  await pauseReaches();
+});
+
 test('removing a child or a laptop takes effect', async () => {
   hub.ctl('pat', ['kid', 'add', 'mia', '--display-name', 'Mia', '--uid', '3009']);
   assert.match(hub.ctl('pat', ['status']), /Mia/);
