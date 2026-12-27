@@ -383,7 +383,12 @@ Item {
       Keys.onEscapePressed: root.dismiss()
 
       readonly property bool active: Window.active
-      onActiveChanged: root.keyboardChanged(active)
+      onActiveChanged: {
+        root.keyboardChanged(active)
+        // When the desktop leaves the screen, Qt takes the focus from the form and never gives it back. The keys still
+        // arrive after the return, so the form keeps its focus.
+        if (!active && root.held && Window.contentItem) Window.contentItem.focus = true
+      }
       HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
       Connections {
         target: overlayRoot.Window.window
