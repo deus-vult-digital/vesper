@@ -162,6 +162,13 @@ struct GraceState {
     deadline: Instant,
     lock_attempted_at: Option<Instant>,
     logs_out: bool,
+    /// On Omarchy, seconds in use since the grace period without Vesper's lock screen: on the tray's own desktop
+    /// since its last report,
+    missing_on_desktop: u64,
+    /// and on any other session, such as a text console, in total.
+    missing_elsewhere: u64,
+    /// The lock screen report `missing_on_desktop` counts from.
+    last_report: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -444,6 +451,7 @@ impl DaemonState {
         if let Some(gs) = self.grace_deadlines.lock().expect("grace lock").get_mut(&child_uid) {
             gs.deadline -= by;
             gs.lock_attempted_at = gs.lock_attempted_at.map(|t| t - by);
+            gs.last_report = gs.last_report.map(|t| t - by);
         }
         if let Some((t, _)) = self.lock_screen_seen.lock().expect("lock screen lock").get_mut(&child_uid) {
             *t -= by;
@@ -4711,6 +4719,14 @@ impl DaemonState {
                     }
                 }
             } else if let Some(s) = maybe_session && (logs_out || s.active && !s.locked) {
+                // On Omarchy, Vesper's lock screen is the only lock. If it stays away for two minutes in use, the
+                // session ends. Only a child whose tray has confirmed before can be logged out, so an older tray
+                // never causes it. Its reports count only for the desktop the tray runs in: not for a text console,
+                // and, when the tray's session is one of the child's, not for any other session either, so a text
+                // console that claims a desktop's type isn't kept. Without that, the type decides.
+                let (seen, tray) = self.lock_screen_seen.lock().expect("lock screen lock").get(&child.uid).cloned().unzip();
+                let theirs = tray.flatten().filter(|id| ids_by_uid.get(&child.uid).is_some_and(|ids| ids.contains(id)));
+                let on_tray_desktop = !s.text_console && theirs.is_none_or(|id| id == s.id);
                 let reason = decision.lock_reason.clone().unwrap_or(LockReason::DailyLimitReached);
                 let mut deadlines = self.grace_deadlines.lock().expect("grace lock");
                 if deadlines.get(&child.uid).is_some_and(|gs| gs.logs_out != logs_out) {
@@ -4732,6 +4748,9 @@ impl DaemonState {
                             deadline: now_mono + Duration::from_secs(self.grace_secs),
                             lock_attempted_at,
                             logs_out,
+                            missing_on_desktop: 0,
+                            missing_elsewhere: 0,
+                            last_report: None,
                         });
                     }
                     Some(gs) if now_mono >= gs.deadline => {
@@ -4746,22 +4765,25 @@ impl DaemonState {
                     }
                     Some(_) => {}
                 }
-                let grace_ended_at = deadlines.get(&child.uid).map(|gs| gs.deadline).filter(|d| now_mono >= *d);
+                // Only time in use after the grace period counts, by the clamped tick time, so sleep doesn't count.
+                // On the tray's desktop a new report starts the count again; time anywhere else adds up.
+                let mut lock_screen_missing = false;
+                if let Some(gs) = deadlines.get_mut(&child.uid) && s.active && !s.locked {
+                    let mut counted = delta_secs.min(now_mono.saturating_duration_since(gs.deadline).as_secs());
+                    if !on_tray_desktop {
+                        gs.missing_elsewhere += counted;
+                    } else {
+                        if let Some(t) = seen.filter(|t| gs.last_report.is_none_or(|r| *t > r)) {
+                            gs.last_report = Some(t);
+                            gs.missing_on_desktop = 0;
+                            counted = counted.min(now_mono.saturating_duration_since(t).as_secs());
+                        }
+                        gs.missing_on_desktop += counted;
+                    }
+                    lock_screen_missing = gs.missing_on_desktop.max(gs.missing_elsewhere) >= LOCK_SCREEN_MISSING_SECS;
+                }
                 // A parent's grant waits for this while it holds the store.
                 drop(deadlines);
-                // On Omarchy, Vesper's lock screen is the only lock. If it stays away, the session ends. Only a
-                // child whose tray has confirmed before can be logged out, so an older tray never causes it.
-                // A lock screen left showing on the desktop says nothing about a text console the child switched to.
-                // When the tray's session is one of the child's, a report also counts only while that session is
-                // the one in use, so a text console that claims a desktop's type isn't kept either.
-                let seen = self.lock_screen_seen.lock().expect("lock screen lock").get(&child.uid).cloned().and_then(|(t, tray)| {
-                    let theirs = tray.filter(|id| ids_by_uid.get(&child.uid).is_some_and(|ids| ids.contains(id)));
-                    (!s.text_console && theirs.is_none_or(|id| id == s.id)).then_some(t)
-                });
-                let lock_screen_missing = grace_ended_at.is_some_and(|ended| {
-                    let since = seen.map_or(ended, |t| t.max(ended));
-                    now_mono.saturating_duration_since(since) >= Duration::from_secs(LOCK_SCREEN_MISSING_SECS)
-                });
                 if self.is_omarchy && !logs_out && s.active && lock_screen_missing && s.username == child.username
                     && self.lock_store().tray_confirms_lock(child.uid)
                 {
@@ -4792,9 +4814,11 @@ impl DaemonState {
                 if end_session && let Err(e) = provider.lock_session(&s.id) {
                     warn!("failed to lock session {}: {e}", s.id);
                 }
-            } else {
-                // Session is locked or absent; clear grace state so a later unlock while still
-                // blocked presents one fresh LockOverlay instead of looping while unlocked.
+            } else if maybe_session.is_none_or(|s| s.locked) {
+                // Locked or signed out; clear grace state so a later unlock or sign-in while still
+                // blocked presents one fresh LockOverlay instead of looping while unlocked. A session in the
+                // background, such as while a text console is on the screen, keeps it, so switching back
+                // never brings a new warning or a new grace period.
                 self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
             }
         }

@@ -3573,6 +3573,131 @@ mod tests {
     }
 
     #[test]
+    fn switching_away_while_blocked_never_restarts_the_grace_period() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 60);
+        state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+        let sess = FakeProvider::new(vec![active_session("d", 1001, "alex")]);
+        let procs = FakeProcessProvider::new(vec![]);
+        let mut rx = state.subscribe();
+        let tick = |secs: u64| {
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(&sess, &procs, Duration::from_secs(secs), Local::now());
+        };
+        let mut overlays = || std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, Event::LockOverlay { .. })).count();
+        let on_screen = |active: bool| sess.sessions.lock().unwrap()[0].active = active;
+
+        tick(0);
+        assert_eq!(overlays(), 1);
+        // A text console's sign-in prompt and back, every five seconds, as long as the grace period and more.
+        for _ in 0..3 {
+            on_screen(false);
+            tick(5);
+            on_screen(true);
+            tick(5);
+        }
+        assert_eq!(overlays(), 0, "switching back brings no new warning");
+        assert_eq!(*sess.locked_ids.lock().unwrap(), ["d"], "the screen locks when the first grace period ends");
+
+        // Really locked, then unlocked while still blocked: one fresh warning.
+        tick(5);
+        sess.sessions.lock().unwrap()[0].locked = false;
+        tick(0);
+        assert_eq!(overlays(), 1, "a real lock gives a fresh warning at the next unlock");
+        // Signed out, then in again: one fresh warning.
+        sess.sessions.lock().unwrap().clear();
+        tick(5);
+        sess.sessions.lock().unwrap().push(active_session("d2", 1001, "alex"));
+        tick(0);
+        assert_eq!(overlays(), 1, "signing in again gives a fresh warning");
+    }
+
+    /// On Omarchy, only time in use without Vesper's lock screen counts toward a log-out: two minutes on the tray's
+    /// desktop since its last report, or two minutes in total anywhere else.
+    #[test]
+    fn on_omarchy_only_time_in_use_without_the_lock_screen_counts() {
+        const TRAY: i32 = 4242;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+        let desktop = |active: bool| SessionInfo { active, ..active_session("d", 1001, "alex") };
+        let console = |active: bool| SessionInfo { active, text_console: true, ..active_session("t", 1001, "alex") };
+        let blocked = || {
+            let mut state = make_state(15);
+            state.is_omarchy = true;
+            state.started_by_shell = |pid, _| pid == Some(TRAY);
+            state.tray_session = |_, _| Some("d".into());
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            set_daily_limit(&state, &admin, "alex", 60);
+            state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+            // A tray that has confirmed before, on an earlier day.
+            assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+            (state, FakeProvider::new(vec![desktop(true), console(false)]))
+        };
+        let procs = FakeProcessProvider::new(vec![]);
+        // `secs` pass, and the tick says so too, as vesperd's clock does when the computer doesn't sleep.
+        let signed_in = |state: &DaemonState, sess: &FakeProvider, secs: u64| {
+            sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(sess, &procs, Duration::from_secs(secs), Local::now());
+            !sess.sessions.lock().unwrap().is_empty()
+        };
+        let confirm = |state: &DaemonState| assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        let on = |sess: &FakeProvider, on_desktop: bool| *sess.sessions.lock().unwrap() = vec![desktop(on_desktop), console(!on_desktop)];
+        // Two minutes of use without a report, less a second, then the last second.
+        let two_minutes = |state: &DaemonState, sess: &FakeProvider| {
+            [30, 30, 30, 29].into_iter().all(|secs| signed_in(state, sess, secs)) && !signed_in(state, sess, 1)
+        };
+
+        // The child leaves during the warning, and a parent uses the computer for ten minutes.
+        let (state, sess) = blocked();
+        assert!(signed_in(&state, &sess, 0));
+        *sess.sessions.lock().unwrap() = vec![desktop(false)];
+        assert!((0..20).all(|_| signed_in(&state, &sess, 30)), "away");
+        *sess.sessions.lock().unwrap() = vec![desktop(true)];
+        assert!(two_minutes(&state, &sess), "back, two minutes in use without the lock screen, not at once");
+
+        // Signing in on a text console after ten minutes behind the lock screen.
+        let (state, sess) = blocked();
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16));
+        assert!((0..20).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }), "the lock screen keeps it");
+        on(&sess, false);
+        confirm(&state);
+        assert!(two_minutes(&state, &sess), "two minutes on the console, not at once");
+
+        // Switching every ten seconds between the console and the desktop, where the lock screen shows: two
+        // minutes on the console in total end it.
+        let (state, sess) = blocked();
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
+        let rounds = (1..=20).find(|_| {
+            on(&sess, true);
+            confirm(&state);
+            assert!(signed_in(&state, &sess, 10), "on the desktop");
+            on(&sess, false);
+            confirm(&state);
+            !signed_in(&state, &sess, 10)
+        });
+        assert_eq!(rounds, Some(12), "twelve ten-second turns on the console");
+
+        // Four desktop restarts of a minute in one block, the lock screen reporting again after each.
+        let (state, sess) = blocked();
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
+        for _ in 0..4 {
+            assert!((0..5).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }), "the lock screen keeps it");
+            assert!(signed_in(&state, &sess, 30) && signed_in(&state, &sess, 30), "a minute without the tray");
+        }
+        assert!((0..5).all(|_| { confirm(&state); signed_in(&state, &sess, 30) }));
+
+        // Sleep doesn't count: a tick longer than vesperd's longest adds nothing.
+        let (state, sess) = blocked();
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
+        assert!([30, 30, 30, 29].into_iter().all(|secs| signed_in(&state, &sess, secs)));
+        assert!(signed_in(&state, &sess, 3600), "an hour asleep");
+        assert!(!signed_in(&state, &sess, 1));
+    }
+
+    #[test]
     fn a_terminal_without_a_seat_never_stands_in_for_the_screen() {
         const TRAY: i32 = 4242;
         let admin = PeerIdentity::synthetic(1000, "parent", true);
@@ -3592,7 +3717,7 @@ mod tests {
             let signed_in = |secs: u64| {
                 sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
                 state.backdate_lock_attempt(1001, Duration::from_secs(secs));
-                state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+                state.tick(&sess, &procs, Duration::from_secs(secs), Local::now());
                 !sess.sessions.lock().unwrap().is_empty()
             };
             let confirm = || assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
@@ -3627,7 +3752,7 @@ mod tests {
             // A terminal on its own is still logged out when blocked.
             // The grace period ended a second before the step of 16, so two minutes run out a step later.
             *sess.sessions.lock().unwrap() = vec![terminal.clone()];
-            assert!(signed_in(0) && signed_in(16) && signed_in(118), "{order}");
+            assert!(signed_in(0) && signed_in(16) && signed_in(30) && signed_in(30) && signed_in(30) && signed_in(28), "{order}");
             assert!(!signed_in(1), "{order}");
         }
     }
@@ -3728,7 +3853,7 @@ mod tests {
         let signed_in = |state: &DaemonState, sess: &FakeProvider, secs: u64| {
             sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
             state.backdate_lock_attempt(1001, Duration::from_secs(secs));
-            state.tick(sess, &procs, Duration::from_secs(5), Local::now());
+            state.tick(sess, &procs, Duration::from_secs(secs), Local::now());
             !sess.sessions.lock().unwrap().is_empty()
         };
         let confirm = |state: &DaemonState| assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
@@ -3736,7 +3861,10 @@ mod tests {
         let kept = |state: &DaemonState, sess: &FakeProvider| (0..5).all(|_| { confirm(state); signed_in(state, sess, 30) });
         // Reports that keep coming, and the session still ends two minutes after the grace period.
         let ends = |state: &DaemonState, sess: &FakeProvider| {
-            assert!(signed_in(state, sess, 0) && signed_in(state, sess, 16));
+            assert!(signed_in(state, sess, 0));
+            // The lock screen shows during the warning.
+            confirm(state);
+            assert!(signed_in(state, sess, 16));
             for _ in 0..3 {
                 confirm(state);
                 assert!(signed_in(state, sess, 30));
@@ -3758,18 +3886,18 @@ mod tests {
             assert!(!signed_in(&state, &sess, 1), "and without reports it ends, swapped: {swap}");
         }
 
-        // Back and forth: a minute on a console during the grace period's two minutes, then back on the desktop.
+        // Back and forth: a minute on a console, then back on the desktop.
         let (state, sess) = blocked(vec![desktop(true), console(false)], in_desktop);
-        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 16));
+        assert!(signed_in(&state, &sess, 0) && signed_in(&state, &sess, 15));
         *sess.sessions.lock().unwrap() = vec![desktop(false), console(true)];
         confirm(&state);
         assert!(signed_in(&state, &sess, 30) && signed_in(&state, &sess, 30), "a minute on the console");
         *sess.sessions.lock().unwrap() = vec![desktop(true), console(false)];
         assert!(kept(&state, &sess) && kept(&state, &sess), "back on the desktop, the lock screen keeps it");
-        // Its two minutes ran out long ago, so going to the console again ends it.
+        // On the console again, its first minute still counts, so a second minute ends it.
         *sess.sessions.lock().unwrap() = vec![desktop(false), console(true)];
         confirm(&state);
-        assert!(!signed_in(&state, &sess, 5));
+        assert!(signed_in(&state, &sess, 30) && signed_in(&state, &sess, 29) && !signed_in(&state, &sess, 1));
 
         // A tray that names the text console as its session doesn't keep the console.
         let (state, sess) = blocked(vec![desktop(false), console(true)], |_, _| Some("t".into()));
@@ -3808,7 +3936,7 @@ mod tests {
             // Omarchy ignores requests to lock.
             sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
             state.backdate_lock_attempt(1001, Duration::from_secs(secs));
-            state.tick(&sess, &procs, Duration::from_secs(5), Local::now());
+            state.tick(&sess, &procs, Duration::from_secs(secs), Local::now());
             !sess.sessions.lock().unwrap().is_empty()
         };
         let confirm = |peer: PeerIdentity| state.handle_request(&peer, Request::LockScreenShown);
@@ -3842,7 +3970,7 @@ mod tests {
 
         // Signing in again starts a fresh grace period.
         sess.sessions.lock().unwrap().push(active_session("b", 1001, "alex"));
-        assert!(signed_in(0) && signed_in(16) && signed_in(118), "a fresh grace period, then two minutes");
+        assert!(signed_in(0) && signed_in(16) && signed_in(30) && signed_in(30) && signed_in(30) && signed_in(28), "a fresh grace period, then two minutes");
         assert!(!signed_in(1));
 
         // A text console can't show the lock screen, so one left showing on the desktop doesn't keep it.
