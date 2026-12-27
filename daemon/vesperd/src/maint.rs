@@ -36,22 +36,15 @@ pub fn validate_package_name(source: PackageSource, raw: &str) -> Result<String,
     }
     match source {
         PackageSource::System => {
-            let mut chars = trimmed.chars();
-            let Some(first) = chars.next() else {
-                return Err("package name cannot be empty".to_string());
-            };
-            if !first.is_ascii_alphanumeric() {
+            if !trimmed.starts_with(|c: char| c.is_ascii_alphanumeric()) {
                 return Err("system package name must start with a letter or digit".to_string());
             }
-            if !chars.all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-')
-            }) {
+            if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-')) {
                 return Err(
                     "system package name contains unsupported characters (allowed: A-Z, a-z, 0-9, ._@+-)"
                         .to_string(),
                 );
             }
-            Ok(trimmed.to_string())
         }
         PackageSource::Flatpak => {
             let parts: Vec<&str> = trimmed.split('.').collect();
@@ -71,9 +64,9 @@ pub fn validate_package_name(source: PackageSource, raw: &str) -> Result<String,
                     );
                 }
             }
-            Ok(trimmed.to_string())
         }
     }
+    Ok(trimmed.to_string())
 }
 
 pub fn is_valid_job_id(id: &str) -> bool {
@@ -149,12 +142,7 @@ fn detect_os_release_id() -> Option<String> {
 }
 
 fn command_exists(bin: &str) -> bool {
-    for dir in ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin"] {
-        if Path::new(dir).join(bin).exists() {
-            return true;
-        }
-    }
-    false
+    ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin"].iter().any(|dir| Path::new(dir).join(bin).exists())
 }
 
 fn detect_reboot_required() -> bool {
@@ -165,14 +153,9 @@ fn detect_reboot_required() -> bool {
     }
     // On Arch/Omarchy/Fedora, if the running kernel's /usr/lib/modules/<uname -r>
     // directory was replaced by a newer kernel package, a reboot is needed.
-    if let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease") {
-        let rel = release.trim();
-        let modules_root = Path::new("/usr/lib/modules");
-        if !rel.is_empty() && modules_root.is_dir() && !modules_root.join(rel).is_dir() {
-            return true;
-        }
-    }
-    false
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let modules_root = Path::new("/usr/lib/modules");
+    !release.trim().is_empty() && modules_root.is_dir() && !modules_root.join(release.trim()).is_dir()
 }
 
 /// Writes a root-only validated job spec file for `vesper-maint-runner`.
@@ -247,13 +230,8 @@ pub fn read_log_tail(dir: &Path, job_id: &str) -> String {
     let Ok(bytes) = fs::read(&path) else {
         return String::new();
     };
-    let slice = if bytes.len() > MAX_LOG_TAIL_BYTES {
-        &bytes[bytes.len() - MAX_LOG_TAIL_BYTES..]
-    } else {
-        &bytes[..]
-    };
-    let raw = String::from_utf8_lossy(slice);
-    strip_ansi_and_controls(&raw)
+    let tail = &bytes[bytes.len().saturating_sub(MAX_LOG_TAIL_BYTES)..];
+    strip_ansi_and_controls(&String::from_utf8_lossy(tail))
 }
 
 pub fn strip_ansi_and_controls(raw: &str) -> String {
@@ -349,25 +327,14 @@ pub fn describe_job_action(job: &MaintJob) -> String {
         }
         MaintAction::CheckUpdates => "Check for updates".to_string(),
         MaintAction::SystemUpdate => "System & Omarchy update".to_string(),
-        MaintAction::InstallPackage => format!(
-            "Install {} ({})",
+        MaintAction::InstallPackage | MaintAction::RemovePackage => format!(
+            "{} {} ({})",
+            if job.action == MaintAction::InstallPackage { "Install" } else { "Remove" },
             job.package_name.as_deref().unwrap_or("package"),
-            source_label(job.source)
-        ),
-        MaintAction::RemovePackage => format!(
-            "Remove {} ({})",
-            job.package_name.as_deref().unwrap_or("package"),
-            source_label(job.source)
+            if job.source == Some(PackageSource::Flatpak) { "Flatpak" } else { "System" }
         ),
         MaintAction::Reboot => "Reboot machine".to_string(),
         MaintAction::HealthCheck => "Health check".to_string(),
-    }
-}
-
-fn source_label(src: Option<PackageSource>) -> &'static str {
-    match src {
-        Some(PackageSource::Flatpak) => "Flatpak",
-        _ => "System",
     }
 }
 
