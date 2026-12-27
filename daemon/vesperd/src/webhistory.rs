@@ -627,4 +627,51 @@ mod tests {
         assert!(scanned.recent_visits.iter().all(|v| v.browser == "Brave Origin"));
         assert_eq!(scanned.domains_today.len(), 3);
     }
+
+    #[test]
+    fn one_website_is_counted_across_browsers_with_its_newest_page() {
+        let home = tempfile::tempdir().unwrap();
+        // Noon, so that visits a few minutes earlier are on the same day.
+        let now = Local.with_ymd_and_hms(2026, 3, 10, 12, 0, 0).unwrap();
+        let at = |mins: i64| (now.timestamp() - mins * 60) * 1_000_000;
+        let chrome = |mins: i64| at(mins) + CHROME_EPOCH_OFFSET_SECS * 1_000_000;
+        let (chromium, firefox) = (home.path().join(".config/chromium/Default"), home.path().join(".mozilla/firefox/kid.default"));
+        fs::create_dir_all(&chromium).unwrap();
+        fs::create_dir_all(&firefox).unwrap();
+        Connection::open(chromium.join("History")).unwrap().execute_batch(&format!(
+            "CREATE TABLE urls (id, url, title);
+             INSERT INTO urls VALUES (1, 'https://example.com/old', 'Old'), (2, 'https://b.example.org/', 'B'), (3, 'https://a.example.org/', 'A');
+             CREATE TABLE visits (url, visit_time, visit_duration, transition);
+             INSERT INTO visits VALUES (1, {}, 0, 0), (2, {}, 0, 0), (3, {}, 0, 0), (1, {}, 0, 0);",
+            chrome(30), chrome(5), chrome(6), chrome(13 * 60)
+        )).unwrap();
+        Connection::open(firefox.join("places.sqlite")).unwrap().execute_batch(&format!(
+            "CREATE TABLE moz_places (id, url, title);
+             INSERT INTO moz_places VALUES (1, 'https://www.example.com/new', 'New'), (2, 'https://example.com/older', NULL);
+             CREATE TABLE moz_historyvisits (place_id, visit_date);
+             INSERT INTO moz_historyvisits VALUES (1, {}), (2, {}), (1, {});",
+            at(10), at(40), at(25 * 60)
+        )).unwrap();
+
+        let scanned = scan_user_browser_history(home.path(), me(), now, &Budget::new(3));
+        assert!(!scanned.incomplete);
+        let days: Vec<_> = scanned.domains_today.iter()
+            .map(|d| (d.domain.as_str(), d.visits, d.last_url.as_str(), d.last_title.as_str(), d.last_visited_at.map(|t| t.timestamp_micros())))
+            .collect();
+        // Last night's visit is not part of today, and equal counts go by name.
+        assert_eq!(days, [
+            ("example.com", 3, "https://www.example.com/new", "New", Some(at(10))),
+            ("a.example.org", 1, "https://a.example.org/", "A", Some(at(6))),
+            ("b.example.org", 1, "https://b.example.org/", "B", Some(at(5))),
+        ]);
+        let recent: Vec<_> = scanned.recent_visits.iter().map(|v| (v.browser.as_str(), v.date.as_str(), v.url.as_str())).collect();
+        assert_eq!(recent, [
+            ("Chromium", "2026-03-10", "https://b.example.org/"),
+            ("Chromium", "2026-03-10", "https://a.example.org/"),
+            ("Firefox", "2026-03-10", "https://www.example.com/new"),
+            ("Chromium", "2026-03-10", "https://example.com/old"),
+            ("Firefox", "2026-03-10", "https://example.com/older"),
+            ("Chromium", "2026-03-09", "https://example.com/old"),
+        ]);
+    }
 }

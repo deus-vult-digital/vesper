@@ -486,4 +486,35 @@ mod tests {
         assert!(render_nftables_rules(&[(1001, passthrough)]).is_none());
         assert!(CHROMIUM_FAMILY_POLICY_PATHS.contains(&VIVALDI_POLICY_PATH));
     }
+
+    #[test]
+    fn each_child_gets_firewall_rules_for_their_own_dns_server() {
+        let pol = |dns: &str, block_doh_dot| WebFilterPolicy {
+            enabled: true,
+            dns_server: Some(dns.to_string()),
+            block_doh_dot,
+            ..WebFilterPolicy::default()
+        };
+        let off = WebFilterPolicy { enabled: false, ..pol("9.9.9.9", true) };
+        let entries = [(2001, pol(" 1.1.1.3 ", false)), (2002, pol("2606:4700:4700::1113", true)), (2003, off)];
+        assert_eq!(render_nftables_rules(&entries).unwrap(), "\
+table inet vesper
+delete table inet vesper
+
+table inet vesper {
+  chain output_nat {
+    type nat hook output priority -100; policy accept;
+    meta skuid 2001 udp dport 53 dnat ip to 1.1.1.3:53
+    meta skuid 2001 tcp dport 53 dnat ip to 1.1.1.3:53
+    meta skuid 2002 udp dport 53 dnat ip6 to [2606:4700:4700::1113]:53
+    meta skuid 2002 tcp dport 53 dnat ip6 to [2606:4700:4700::1113]:53
+  }
+  chain output_filter {
+    type filter hook output priority 0; policy accept;
+    meta skuid 2002 tcp dport 853 reject
+    meta skuid 2002 udp dport 853 reject
+  }
+}
+");
+    }
 }
