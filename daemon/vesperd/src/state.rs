@@ -114,6 +114,12 @@ pub fn synthetic_remote_uid(username: &str) -> u32 {
     REMOTE_UID_BASE + (hash % 500_000)
 }
 
+/// Home Wi-Fi access and the console's port, as saved.
+fn web_binding_of(store: &Store) -> (bool, u16) {
+    let get = |key| store.get_setting(key).ok().flatten();
+    (get(SETTING_WEB_LAN_ENABLED).as_deref() == Some("true"), get(SETTING_WEB_LOCAL_PORT).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT))
+}
+
 fn next_remote_uid(store: &Store, username: &str) -> u32 {
     let mut uid = synthetic_remote_uid(username);
     while store.get_child_by_uid(uid).ok().flatten().is_some() {
@@ -749,8 +755,8 @@ impl DaemonState {
         *self.hub_tls.lock().expect("hub tls lock") = None;
         self.clear_all_web_sessions();
         self.web_tickets.lock().expect("web tickets lock").clear();
-        let web = self.get_web_access_status();
-        self.tcp_web_reload.send_replace((web.lan_enabled, web.local_port));
+        let binding = web_binding_of(&self.lock_store());
+        self.tcp_web_reload.send_replace(binding);
         self.sync_web_policies();
         self.sync_remote_authorized_keys();
         Ok(())

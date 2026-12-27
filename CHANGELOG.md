@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Restored Hubs open over home Wi-Fi at once (`vesperd`)**: a Hub restored with `vesperctl hub import` kept its home Wi-Fi address closed until Vesper restarted, even when the backup had it on.
+
 ### Security
 - **One Hub in charge (`vesperd`, `web/app.js`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced.
   - If one backup is restored on two computers, the Hub that laptops don't follow stops making changes and alerts parents. **Overview** asks **Is this your Hub now?** Enter the Parent PIN and click **Use This Hub**, and the laptops follow it without pairing again. They keep their limits meanwhile.
