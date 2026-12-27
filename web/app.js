@@ -401,9 +401,10 @@
 
   // Remote Screen Assist: the computer a child is using now, if it isn't a tablet.
   function remotePcInUse(username) {
-    const access = (state.overview.remote?.children || []).find((c) => c.username === username);
-    return (access?.computers || []).find((pc) => pc.in_use);
+    return (remoteAccess(username)?.computers || []).find((pc) => pc.in_use);
   }
+
+  function remoteAccess(username) { return (state.overview.remote?.children || []).find((c) => c.username === username); }
 
   function canView(pc) { return !pc.problem && (state.overview.remote?.keys || []).length > 0; }
 
@@ -1527,7 +1528,7 @@
       focusPauseBox.input.addEventListener("change", () => { state.focusPauseBudget = focusPauseBox.input.checked; });
 
       const remotePc = remotePcInUse(child.username);
-      const activeRemote = st.active_remote_session || null;
+      const activeRemote = remoteAccess(child.username)?.active_session;
       const reqCooldown = requestCooldownInfo(child.username, st.request_eligibility);
 
       const schedStatLabel = access.allowed && access.limited_by_window && access.window_ends_at

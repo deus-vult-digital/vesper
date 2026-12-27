@@ -768,6 +768,9 @@ pub struct SyncHeartbeatRequest {
     pub pin_unlocks: Vec<SpokePinUnlock>,
     /// Whether this laptop can use the shared Local AI model (`None` when no child here has it).
     pub local_ai_check: Option<LocalAiCheck>,
+    /// Parents viewing a child's screen on this laptop now, one for each child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_views: Vec<ActiveRemoteSession>,
     /// The newest Hub term this device has followed, sent back unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_term: Option<SignedHubTerm>,

@@ -664,7 +664,11 @@ test('screen assist keys reach only the chosen child on the laptop', async () =>
   }
   kid.ctl('alex', ['remote', 'session-start', '--guardian', 'Pat']);
   assert.equal(kidStatus().active_remote_session?.guardian_name, 'Pat');
+  const viewer = async () => (await web('GET', '/api/overview')).remote.children.find((c) => c.username === 'alex').active_session?.guardian_name;
+  const reported = !process.env.VESPER_HUB_BIN && !process.env.VESPER_KID_BIN;
+  if (reported) await until('the console says who is viewing the laptop', async () => await viewer() === 'Pat');
   kid.ctl('alex', ['remote', 'session-end', '--guardian', 'Pat']);
+  if (reported) await until('the console says the view has closed', async () => !await viewer());
   hub.ctl('pat', ['remote', 'disable', 'alex']);
   await web('POST', '/api/kids/leo/remote', { enabled: true });
   await web('POST', '/api/kids/leo/remote', { enabled: false });

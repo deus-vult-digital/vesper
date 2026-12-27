@@ -135,6 +135,7 @@ pub fn handle_hub_heartbeat(
     req.recent_web_visits.retain(|v| confirmed(&v.username));
     req.pending_requests.retain(|r| confirmed(&r.username));
     req.pin_unlocks.retain(|u| confirmed(&u.username));
+    req.remote_views.retain(|v| confirmed(&v.username));
     req.bank_redemptions.retain(|r| confirmed(&r.username));
     let now = Utc::now();
     let today = Local::now().date_naive();
@@ -682,6 +683,7 @@ pub fn handle_hub_heartbeat(
         state.emit_event(Event::MaintJobUpdated { job: Box::new(j) });
     }
 
+    state.record_device_views(req.device_id.trim(), &req.remote_views);
     state.record_local_ai_check(
         req.device_id.trim(),
         req.usage_today.into_iter().map(|u| u.username).collect(),
@@ -969,6 +971,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         web_usage_today,
         recent_web_visits,
         pin_unlocks,
+        remote_views: state.open_remote_views(),
         local_ai_check: state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()),
         hub_term,
         login_gate: Some(login_gate::status()),

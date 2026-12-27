@@ -288,6 +288,8 @@ pub struct DaemonState {
     /// Open views of each child's screen, newest last. Two parents can view at once, and a view that reconnects
     /// opens before the old one has closed.
     remote_sessions: Mutex<HashMap<u32, Vec<ActiveRemoteSession>>>,
+    /// Hub: views open on paired laptops, by device id.
+    device_views: Mutex<HashMap<String, Vec<ActiveRemoteSession>>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     web_pin_lock: Mutex<()>,
@@ -424,6 +426,7 @@ impl DaemonState {
             linger_logged: Mutex::new(HashMap::new()),
             lan_port_taken: AtomicBool::new(false),
             remote_sessions: Mutex::new(HashMap::new()),
+            device_views: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
             web_pin_lock: Mutex::new(()),
@@ -1802,6 +1805,43 @@ impl DaemonState {
         Some(ended)
     }
 
+    /// Who is viewing each child's screen on this computer.
+    pub fn open_remote_views(&self) -> Vec<ActiveRemoteSession> {
+        self.remote_sessions.lock().expect("remote sessions lock").values().filter_map(|v| v.last().cloned()).collect()
+    }
+
+    /// Hub: remembers who is viewing a child's screen on a laptop, and tells the console when that changes.
+    /// Only parents see this. The child's bar on another computer must not say that its screen is being viewed.
+    pub fn record_device_views(&self, device_id: &str, reported: &[ActiveRemoteSession]) {
+        let children = self.lock_store().list_children().unwrap_or_default();
+        let views: Vec<_> = children
+            .into_iter()
+            .filter_map(|c| {
+                let v = reported.iter().find(|v| v.username == c.username)?;
+                Some(ActiveRemoteSession {
+                    child_uid: c.uid,
+                    username: c.username,
+                    guardian_name: validate_guardian_label(&v.guardian_name).unwrap_or_else(|_| "Guardian".to_string()),
+                    peer: sanitize_remote_peer(v.peer.clone()),
+                    started_at: v.started_at,
+                })
+            })
+            .collect();
+        let previous = {
+            let mut all = self.device_views.lock().expect("device views lock");
+            if views.is_empty() { all.remove(device_id) } else { all.insert(device_id.to_string(), views.clone()) }
+        }
+        .unwrap_or_default();
+        for (these, others, active) in [(&previous, &views, false), (&views, &previous, true)] {
+            for v in these.iter().filter(|v| !others.iter().any(|o| (o.child_uid, &o.guardian_name) == (v.child_uid, &v.guardian_name))) {
+                self.emit(Event::RemoteSessionChanged {
+                    child_uid: v.child_uid, username: v.username.clone(), active,
+                    guardian_name: v.guardian_name.clone(), peer: v.peer.clone(),
+                });
+            }
+        }
+    }
+
     pub fn build_remote_status(&self) -> RemoteStatus {
         let env = probe_remote_environment();
         let (host, lan_ip) = self.local_ssh_host_and_lan_ip();
@@ -1850,14 +1890,18 @@ impl DaemonState {
             all
         };
         let active_map = self.remote_sessions.lock().expect("remote sessions lock");
+        let device_views = self.device_views.lock().expect("device views lock");
+        let viewed_elsewhere = |c: &ChildRecord| {
+            devices.iter().filter(|d| d.online).find_map(|d| device_views.get(&d.device_id)?.iter().find(|v| v.child_uid == c.uid).cloned())
+        };
         let children = rows
             .into_iter()
             .map(|(c, enabled)| RemoteChildAccess {
                 computers: Some(computers(&c)),
+                active_session: active_map.get(&c.uid).and_then(|v| v.last().cloned()).or_else(|| viewed_elsewhere(&c)),
                 username: c.username,
                 display_name: c.display_name,
                 enabled,
-                active_session: active_map.get(&c.uid).and_then(|v| v.last().cloned()),
             })
             .collect();
         RemoteStatus {

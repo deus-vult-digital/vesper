@@ -976,7 +976,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         }, None).unwrap();
 
@@ -1469,7 +1469,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         }, None)
         .expect("heartbeat");
@@ -1513,7 +1513,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1555,7 +1555,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None,
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -3177,7 +3177,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
@@ -3653,7 +3653,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
@@ -5196,7 +5196,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         }, None).unwrap();
 
@@ -5296,7 +5296,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         }, None).unwrap();
 
@@ -5322,7 +5322,7 @@ mod tests {
             web_usage_today: vec![],
             recent_web_visits: vec![],
             pin_unlocks: vec![],
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None, login_gate: None,
         }, None).unwrap();
 
@@ -5560,6 +5560,29 @@ mod tests {
 
         sync("laptop", serde_json::json!({ "active_users": ["alex"], "lan_ip": "192.168.1.8", "gliff_ready": true }));
         assert_eq!(access().viewable().unwrap().host.as_deref(), Some("192.168.1.8"));
+
+        // The laptop says who is viewing. The child's own status here leaves it out: this isn't the screen being viewed.
+        let view = |who: &str| serde_json::json!({ "active_users": ["alex"], "remote_views": [
+            { "child_uid": 1001, "username": "alex", "guardian_name": who, "peer": null, "started_at": Utc::now() },
+            { "child_uid": 1002, "username": "nobody-here", "guardian_name": "Dad", "peer": null, "started_at": Utc::now() }] });
+        let mut events = hub.subscribe();
+        let mut changes = || std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            Event::RemoteSessionChanged { child_uid, active, guardian_name, .. } => { assert_eq!(child_uid, crate::state::REMOTE_UID_BASE + 1); Some((guardian_name, active)) }
+            _ => None,
+        }).collect::<Vec<_>>();
+        sync("laptop", view("Dad"));
+        sync("laptop", view("Dad"));
+        assert_eq!(access().active_session.unwrap().guardian_name, "Dad");
+        assert_eq!(changes(), [("Dad".to_string(), true)], "said once, not at every sync");
+        match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => assert!(children[0].active_remote_session.is_none()),
+            other => panic!("unexpected: {other:?}"),
+        }
+        sync("laptop", view("Mom\nDad"));
+        assert_eq!(access().active_session.unwrap().guardian_name, "Guardian", "an odd name is not shown");
+        sync("laptop", serde_json::json!({ "active_users": ["alex"] }));
+        assert_eq!(access().active_session, None);
+        assert_eq!(changes(), [("Dad".to_string(), false), ("Guardian".to_string(), true), ("Guardian".to_string(), false)]);
 
         for host in ["laptop; touch /tmp/x", "$(id)", "-oProxyCommand=id", "a b", "a\nb", ""] {
             sync("laptop", serde_json::json!({ "active_users": ["alex"], "ssh_host": host, "gliff_ready": true }));

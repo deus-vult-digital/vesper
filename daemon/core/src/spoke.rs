@@ -681,7 +681,7 @@ impl SpokeEngine {
             web_usage_today: Vec::new(),
             recent_web_visits: Vec::new(),
             pin_unlocks,
-            local_ai_check: None,
+            local_ai_check: None, remote_views: vec![],
             hub_term: None,
             login_gate: None,
         };
