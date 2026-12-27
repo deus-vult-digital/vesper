@@ -52,6 +52,8 @@ Item {
   property bool childHere: false
   property bool accountChecked: false
   property var heldWatchLines: []
+  // vesperd ends a blocked child's session if no report comes for two minutes, so report while the lock is on screen.
+  property bool lockScreenShowing: false
   property var setupState: Model.defaultSetupState()
   property bool actionBusy: false
   property bool setupBusy: false
@@ -194,6 +196,23 @@ Item {
     const s = root.familyState
     if (!s.daemonReachable || Model.isParentView(s) || !s.managed || s.allowed) return
     summonOverlay({ mode: "lock", reason: s.lockReason, message: Model.lockMessage(s), graceSecs: 0, enforced: true, onlyIfClosed: true })
+  }
+
+  // The overlay tells the tray when its lock screen is really on display, for a blocked child only.
+  function setLockScreenShowing(showing) {
+    var on = showing === true && !Model.isParentView(root.familyState)
+    if (on === root.lockScreenShowing) return
+    root.lockScreenShowing = on
+    if (on) { reportLockScreen(); lockReportTimer.restart() }
+    else lockReportTimer.stop()
+  }
+
+  // Goes only to this computer's vesperd. An older vesperctl rejects it, which is harmless: vesperd never marked the child.
+  function reportLockScreen() {
+    // Stop a report that hangs, so the next one gets through.
+    if (lockReportProc.running) { lockReportProc.signal(9); return }
+    lockReportProc.command = ctlArgs(["lock-screen", "shown"])
+    lockReportProc.running = true
   }
 
   function hideOverlay() {
@@ -582,6 +601,9 @@ Item {
 
   Timer { id: reconnectTimer; interval: 2000; onTriggered: root.startWatch() }
   Timer { id: fallbackPollTimer; interval: root.configuredRefreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
+  Timer { id: lockReportTimer; objectName: "lockReportTimer"; interval: 15000; repeat: true; onTriggered: root.reportLockScreen() }
+  // No handlers: the report's outcome does not matter to the tray.
+  Process { id: lockReportProc; objectName: "lockReportProc" }
 
   Process {
     id: actionProc

@@ -9,5 +9,6 @@ QtObject {
   signal started()
   signal exited(int exitCode, int exitStatus)
   function write(data) {}
-  function signal(sig) {}
+  property int lastSignal: 0
+  function signal(sig) { lastSignal = sig }
 }

@@ -717,6 +717,82 @@ Item {
       svc.destroy()
     }
 
+    function test_the_tray_reports_while_the_lock_screen_is_really_showing() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), summon: function(id, json) { overlay.open(json) }, hide: function(id) { overlay.close() } })
+      svc.shell = overlay.shell
+      var report = findChild(svc, "lockReportProc")
+      var timer = findChild(svc, "lockReportTimer")
+      verify(report !== null && timer !== null)
+
+      // This is a child's computer.
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, isAdmin: false, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached" })
+      svc.childHere = true; svc.accountChecked = true
+      compare(svc.lockScreenShowing, false, "nothing is reported before the lock is drawn")
+
+      // Summoned but not yet drawn: no report until the compositor reveals it.
+      var win = findChild(overlay, "overlayWindow")
+      verify(win !== null)
+      win.contentRevealed = false
+      svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "daily_limit_reached", grace_secs: 15, message: "Time is up" }))
+      compare(overlay.opened, true)
+      compare(overlay.lockOnScreen, false, "nothing is reported before the lock is drawn")
+      compare(svc.lockScreenShowing, false)
+
+      // Once drawn: report at once, then every 15 s.
+      win.contentRevealed = true
+      compare(overlay.lockOnScreen, true)
+      compare(svc.lockScreenShowing, true)
+      compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
+      compare(timer.running, true)
+      compare(timer.interval, 15000)
+      compare(timer.repeat, true)
+      // The 15 s tick reports again.
+      report.running = false
+      timer.triggered()
+      compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
+
+      // An older vesperctl rejecting the command does not stop later reports.
+      report.running = false
+      report.exited(2, 0)
+      compare(svc.lockScreenShowing, true)
+      compare(timer.running, true)
+
+      // A report that hangs is stopped, so the one after it still gets through.
+      report.running = true
+      timer.triggered()
+      compare(report.lastSignal, 9)
+      report.running = false
+      timer.triggered()
+      compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
+
+      // When the child may continue, the lock closes and reports stop.
+      svc.familyState = Object.assign({}, svc.familyState, { allowed: true })
+      svc.hideOverlay()
+      compare(overlay.lockOnScreen, false)
+      compare(svc.lockScreenShowing, false)
+      compare(timer.running, false)
+      overlay.destroy()
+      svc.destroy()
+    }
+
+    function test_the_tray_never_reports_the_lock_screen_for_a_parent() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), summon: function(id, json) { overlay.open(json) }, hide: function(id) { overlay.close() } })
+      svc.shell = overlay.shell
+      var timer = findChild(svc, "lockReportTimer")
+
+      // A parent's own tray: the PIN overlay a parent opens must never report.
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: false, isAdmin: true, callerIsChild: false, allowed: true })
+      svc.setLockScreenShowing(true)
+      compare(svc.lockScreenShowing, false)
+      compare(timer.running, false)
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_the_lock_screen_cannot_be_replaced_by_one_that_closes() {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")

@@ -41,6 +41,10 @@ Item {
   property string hubName: ""
   property bool enforced: false
   readonly property bool held: opened && enforced && famState.managed && !famState.allowed
+  // Really on screen: the enforced lock for a blocked child, drawn by the compositor, not merely summoned.
+  readonly property bool lockOnScreen: held && overlayWindow.contentRevealed
+  onLockOnScreenChanged: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(lockOnScreen)
+  Component.onDestruction: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(false)
   property int graceRemaining: 0
   property bool logsOut: false
   property int selectedMinutes: 30
@@ -181,6 +185,7 @@ Item {
 
   Ui.OverlayWindow {
     id: overlayWindow
+    objectName: "overlayWindow"
     shown: root.opened
     shownLayer: WlrLayer.Overlay
     shownKeyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
