@@ -49,13 +49,28 @@ struct PasswdEntry {
 
 const NSS_MAX_BUF_BYTES: usize = 1024 * 1024;
 
-fn initial_nss_buf_len(sysconf_name: libc::c_int) -> usize {
+/// Runs a `get*_r` lookup, with a larger buffer each time it asks for one, and reads what it found.
+/// `E` must be the plain C struct that the lookup fills.
+fn nss_lookup<E, T>(
+    size_hint: libc::c_int,
+    lookup: impl Fn(*mut E, *mut libc::c_char, libc::size_t, *mut *mut E) -> libc::c_int,
+    read: impl Fn(&E) -> T,
+) -> Option<T> {
     // SAFETY: `sysconf` is thread-safe and returns -1 if indeterminate.
-    let suggested = unsafe { libc::sysconf(sysconf_name) };
-    if suggested > 0 {
-        (suggested as usize).clamp(1024, NSS_MAX_BUF_BYTES)
-    } else {
-        4096
+    let suggested = unsafe { libc::sysconf(size_hint) };
+    let mut buf_len = if suggested > 0 { (suggested as usize).clamp(1024, NSS_MAX_BUF_BYTES) } else { 4096 };
+    loop {
+        // SAFETY: `passwd` and `group` are plain C structs, safe to zero-initialize before the lookup.
+        let mut entry: E = unsafe { std::mem::zeroed() };
+        let mut result: *mut E = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+        let rc = lookup(&mut entry, buf.as_mut_ptr().cast(), buf.len(), &mut result);
+        if rc == libc::ERANGE && buf_len < NSS_MAX_BUF_BYTES {
+            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
+            continue;
+        }
+        // `entry` points into `buf`, so it is read while both are alive.
+        return (rc == 0 && !result.is_null()).then(|| read(&entry));
     }
 }
 
@@ -86,65 +101,13 @@ fn extract_passwd_entry(pwd: &libc::passwd) -> PasswdEntry {
 
 fn passwd_by_name(username: &str) -> Option<PasswdEntry> {
     let c_name = CString::new(username).ok()?;
-    let mut buf_len = initial_nss_buf_len(libc::_SC_GETPW_R_SIZE_MAX);
-    loop {
-        // SAFETY: `libc::passwd` is a plain C struct safe to zero-initialize before `getpwnam_r`.
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let mut buf = vec![0u8; buf_len];
-        // SAFETY: `getpwnam_r` writes into our stack `pwd` and heap `buf` with explicit length.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                c_name.as_ptr(),
-                &mut pwd,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            if buf_len >= NSS_MAX_BUF_BYTES {
-                return None;
-            }
-            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        return Some(extract_passwd_entry(&pwd));
-    }
+    // SAFETY: `nss_lookup` passes a live struct, and a live buffer with its length.
+    nss_lookup(libc::_SC_GETPW_R_SIZE_MAX, |pwd, buf, len, result| unsafe { libc::getpwnam_r(c_name.as_ptr(), pwd, buf, len, result) }, extract_passwd_entry)
 }
 
 fn passwd_by_uid(uid: u32) -> Option<PasswdEntry> {
-    let mut buf_len = initial_nss_buf_len(libc::_SC_GETPW_R_SIZE_MAX);
-    loop {
-        // SAFETY: `libc::passwd` is a plain C struct safe to zero-initialize before `getpwuid_r`.
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let mut buf = vec![0u8; buf_len];
-        // SAFETY: `getpwuid_r` writes into our stack `pwd` and heap `buf` with explicit length.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid as libc::uid_t,
-                &mut pwd,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            if buf_len >= NSS_MAX_BUF_BYTES {
-                return None;
-            }
-            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        return Some(extract_passwd_entry(&pwd));
-    }
+    // SAFETY: as in `passwd_by_name`.
+    nss_lookup(libc::_SC_GETPW_R_SIZE_MAX, |pwd, buf, len, result| unsafe { libc::getpwuid_r(uid, pwd, buf, len, result) }, extract_passwd_entry)
 }
 
 /// Resolves a Linux username to its UID via thread-safe `getpwnam_r`.
@@ -165,34 +128,8 @@ pub fn home_dir_for_uid(uid: u32) -> Option<String> {
 /// Resolves a Linux group name to its GID via thread-safe `getgrnam_r`.
 pub fn gid_for_group(group: &str) -> Option<u32> {
     let c_name = CString::new(group).ok()?;
-    let mut buf_len = initial_nss_buf_len(libc::_SC_GETGR_R_SIZE_MAX);
-    loop {
-        // SAFETY: `libc::group` is a plain C struct safe to zero-initialize before `getgrnam_r`.
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        let mut buf = vec![0u8; buf_len];
-        // SAFETY: `getgrnam_r` writes into our stack `grp` and heap `buf` with explicit length.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                c_name.as_ptr(),
-                &mut grp,
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            if buf_len >= NSS_MAX_BUF_BYTES {
-                return None;
-            }
-            buf_len = buf_len.saturating_mul(2).min(NSS_MAX_BUF_BYTES);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        return Some(grp.gr_gid);
-    }
+    // SAFETY: as in `passwd_by_name`.
+    nss_lookup(libc::_SC_GETGR_R_SIZE_MAX, |grp, buf, len, result| unsafe { libc::getgrnam_r(c_name.as_ptr(), grp, buf, len, result) }, |grp: &libc::group| grp.gr_gid)
 }
 
 /// Checks whether the user with `(uid, primary_gid)` belongs to any group in `groups`.

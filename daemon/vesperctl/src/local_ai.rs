@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_common::protocol::{LocalAiGrant, LocalAiHarness, LocalAiModelInfo};
 
+use crate::write_private_file_atomic;
+
 const OMP_EXTENSION_FILENAME: &str = "vesper-local-ai.ts";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,7 +231,7 @@ fn start_marker() -> PathBuf {
 }
 
 fn write_marker(path: &Path, text: &str) -> Result<(), String> {
-    write_atomic_mode(path, text.as_bytes(), 0o600)
+    write_private_file_atomic(path, text.as_bytes())
 }
 
 /// Lets this user change Tailscale Serve. A cancelled prompt is not an error: sharing then reports what it still needs.
@@ -455,7 +457,7 @@ pub fn apply_local_ai_grant(
 
     {
         let _lock = acquire_dir_lock(&remotes_dir.join(".lock"))?;
-        write_atomic_mode(&key_path, format!("{}\n", grant.key).as_bytes(), 0o600)?;
+        write_private_file_atomic(&key_path, format!("{}\n", grant.key).as_bytes())?;
 
         let mut remote_obj = serde_json::Map::new();
         remote_obj.insert("host".to_string(), json!(grant.host));
@@ -468,7 +470,7 @@ pub fn apply_local_ai_grant(
         let body = serde_json::to_string_pretty(&Value::Object(remote_obj))
             .map_err(|e| e.to_string())?
             + "\n";
-        write_atomic_mode(&json_path, body.as_bytes(), 0o600)?;
+        write_private_file_atomic(&json_path, body.as_bytes())?;
     }
 
     let pi_agent_dir = home.join(".pi").join("agent");
@@ -502,7 +504,7 @@ pub fn apply_local_ai_grant(
         revision: grant.revision,
     };
     let marker_json = serde_json::to_string_pretty(&marker).map_err(|e| e.to_string())? + "\n";
-    write_atomic_mode(&marker_path, marker_json.as_bytes(), 0o600)?;
+    write_private_file_atomic(&marker_path, marker_json.as_bytes())?;
 
     Ok(ApplyOutcome {
         action: "applied".to_string(),
@@ -670,7 +672,7 @@ fn sync_omp_extension(home: &Path, grant: &LocalAiGrant, key_path: &Path) -> Res
     ensure_dir_mode(&ext_dir, 0o700)?;
     let ext_path = ext_dir.join(OMP_EXTENSION_FILENAME);
     let content = render_omp_extension(grant, key_path);
-    write_atomic_mode(&ext_path, content.as_bytes(), 0o600)?;
+    write_private_file_atomic(&ext_path, content.as_bytes())?;
     Ok(true)
 }
 
@@ -745,38 +747,8 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("invalid path: {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vesper");
-    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, data).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to chmod {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to rename {} -> {}: {e}", tmp.display(), path.display())
-    })
-}
-
-struct FileLock {
-    file: fs::File,
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // SAFETY: `self.file` holds a valid open file descriptor.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn acquire_dir_lock(path: &Path) -> Result<FileLock, String> {
+/// Holds the lock until the returned file is dropped.
+fn acquire_dir_lock(path: &Path) -> Result<fs::File, String> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -792,7 +764,7 @@ fn acquire_dir_lock(path: &Path) -> Result<FileLock, String> {
             std::io::Error::last_os_error()
         ));
     }
-    Ok(FileLock { file })
+    Ok(file)
 }
 
 fn shlex_quote(s: &str) -> String {

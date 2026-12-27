@@ -558,6 +558,7 @@ fn load_client_config() -> Option<ClientConfig> {
     load_client_config_from(&path)
 }
 
+/// Replaces a file in one step. Only this user can read it, also while it is being written.
 fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

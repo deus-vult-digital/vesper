@@ -1,8 +1,9 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
@@ -16,60 +17,19 @@ pub struct CurlSecretFile {
 }
 
 impl CurlSecretFile {
-    pub fn create_empty(prefix: &str) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!(
-            "vesper-{prefix}-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+    fn create(content: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("vesper-http-{}-{}.tmp", std::process::id(), NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&path, b"").map_err(|e| e.to_string())?;
-        }
-        Ok(Self { path })
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path).map_err(|e| e.to_string())?;
+        let created = Self { path };
+        file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(created)
     }
 
-    pub fn write(lines: &[String]) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!(
-            "vesper-http-{}-{}.cfg",
-            std::process::id(),
-            NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut content = String::new();
-        for line in lines {
-            content.push_str(line);
-            content.push('\n');
-        }
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|e| e.to_string())?;
-            f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&path, content).map_err(|e| e.to_string())?;
-        }
-        Ok(Self { path })
-    }
-
-    pub fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &std::path::Path {
         &self.path
     }
 }
@@ -104,7 +64,7 @@ fn build_secret_cfg(
     if lines.is_empty() {
         Ok(None)
     } else {
-        CurlSecretFile::write(&lines).map(Some)
+        CurlSecretFile::create(&(lines.join("\n") + "\n")).map(Some)
     }
 }
 
@@ -113,6 +73,54 @@ fn pin_server_key(cmd: &mut Command, pin: Option<&str>) {
     if let Some(pin) = pin {
         cmd.args(["--proto", "=https", "--insecure", "--pinnedpubkey", pin]);
     }
+}
+
+/// Runs `curl` with a request on top of the options `cmd` has, and waits for it.
+#[allow(clippy::too_many_arguments)]
+async fn run_curl(
+    mut cmd: Command,
+    method: &str,
+    url: &str,
+    timeout_secs: u64,
+    headers: &[(&str, String)],
+    bearer_token: Option<&str>,
+    cookie: Option<&str>,
+    pin: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Output, String> {
+    cmd.args(["--max-time", &timeout_secs.to_string(), "-X", method]);
+    pin_server_key(&mut cmd, pin);
+    for (k, v) in headers {
+        cmd.args(["-H", &format!("{k}: {v}")]);
+    }
+
+    let secret_cfg = build_secret_cfg(bearer_token, cookie)?;
+    if let Some(ref cfg) = secret_cfg {
+        cmd.arg("-K").arg(cfg.path());
+    }
+
+    if body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg("--").arg(url);
+    cmd.stdin(if body.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch curl: {e}"))?;
+    if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {
+        let _ = stdin.write_all(bytes).await;
+    }
+    child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("curl wait failed: {e}"))
 }
 
 /// Runs an outbound HTTP request via `curl`, keeping secrets out of argv/`ps` via a 0600 `-K` file.
@@ -139,42 +147,8 @@ pub async fn curl_request_ext(
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", &timeout_secs.to_string(), "-X", method]);
-    pin_server_key(&mut cmd, pin);
-    for (k, v) in headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
-    }
-
-    let secret_cfg = build_secret_cfg(bearer_token, cookie)?;
-    if let Some(ref cfg) = secret_cfg {
-        cmd.arg("-K").arg(cfg.path());
-    }
-
-    if body.is_some() {
-        cmd.args(["--data-binary", "@-"]);
-    }
-    cmd.arg("--").arg(url);
-    cmd.stdin(if body.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch curl: {e}"))?;
-    if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {
-        let _ = stdin.write_all(bytes).await;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-
-    drop(secret_cfg);
-
+    cmd.arg("-fsS");
+    let out = run_curl(cmd, method, url, timeout_secs, headers, bearer_token, cookie, pin, body).await?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -196,53 +170,11 @@ pub async fn curl_request_raw(
     pin: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>, String), String> {
-    let hdr_file = CurlSecretFile::create_empty("hdr")?;
+    let hdr_file = CurlSecretFile::create("")?;
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        &timeout_secs.to_string(),
-        "-X",
-        method,
-        "-D",
-    ]);
-    cmd.arg(hdr_file.path());
-    pin_server_key(&mut cmd, pin);
-    for (k, v) in headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
-    }
-
-    let secret_cfg = build_secret_cfg(bearer_token, cookie)?;
-    if let Some(ref cfg) = secret_cfg {
-        cmd.arg("-K").arg(cfg.path());
-    }
-
-    if body.is_some() {
-        cmd.args(["--data-binary", "@-"]);
-    }
-    cmd.arg("--").arg(url);
-    cmd.stdin(if body.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch curl: {e}"))?;
-    if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {
-        let _ = stdin.write_all(bytes).await;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-
-    drop(secret_cfg);
+    cmd.args(["-sS", "-D"]).arg(hdr_file.path());
+    let out = run_curl(cmd, method, url, timeout_secs, headers, bearer_token, cookie, pin, body).await?;
     let raw_hdrs = fs::read_to_string(hdr_file.path()).unwrap_or_default();
-    drop(hdr_file);
 
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
