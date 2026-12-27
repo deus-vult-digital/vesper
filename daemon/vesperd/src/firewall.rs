@@ -16,29 +16,68 @@ const RULES: &str = "/etc/ufw/user.rules";
 /// What one rule lets in: a home network, to one port.
 type Opening = (&'static str, &'static str, u16);
 
+/// Whether `ufw` is on and keeps out what no rule lets in.
 fn is_on() -> bool {
     read("/etc/ufw/ufw.conf").lines().any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
+        && !read("/etc/default/ufw").lines().any(|l| l.trim() == "DEFAULT_INPUT_POLICY=\"ACCEPT\"")
 }
 
-/// Whether the firewall keeps phones and laptops on Home Wi-Fi from finding or opening this Hub.
-pub fn blocks_home_wifi(port: u16) -> bool {
-    is_on() && !read("/etc/default/ufw").lines().any(|l| l.trim() == "DEFAULT_INPUT_POLICY=\"ACCEPT\"") && !lets_in(&read(RULES), port)
+/// Whether the firewall keeps phones and laptops on Home Wi-Fi from finding or opening this Hub. `addresses` are
+/// this computer's own at home.
+pub fn blocks_home_wifi(port: u16, addresses: &[String]) -> bool {
+    is_on() && !lets_in(&read(RULES), port, addresses)
 }
 
 /// Adds the rules that are missing. Returns how many.
-pub fn open(port: u16) -> Result<usize, String> {
+pub fn open(port: u16, addresses: &[String]) -> Result<usize, String> {
     // Lower ports belong to other services, so opening those stays a decision for the administrator.
-    if port < 1024 || !blocks_home_wifi(port) {
+    if port < 1024 || !is_on() {
         return Ok(0);
     }
-    let rules = read(RULES);
-    change(openings(port).into_iter().filter(|o| find(&rules, *o).is_none()), &[], &["comment", TAG])
+    change(missing(&read(RULES), port, addresses).into_iter(), &[], &["comment", TAG])
+}
+
+/// None if a parent's own rules already let home networks in. Some of Vesper's rules without the others mean that
+/// it was stopped while changing them, and may leave out the network this home uses.
+fn missing(rules: &str, port: u16, addresses: &[String]) -> Vec<Opening> {
+    let mut openings = openings(port);
+    if lets_in(rules, port, addresses) && !openings.iter().any(|o| find(rules, *o).is_some_and(is_ours)) {
+        return Vec::new();
+    }
+    // `ufw allow` would replace a parent's `deny` for the same opening.
+    openings.retain(|o| find_any(rules, *o).is_none());
+    openings
 }
 
 /// Removes the rules Vesper added for `port`. Returns how many.
 pub fn close(port: u16) -> Result<usize, String> {
     let rules = read(RULES);
     change(openings(port).into_iter().filter(|o| find(&rules, *o).is_some_and(is_ours)), &["delete"], &[])
+}
+
+/// Whether Vesper was stopped before its rules matched `port`, or before the last one was gone if that is `None`.
+pub fn is_unfinished(port: Option<u16>) -> bool {
+    unfinished(&read(RULES), port)
+}
+
+fn unfinished(rules: &str, port: Option<u16>) -> bool {
+    let wanted = port.map_or_else(Vec::new, openings);
+    let ours = ours(rules);
+    !ours.is_empty() && (ours.iter().any(|o| !wanted.contains(o)) || wanted.iter().any(|o| find_any(rules, *o).is_none()))
+}
+
+/// Removes the rules Vesper added, except those for `port`. Returns how many.
+pub fn close_others(port: Option<u16>) -> Result<usize, String> {
+    let keep = port.map_or_else(Vec::new, openings);
+    change(ours(&read(RULES)).into_iter().filter(|o| !keep.contains(o)), &["delete"], &[])
+}
+
+fn ours(rules: &str) -> Vec<Opening> {
+    let ports = saved(rules).filter_map(|f| f.get(2)?.parse().ok());
+    let mut all: Vec<Opening> = ports.flat_map(openings).filter(|o| find(rules, *o).is_some_and(is_ours)).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
 }
 
 fn read(path: &str) -> String {
@@ -81,10 +120,14 @@ fn saved(rules: &str) -> impl Iterator<Item = Vec<&str>> {
     rules.lines().filter_map(|l| l.strip_prefix("### tuple ### ")).map(|r| r.split_whitespace().collect())
 }
 
-/// The rule for exactly this opening. `ufw` keeps at most one.
-fn find(rules: &str, (net, proto, port): Opening) -> Option<Vec<&str>> {
+/// The rule for exactly this opening, whether it allows or blocks. `ufw` keeps at most one.
+fn find_any(rules: &str, (net, proto, port): Opening) -> Option<Vec<&str>> {
     let port = port.to_string();
-    saved(rules).find(|f| f.len() >= 7 && f[..7] == ["allow", proto, &port, "0.0.0.0/0", "any", net, "in"])
+    saved(rules).find(|f| f.len() >= 7 && f[1..7] == [proto, &port, "0.0.0.0/0", "any", net, "in"])
+}
+
+fn find(rules: &str, opening: Opening) -> Option<Vec<&str>> {
+    find_any(rules, opening).filter(|f| f[0] == "allow")
 }
 
 fn is_ours(rule: Vec<&str>) -> bool {
@@ -92,17 +135,20 @@ fn is_ours(rule: Vec<&str>) -> bool {
     rule.last().is_some_and(|f| f.strip_prefix("comment=") == Some(&tag))
 }
 
-/// Whether both the console and the search for a Hub get through. The first rule that matches decides.
-fn lets_in(rules: &str, port: u16) -> bool {
-    [("tcp", port), ("udp", DISCOVERY_UDP_PORT)].iter().all(|(proto, port)| {
-        saved(rules)
-            .find_map(|f| {
-                let [action, p, to_port, _, _, from, "in", ..] = f[..] else { return None };
-                let from_home = from == "0.0.0.0/0" || ["192.168.", "10.", "172."].iter().any(|n| from.starts_with(n));
-                let matches = from_home && (p == *proto || p == "any") && (to_port == "any" || to_port.split(',').any(|x| x == port.to_string()));
-                matches.then(|| action.starts_with("allow") || action.starts_with("limit"))
-            })
-            .unwrap_or(false)
+/// Whether both the console and the search for a Hub get through from this computer's own home network, or from
+/// any if its address isn't known. The first rule that matches decides.
+fn lets_in(rules: &str, port: u16, addresses: &[String]) -> bool {
+    let at_home = |n: &&str| addresses.is_empty() || addresses.iter().any(|a| a.starts_with(n));
+    ["192.168.", "10.", "172."].iter().filter(|n| at_home(n)).any(|home| {
+        [("tcp", port), ("udp", DISCOVERY_UDP_PORT)].iter().all(|(proto, port)| {
+            saved(rules)
+                .find_map(|f| {
+                    let [action, p, to_port, _, _, from, "in", ..] = f[..] else { return None };
+                    let matches = (from == "0.0.0.0/0" || from.starts_with(home)) && (p == *proto || p == "any") && (to_port == "any" || to_port.split(',').any(|x| x == port.to_string()));
+                    matches.then(|| action.starts_with("allow") || action.starts_with("limit"))
+                })
+                .unwrap_or(false)
+        })
     })
 }
 
@@ -117,14 +163,56 @@ mod tests {
     #[test]
     fn knows_when_home_wifi_gets_through() {
         let ours = rule("allow tcp 8480 0.0.0.0/0 any 192.168.0.0/16 in") + &rule("allow udp 8481 0.0.0.0/0 any 192.168.0.0/16 in");
-        assert!(lets_in(&ours, 8480));
-        assert!(!lets_in(&ours, 8490), "another port");
-        assert!(!lets_in(&rule("allow tcp 8480 0.0.0.0/0 any 192.168.0.0/16 in"), 8480), "tablets can't find the Hub");
-        assert!(lets_in(&(rule("allow tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in") + &rule("allow udp 8481 0.0.0.0/0 any 0.0.0.0/0 in")), 8480), "typed by hand");
-        assert!(!lets_in(&(rule("deny tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in") + &ours), 8480), "a parent's own block comes first");
-        assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 100.64.0.0/10 in"), 8480), "Tailscale only");
-        assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 192.168.0.0/16 out"), 8480));
-        assert!(!lets_in("", 8480));
+        assert!(lets_in(&ours, 8480, &[]));
+        assert!(!lets_in(&ours, 8490, &[]), "another port");
+        assert!(!lets_in(&rule("allow tcp 8480 0.0.0.0/0 any 192.168.0.0/16 in"), 8480, &[]), "tablets can't find the Hub");
+        assert!(lets_in(&(rule("allow tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in") + &rule("allow udp 8481 0.0.0.0/0 any 0.0.0.0/0 in")), 8480, &[]), "typed by hand");
+        assert!(!lets_in(&(rule("deny tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in") + &ours), 8480, &[]), "a parent's own block comes first");
+        assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 100.64.0.0/10 in"), 8480, &[]), "Tailscale only");
+        assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 192.168.0.0/16 out"), 8480, &[]));
+        assert!(!lets_in("", 8480, &[]));
+    }
+
+    #[test]
+    fn adds_the_rest_of_its_own_rules_and_leaves_a_parents_alone() {
+        let line = |action: &str, (net, proto, port): Opening, tag: &str| rule(&format!("{action} {proto} {port} 0.0.0.0/0 any {net} in{tag}"));
+        let ours = |o: &[Opening]| o.iter().map(|o| line("allow", *o, " comment=56657370657220486f6d652057692d4669")).collect::<String>();
+        let all = openings(8480);
+        assert_eq!(missing("", 8480, &[]), all);
+        assert_eq!(missing(&ours(&all), 8480, &[]), []);
+        for stopped_at in 1..6 {
+            assert_eq!(missing(&ours(&all[..stopped_at]), 8480, &[]), all[stopped_at..], "stopped while adding");
+            assert_eq!(missing(&ours(&all[stopped_at..]), 8480, &[]), all[..stopped_at], "stopped while removing");
+        }
+
+        let by_hand = line("allow", all[0], "") + &line("allow", all[1], "");
+        assert_eq!(missing(&by_hand, 8480, &[]), [], "a parent let one network in");
+        assert_eq!(missing(&(by_hand + &ours(&all[2..3])), 8480, &[]), all[3..], "a parent's rules count as there");
+        for action in ["deny", "reject", "limit", "deny_log"] {
+            assert_eq!(missing(&(ours(&all[..2]) + &line(action, all[2], "")), 8480, &[]), all[3..], "a parent's {action} stays");
+        }
+        let everywhere = rule("deny tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in");
+        assert!(!lets_in(&(everywhere + &ours(&all)), 8480, &[]), "a parent's block is still reported");
+    }
+
+    #[test]
+    fn notices_that_it_was_stopped_and_which_home_is_kept_out() {
+        let ours = |o: &[Opening]| o.iter().map(|(net, proto, port)| rule(&format!("allow {proto} {port} 0.0.0.0/0 any {net} in comment=56657370657220486f6d652057692d4669"))).collect::<String>();
+        let all = openings(8480);
+        assert!(!unfinished("", Some(8480)) && !unfinished("", None), "Vesper has no rules, so a parent decides");
+        assert!(!unfinished(&ours(&all), Some(8480)));
+        for stopped_at in 1..6 {
+            assert!(unfinished(&ours(&all[..stopped_at]), Some(8480)) && unfinished(&ours(&all[stopped_at..]), None));
+        }
+        let old_port = ours(&openings(8490)[4..]);
+        assert!(unfinished(&(old_port + &ours(&all)), Some(8480)), "the old port is still open");
+        let denied = ours(&all[1..]) + &rule("deny tcp 8480 0.0.0.0/0 any 192.168.0.0/16 in");
+        assert!(!unfinished(&denied, Some(8480)), "a parent blocked one network");
+
+        let at = |ip: &str| [ip.to_string()];
+        assert!(!lets_in(&ours(&all[1..]), 8480, &at("192.168.1.7")) && lets_in(&ours(&all[1..]), 8480, &at("10.0.0.7")));
+        assert!(!lets_in(&ours(&all[..4]), 8480, &at("172.16.0.7")) && lets_in(&ours(&all[..4]), 8480, &at("192.168.1.7")));
+        assert!(!lets_in(&denied, 8480, &at("192.168.1.7")));
     }
 
     #[test]

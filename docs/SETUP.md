@@ -190,6 +190,8 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 
 While Home Wi-Fi is on, a Hub with `ufw` adds rules for its own port (8480/tcp) and for finding the Hub (8481/udp), from 192.168.0.0/16, 10.0.0.0/8 and 172.16.0.0/12 only. They carry the comment `Vesper Home Wi-Fi`. Turning Home Wi-Fi off or changing the port removes them. Vesper never removes a rule without that comment, so rules you typed yourself, or that v0.18.6 or v0.18.7 added when it installed the Hub, stay until you delete them. Each change is in the audit log.
 
+If Vesper is stopped while it changes the rules, it finishes at its next start. A single Vesper rule that you delete therefore comes back. To keep one network out, block it instead, for example with `sudo ufw deny proto tcp from 10.0.0.0/8 to any port 8480`. Vesper leaves that rule alone.
+
 If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a port below 1024. Before you uninstall Vesper, turn Home Wi-Fi off to remove the rules.
 
 ### Phone alerts

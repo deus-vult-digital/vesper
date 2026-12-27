@@ -276,6 +276,8 @@ pub struct DaemonState {
     /// Loaded on first use, and again after a restored Hub backup brings its own key.
     hub_tls: Mutex<Option<Arc<HubTls>>>,
     tcp_web_reload: watch::Sender<(bool, u16)>,
+    /// Held while the firewall changes to match `tcp_web_reload`.
+    firewall_change: Mutex<()>,
     theme: Mutex<OmarchyTheme>,
     installed_apps_cache: Mutex<Option<(Instant, InstalledCatalog)>>,
     local_ssh_host: Mutex<Option<String>>,
@@ -404,6 +406,7 @@ impl DaemonState {
             web_pin_lock: Mutex::new(()),
             hub_tls: Mutex::new(None),
             tcp_web_reload,
+            firewall_change: Mutex::new(()),
             theme: Mutex::new(initial_theme),
             installed_apps_cache: Mutex::new(None),
             local_ssh_host: Mutex::new(None),
@@ -768,6 +771,20 @@ impl DaemonState {
         }
     }
 
+    /// Vesper may have been stopped while it changed the firewall. A move that is still going on does this itself.
+    pub fn finish_firewall(&self) {
+        let _changing = self.firewall_change.lock().expect("firewall lock");
+        let (lan_on, port) = self.tcp_web_binding();
+        let wanted = (lan_on && port >= 1024).then_some(port); // Lower ports never get rules.
+        if self.effective_sync_role() == SyncRole::Spoke || self.receiving().is_some() || !crate::firewall::is_unfinished(wanted) {
+            return;
+        }
+        self.audit_firewall("system", port, "firewall_closed", "removed leftover firewall rules, because the console uses", crate::firewall::close_others(wanted));
+        if lan_on {
+            self.open_firewall("system", port);
+        }
+    }
+
     pub fn stop_answering_as_old_hub(&self) {
         *self.hub_tls.lock().expect("hub tls lock") = None;
         self.apply_web_binding("move", self.tcp_web_binding());
@@ -775,6 +792,7 @@ impl DaemonState {
 
     /// Moves the console and Vesper's firewall rules from the old port to the saved one.
     fn apply_web_binding(&self, actor: &str, (old_lan, old_port): (bool, u16)) {
+        let _changing = self.firewall_change.lock().expect("firewall lock");
         let (lan_on, port) = web_binding_of(&self.lock_store());
         self.tcp_web_reload.send_replace((lan_on, port));
         if old_lan && (!lan_on || port != old_port) {
@@ -1254,8 +1272,9 @@ impl DaemonState {
 
     pub fn get_web_access_status(&self) -> WebAccessStatus {
         let (lan_enabled, local_port) = self.tcp_web_binding();
-        let mut lan_urls: Vec<String> = probe_lan_ipv4_addrs()
-            .into_iter()
+        let addresses = probe_lan_ipv4_addrs();
+        let mut lan_urls: Vec<String> = addresses
+            .iter()
             .map(|ip| format!("http://{ip}:{local_port}"))
             .collect();
         if lan_urls.is_empty() && self.dry_run && lan_enabled {
@@ -1266,7 +1285,7 @@ impl DaemonState {
         } else if self.lan_port_taken.load(Ordering::Relaxed) {
             Some(LanProblem::PortInUse)
         } else {
-            crate::firewall::blocks_home_wifi(local_port).then_some(LanProblem::Firewall)
+            crate::firewall::blocks_home_wifi(local_port, &addresses).then_some(LanProblem::Firewall)
         };
         WebAccessStatus {
             local_port,
@@ -4391,7 +4410,7 @@ impl DaemonState {
     /// let home networks into that program instead.
     fn open_firewall(&self, actor: &str, port: u16) {
         if self.effective_sync_role() != SyncRole::Spoke && port_is_free(port) {
-            self.audit_firewall(actor, port, "firewall_opened", "let home networks through the firewall to", crate::firewall::open(port));
+            self.audit_firewall(actor, port, "firewall_opened", "let home networks through the firewall to", crate::firewall::open(port, &probe_lan_ipv4_addrs()));
         }
     }
 

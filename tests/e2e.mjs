@@ -1298,7 +1298,34 @@ test('turning on Home Wi-Fi opens the firewall to home networks only, and turnin
   assert.deepEqual(added().sort(), all(8490).sort(), 'an import opens the port it brings');
   assert.equal(problem(), undefined);
 
-  fs.writeFileSync(path.join(fresh.dir, 'etc/ufw/broken'), '');
+  // Vesper was stopped partway through a change. It finishes at its next start, or says that home Wi-Fi is kept out.
+  const broken = path.join(fresh.dir, 'etc/ufw/broken');
+  const stoppedWith = async (rules) => {
+    const exited = new Promise((resolve) => fresh.daemon.once('exit', resolve));
+    fresh.daemon.kill('SIGKILL');
+    await exited;
+    fs.writeFileSync(rulesFile, [...mine, ...rules].map((x) => `${x}\n`).join(''));
+    await fresh.start();
+  };
+  const settled = (what, rules) => until(what, () => assert.deepEqual(added().sort(), rules) ?? true);
+  await stoppedWith(all(8490).slice(0, 4));
+  await settled('the missing rules', all(8490));
+  await stoppedWith([...all(8490).slice(2), rule('tcp', 8480, nets[0])]);
+  await settled('the old port to close and the new one to open', all(8490));
+  fs.writeFileSync(broken, '');
+  const homeOut = all(8490).filter((x) => x !== rule('tcp', 8490, nets[0]));
+  await stoppedWith(homeOut);
+  await until('a failed try', () => fresh.json('pat', ['audit', '--limit', '3']).entries.some((e) => e.action === 'firewall_failed' && e.actor === 'system'));
+  assert.equal(problem(), 'firewall', 'the rule for this home is missing');
+  fs.rmSync(broken);
+  await stoppedWith([]);
+  await sleep(500);
+  assert.deepEqual(firewall(), mine, 'a restart alone never opens a closed firewall');
+  fresh.ctl('pat', ['setup', 'lan', '--disable']);
+  await stoppedWith(homeOut);
+  await settled('the rest to close', []);
+
+  fs.writeFileSync(broken, '');
   fresh.ctl('pat', ['setup', 'lan', '--enable', '--port', '8492']);
   assert.equal(problem(), 'firewall');
   const audit = fresh.json('pat', ['audit', '--limit', '50']).entries.filter((e) => e.action.startsWith('firewall_'));
