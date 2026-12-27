@@ -2,9 +2,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_common::protocol::{LocalAiGrant, LocalAiHarness, LocalAiModelInfo};
@@ -52,29 +51,10 @@ pub fn current_user_home() -> Result<PathBuf, String> {
 
 /// Finds an executable binary on `PATH` or common system/user bin directories.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    for dir in ["/usr/bin", "/usr/local/bin", "/usr/share/omarchy/bin"] {
-        let candidate = Path::new(dir).join(name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    if let Ok(home) = current_user_home() {
-        for rel in [".local/bin", ".bun/bin", ".npm-global/bin"] {
-            let candidate = home.join(rel).join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let on_path = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
+    let system = ["/usr/bin", "/usr/local/bin", "/usr/share/omarchy/bin"].map(PathBuf::from);
+    let user = current_user_home().ok().into_iter().flat_map(|home| [".local/bin", ".bun/bin", ".npm-global/bin"].map(|dir| home.join(dir)));
+    on_path.into_iter().chain(system).chain(user).map(|dir| dir.join(name)).find(|path| is_executable_file(path))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -257,10 +237,7 @@ fn omarchy_state_dir(home: &Path) -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         PathBuf::from(xdg).join("omarchy").join("agent-local")
     } else {
-        home.join(".local")
-            .join("state")
-            .join("omarchy")
-            .join("agent-local")
+        home.join(".local/state/omarchy/agent-local")
     }
 }
 
@@ -270,15 +247,15 @@ fn read_omarchy_shared_listing(home: &Path) -> Option<Value> {
     serde_json::from_slice(&raw).ok()
 }
 
-fn extract_input_modalities(val: &Value) -> Option<Vec<String>> {
-    let arr = val.get("input")?.as_array()?;
-    let items: Vec<String> = arr
-        .iter()
+fn trimmed_strings(val: &Value, field: &str) -> Vec<String> {
+    val.get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
-    if items.is_empty() { None } else { Some(items) }
+        .collect()
 }
 
 /// Pure parser for `omarchy-local-ai share --export`, `status --json`, and `shared.json` output.
@@ -302,18 +279,6 @@ pub fn parse_export_and_status(
     let dns = required("dns", "Tailscale DNS name (enable MagicDNS + HTTPS certificates)")?;
     let key = required("key", "host API key")?;
 
-    let shared_recipes: Vec<String> = exported
-        .get("shared")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let status_models = status_val
         .and_then(|v| v.get("models"))
         .and_then(Value::as_object);
@@ -323,7 +288,7 @@ pub fn parse_export_and_status(
 
     let mut models = Vec::new();
     let mut seen = HashSet::new();
-    for recipe in shared_recipes {
+    for recipe in trimmed_strings(&exported, "shared") {
         if !seen.insert(recipe.clone()) {
             continue;
         }
@@ -345,7 +310,7 @@ pub fn parse_export_and_status(
             unit: text("unit").unwrap_or(if known { "inactive" } else { "active" }).to_string(),
             ctx: number("ctx"),
             max_tokens: number("max_tokens"),
-            input: [status_m, shared_m].into_iter().flatten().find_map(extract_input_modalities).unwrap_or_else(|| vec!["text".to_string()]),
+            input: [status_m, shared_m].into_iter().flatten().map(|m| trimmed_strings(m, "input")).find(|kinds| !kinds.is_empty()).unwrap_or_else(|| vec!["text".to_string()]),
             recipe,
         });
     }
@@ -545,61 +510,28 @@ pub fn build_launch_command(
         other => other,
     };
     let chosen = match effective_pref {
-        LocalAiHarness::Pi => {
-            if !has_pi {
-                return Err("pi is not installed (install via: omarchy-install-ai-cli pi)".to_string());
-            }
-            LocalAiHarness::Pi
-        }
-        LocalAiHarness::Omp => {
-            if !has_omp {
-                return Err("omp is not installed (install via: omarchy-install-ai-cli omp)".to_string());
-            }
-            LocalAiHarness::Omp
-        }
-        LocalAiHarness::Auto => {
-            if has_pi {
-                LocalAiHarness::Pi
-            } else if has_omp {
-                LocalAiHarness::Omp
-            } else {
-                return Err("neither pi nor omp is installed on this machine".to_string());
-            }
-        }
+        LocalAiHarness::Auto if has_pi => LocalAiHarness::Pi,
+        LocalAiHarness::Auto if has_omp => LocalAiHarness::Omp,
+        LocalAiHarness::Auto => return Err("neither pi nor omp is installed on this machine".to_string()),
+        chosen => chosen,
     };
 
-    let (bin, inner_args) = match chosen {
-        LocalAiHarness::Pi | LocalAiHarness::Auto => {
-            if has_omarchy_agent {
-                (
-                    "omarchy-agent".to_string(),
-                    vec![
-                        "--local-model".to_string(),
-                        format!("{}/{}", grant.host, recipe),
-                    ],
-                )
-            } else {
-                (
-                    "pi".to_string(),
-                    vec![
-                        "--provider".to_string(),
-                        format!("omarchy-local-{}", grant.host),
-                        "--model".to_string(),
-                        recipe.to_string(),
-                    ],
-                )
-            }
+    let (bin, inner_args) = if chosen == LocalAiHarness::Omp {
+        if !has_omp {
+            return Err("omp is not installed (install via: omarchy-install-ai-cli omp)".to_string());
         }
-        LocalAiHarness::Omp => {
-            let mut args = vec![
-                "--model".to_string(),
-                format!("{}/{}", omp_provider_id(&grant.host, recipe), recipe),
-            ];
-            if grant.omp_auto_approve {
-                args.push("--auto-approve".to_string());
-            }
-            ("omp".to_string(), args)
+        let mut args = vec!["--model".to_string(), format!("{}/{recipe}", omp_provider_id(host, recipe))];
+        if grant.omp_auto_approve {
+            args.push("--auto-approve".to_string());
         }
+        ("omp".to_string(), args)
+    } else if !has_pi {
+        return Err("pi is not installed (install via: omarchy-install-ai-cli pi)".to_string());
+    } else if has_omarchy_agent {
+        ("omarchy-agent".to_string(), vec!["--local-model".to_string(), format!("{host}/{recipe}")])
+    } else {
+        let args = ["--provider", &format!("omarchy-local-{host}"), "--model", recipe].map(str::to_string);
+        ("pi".to_string(), args.to_vec())
     };
 
     if has_omarchy_launch_tui && bin != "omarchy-agent" {
@@ -629,11 +561,7 @@ fn sync_omp_extension(home: &Path, grant: &LocalAiGrant, key_path: &Path) -> Res
 }
 
 fn remove_omp_extension(home: &Path) -> Result<bool, String> {
-    let ext_path = home
-        .join(".omp")
-        .join("agent")
-        .join("extensions")
-        .join(OMP_EXTENSION_FILENAME);
+    let ext_path = home.join(".omp/agent/extensions").join(OMP_EXTENSION_FILENAME);
     if ext_path.exists() {
         fs::remove_file(&ext_path)
             .map_err(|e| format!("failed to remove {}: {e}", ext_path.display()))?;
@@ -674,17 +602,11 @@ fn cleanup_managed_remote(
 }
 
 fn omarchy_remotes_dir(home: &Path) -> PathBuf {
-    home.join(".config")
-        .join("omarchy")
-        .join("agent-local")
-        .join("remotes")
+    home.join(".config/omarchy/agent-local/remotes")
 }
 
 fn applied_marker_path(home: &Path) -> PathBuf {
-    home.join(".local")
-        .join("state")
-        .join("vesper")
-        .join("local-ai-applied.json")
+    home.join(".local/state/vesper/local-ai-applied.json")
 }
 
 fn read_applied_marker(path: &Path) -> Option<AppliedMarker> {
@@ -701,21 +623,13 @@ fn ensure_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
 
 /// Holds the lock until the returned file is dropped.
 fn acquire_dir_lock(path: &Path) -> Result<fs::File, String> {
-    let file = OpenOptions::new()
+    let file = fs::File::options()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)
         .map_err(|e| format!("failed to open lock {}: {e}", path.display()))?;
-    // SAFETY: `file` is a valid open file descriptor; `flock` blocks until LOCK_EX is acquired.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "failed to lock {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    file.lock().map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
     Ok(file)
 }
 
