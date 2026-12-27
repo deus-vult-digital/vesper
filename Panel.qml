@@ -415,7 +415,6 @@ Ui.Panel {
           }
 
           ActionBtn {
-            width: parent.width
             active: true
             enabled: !root.famService || !root.famService.shellRestarting
             text: (root.famService && root.famService.shellRestarting) ? strings.t("update.reloading") : strings.t("update.reloadAction")
@@ -475,9 +474,7 @@ Ui.Panel {
             text: root.updateSummary ? root.updateSummary.detailLine : ""
           }
 
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
+          ButtonRow {
 
             ActionBtn {
               objectName: "updateNowBtn"
@@ -507,10 +504,9 @@ Ui.Panel {
         }
 
         // This computer has the family's AI model but can't share it yet
-        Column {
+        Section {
           objectName: "localAiHostNotice"
           visible: root.isParentView && root.famService && root.famService.localAiHost.problem !== ""
-          width: parent.width
           spacing: Style.space(6)
 
           BodyLabel { font.bold: true; text: strings.t("localAi.needsYou") }
@@ -518,7 +514,6 @@ Ui.Panel {
           ActionBtn {
             objectName: "allowSharingBtn"
             visible: root.famService && root.famService.localAiHost.needsOperator
-            width: parent.width
             active: true
             enabled: !(root.famService && root.famService.localAiHostBusy)
             text: strings.t("localAi.allowSharing")
@@ -562,10 +557,8 @@ Ui.Panel {
         }
 
         // Pending time/app requests (parent view — Approve / Deny right from the bar)
-        Column {
+        Section {
           visible: root.isParentView && root.famState.daemonReachable && root.famState.pendingRequestItems.length > 0
-          width: parent.width
-          spacing: Style.space(8)
 
           SectionHeader { text: strings.t("parent.requests") }
           Repeater {
@@ -591,9 +584,7 @@ Ui.Panel {
                 text: "\u201C" + reqCard.modelData.note + "\u201D"
               }
 
-              Row {
-                width: parent.width
-                spacing: Style.space(6)
+              ButtonRow {
 
                 ActionBtn {
                   width: (parent.width - Style.space(6)) / 2
@@ -623,9 +614,8 @@ Ui.Panel {
         }
 
         // Calm household summary (parent view — click any child to jump to their Activity report)
-        Column {
+        Section {
           visible: root.isParentView && root.famState.daemonReachable && root.famState.children.length > 0
-          width: parent.width
           spacing: Style.space(6)
 
           SectionHeader { text: strings.t("parent.household") }
@@ -655,9 +645,8 @@ Ui.Panel {
         }
 
         // Usage breakdown (kid view: simple 1-line summary)
-        Column {
+        Section {
           visible: root.isKidView && root.famState.daemonReachable && root.famState.managed
-          width: parent.width
           spacing: Style.space(4)
 
           InfoRow {
@@ -680,9 +669,8 @@ Ui.Panel {
         }
 
         // Household Local AI quick launcher (kid view, hidden when locked or disabled)
-        Column {
+        Section {
           visible: root.showLocalAiSection
-          width: parent.width
           spacing: Style.space(4)
 
           Item {
@@ -768,9 +756,8 @@ Ui.Panel {
         }
 
         // Active app, game & website rules (kid view — especially helpful during open daytime)
-        Column {
+        Section {
           visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && (root.famState.activeAppLimits.length > 0 || root.famState.requestableGames.length > 0 || root.famState.activeWebRulesCount > 0)
-          width: parent.width
           spacing: Style.space(4)
 
           SectionHeader { text: strings.t("rules.section") }
@@ -823,9 +810,8 @@ Ui.Panel {
               clip: true
               boundsBehavior: Flickable.StopAtBounds
 
-              Column {
+              Section {
                 id: gamePickerCol
-                width: parent.width
                 spacing: Style.space(2)
 
                 Repeater {
@@ -874,18 +860,14 @@ Ui.Panel {
         Ui.PanelSeparator { visible: root.famState.daemonReachable && root.famState.managed && ((root.isKidView && (root.famState.timeBankMins > 0 || Model.canRequestGeneralTime(root.famState))) || (root.famState.childCount === 1 && Model.canRequestGeneralTime(root.famState))); foreground: root.panelForeground }
 
         // Earned Time Bank self-redemption (kid view with saved chore minutes)
-        Column {
+        Section {
           visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.famState.timeBankMins > 0
-          width: parent.width
-          spacing: Style.space(8)
 
           SectionHeader {
             text: strings.t("bank.section").arg(root.famState.timeBankMins)
           }
 
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
+          ButtonRow {
 
             Repeater {
               model: [15, 30]
@@ -905,10 +887,8 @@ Ui.Panel {
         }
 
         // Quick request / grant buttons (in parent view, show when 1 child so target is unambiguous)
-        Column {
+        Section {
           visible: root.famState.daemonReachable && root.famState.managed && (root.isKidView || root.famState.childCount === 1) && Model.canRequestGeneralTime(root.famState)
-          width: parent.width
-          spacing: Style.space(8)
 
           SectionHeader {
             text: {
@@ -920,9 +900,7 @@ Ui.Panel {
             }
           }
 
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
+          ButtonRow {
 
             Repeater {
               model: [{ label: "+15m", mins: 15 }, { label: "+30m", mins: 30 }, { label: "+1h", mins: 60 }]
@@ -955,10 +933,8 @@ Ui.Panel {
         }
 
         // Guardian console & onboarding (parent/admin sessions only; hidden from kids)
-        Column {
+        Section {
           visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView
-          width: parent.width
-          spacing: Style.space(8)
 
           SectionHeader {
             text: (root.setupState.loaded && !root.setupState.ownerClaimed) ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
@@ -972,7 +948,6 @@ Ui.Panel {
 
           ActionBtn {
             visible: root.setupState.loaded && !root.setupState.ownerClaimed
-            width: parent.width
             active: true
             text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp") : strings.t("admin.claimOwner")
             enabled: !root.famService || !root.famService.setupBusy
@@ -997,10 +972,8 @@ Ui.Panel {
               font.bold: true
             }
             BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
-            Row {
+            ButtonRow {
               visible: root.setupState.pairChallengeHub !== ""
-              width: parent.width
-              spacing: Style.space(6)
               ActionBtn {
                 width: (parent.width - Style.space(6)) / 2
                 text: strings.t("admin.pairAccept")
@@ -1036,7 +1009,6 @@ Ui.Panel {
 
           ActionBtn {
             visible: root.setupState.loaded
-            width: parent.width
             active: root.setupState.ownerClaimed
             text: strings.t("admin.openDashboard")
             onClicked: {
@@ -1045,9 +1017,8 @@ Ui.Panel {
             }
           }
 
-          Row {
+          ButtonRow {
             visible: root.setupState.loaded && root.setupState.childCount > 0
-            width: parent.width
             spacing: Style.space(8)
 
             ActionBtn {
@@ -1067,7 +1038,6 @@ Ui.Panel {
 
           ActionBtn {
             visible: root.setupState.loaded && root.setupState.ownerClaimed && !root.setupState.serveActive && root.setupState.tailscaleInstalled
-            width: parent.width
             text: (root.famService && root.famService.setupBusy) ? strings.t("admin.enablingTailscale") : strings.t("admin.enableTailscale")
             enabled: !root.famService || !root.famService.setupBusy
             onClicked: { if (root.famService) root.famService.enableTailscaleServe() }
@@ -1079,14 +1049,12 @@ Ui.Panel {
         // Footer actions (kid view: Parent unlock button only when locked; parent view: clean Refresh button)
         ActionBtn {
           visible: root.isKidView && root.famState.daemonReachable && !root.famState.allowed
-          width: parent.width
           active: true
           text: strings.t("pin.open")
           onClicked: root.openParentUnlock()
         }
         ActionBtn {
           visible: !root.isKidView
-          width: parent.width
           text: strings.t("action.refresh")
           onClicked: {
             if (root.famService) {
@@ -1138,7 +1106,18 @@ Ui.Panel {
     font.letterSpacing: 0.6
   }
 
+  component Section: Column {
+    width: parent ? parent.width : 0
+    spacing: Style.space(8)
+  }
+
+  component ButtonRow: Row {
+    width: parent ? parent.width : 0
+    spacing: Style.space(6)
+  }
+
   component ActionBtn: Ui.Button {
+    width: parent ? parent.width : 0
     bordered: true
     focusable: true
     foreground: root.panelForeground
