@@ -289,27 +289,18 @@ pub fn parse_export_and_status(
 ) -> Result<ExportedHostShare, String> {
     let exported: Value = serde_json::from_slice(export_bytes)
         .map_err(|e| format!("invalid JSON from omarchy-local-ai share --export: {e}"))?;
-    let host = exported
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "omarchy-local-ai share --export returned no Tailscale host (is Tailscale running?)".to_string())?
-        .to_string();
-    let dns = exported
-        .get("dns")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "omarchy-local-ai share --export returned no Tailscale DNS name (enable MagicDNS + HTTPS certificates)".to_string())?
-        .to_string();
-    let key = exported
-        .get("key")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "omarchy-local-ai share --export returned no host API key".to_string())?
-        .to_string();
+    let required = |field: &str, missing: &str| {
+        exported
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("omarchy-local-ai share --export returned no {missing}"))
+    };
+    let host = required("host", "Tailscale host (is Tailscale running?)")?;
+    let dns = required("dns", "Tailscale DNS name (enable MagicDNS + HTTPS certificates)")?;
+    let key = required("key", "host API key")?;
 
     let shared_recipes: Vec<String> = exported
         .get("shared")
@@ -341,61 +332,22 @@ pub fn parse_export_and_status(
             arr.iter()
                 .find(|m| m.get("recipe").and_then(Value::as_str) == Some(recipe.as_str()))
         });
-        if status_m.is_some() || shared_m.is_some() {
-            let kind = status_m
-                .and_then(|m| m.get("kind").and_then(Value::as_str))
-                .or_else(|| shared_m.and_then(|m| m.get("kind").and_then(Value::as_str)))
-                .unwrap_or("text");
-            if kind != "text" {
-                continue;
-            }
-            let name = status_m
-                .and_then(|m| m.get("name").and_then(Value::as_str))
-                .or_else(|| shared_m.and_then(|m| m.get("name").and_then(Value::as_str)))
-                .unwrap_or(&recipe)
-                .to_string();
-            let vendor = status_m
-                .and_then(|m| m.get("vendor").and_then(Value::as_str))
-                .or_else(|| shared_m.and_then(|m| m.get("vendor").and_then(Value::as_str)))
-                .unwrap_or("")
-                .to_string();
-            let unit = status_m
-                .and_then(|m| m.get("unit").and_then(Value::as_str))
-                .or_else(|| shared_m.and_then(|m| m.get("unit").and_then(Value::as_str)))
-                .unwrap_or("inactive")
-                .to_string();
-            let ctx = status_m
-                .and_then(|m| m.get("ctx").and_then(Value::as_u64))
-                .or_else(|| shared_m.and_then(|m| m.get("ctx").and_then(Value::as_u64)))
-                .map(|v| v as u32);
-            let max_tokens = status_m
-                .and_then(|m| m.get("max_tokens").and_then(Value::as_u64))
-                .or_else(|| shared_m.and_then(|m| m.get("max_tokens").and_then(Value::as_u64)))
-                .map(|v| v as u32);
-            let input = status_m
-                .and_then(extract_input_modalities)
-                .or_else(|| shared_m.and_then(extract_input_modalities))
-                .unwrap_or_else(|| vec!["text".to_string()]);
-            models.push(LocalAiModelInfo {
-                recipe,
-                name,
-                vendor,
-                unit,
-                ctx,
-                max_tokens,
-                input,
-            });
-        } else {
-            models.push(LocalAiModelInfo {
-                recipe: recipe.clone(),
-                name: recipe,
-                vendor: String::new(),
-                unit: "active".to_string(),
-                ctx: None,
-                max_tokens: None,
-                input: vec!["text".to_string()],
-            });
+        // The live status wins; the shared listing fills in what it leaves out.
+        let text = |field: &str| [status_m, shared_m].into_iter().flatten().find_map(|m| m.get(field)?.as_str());
+        let number = |field: &str| [status_m, shared_m].into_iter().flatten().find_map(|m| m.get(field)?.as_u64()).map(|v| v as u32);
+        if text("kind").is_some_and(|kind| kind != "text") {
+            continue;
         }
+        let known = status_m.is_some() || shared_m.is_some();
+        models.push(LocalAiModelInfo {
+            name: text("name").unwrap_or(&recipe).to_string(),
+            vendor: text("vendor").unwrap_or_default().to_string(),
+            unit: text("unit").unwrap_or(if known { "inactive" } else { "active" }).to_string(),
+            ctx: number("ctx"),
+            max_tokens: number("max_tokens"),
+            input: [status_m, shared_m].into_iter().flatten().find_map(extract_input_modalities).unwrap_or_else(|| vec!["text".to_string()]),
+            recipe,
+        });
     }
 
     Ok(ExportedHostShare {
