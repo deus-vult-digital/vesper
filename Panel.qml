@@ -1184,10 +1184,11 @@ Ui.Panel {
     property alias valueOpacity: valueText.opacity
     property alias valueBold: valueText.font.bold
     property alias detail: detailText.text // A quieter second line.
+    readonly property real detailHeight: detail !== "" ? detailText.implicitHeight : 0
     property int inset: 0
     property int pad: 0
     width: parent ? parent.width : 0
-    implicitHeight: Math.max(labelText.implicitHeight, valueText.implicitHeight) + detailText.height + pad
+    implicitHeight: Math.max(labelText.implicitHeight, valueText.implicitHeight) + detailHeight + pad
 
     Txt {
       id: labelText
@@ -1198,7 +1199,7 @@ Ui.Panel {
       anchors.right: valueText.left
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
-      anchors.verticalCenterOffset: -detailText.height / 2
+      anchors.verticalCenterOffset: -Math.floor(parent.detailHeight / 2)
     }
 
     Txt {
@@ -1211,7 +1212,6 @@ Ui.Panel {
     Txt {
       id: detailText
       visible: text !== ""
-      height: visible ? implicitHeight : 0
       elide: Text.ElideRight
       opacity: 0.55
       anchors.left: parent.left
