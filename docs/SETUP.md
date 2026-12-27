@@ -163,7 +163,7 @@ Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (o
   - The 5-minute warning tells the child when they will be logged out, and to save. Only that child's sessions end, including one that is locked or in the background.
   - It happens only at bedtime. When daily time runs out or a parent locks the child, the screen locks as before. Extra time and **No School Today** move it.
   - If the child signs in again that night, the screen locks. The login gate below refuses the sign-in too.
-  - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a backup never turns this on: after a full Hub restore it is off for everyone.
+  - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a backup never turns this on: after a full Hub restore, or a move to another computer, it is off for everyone until you turn it on again.
 
 ## 5. Enable PAM Bedtime & Lockout Login Gate (Recommended)
 
@@ -317,6 +317,7 @@ Children, limits, history, paired computers and parents' sign-ins move along. Th
 
 - **Children's computers** on this version follow by themselves. The new Hub's **Overview** lists those that still have to. Leave the old computer on until the list is gone. Update older computers before the move, or pair them again after it.
 - **Android tablets** have to be paired again.
+- **Log out at bedtime** is off for every child after the move, so the screen locks instead. Turn it on again if you use it.
 - **Parents' computers** follow on their next command. On a phone, open the new address and sign in with the same PIN.
 - **Children with an account on the new computer** are matched by username. Check that each username belongs to the same child on both computers.
 - **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. Changes made since the move are lost.

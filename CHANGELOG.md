@@ -7,6 +7,7 @@ All notable changes to **Vesper** are documented in this file.
 ### Added
 - **Moving a Hub (`vesperd`, `vesperctl`, `web/`)**: move your Hub to another computer with one approval. Install Vesper as a Hub on the new computer and press Enter at the PIN question. The old Hub's **Overview** shows the request with a code. Enter the Parent PIN and click **Move**.
   - Children, limits, history, paired computers and parents' sign-ins move along. Computers follow without pairing again, and keep their limits throughout. Android tablets, and laptops on older versions, have to be paired again.
+  - **Log out at bedtime** is off for every child after a move, as after a restored backup. The screen locks at bedtime until you turn it on again.
   - The copy is encrypted on the way. The old Hub stops making changes before the new one starts, so there are never two in charge. A move that is interrupted ends with one Hub in charge.
   - Limits follow each child's username, so they never land on somebody else with the same user number on the new computer.
   - Afterwards the old Hub shows where Vesper went. **Take Charge Again** makes it your Hub again if the new computer breaks. **Erase This Old Hub** removes its data, but only while the new one answers and once the old computer is off your Tailscale network. Wipe the disk before you give that computer away.
