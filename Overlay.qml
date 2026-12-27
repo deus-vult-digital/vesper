@@ -31,6 +31,9 @@ Item {
   readonly property bool requestBlocked: Model.isRequestBlocked(famState)
   readonly property string requestBlockedHint: Model.requestBlockHint(famState, strings)
 
+  readonly property bool actionBusy: Boolean(famService && famService.actionBusy)
+  readonly property bool canSend: !waitingApproval && !requestBlocked && !actionBusy
+
   property string mode: "status"
   property string reason: ""
   property string appKey: ""
@@ -82,8 +85,7 @@ Item {
     noteInput.text = ""
     opened = true
 
-    if (graceRemaining > 0) graceTimer.restart()
-    else graceTimer.stop()
+    graceTimer.restart()
 
     Qt.callLater(function() {
       if (root.showPinForm) pinInput.forceActiveFocus()
@@ -109,17 +111,14 @@ Item {
     }
   }
 
+  function fail(why) {
+    feedbackOk = false
+    feedbackText = why
+  }
+
   function submitRequest() {
-    if (!famService) {
-      feedbackOk = false
-      feedbackText = strings.t("status.offline")
-      return
-    }
-    if (root.requestBlocked) {
-      feedbackOk = false
-      feedbackText = root.requestBlockedHint
-      return
-    }
+    if (!famService) return fail(strings.t("status.offline"))
+    if (requestBlocked) return fail(requestBlockedHint)
     var isAppRequest = (mode === "app_blocked" || mode === "request") && appKey !== ""
     var kind = isAppRequest
       ? "unlock-app"
@@ -136,18 +135,9 @@ Item {
   function submitPin() {
     var candidate = pinInput.text
     pinInput.text = ""
-    if (!Model.validatePinInput(candidate)) {
-      feedbackOk = false
-      feedbackText = strings.t("pin.invalid")
-      return
-    }
-    if (!famService) {
-      feedbackOk = false
-      feedbackText = strings.t("status.offline")
-      return
-    }
-    var target = appKey !== "" ? appKey : ""
-    famService.submitPinUnlock(candidate, selectedMinutes, targetUser, target)
+    if (!Model.validatePinInput(candidate)) return fail(strings.t("pin.invalid"))
+    if (!famService) return fail(strings.t("status.offline"))
+    famService.submitPinUnlock(candidate, selectedMinutes, targetUser, appKey)
   }
 
   Connections {
@@ -392,7 +382,7 @@ Item {
                 width: Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairAccept")
                 active: true
-                enabled: !root.famService || !root.famService.actionBusy
+                enabled: !root.actionBusy
                 onClicked: {
                   if (root.famService && root.famService.acceptPairChallenge()) {
                     root.feedbackOk = true
@@ -404,7 +394,7 @@ Item {
               OverlayBtn {
                 width: parent.width - Style.space(10) - Math.round((parent.width - Style.space(10)) * 0.62)
                 text: strings.t("admin.pairDecline")
-                enabled: !root.famService || !root.famService.actionBusy
+                enabled: !root.actionBusy
                 onClicked: {
                   if (root.famService) root.famService.rejectPairChallenge()
                   root.dismiss()
@@ -426,7 +416,7 @@ Item {
                 width: (parent.width - Style.space(16)) / 3
                 text: modelData === 60 ? "+1h" : ("+" + modelData + "m")
                 selected: root.selectedMinutes === modelData
-                enabled: root.showPinForm || (!root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy))
+                enabled: root.showPinForm || root.canSend
                 onClicked: root.selectedMinutes = modelData
               }
             }
@@ -467,7 +457,7 @@ Item {
               foreground: root.surfaceForeground
               accent: root.surfaceAccent
               font.family: Style.font.menuFamily
-              enabled: !root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy)
+              enabled: root.canSend
               opacity: enabled ? 1.0 : 0.55
               onAccepted: root.submitRequest()
             }
@@ -476,7 +466,7 @@ Item {
               width: parent.width
               text: strings.t("request.send")
               active: true
-              enabled: !root.waitingApproval && !root.requestBlocked && (!root.famService || !root.famService.actionBusy)
+              enabled: root.canSend
               onClicked: root.submitRequest()
             }
           }
@@ -503,7 +493,7 @@ Item {
               width: parent.width
               text: strings.t("pin.submit")
               active: true
-              enabled: !root.famService || !root.famService.actionBusy
+              enabled: !root.actionBusy
               onClicked: root.submitPin()
             }
           }
