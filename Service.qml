@@ -562,7 +562,8 @@ Item {
               "update"
             )
           }
-          if (next.daemonReachable && !root.setupState.loaded) root.refreshSetup()
+          // Until it has an owner, a sign-in or a Hub's move can change what this computer is.
+          if (next.daemonReachable && !root.setupState.ownerClaimed) root.refreshSetup()
           if (next.daemonReachable) {
             const hostKey = next.localAiWanted ? (next.localAiPublished ? "published" : "wanted") : ""
             if (hostKey !== root.lastLocalAiHostKey) {
@@ -748,6 +749,7 @@ Item {
 
   Process {
     id: setupProc
+    objectName: "setupProc"
     property string actionKind: "status"
     stdout: StdioCollector {
       onStreamFinished: {

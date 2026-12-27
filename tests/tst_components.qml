@@ -745,6 +745,28 @@ Item {
       svc.destroy()
     }
 
+    function test_an_open_panel_notices_that_the_computer_got_an_owner() {
+      var svc = create("Service.qml")
+      const setupProc = findChild(svc, "setupProc"), statusProc = findChild(svc, "statusProc")
+      const answer = (proc, kind, payload) => { proc.running = false; proc.stdout.text = JSON.stringify({ type: "ok", data: { kind, payload } }); proc.stdout.streamFinished(); proc.exited(0, 0) }
+      const poll = () => {
+        for (let i = 0; i < 2; i++) { // This computer says it is no child's, then the Hub answers.
+          if (!statusProc.running) svc.refresh()
+          answer(statusProc, "status", { managed: false, is_admin: true, children: [] })
+        }
+      }
+      poll()
+      answer(setupProc, "setup_status", { owner: null })
+      compare(svc.setupState.loaded, true)
+      poll()
+      compare(setupProc.running, true, "somebody may have signed in or moved the Hub here")
+      answer(setupProc, "setup_status", { owner: { username: "pat" } })
+      compare(svc.setupState.ownerClaimed, true)
+      poll()
+      compare(setupProc.running, false, "with an owner there is nothing to wait for")
+      svc.destroy()
+    }
+
     function test_programs_that_cannot_start_are_noticed() {
       var svc = create("Service.qml")
       var watchProc = findChild(svc, "watchProc")
