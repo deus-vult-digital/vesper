@@ -822,6 +822,8 @@ test('the bedtime login gate blocks only a locked child, and removing it or Vesp
   const original = fs.readFileSync(pam, 'utf8');
   const everyone = () => Object.fromEntries(['root', 'sam', 'alex', 'leo'].map((u) => [u, kid.pamLogin(u) === 0]));
   const open = { root: true, sam: true, alex: true, leo: true };
+  // The laptop may still hold the pause that the test above undid on the Hub.
+  await until('both kids allowed on the laptop', () => kidStatus('alex').access.allowed && kidStatus('leo').access.allowed);
   assert.deepEqual(everyone(), open, 'before the gate');
   kid.ctl('root', ['--local', 'setup', 'pam', '--enable']);
   assert.equal(kid.json('sam', ['--local', 'setup', 'status']).pam.installed, true);
