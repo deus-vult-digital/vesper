@@ -497,6 +497,21 @@ Item {
       svc.destroy()
     }
 
+    function test_the_lock_screen_hides_what_is_behind_it() {
+      var overlay = create("Overlay.qml")
+      var backdrop = findChild(overlay, "backdrop")
+      var solid = Color.menu.background
+      Color.menu.background = "#80101315" // Some themes have see-through menus.
+      overlay.open(JSON.stringify({ mode: "app_blocked", app_key: "game" }))
+      verify(backdrop.color.a < 1, "a notice about one app only dims the desktop")
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      compare(backdrop.color.a, 1)
+      tryCompare(backdrop, "opacity", 1)
+      verify(backdrop.width === overlay.width && backdrop.height === overlay.height)
+      Color.menu.background = solid
+      overlay.destroy()
+    }
+
     function test_the_lock_screen_comes_back_after_the_desktop_restarts() {
       var ready = true
       var overlay = null

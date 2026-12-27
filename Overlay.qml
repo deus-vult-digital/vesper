@@ -199,10 +199,12 @@ Item {
 
       Keys.onEscapePressed: root.dismiss()
 
-      // Fullscreen scrim; clicking outside dismisses only when not hard-enforced.
+      // Fullscreen backdrop; clicking outside dismisses only when not hard-enforced. The lock screen's is solid
+      // in every theme, so nothing behind it can be watched.
       Rectangle {
+        objectName: "backdrop"
         anchors.fill: parent
-        color: root.surfaceScrim
+        color: root.enforced ? Qt.alpha(root.surfaceBackground, 1) : root.surfaceScrim
         opacity: root.opened ? 1 : 0
         Behavior on opacity {
           NumberAnimation {
