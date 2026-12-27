@@ -63,14 +63,13 @@ fn parse_hhmm(raw: &str) -> Result<NaiveTime, String> {
         .map_err(|_| format!("invalid time '{raw}' (expected HH:MM)"))
 }
 
+/// A time a parent typed, unless they left it empty.
+fn typed(time: &Option<String>) -> Option<&str> {
+    time.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub fn is_in_quiet_hours(cfg: &NotificationConfig, now: NaiveTime) -> bool {
-    let (Some(start_s), Some(end_s)) = (
-        cfg.quiet_start.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        cfg.quiet_end.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) else {
-        return false;
-    };
-    let (Ok(start), Ok(end)) = (parse_hhmm(start_s), parse_hhmm(end_s)) else {
+    let (Some(Ok(start)), Some(Ok(end))) = (typed(&cfg.quiet_start).map(parse_hhmm), typed(&cfg.quiet_end).map(parse_hhmm)) else {
         return false;
     };
     if start == end {
@@ -106,9 +105,7 @@ pub fn validate_notification_config(cfg: &NotificationConfig) -> Result<(), Stri
             return Err("pwa_url cannot contain whitespace or control characters".to_string());
         }
     }
-    let qs = cfg.quiet_start.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let qe = cfg.quiet_end.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match (qs, qe) {
+    match (typed(&cfg.quiet_start), typed(&cfg.quiet_end)) {
         (Some(s), Some(e)) => {
             parse_hhmm(s)?;
             parse_hhmm(e)?;
