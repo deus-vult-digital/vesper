@@ -99,7 +99,7 @@ class Machine {
       this.wired = true;
     }
     const log = fs.openSync(path.join(this.dir, 'vesperd.log'), 'a');
-    this.daemon = spawn(...this.wrap('root', ['vesperd', '--dry-run', '--tick-secs', '1', ...this.daemonArgs]), { stdio: ['ignore', log, log] });
+    this.daemon = spawn(...this.wrap('root', ['vesperd', ...(this.live ? [] : ['--dry-run']), '--tick-secs', '1', ...this.daemonArgs]), { stdio: ['ignore', log, log] });
     await until(`${this.name} vesperd`, () => this.run('root', ['vesperctl', '--local', 'ping']).code === 0);
   }
   async stop() {
@@ -1336,20 +1336,42 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.equal(early.status, 409, 'not while it may be the only copy');
   await third.start();
   // While everyone on the tailnet could still open this console, it keeps its owner, its PIN and its data.
-  const tailscale = (reply) => fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), `#!/bin/sh\n[ "$*" = "serve status --json" ] || { touch /run/ts-changed; exit 1; }\n${reply}\n`, { mode: 0o755 });
-  tailscale(`echo '{"Web":{"old-hub.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"unix:/run/vesper/web.sock"}}}}}'`);
-  const open = await api('/api/hub/erase', { pin: PIN }, parent);
-  assert.equal(open.status, 409, open.text);
-  assert.match(open.json.error, /Nothing was erased[\s\S]*sudo tailscale serve --https=8443 off/);
-  assert.notEqual(old.run('root', ['test', '-e', '/run/ts-changed']).code, 0, 'a dry run leaves Tailscale alone');
-  assert.ok(old.json('pat', ['setup', 'status']).owner);
-  assert.equal((await api('/api/hub/erase', {}, parent)).status, 403, 'the PIN is still there');
-  tailscale('echo "failed to connect to local tailscaled" >&2; exit 1');
-  assert.match((await api('/api/hub/erase', { pin: PIN }, parent)).json.error, /Nothing was erased[\s\S]*start Tailscale/);
-  tailscale("echo '{}'");
+  const tailscale = (off) => fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), `#!/bin/sh
+echo "$*" >> /run/ts-calls
+case "$*" in
+  "serve status --json") [ -e /run/ts-off ] && echo '{}' || echo '{"Web":{"old-hub.example.ts.net:8443":{"Handlers":{"/":{"Proxy":"unix:/run/vesper/web.sock"}}}}}';;
+  "serve --https=8443 off") ${off};;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  const closed = () => old.run('root', ['grep', '-c', 'off', '/run/ts-calls']).out.trim();
+  const refusedErase = async (why) => {
+    const r = await api('/api/hub/erase', { pin: PIN }, parent);
+    assert.equal(r.status, 409, r.text);
+    assert.match(r.json.error, why);
+    assert.ok(old.json('pat', ['setup', 'status']).owner);
+    assert.equal((await api('/api/hub/erase', {}, parent)).status, 403, 'the PIN is still there');
+  };
+  tailscale('touch /run/ts-off');
+  await refusedErase(/Nothing was erased[\s\S]*sudo tailscale serve --https=8443 off/);
+  assert.equal(closed(), '0', 'a dry run leaves Tailscale alone');
+  // From here on this Hub changes its computer, as an installed one does.
+  await old.stop();
+  old.live = true;
+  fs.writeFileSync(path.join(old.dir, 'bin/nft'), '#!/bin/sh\n', { mode: 0o755 });
+  await old.start();
+  Object.assign(parent, await session());
+  tailscale('echo "backend error" >&2; exit 1');
+  await refusedErase(/Nothing was erased[\s\S]*backend error[\s\S]*sudo tailscale serve --https=8443 off/);
+  tailscale('true');
+  await refusedErase(/Nothing was erased[\s\S]*did not close it/);
+  fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), '#!/bin/sh\necho "failed to connect to local tailscaled" >&2; exit 1\n', { mode: 0o755 });
+  await refusedErase(/Nothing was erased[\s\S]*start Tailscale/);
+  tailscale('touch /run/ts-off');
   const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
   assert.match(files(), /key_der/);
   assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);
+  assert.ok(old.run('root', ['test', '-e', '/run/ts-off']).code === 0, 'the Tailscale address is closed');
   assert.doesNotMatch(files(), /key_der|parent_pin_hash|hub_moved_to|\balex\b/, "the family's data and the Hub's key are gone");
   assert.ok(!old.json('pat', ['setup', 'status']).owner);
   assert.equal(old.json('pat', ['sync', 'status']).role, 'standalone');
