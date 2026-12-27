@@ -4,6 +4,35 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.16] — 2026-12-27
+
+Update the Hub and the children's computers to get these changes. Older Hubs, laptops and tablets keep syncing.
+
+**A child's laptop now joins over home Wi-Fi without commands on the Hub.** Click **Turn On Home Wi-Fi** next to the install command. It also lets your home network through the Hub's `ufw` firewall.
+
+**On GNOME, Cinnamon, Xfce and MATE, time at a locked screen now counts as screen time.** Vesper can't confirm that these desktops are really locked. A child who walks away should sign out or suspend the laptop.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested on test computers and in virtual machines.
+
+### Added
+- **A child's laptop joins over home Wi-Fi without commands on the Hub (`vesperd`, `web/app.js`)**: **Turn On Home Wi-Fi** is now next to the install command, and also lets your home network through the Hub's `ufw` firewall. Someone still accepts on the laptop.
+  - Only addresses in private home networks get in, and only to Vesper's port and the one that finds the Hub. Turning Home Wi-Fi off or changing the port removes the rules Vesper added, and no others.
+  - If the firewall already keeps home Wi-Fi out, **Setup** says so and offers **Let Home Wi-Fi In**.
+  - Rules you typed earlier (`sudo ufw allow 8480/tcp`) keep working, but let in every address, not only your home network. To narrow them, run `sudo ufw delete allow 8480/tcp && sudo ufw delete allow 8481/udp`, then click **Let Home Wi-Fi In**.
+
+### Changed
+- **Local AI (`vesperd`, `web/app.js`)**: when you turn Local AI off for a child who had its key, or remove them, Vesper says that a copy they saved keeps working until the key is changed. **Setup → 08 · Local AI** keeps naming those children, with how to change the key, until a different key is shared. Children turned off before this update aren't listed.
+- **Omarchy tray (`Panel.qml`, `Overlay.qml`, `Service.qml`)**: the tray's code is shorter. It looks and works as before.
+
+### Fixed
+- **Hub import (`vesperd`)**: an imported Hub uses its own Home Wi-Fi setting and port at once. It used to wait for a restart. If another program has that port, the Hub stays on its own and says so in the audit log.
+- **Home Wi-Fi port (`vesperd`)**: Vesper refuses a port that another program uses. It used to save the port and then not work.
+
+### Security
+- **Lock screens on GNOME, Cinnamon, Xfce and MATE (`vesperd`)**: screen time now keeps counting while these desktops show their lock screen, because Vesper can't confirm that the screen is really locked. Time a child spends away from a locked laptop counts. At a limit or bedtime Vesper still locks the screen, then leaves its lock screen alone for up to two minutes at a time so there's time to type a password. KDE and Hyprland work as before.
+
 ## [0.18.15] — 2026-12-27
 
 Update the Hub and the children's computers to get these changes, then `vesperctl` on parents' computers. Older laptops and tablets keep syncing.
