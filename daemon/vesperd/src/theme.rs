@@ -57,16 +57,11 @@ fn find_omarchy_dir_in_home(home: &Path) -> Option<PathBuf> {
 
 fn home_dir_for_user(username: &str) -> Option<PathBuf> {
     let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    for line in passwd.lines() {
+    passwd.lines().find_map(|line| {
         let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 6 && parts[0] == username {
-            let dir = parts[5].trim();
-            if !dir.is_empty() {
-                return Some(PathBuf::from(dir));
-            }
-        }
-    }
-    None
+        let dir = parts.get(5)?.trim();
+        (parts[0] == username && !dir.is_empty()).then(|| PathBuf::from(dir))
+    })
 }
 
 pub fn load_theme_from_dir(current_dir: &Path) -> Option<OmarchyTheme> {
@@ -102,27 +97,8 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
         }
     }
 
-    let get_any = |keys: &[&str], fallback: &str| -> String {
-        for &k in keys {
-            if let Some(v) = map.get(k)
-                && let Some(hex) = normalize_hex_color(v)
-            {
-                return hex;
-            }
-        }
-        fallback.to_string()
-    };
-
-    let get_opt = |keys: &[&str]| -> Option<String> {
-        for &k in keys {
-            if let Some(v) = map.get(k)
-                && let Some(hex) = normalize_hex_color(v)
-            {
-                return Some(hex);
-            }
-        }
-        None
-    };
+    let get_opt = |keys: &[&str]| keys.iter().find_map(|&k| normalize_hex_color(map.get(k)?));
+    let get_any = |keys: &[&str], fallback: &str| get_opt(keys).unwrap_or_else(|| fallback.to_string());
 
     let mode = map
         .get("mode")
@@ -186,23 +162,16 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
         (canvas_bg, panel_color, surface_color, panel2_color)
     };
 
-    let raw_mute = get_opt(&["light_foreground", "light_fg", "muted", "color8"])
-        .unwrap_or_else(|| mix_hex(&fg, &surface, 0.30));
-    let mute_seed = if raw_mute.eq_ignore_ascii_case(&fg) {
-        mix_hex(&fg, &surface, 0.28)
-    } else {
-        raw_mute
+    let quieter = |keys: &[&str], missing: f64, same_as_text: f64, min_contrast: f64| {
+        let seed = match get_opt(keys) {
+            None => mix_hex(&fg, &surface, missing),
+            Some(color) if color == fg => mix_hex(&fg, &surface, same_as_text),
+            Some(color) => color,
+        };
+        ensure_readable_tone(&seed, &bg, &surface, &fg, min_contrast)
     };
-    let mute = ensure_readable_tone(&mute_seed, &bg, &surface, &fg, 4.5);
-
-    let raw_dim = get_opt(&["muted", "color8", "dark_foreground", "dark_fg"])
-        .unwrap_or_else(|| mix_hex(&fg, &surface, 0.45));
-    let dim_seed = if raw_dim.eq_ignore_ascii_case(&fg) {
-        mix_hex(&fg, &surface, 0.42)
-    } else {
-        raw_dim
-    };
-    let dim = ensure_readable_tone(&dim_seed, &bg, &surface, &fg, 3.0);
+    let mute = quieter(&["light_foreground", "light_fg", "muted", "color8"], 0.30, 0.28, 4.5);
+    let dim = quieter(&["muted", "color8", "dark_foreground", "dark_fg"], 0.45, 0.42, 3.0);
 
     let accent = get_any(&["accent", "color4"], "#ff5a1f");
     let (o1, o2, o3) = derive_gradient_stops(&accent, is_light);
@@ -261,20 +230,9 @@ fn parse_toml_scalar(raw: &str) -> String {
 }
 
 fn normalize_hex_color(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    if bytes.first().copied() != Some(b'#') {
-        return None;
-    }
-    if bytes.len() == 7 && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
-        return Some(s.to_ascii_lowercase());
-    }
-    if bytes.len() == 4 && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
-        let r = s.as_bytes()[1] as char;
-        let g = s.as_bytes()[2] as char;
-        let b = s.as_bytes()[3] as char;
-        return Some(format!("#{r}{r}{g}{g}{b}{b}").to_ascii_lowercase());
-    }
-    None
+    let short = s.strip_prefix('#').filter(|digits| digits.len() == 3 && digits.is_ascii());
+    let long = short.map_or_else(|| s.to_string(), |digits| format!("#{}", digits.chars().flat_map(|c| [c, c]).collect::<String>()));
+    is_hex_color(&long).then(|| long.to_ascii_lowercase())
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -381,9 +339,7 @@ fn derive_gradient_stops(accent_hex: &str, is_light: bool) -> (String, String, S
 }
 
 fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
-    let rf = f64::from(r) / 255.0;
-    let gf = f64::from(g) / 255.0;
-    let bf = f64::from(b) / 255.0;
+    let [rf, gf, bf] = [r, g, b].map(|c| f64::from(c) / 255.0);
     let max = rf.max(gf).max(bf);
     let min = rf.min(gf).min(bf);
     let l = (max + min) / 2.0;
@@ -419,14 +375,14 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
     };
     let p = 2.0 * l - q;
     let hk = (h % 360.0) / 360.0;
-    let hue2rgb = |mut t: f64| {
+    let channel = |mut t: f64| {
         if t < 0.0 {
             t += 1.0;
         }
         if t > 1.0 {
             t -= 1.0;
         }
-        if t < 1.0 / 6.0 {
+        let value = if t < 1.0 / 6.0 {
             p + (q - p) * 6.0 * t
         } else if t < 0.5 {
             q
@@ -434,12 +390,10 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
             p + (q - p) * (2.0 / 3.0 - t) * 6.0
         } else {
             p
-        }
+        };
+        (value * 255.0).round().clamp(0.0, 255.0) as u8
     };
-    let r = (hue2rgb(hk + 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
-    let g = (hue2rgb(hk) * 255.0).round().clamp(0.0, 255.0) as u8;
-    let b = (hue2rgb(hk - 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
-    (r, g, b)
+    (channel(hk + 1.0 / 3.0), channel(hk), channel(hk - 1.0 / 3.0))
 }
 
 #[cfg(test)]
