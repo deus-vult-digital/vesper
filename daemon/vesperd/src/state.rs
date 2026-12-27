@@ -416,23 +416,14 @@ impl DaemonState {
             .filter(|t| t.hub_url == hub_url.trim().trim_end_matches('/'))
     }
 
-    /// The key this laptop syncs with: its own once it has one, else the household key.
-    pub fn spoke_sync_key(&self) -> Option<String> {
-        self.get_spoke_device_key().or_else(|| self.effective_sync_token())
-    }
-
     /// This laptop's own key, once the Hub gave it one.
     pub fn get_spoke_device_key(&self) -> Option<String> {
         self.get_setting_str(SETTING_SPOKE_DEVICE_KEY).filter(|k| k.starts_with("vsk_"))
     }
 
-    /// Saves the key the Hub gave this laptop, or forgets it once the Hub no longer knows it.
-    pub fn set_spoke_device_key(&self, key: Option<&str>) {
-        let store = self.lock_store();
-        let _ = match key {
-            Some(k) => store.set_setting(SETTING_SPOKE_DEVICE_KEY, k.trim()),
-            None => store.delete_setting(SETTING_SPOKE_DEVICE_KEY),
-        };
+    /// Saves the key the Hub gave this laptop, in place of any earlier one.
+    pub fn set_spoke_device_key(&self, key: &str) {
+        let _ = self.lock_store().set_setting(SETTING_SPOKE_DEVICE_KEY, key.trim());
     }
 
     pub fn trust_hub(&self, hub: &TrustedHub) -> Result<(), String> {

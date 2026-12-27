@@ -956,14 +956,13 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 announced = true;
             }
             let payload = build_spoke_heartbeat(&state);
-            let token = state.spoke_sync_key();
             let trusted = state.trusted_hub(&hub_url);
-            match post_heartbeat(&hub_url, trusted.as_ref(), token.as_deref(), &payload).await {
+            match sync_with_hub(&state, &hub_url, trusted.as_ref(), &payload).await {
                 Ok(mut resp) => {
                     if let Some(key) = resp.device_sync_key.take().filter(|k| k.starts_with("vsk_"))
                         && (trusted.is_some() || hub_url.starts_with("https://"))
                     {
-                        state.set_spoke_device_key(Some(&key));
+                        state.set_spoke_device_key(&key);
                     }
                     let redirect_target = resp
                         .redirect_hub_url
@@ -983,26 +982,13 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                         encrypt_hub_connection(&state, &hub).await;
                     }
                     if let Some(new_hub_url) = redirect_target {
-                        try_cutover_spoke_hub(&state, &hub_url, &new_hub_url, token.as_deref()).await;
+                        try_cutover_spoke_hub(&state, &hub_url, &new_hub_url).await;
                     }
                     if check_local_ai_if_due(&state).await {
                         continue; // Tell the Hub now, so a parent watching the switch sees the result.
                     }
                 }
-                Err(e) => {
-                    warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
-                    // The Hub refused this laptop's own key. It drops the key only if the Hub takes
-                    // the key it was paired with instead, as after a restore from a backup older
-                    // than the key. Any other refusal, such as a Hub being set up again, keeps it.
-                    if e.contains("returned error: 403")
-                        && state.get_spoke_device_key().is_some_and(|own| token.as_deref() == Some(own.as_str()))
-                        && let Some(paired) = state.effective_sync_token()
-                        && post_heartbeat(&hub_url, trusted.as_ref(), Some(&paired), &payload).await.is_ok()
-                    {
-                        state.set_spoke_device_key(None);
-                        continue;
-                    }
-                }
+                Err(e) => warn!("hub sync heartbeat failed (continuing offline enforcement): {e}"),
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
@@ -1022,7 +1008,6 @@ async fn try_cutover_spoke_hub(
     state: &DaemonState,
     old_hub_url: &str,
     new_hub_url: &str,
-    token: Option<&str>,
 ) {
     if state.sync.role == SyncRole::Spoke {
         warn!(
@@ -1040,23 +1025,8 @@ async fn try_cutover_spoke_hub(
         warn!(new_hub = %new_hub_url, "not following the Hub move: the new address cannot be encrypted (keeping {old_hub_url})");
         return;
     }
-    let mut probe = post_heartbeat(new_hub_url, trusted.as_ref(), token, &probe_payload).await;
-    // A new Hub made from a backup older than this laptop's own key knows only the key it was paired with.
-    let own_key = state.get_spoke_device_key().filter(|own| token == Some(own.as_str()));
-    let mut forget_own_key = false;
-    if probe.as_ref().is_err_and(|e| e.contains("returned error: 403"))
-        && own_key.is_some()
-        && let Some(paired) = state.effective_sync_token()
-        && let Ok(resp) = post_heartbeat(new_hub_url, trusted.as_ref(), Some(&paired), &probe_payload).await
-    {
-        probe = Ok(resp);
-        forget_own_key = true;
-    }
-    match probe {
+    match sync_with_hub(state, new_hub_url, trusted.as_ref(), &probe_payload).await {
         Ok(new_resp) => {
-            if forget_own_key {
-                state.set_spoke_device_key(None);
-            }
             if let Some(hub) = trusted.as_ref().filter(|_| state.trusted_hub(new_hub_url).is_none())
                 && let Err(e) = state.trust_hub(hub)
             {
@@ -1090,6 +1060,27 @@ async fn encrypt_hub_connection(state: &DaemonState, hub: &TrustedHub) {
             Err(e) => warn!("failed to save the Hub's key: {e}"),
         },
         Err(e) => debug!("the Hub offered encryption, but it does not work yet: {e}"),
+    }
+}
+
+/// Syncs with this laptop's own key, or with the household key while the Hub refuses that one: a Hub
+/// restored from a backup older than the key, or put back to a version without device keys. The
+/// laptop keeps its own key, because once the Hub knows it again, it takes no other.
+async fn sync_with_hub(
+    state: &DaemonState,
+    hub_url: &str,
+    trusted: Option<&TrustedHub>,
+    payload: &SyncHeartbeatRequest,
+) -> Result<SyncHeartbeatResponse, String> {
+    let household = state.effective_sync_token();
+    let Some(own) = state.get_spoke_device_key() else {
+        return post_heartbeat(hub_url, trusted, household.as_deref(), payload).await;
+    };
+    match post_heartbeat(hub_url, trusted, Some(&own), payload).await {
+        Err(e) if e.contains("returned error: 403") && household.is_some() => {
+            post_heartbeat(hub_url, trusted, household.as_deref(), payload).await.map_err(|_| e)
+        }
+        result => result,
     }
 }
 
@@ -1161,7 +1152,7 @@ mod tests {
         let device = spoke.sync.device_id.clone();
         hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.0.1", Utc::now()).unwrap();
         // This laptop's key doesn't cover Alex yet, so the Hub holds back what it sends for him.
-        spoke.set_spoke_device_key(Some(&hub.issue_device_key(Some(&device), "laptop", &[], None).unwrap()));
+        spoke.set_spoke_device_key(&hub.issue_device_key(Some(&device), "laptop", &[], None).unwrap());
         let kid = PeerIdentity::synthetic(2001, "alex", false);
         assert!(matches!(
             spoke.handle_request(&kid, Request::RedeemTimeBank { username: None, minutes: 15 }),
@@ -1234,7 +1225,7 @@ mod tests {
         }
         let device = spoke.sync.device_id.clone();
         hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.18.4", Utc::now()).unwrap();
-        let own_key = || spoke.spoke_sync_key().filter(|k| k.starts_with("vsk_"));
+        let own_key = || spoke.get_spoke_device_key();
         let until = async |what: &str, done: &dyn Fn() -> bool| {
             for _ in 0..100 {
                 if done() { return; }
@@ -1300,21 +1291,22 @@ mod tests {
             hub.lock_store().upsert_sync_device(&device, "laptop", SyncRole::Spoke, "0.18.5", Utc::now()).unwrap();
         }
         let own = old_hub.issue_device_key(Some(&device), "laptop", &[], None).unwrap();
-        spoke.set_spoke_device_key(Some(&own));
-        let key = spoke.spoke_sync_key();
-        assert_eq!(key.as_deref(), Some(own.as_str()));
+        spoke.set_spoke_device_key(&own);
+        let sync_with_old_hub = async || sync_with_hub(&spoke, &old_url, spoke.trusted_hub(&old_url).as_ref(), &build_spoke_heartbeat(&spoke)).await;
+        sync_with_old_hub().await.expect("the old Hub knows the laptop's own key");
         let readable = |sent: &std::sync::Mutex<Vec<u8>>| { let b = String::from_utf8_lossy(&sent.lock().unwrap()).to_string(); b.contains("vsk_") || b.contains(token) };
 
         // Pointed at a machine with another key, the laptop stays and sends nothing readable.
-        try_cutover_spoke_hub(&spoke, &old_url, &stranger_url, key.as_deref()).await;
+        try_cutover_spoke_hub(&spoke, &old_url, &stranger_url).await;
         assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(old_url.as_str()));
         assert!(!readable(&stranger_sent), "a key crossed the Wi-Fi readable");
 
-        try_cutover_spoke_hub(&spoke, &old_url, &new_url, key.as_deref()).await;
+        try_cutover_spoke_hub(&spoke, &old_url, &new_url).await;
         assert!(!readable(&new_sent), "a key crossed the Wi-Fi readable on the way to the new Hub");
         assert_eq!(spoke.trusted_hub(&new_url).map(|t| t.pin), Some(pin), "the laptop keeps encrypting at the new address");
         assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(new_url.as_str()), "the laptop moved");
-        assert_eq!(spoke.get_spoke_device_key(), None, "it syncs with the paired key until the new Hub gives it one");
+        // From then on the old Hub takes no other key, as when a Hub goes back a version and forward again.
+        sync_with_old_hub().await.expect("the laptop kept its own key");
     }
 
     #[test]
