@@ -224,7 +224,7 @@ impl DaemonState {
         if !runs {
             return Err((409, format!("Vesper on {} doesn't answer, and this computer has the only other copy. Turn it on first.", moved.computer)));
         }
-        let port = close_tailscale(&self.web_socket_path, self.dry_run).map_err(|e| (409, format!("Nothing was erased, because this computer's Tailscale address is still open: {e} Then click Erase This Old Hub again.")))?;
+        let port = close_tailscale(&self.web_socket_path, self.dry_run).await.map_err(|e| (409, format!("Nothing was erased, because this computer's Tailscale address is still open: {e} Then click Erase This Old Hub again.")))?;
         self.alert_parents("hub_erased", "A parent is erasing Vesper on its old computer. If that wasn't you, open Vesper now.");
         // The phones to tell are in the database that goes away.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -336,13 +336,13 @@ impl DaemonState {
 
 /// Takes the console off the tailnet, where everyone would be a parent on a Hub without an owner. Fails unless it
 /// is surely off. Returns the port it had. The message says what to do.
-fn close_tailscale(web_socket: &std::path::Path, dry_run: bool) -> Result<Option<u16>, String> {
-    let Some(port) = crate::setup::tailscale_serve_port(web_socket)? else { return Ok(None) };
+async fn close_tailscale(web_socket: &std::path::Path, dry_run: bool) -> Result<Option<u16>, String> {
+    let Some(port) = crate::setup::tailscale_serve_port(web_socket).await? else { return Ok(None) };
     if dry_run {
         return Err(format!("A test run changes nothing in Tailscale. In a terminal on this computer, run: sudo tailscale serve --https={port} off."));
     }
-    let done = std::process::Command::new("tailscale").args(["serve", &format!("--https={port}"), "off"]).output();
-    if crate::setup::tailscale_serve_port(web_socket)?.is_none() {
+    let done = crate::setup::tailscale(&["serve", &format!("--https={port}"), "off"]).await;
+    if crate::setup::tailscale_serve_port(web_socket).await?.is_none() {
         return Ok(Some(port));
     }
     let why = done.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stderr).trim().to_string());

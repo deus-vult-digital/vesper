@@ -1363,6 +1363,8 @@ esac
   Object.assign(parent, await session());
   tailscale('echo "backend error" >&2; exit 1');
   await refusedErase(/Nothing was erased[\s\S]*backend error[\s\S]*sudo tailscale serve --https=8443 off/);
+  tailscale('exec sleep 90');
+  await refusedErase(/Nothing was erased[\s\S]*no answer in 10 seconds/);
   tailscale('true');
   await refusedErase(/Nothing was erased[\s\S]*did not close it/);
   fs.writeFileSync(path.join(old.dir, 'bin/tailscale'), '#!/bin/sh\necho "failed to connect to local tailscaled" >&2; exit 1\n', { mode: 0o755 });

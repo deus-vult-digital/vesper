@@ -42,11 +42,18 @@ pub fn probe_tailscale(web_socket: &Path) -> TailscaleInfo {
     info
 }
 
+/// Runs `tailscale` for at most 10 seconds, because it waits for as long as its service hangs.
+pub async fn tailscale(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let run = tokio::process::Command::new("tailscale").args(args).kill_on_drop(true).output();
+    let late = |_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in 10 seconds"));
+    tokio::time::timeout(std::time::Duration::from_secs(10), run).await.unwrap_or_else(late)
+}
+
 /// The port that opens this console to the tailnet. Unlike `probe_tailscale`, fails when Tailscale is installed but
 /// doesn't say, because the address comes back when it runs again.
-pub fn tailscale_serve_port(web_socket: &Path) -> Result<Option<u16>, String> {
+pub async fn tailscale_serve_port(web_socket: &Path) -> Result<Option<u16>, String> {
     let unclear = |why: String| format!("Tailscale doesn't answer ({why}). On this computer, start Tailscale, or remove it if you don't use it.");
-    let out = match Command::new("tailscale").args(["serve", "status", "--json"]).output() {
+    let out = match tailscale(&["serve", "status", "--json"]).await {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unclear(e.to_string())),
