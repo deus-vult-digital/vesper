@@ -37,16 +37,50 @@ pub struct ChallengeOptions {
 }
 
 #[derive(Debug, Clone)]
+struct Challenge {
+    hub_name: String,
+    pending_poll: bool,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 struct PendingUnclaimed {
     device: UnclaimedDevice,
     nonce: String,
     commitment: String,
-    failed_attempts: u8,
-    challenge_hub_name: Option<String>,
-    challenge_pending_poll: bool,
-    challenge_expires_at: Option<DateTime<Utc>>,
+    challenge: Option<Challenge>,
     challenge_options: ChallengeOptions,
     approved_grant: Option<SealedGrant>,
+}
+
+impl PendingUnclaimed {
+    fn is_visible(&self) -> bool {
+        self.approved_grant.is_none() && self.device.attempts_remaining > 0
+    }
+
+    fn end_challenge(&mut self) {
+        self.challenge = None;
+        self.device.challenged = false;
+    }
+
+    /// Starts over with a new commitment, or an empty one until the computer sends its code.
+    fn restart(&mut self, commitment: String) {
+        self.device.code_ready = !commitment.is_empty();
+        self.device.attempts_remaining = MAX_CODE_ATTEMPTS;
+        self.commitment = commitment;
+        self.approved_grant = None;
+    }
+
+    /// Seals the grant when the code is right. A wrong code returns `None` and uses up an attempt.
+    fn try_code(&mut self, digits: &str, payload: &PairingGrantPayload) -> Result<Option<SealedGrant>, (u16, String)> {
+        if !constant_time_eq(&compute_commitment(&self.nonce, digits), &self.commitment) {
+            self.device.attempts_remaining = self.device.attempts_remaining.saturating_sub(1);
+            return Ok(None);
+        }
+        seal_pairing_grant(&self.nonce, &generate_random_hex(16), digits, payload)
+            .map(Some)
+            .map_err(|e| (500, e))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,13 +93,21 @@ impl HubPairingRegistry {
         self.entries
             .retain(|_, e| (now - e.device.last_seen).num_seconds() <= UNCLAIMED_TTL_SECS);
         for e in self.entries.values_mut() {
-            if e.challenge_expires_at.is_some_and(|exp| exp <= now) {
-                e.challenge_hub_name = None;
-                e.challenge_pending_poll = false;
-                e.challenge_expires_at = None;
-                e.device.challenged = false;
+            if e.challenge.as_ref().is_some_and(|c| c.expires_at <= now) {
+                e.end_challenge();
             }
         }
+    }
+
+    fn visible_count(&self) -> usize {
+        self.entries.values().filter(|e| e.is_visible()).count()
+    }
+
+    fn find(&mut self, device_id: &str) -> Result<&mut PendingUnclaimed, (u16, String)> {
+        self.prune(Utc::now());
+        self.entries
+            .get_mut(device_id.trim())
+            .ok_or_else(|| (404, format!("unclaimed computer '{device_id}' not found or expired")))
     }
 
     pub fn record_announcement(&mut self, body: PairAnnounceBody) -> Result<(bool, usize), String> {
@@ -81,108 +123,70 @@ impl HubPairingRegistry {
         let now = Utc::now();
         self.prune(now);
 
-        let is_new = !self.entries.contains_key(device_id);
-        if is_new && self.entries.len() >= MAX_UNCLAIMED_DEVICES {
+        if !self.entries.contains_key(device_id) && self.entries.len() >= MAX_UNCLAIMED_DEVICES {
             return Err("too many pending unclaimed devices".to_string());
         }
 
-        let clean_hostname = sanitize_label(&body.hostname, "kids-pc", 64);
-        let clean_distro = sanitize_label(&body.distro, "Linux", 48);
-        let clean_version = sanitize_label(&body.version, "unknown", 24);
-        let transport = match body.transport.trim() {
-            "tailscale" => "tailscale",
-            "lan" => "lan",
-            _ => "manual",
-        }
-        .to_string();
+        let device = UnclaimedDevice {
+            device_id: device_id.to_string(),
+            hostname: sanitize_label(&body.hostname, "kids-pc", 64),
+            version: sanitize_label(&body.version, "unknown", 24),
+            distro: sanitize_label(&body.distro, "Linux", 48),
+            is_omarchy: body.is_omarchy,
+            platform: body.platform,
+            transport: match body.transport.trim() {
+                known @ ("tailscale" | "lan") => known,
+                _ => "manual",
+            }
+            .to_string(),
+            address: body.address,
+            candidate_users: body.candidate_users.into_iter().take(16).collect(),
+            first_seen: now,
+            last_seen: now,
+            attempts_remaining: MAX_CODE_ATTEMPTS,
+            challenged: false,
+            code_ready: has_commit,
+        };
+        let Some(existing) = self.entries.get_mut(device_id) else {
+            let entry = PendingUnclaimed {
+                device,
+                nonce: body.nonce,
+                commitment,
+                challenge: None,
+                challenge_options: ChallengeOptions::default(),
+                approved_grant: None,
+            };
+            self.entries.insert(device_id.to_string(), entry);
+            return Ok((true, self.visible_count()));
+        };
 
-        let mut notify_change = is_new;
-        if let Some(existing) = self.entries.get_mut(device_id) {
-            let nonce_changed = existing.nonce != body.nonce;
-            let commit_changed = existing.commitment != commitment;
-            let challenge_active = existing.challenge_expires_at.is_some_and(|exp| exp > now);
-            if !nonce_changed && commit_changed && challenge_active && !existing.commitment.is_empty() && !has_commit {
-                return Err("cannot clear pairing commitment during active challenge".to_string());
-            }
-            existing.device.hostname = clean_hostname;
-            existing.device.version = clean_version;
-            existing.device.distro = clean_distro;
-            existing.device.is_omarchy = body.is_omarchy;
-            existing.device.platform = body.platform;
-            existing.device.transport = transport;
-            if body.address.is_some() {
-                existing.device.address = body.address;
-            }
-            existing.device.candidate_users = body.candidate_users.into_iter().take(16).collect();
-            existing.device.last_seen = now;
-            if nonce_changed {
-                existing.nonce = body.nonce;
-                existing.commitment = commitment;
-                existing.failed_attempts = 0;
-                existing.challenge_hub_name = None;
-                existing.challenge_pending_poll = false;
-                existing.challenge_expires_at = None;
-                existing.approved_grant = None;
-                existing.device.challenged = false;
-                existing.device.code_ready = has_commit;
-                existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
-                notify_change = true;
-            } else if commit_changed && existing.challenge_pending_poll {
-                // The computer hasn't seen this claim yet, so a code it sends now belongs to an earlier
-                // claim. Its new code follows once it polls.
-            } else if commit_changed {
-                let had_commit = !existing.commitment.is_empty();
-                existing.commitment = commitment;
-                existing.failed_attempts = 0;
-                existing.approved_grant = None;
-                existing.device.code_ready = has_commit;
-                existing.device.attempts_remaining = MAX_CODE_ATTEMPTS;
-                if had_commit {
-                    existing.challenge_hub_name = None;
-                    existing.challenge_pending_poll = false;
-                    existing.challenge_expires_at = None;
-                    existing.device.challenged = false;
-                }
-                notify_change = true;
-            }
-        } else {
-            self.entries.insert(
-                device_id.to_string(),
-                PendingUnclaimed {
-                    device: UnclaimedDevice {
-                        device_id: device_id.to_string(),
-                        hostname: clean_hostname,
-                        version: clean_version,
-                        distro: clean_distro,
-                        is_omarchy: body.is_omarchy,
-                        platform: body.platform,
-                        transport,
-                        address: body.address,
-                        candidate_users: body.candidate_users.into_iter().take(16).collect(),
-                        first_seen: now,
-                        last_seen: now,
-                        attempts_remaining: MAX_CODE_ATTEMPTS,
-                        challenged: false,
-                        code_ready: has_commit,
-                    },
-                    nonce: body.nonce,
-                    commitment,
-                    failed_attempts: 0,
-                    challenge_hub_name: None,
-                    challenge_pending_poll: false,
-                    challenge_expires_at: None,
-                    challenge_options: ChallengeOptions::default(),
-                    approved_grant: None,
-                },
-            );
+        let nonce_changed = existing.nonce != body.nonce;
+        let commit_changed = existing.commitment != commitment;
+        let had_commit = !existing.commitment.is_empty();
+        if !nonce_changed && had_commit && !has_commit && existing.challenge.is_some() {
+            return Err("cannot clear pairing commitment during active challenge".to_string());
         }
-
-        let visible_count = self
-            .entries
-            .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
-            .count();
-        Ok((notify_change, visible_count))
+        let known = &existing.device;
+        existing.device = UnclaimedDevice {
+            address: device.address.or_else(|| known.address.clone()),
+            first_seen: known.first_seen,
+            attempts_remaining: known.attempts_remaining,
+            challenged: known.challenged,
+            code_ready: known.code_ready,
+            ..device
+        };
+        // Until the computer has seen a claim, a code it sends belongs to an earlier claim. Its new
+        // code follows once it polls.
+        let awaiting_poll = existing.challenge.as_ref().is_some_and(|c| c.pending_poll);
+        let restarted = nonce_changed || (commit_changed && !awaiting_poll);
+        if restarted {
+            existing.nonce = body.nonce;
+            existing.restart(commitment);
+            if nonce_changed || had_commit {
+                existing.end_challenge();
+            }
+        }
+        Ok((restarted, self.visible_count()))
     }
 
     pub fn list_unclaimed(&mut self) -> Vec<UnclaimedDevice> {
@@ -190,7 +194,7 @@ impl HubPairingRegistry {
         let mut out: Vec<UnclaimedDevice> = self
             .entries
             .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
+            .filter(|e| e.is_visible())
             .map(|e| e.device.clone())
             .collect();
         out.sort_by(|a, b| a.hostname.cmp(&b.hostname));
@@ -203,27 +207,16 @@ impl HubPairingRegistry {
         raw_code: &str,
         payload: PairingGrantPayload,
     ) -> Result<(String, usize), (u16, String)> {
-        self.prune(Utc::now());
-        let digits = normalize_pair_code(raw_code).ok_or_else(|| {
-            (
-                400,
-                "enter the 6-digit pair code shown on the kid's computer".to_string(),
-            )
-        })?;
-        let Some(entry) = self.entries.get_mut(device_id.trim()) else {
-            return Err((
-                404,
-                format!("unclaimed computer '{device_id}' not found or expired"),
-            ));
-        };
-        if entry.failed_attempts >= MAX_CODE_ATTEMPTS {
+        let digits = normalize_pair_code(raw_code)
+            .ok_or_else(|| (400, "enter the 6-digit pair code shown on the kid's computer".to_string()))?;
+        let entry = self.find(device_id)?;
+        if entry.device.attempts_remaining == 0 {
             return Err((
                 429,
                 "too many wrong pair codes — refresh the pair code on the kid's computer"
                     .to_string(),
             ));
         }
-
         if entry.commitment.is_empty() {
             return Err((
                 409,
@@ -231,33 +224,16 @@ impl HubPairingRegistry {
                     .to_string(),
             ));
         }
-
-        let expected = compute_commitment(&entry.nonce, &digits);
-        if !constant_time_eq(&expected, &entry.commitment) {
-            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
-            entry.device.attempts_remaining = MAX_CODE_ATTEMPTS.saturating_sub(entry.failed_attempts);
-            let rem = entry.device.attempts_remaining;
-            let msg = if rem == 0 {
-                "wrong pair code — code invalidated; run `vesperctl setup pair-code --refresh` on the kid's PC"
-                    .to_string()
-            } else {
-                format!("wrong pair code ({rem} attempt(s) remaining)")
+        let Some(sealed) = entry.try_code(&digits, &payload)? else {
+            let msg = match entry.device.attempts_remaining {
+                0 => "wrong pair code — code invalidated; run `vesperctl setup pair-code --refresh` on the kid's PC"
+                    .to_string(),
+                rem => format!("wrong pair code ({rem} attempt(s) remaining)"),
             };
             return Err((400, msg));
-        }
-
-        let hub_nonce = random_hex(16);
-        let sealed = seal_pairing_grant(&entry.nonce, &hub_nonce, &digits, &payload)
-            .map_err(|e| (500, e))?;
-        let final_name = payload.device_name.clone();
+        };
         entry.approved_grant = Some(sealed);
-
-        let remaining_visible = self
-            .entries
-            .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
-            .count();
-        Ok((final_name, remaining_visible))
+        Ok((payload.device_name, self.visible_count()))
     }
 
     pub fn challenge(
@@ -266,37 +242,21 @@ impl HubPairingRegistry {
         hub_name: &str,
         options: ChallengeOptions,
     ) -> Result<usize, (u16, String)> {
-        let now = Utc::now();
-        self.prune(now);
-        let Some(entry) = self.entries.get_mut(device_id.trim()) else {
-            return Err((
-                404,
-                format!("unclaimed computer '{device_id}' not found or expired"),
-            ));
-        };
-        entry.commitment.clear();
-        entry.failed_attempts = 0;
-        entry.approved_grant = None;
-        entry.challenge_hub_name = Some(sanitize_label(hub_name, "Vesper Hub", 64));
-        entry.challenge_pending_poll = true;
-        entry.challenge_expires_at = Some(now + chrono::Duration::seconds(CHALLENGE_TTL_SECS));
+        let entry = self.find(device_id)?;
+        entry.restart(String::new());
+        entry.challenge = Some(Challenge {
+            hub_name: sanitize_label(hub_name, "Vesper Hub", 64),
+            pending_poll: true,
+            expires_at: Utc::now() + chrono::Duration::seconds(CHALLENGE_TTL_SECS),
+        });
         entry.challenge_options = options;
         entry.device.challenged = true;
-        entry.device.code_ready = false;
-        entry.device.attempts_remaining = MAX_CODE_ATTEMPTS;
-        let visible = self
-            .entries
-            .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
-            .count();
-        Ok(visible)
+        Ok(self.visible_count())
     }
 
     pub fn challenge_options_for(&mut self, device_id: &str) -> Option<(UnclaimedDevice, ChallengeOptions)> {
-        self.prune(Utc::now());
-        self.entries
-            .get(device_id.trim())
-            .map(|e| (e.device.clone(), e.challenge_options.clone()))
+        let entry = self.find(device_id).ok()?;
+        Some((entry.device.clone(), entry.challenge_options.clone()))
     }
 
     pub fn accept_local(
@@ -306,21 +266,18 @@ impl HubPairingRegistry {
         raw_code: &str,
         payload: PairingGrantPayload,
     ) -> Result<(SealedGrant, String, usize), (u16, String)> {
-        let now = Utc::now();
-        self.prune(now);
         let digits = normalize_pair_code(raw_code)
             .ok_or_else(|| (400, "invalid 6-digit code in local acceptance".to_string()))?;
-        let key = device_id.trim();
-        let Some(entry) = self.entries.get_mut(key) else {
-            return Err((404, "no active pairing request for this computer".to_string()));
-        };
-        if entry.challenge_expires_at.is_none_or(|exp| exp <= now) {
+        let entry = self
+            .find(device_id)
+            .map_err(|_| (404, "no active pairing request for this computer".to_string()))?;
+        if entry.challenge.is_none() {
             return Err((403, "no active Hub claim request to accept".to_string()));
         }
         if !constant_time_eq(&entry.nonce, nonce.trim()) {
             return Err((403, "pairing nonce mismatch".to_string()));
         }
-        if entry.failed_attempts >= MAX_CODE_ATTEMPTS {
+        if entry.device.attempts_remaining == 0 {
             return Err((
                 429,
                 "too many wrong pair codes — request a new pairing challenge from the Hub"
@@ -334,85 +291,43 @@ impl HubPairingRegistry {
                     .to_string(),
             ));
         }
-        let expected = compute_commitment(&entry.nonce, &digits);
-        if !constant_time_eq(&expected, &entry.commitment) {
-            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
-            entry.device.attempts_remaining = MAX_CODE_ATTEMPTS.saturating_sub(entry.failed_attempts);
-            if entry.failed_attempts >= MAX_CODE_ATTEMPTS {
-                entry.challenge_hub_name = None;
-                entry.challenge_pending_poll = false;
-                entry.challenge_expires_at = None;
-                entry.device.challenged = false;
+        let Some(sealed) = entry.try_code(&digits, &payload)? else {
+            if entry.device.attempts_remaining == 0 {
+                entry.end_challenge();
             }
             return Err((403, "pairing code commitment mismatch".to_string()));
-        }
-        let hub_nonce = random_hex(16);
-        let sealed = seal_pairing_grant(&entry.nonce, &hub_nonce, &digits, &payload)
-            .map_err(|e| (500, e))?;
-        let final_name = payload.device_name;
-        self.entries.remove(key);
-        let remaining = self
-            .entries
-            .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
-            .count();
-        Ok((sealed, final_name, remaining))
+        };
+        self.entries.remove(device_id.trim());
+        Ok((sealed, payload.device_name, self.visible_count()))
     }
 
     pub fn reject_local(&mut self, device_id: &str, nonce: &str) -> Result<usize, (u16, String)> {
-        self.prune(Utc::now());
-        let Some(entry) = self.entries.get_mut(device_id.trim()) else {
-            return Err((404, "device not found".to_string()));
-        };
+        let entry = self.find(device_id).map_err(|_| (404, "device not found".to_string()))?;
         if !constant_time_eq(&entry.nonce, nonce.trim()) {
             return Err((403, "pairing nonce mismatch".to_string()));
         }
-        entry.challenge_hub_name = None;
-        entry.challenge_pending_poll = false;
-        entry.challenge_expires_at = None;
+        entry.end_challenge();
         entry.commitment.clear();
-        entry.device.challenged = false;
         entry.device.code_ready = false;
-        let visible = self
-            .entries
-            .values()
-            .filter(|e| e.approved_grant.is_none() && e.failed_attempts < MAX_CODE_ATTEMPTS)
-            .count();
-        Ok(visible)
+        Ok(self.visible_count())
     }
 
     pub fn poll(&mut self, device_id: &str, nonce: &str) -> PairPollResponse {
-        self.prune(Utc::now());
-        let key = device_id.trim();
-        let ready = self.entries.get(key).is_some_and(|e| {
-            e.approved_grant.is_some() && constant_time_eq(&e.nonce, nonce.trim())
-        });
-        if ready
-            && let Some(mut entry) = self.entries.remove(key)
-            && let Some(grant) = entry.approved_grant.take()
-        {
-            return PairPollResponse {
-                status: "approved".to_string(),
-                grant: Some(grant),
-                hub_name: None,
-            };
+        let mut reply = PairPollResponse { status: "pending".to_string(), grant: None, hub_name: None };
+        let Ok(entry) = self.find(device_id) else { return reply };
+        if !constant_time_eq(&entry.nonce, nonce.trim()) {
+            return reply;
         }
-        if let Some(entry) = self.entries.get_mut(key)
-            && constant_time_eq(&entry.nonce, nonce.trim())
-            && entry.challenge_pending_poll
-        {
-            entry.challenge_pending_poll = false;
-            return PairPollResponse {
-                status: "challenge".to_string(),
-                grant: None,
-                hub_name: entry.challenge_hub_name.clone(),
-            };
+        if let Some(grant) = entry.approved_grant.take() {
+            self.entries.remove(device_id.trim());
+            reply.status = "approved".to_string();
+            reply.grant = Some(grant);
+        } else if let Some(challenge) = entry.challenge.as_mut().filter(|c| c.pending_poll) {
+            challenge.pending_poll = false;
+            reply.status = "challenge".to_string();
+            reply.hub_name = Some(challenge.hub_name.clone());
         }
-        PairPollResponse {
-            status: "pending".to_string(),
-            grant: None,
-            hub_name: None,
-        }
+        reply
     }
 }
 
@@ -438,7 +353,7 @@ impl LocalPairSession {
     pub fn fresh() -> Self {
         Self {
             code_digits: None,
-            nonce: random_hex(16),
+            nonce: generate_random_hex(16),
             code_expires_at: None,
             manual_hub_urls: Vec::new(),
             discovered_hubs: Vec::new(),
@@ -461,20 +376,21 @@ impl LocalPairSession {
         if !force_new && let Some(existing) = self.active_code() {
             return existing.to_string();
         }
+        self.new_code(PAIR_CODE_TTL_SECS)
+    }
+
+    fn new_code(&mut self, ttl_secs: u64) -> String {
         let code = generate_pair_code_digits();
         self.code_digits = Some(code.clone());
-        self.code_expires_at = Some(Instant::now() + Duration::from_secs(PAIR_CODE_TTL_SECS));
+        self.code_expires_at = Some(Instant::now() + Duration::from_secs(ttl_secs));
         code
     }
 
     pub fn activate_challenge(&mut self, hub_name: String, hub_url: String) -> String {
-        let code = generate_pair_code_digits();
-        self.code_digits = Some(code.clone());
-        self.code_expires_at = Some(Instant::now() + Duration::from_secs(CHALLENGE_TTL_SECS as u64));
         self.challenge_hub_name = Some(hub_name);
         self.challenge_hub_url = Some(hub_url);
         self.pending_decision = None;
-        code
+        self.new_code(CHALLENGE_TTL_SECS as u64)
     }
 
     pub fn clear_challenge(&mut self) {
@@ -493,14 +409,7 @@ impl LocalPairSession {
 
     pub fn to_info(&self, eligible: bool, reason: Option<String>) -> SpokePairCodeInfo {
         if !eligible {
-            return SpokePairCodeInfo {
-                eligible: false,
-                code: None,
-                expires_in_secs: 0,
-                discovered_hubs: Vec::new(),
-                reason,
-                challenge_hub_name: None,
-            };
+            return SpokePairCodeInfo { reason, ..Default::default() };
         }
         let rem = self.remaining_secs();
         let active_code = (rem > 0)
@@ -508,25 +417,15 @@ impl LocalPairSession {
             .flatten();
         SpokePairCodeInfo {
             eligible: true,
-            code: active_code.clone(),
             expires_in_secs: rem,
             discovered_hubs: self.discovered_hubs.clone(),
-            reason: if active_code.is_none() {
-                Some("Ready to pair — click Claim on your parent Hub to generate a code".to_string())
-            } else {
-                None
-            },
-            challenge_hub_name: if active_code.is_some() {
-                self.challenge_hub_name.clone()
-            } else {
-                None
-            },
+            reason: active_code
+                .is_none()
+                .then(|| "Ready to pair — click Claim on your parent Hub to generate a code".to_string()),
+            challenge_hub_name: self.challenge_hub_name.clone().filter(|_| active_code.is_some()),
+            code: active_code,
         }
     }
-}
-
-fn random_hex(bytes_len: usize) -> String {
-    generate_random_hex(bytes_len)
 }
 
 fn is_hex_len(raw: &str, min_len: usize, max_len: usize) -> bool {
@@ -793,8 +692,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                             commitment = fresh_commit.clone();
 
                             // Immediately announce the fresh on-demand commitment back to this Hub.
-                            let mut commit_body = body.clone();
-                            commit_body.commitment = fresh_commit;
+                            let commit_body = PairAnnounceBody { commitment: fresh_commit, ..body };
                             let _ = vesper_common::http_client::http_post_json_unit(
                                 &format!("{hub_url}/api/pair/announce"),
                                 4,
@@ -1085,5 +983,62 @@ mod tests {
         // After MAX_CODE_ATTEMPTS wrong guesses, challenge is revoked even for the real code.
         let err = reg.accept_local("kid-pc-rl", &nonce, code, grant).unwrap_err();
         assert_eq!(err.0, 403);
+    }
+
+    #[test]
+    fn wrong_codes_and_refused_claims_need_a_new_code_from_the_computer() {
+        let mut reg = HubPairingRegistry::default();
+        let nonces = ["00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"];
+        let announce = |nonce: &str, commitment: String, address: Option<&str>| PairAnnounceBody {
+            device_id: "kid-pc-new".to_string(),
+            hostname: "alex-laptop".to_string(),
+            version: "0.18.10".to_string(),
+            distro: "Arch Linux".to_string(),
+            is_omarchy: true,
+            platform: DevicePlatform::Linux,
+            transport: "lan".to_string(),
+            address: address.map(str::to_string),
+            candidate_users: Vec::new(),
+            nonce: nonce.to_string(),
+            commitment,
+        };
+        let grant = PairingGrantPayload {
+            hub_url: "http://192.168.1.10:8480".to_string(),
+            sync_token: "secret-hub-sync-token-0123456789".to_string(),
+            device_name: "Alex Laptop".to_string(),
+            kids: vec!["alex".to_string()],
+            hub_pin: None,
+        };
+        let code = "482917";
+
+        // Before the computer sends a code there is nothing to check a guess against.
+        assert_eq!(reg.record_announcement(announce(nonces[0], String::new(), Some("192.168.1.42"))), Ok((true, 1)));
+        assert_eq!(reg.approve("kid-pc-new", code, grant.clone()).unwrap_err().0, 409);
+
+        // Five wrong codes hide the computer, and then even the right code is refused.
+        reg.record_announcement(announce(nonces[0], compute_commitment(nonces[0], code), None)).unwrap();
+        assert_eq!(reg.list_unclaimed()[0].address.as_deref(), Some("192.168.1.42"), "a later announcement keeps the address");
+        for left in (0..MAX_CODE_ATTEMPTS).rev() {
+            assert_eq!(reg.approve("kid-pc-new", "000000", grant.clone()).unwrap_err().0, 400);
+            assert_eq!(reg.list_unclaimed().first().map_or(0, |d| d.attempts_remaining), left);
+        }
+        assert!(reg.list_unclaimed().is_empty());
+        assert_eq!(reg.approve("kid-pc-new", code, grant.clone()).unwrap_err().0, 429);
+
+        // A new session on the computer starts over.
+        assert_eq!(reg.record_announcement(announce(nonces[1], compute_commitment(nonces[1], code), None)), Ok((true, 1)));
+        assert_eq!(reg.list_unclaimed()[0].attempts_remaining, MAX_CODE_ATTEMPTS);
+
+        // Refusing on the computer ends the claim, but only with that computer's session.
+        assert_eq!(reg.challenge("kid-pc-new", "parent-hub", ChallengeOptions::default()), Ok(1));
+        reg.poll("kid-pc-new", nonces[1]);
+        reg.record_announcement(announce(nonces[1], compute_commitment(nonces[1], code), None)).unwrap();
+        assert_eq!(reg.reject_local("kid-pc-new", nonces[0]).unwrap_err().0, 403);
+        assert!(reg.list_unclaimed()[0].challenged);
+        assert_eq!(reg.reject_local("kid-pc-new", nonces[1]), Ok(1));
+        let device = reg.list_unclaimed().remove(0);
+        assert!(!device.challenged && !device.code_ready);
+        assert_eq!(reg.accept_local("kid-pc-new", nonces[1], code, grant.clone()).unwrap_err().0, 403);
+        assert_eq!(reg.approve("kid-pc-new", code, grant).unwrap_err().0, 409);
     }
 }
