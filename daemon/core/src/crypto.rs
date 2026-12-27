@@ -62,8 +62,15 @@ pub fn sign_in_commitment(nonce: &str) -> String {
     blake2b_hex(b"vesper-parent-sign-in-commit-v1", nonce.as_bytes())
 }
 
+/// What stands for the Hub's key over Tailscale, whose certificate is checked instead: the Hub's
+/// Tailscale name. A computer that reached another name, such as a device relaying to the Hub, sees
+/// a different code.
+pub fn tailscale_sign_in_key(host: &str) -> String {
+    format!("tailscale:{}", host.trim().trim_end_matches('.').to_ascii_lowercase())
+}
+
 /// The six digits a parent compares on both screens. They match only when both sides see the same Hub key
-/// (empty over Tailscale, whose certificate is checked instead), numbers and computer.
+/// (over Tailscale, the Hub's name from `tailscale_sign_in_key`), numbers and computer.
 pub fn sign_in_code(hub_key: &str, nonce: &str, hub_nonce: &str, computer: &str) -> String {
     let data = [hub_key, nonce, hub_nonce, computer].map(|part| format!("{}:{part}", part.len())).concat();
     let hash = blake2b_hex(b"vesper-parent-sign-in-code-v1", data.as_bytes());

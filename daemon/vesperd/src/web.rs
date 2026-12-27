@@ -1445,7 +1445,10 @@ fn handle_sign_in_http(req: &HttpRequest, address: Option<IpAddr>, state: &Daemo
         "/api/sign-in/start" => parse_json(&req.body).map(|body| {
             let (caller, hub_key) = match address {
                 Some(ip) => (ip.to_string(), state.hub_pin().ok_or((503, "this Hub has no key for encrypted connections"))?),
-                None => (req.headers.get("x-forwarded-for").cloned().unwrap_or_else(|| "Tailscale".to_string()), String::new()),
+                None => (
+                    req.headers.get("x-forwarded-for").cloned().unwrap_or_else(|| "Tailscale".to_string()),
+                    state.tailscale_sign_in_key().ok_or((503, "this Hub can't tell its own Tailscale name"))?,
+                ),
             };
             state.start_sign_in(body, &caller, &hub_key).map(|r| json!(r))
         }),

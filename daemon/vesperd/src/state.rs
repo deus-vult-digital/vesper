@@ -671,7 +671,12 @@ impl DaemonState {
         self.sign_ins.lock().expect("sign-ins lock")
     }
 
-    /// `hub_key` is this Hub's own key on Home Wi-Fi, and empty over Tailscale.
+    /// The Hub's own Tailscale name, as Tailscale reports it, never as a caller names it.
+    pub fn tailscale_sign_in_key(&self) -> Option<String> {
+        crate::setup::probe_tailscale(&self.web_socket_path).dns_name.filter(|n| !n.trim().is_empty()).map(|n| vesper_common::crypto::tailscale_sign_in_key(&n))
+    }
+
+    /// `hub_key` is this Hub's own key on Home Wi-Fi, and `tailscale_sign_in_key` over Tailscale.
     pub fn start_sign_in(&self, body: SignInStart, address: &str, hub_key: &str) -> Result<SignInStarted, (u16, &'static str)> {
         if !self.can_accept_spoke_pairing() {
             return Err((403, "this computer is not a Vesper Hub"));

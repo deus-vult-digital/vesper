@@ -56,8 +56,20 @@ pub async fn offered_key(hub_url: &str) -> Option<String> {
     info["hub_pin"].as_str().map(ToOwned::to_owned)
 }
 
+/// What the code covers for this address: the Hub's key, or over Tailscale HTTPS the name in its
+/// certificate. `None` for a plain address without a key, where nothing shows who answers.
+pub fn code_key(hub_url: &str, hub_key: Option<&str>) -> Option<String> {
+    if let Some(key) = hub_key {
+        return Some(key.to_string());
+    }
+    let host = hub_url.strip_prefix("https://")?.split(['/', ':']).next().filter(|h| !h.is_empty())?;
+    Some(vesper_common::crypto::tailscale_sign_in_key(host))
+}
+
 /// Returns this computer's own Guardian token. `hub_key` is `None` over Tailscale.
 pub async fn ask(hub_url: &str, hub_key: Option<&str>) -> Result<String, String> {
+    let code_key = code_key(hub_url, hub_key)
+        .ok_or("this address can't be checked, so it may not be your Hub. Use its Tailscale address, or update the Hub")?;
     let hub = Hub { base: hub_address(hub_url, hub_key), key: hub_key };
     let username = std::env::var("USER").unwrap_or_default();
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
@@ -69,7 +81,7 @@ pub async fn ask(hub_url: &str, hub_key: Option<&str>) -> Result<String, String>
     let proof = SignInProof { request_id, nonce };
     hub.post::<Value>("confirm", &proof).await?;
 
-    let code = sign_in_code(hub_key.unwrap_or_default(), &proof.nonce, &hub_nonce, &computer);
+    let code = sign_in_code(&code_key, &proof.nonce, &hub_nonce, &computer);
     eprintln!("\nOpen Vesper where you are already signed in, such as on your phone.\nIt asks about {computer}. Allow it only if it shows this code:\n\n    {} {}\n", &code[..3], &code[3..]);
     eprintln!("Waiting...");
     let mut failures = 0;
@@ -102,5 +114,23 @@ impl Hub<'_> {
         }
         let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
         Err(reply["error"].as_str().map_or_else(|| format!("the Hub answered with HTTP {status}"), ToOwned::to_owned))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_key;
+    use vesper_common::crypto::{sign_in_code, tailscale_sign_in_key};
+
+    #[test]
+    fn a_relay_under_another_tailscale_name_shows_a_different_code() {
+        // The Hub names itself as `tailscale status` reports it, with the trailing dot.
+        let hub = tailscale_sign_in_key("hub.tail1234.ts.net.");
+        let code = |key: &str| sign_in_code(key, "nonce", "hub-nonce", "robin-desktop (robin)");
+        let at = |url: &str| code_key(url, None).map(|key| code(&key));
+        assert_eq!(at("https://Hub.tail1234.ts.net:8443"), Some(code(&hub)), "the Hub's own address matches");
+        assert_ne!(at("https://kids-laptop.tail1234.ts.net:8443"), Some(code(&hub)), "a relay at another name doesn't");
+        assert_eq!(at("http://192.168.1.20:8480"), None, "a plain address without a key gets no code at all");
+        assert_eq!(code_key("http://192.168.1.20:8480", Some("sha256//key")).as_deref(), Some("sha256//key"));
     }
 }

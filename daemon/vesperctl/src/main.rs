@@ -1302,6 +1302,11 @@ async fn run_login(
 
     let offered = sign_in::offered_key(&hub_url).await;
     let hub_key = offered.as_deref().and_then(|key| TrustedHub::new(&hub_url, key)).map(|hub| hub.pin);
+    // A current Hub on Home Wi-Fi always offers a key it can use. Anything else there isn't the Hub,
+    // so no code or token goes to it.
+    if offered.is_some() && hub_key.is_none() && hub_url.starts_with("http://") {
+        return Err(format!("{hub_url} offered an encryption key that doesn't work, so it may not be your Hub. Nothing was sent to it"));
+    }
 
     let token = if tailscale_only {
         None
