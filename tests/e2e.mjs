@@ -1362,8 +1362,21 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   // Sam's tray listens for requests all the time.
   const listen = (seen = { out: '' }) => { const p = spawn(...laptop.wrap('sam', ['vesperctl', 'watch'])); p.stdout.on('data', (d) => { seen.out += d; }); return Object.assign(seen, { p }); };
   const listening = listen();
-  // Its firewall opens before the old Hub checks that it can reach it.
+  // Its firewall opens before the old Hub checks that it can reach it, and closes again when the move fails.
   const firewall = addFirewall(next);
+  const unreachable = path.join(old.dir, 'bin/curl');
+  fs.writeFileSync(unreachable, '#!/bin/sh\ncase "$*" in *move/check*) exit 7;; *) exec /usr/bin/curl "$@";; esac\n', { mode: 0o755 });
+  const failing = move();
+  const failed = await api(`/api/moves/${(await asked(failing)).request_id}`, { approve: true, pin: PIN }, parent);
+  assert.equal(failed.status, 200, failed.text);
+  assert.notEqual(await failing.done, 0);
+  assert.match(failing.out, /The Hub did not move/);
+  const changes = next.json('pat', ['audit', '--limit', '50']).entries.map((e) => e.action).filter((a) => a.startsWith('firewall_'));
+  assert.deepEqual(changes.sort(), ['firewall_closed', 'firewall_opened']);
+  assert.deepEqual(firewall(), []);
+  old.ctl('pat', ['kid', 'list']);
+  fs.rmSync(unreachable);
+
   const moving = move();
   const { request_id } = await asked(moving);
   assert.equal(listening.p.exitCode, null);

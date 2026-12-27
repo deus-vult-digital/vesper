@@ -198,6 +198,7 @@ fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 
 async fn take_over(state: &DaemonState, old: &OldHub, db: &[u8]) -> Result<(), String> {
     state.set_receiving(HubMove::Asking);
+    state.open_firewall_for_move();
     let term = old.step_down().await?;
     // The old Hub has stepped down, so giving up is no longer an option.
     while let Err(e) = state.replace_database(db, "move", Some((&term, &old.url))) {

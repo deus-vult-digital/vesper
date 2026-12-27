@@ -745,21 +745,27 @@ impl DaemonState {
         db.map_or_else(|| std::env::temp_dir().join(format!("vesper-incoming-{}.db", self.sync.device_id)), |p| p.with_file_name("incoming-hub.db"))
     }
 
-    /// Holds the old Hub's key and opens the console port that its settings name, also in the firewall, without
-    /// saving either.
+    /// Holds the old Hub's key and opens the console port that its settings name, without saving either.
     pub fn answer_with(&self, tls: HubTls, copy: &Store, home_wifi: bool) -> Result<crate::hub_move::NewAddress, String> {
         let (lan_on, port) = web_binding_of(copy);
         let mut to = crate::hub_move::NewAddress { lan_url: String::new(), tailscale_url: probe_tailscale(&self.web_socket_path).serve_url.unwrap_or_default() };
-        if (lan_on || home_wifi) && let Some(ip) = self.lan_address() {
-            to.lan_url = format!("http://{ip}:{port}");
+        if lan_on || home_wifi {
             self.tcp_web_reload.send_replace((true, port));
-            self.open_firewall("move", port);
+            to.lan_url = self.lan_address().map_or_else(String::new, |ip| format!("http://{ip}:{port}"));
         }
         if to.lan_url.is_empty() && to.tailscale_url.is_empty() {
             return Err("this computer has no address that the old Hub and your devices can reach".into());
         }
         *self.hub_tls.lock().expect("hub tls lock") = Some(Arc::new(tls));
         Ok(to)
+    }
+
+    /// Only once the move is saved, so that a restart in between still closes it again if the move fails.
+    pub fn open_firewall_for_move(&self) {
+        let (lan_on, port) = self.tcp_web_binding();
+        if lan_on {
+            self.open_firewall("move", port);
+        }
     }
 
     pub fn stop_answering_as_old_hub(&self) {
