@@ -216,6 +216,13 @@ Item {
     lockReportProc.running = true
   }
 
+  // Tells this computer's vesperd which tray a child is running. An older vesperctl rejects it, which is harmless.
+  function reportVersion() {
+    if (versionReportProc.running) { versionReportProc.signal(9); return }
+    versionReportProc.command = ctlArgs(["tray-running", root.loadedPluginVersion])
+    versionReportProc.running = true
+  }
+
   function hideOverlay() {
     if (!root.shell || typeof root.shell.hide !== "function") return false
     root.shell.hide(root.pluginId)
@@ -608,7 +615,17 @@ Item {
   Timer { id: reconnectTimer; interval: 2000; onTriggered: root.startWatch() }
   Timer { id: fallbackPollTimer; interval: root.configuredRefreshSeconds * 1000; running: true; repeat: true; onTriggered: root.refresh() }
   Timer { id: lockReportTimer; objectName: "lockReportTimer"; interval: 15000; repeat: true; onTriggered: root.reportLockScreen() }
-  // The report's outcome does not matter to the tray.
+  Timer {
+    id: versionReportTimer
+    objectName: "versionReportTimer"
+    interval: 300000
+    repeat: true
+    triggeredOnStart: true
+    running: root.childHere && root.loadedPluginVersion !== ""
+    onTriggered: root.reportVersion()
+  }
+  // The outcome of these reports does not matter to the tray.
+  Process { id: versionReportProc; objectName: "versionReportProc" }
   property bool lockReportAgain: false
   Process {
     id: lockReportProc

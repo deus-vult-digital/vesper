@@ -992,6 +992,25 @@ Item {
       overlay.destroy()
     }
 
+    function test_only_a_childs_tray_reports_its_version() {
+      var svc = create("Service.qml", { manifest: { version: "1.2.3" } })
+      var report = findChild(svc, "versionReportProc"), timer = findChild(svc, "versionReportTimer")
+      compare([timer.running, report.running], [false, false], "whose computer this is isn't known yet")
+      svc.accountChecked = true
+      compare(timer.running, false, "a parent's")
+      svc.childHere = true
+      tryCompare(report, "running", true)
+      compare(asked(report), ["--local", "--json", "tray-running", "1.2.3"])
+      compare([timer.interval, timer.repeat], [300000, true])
+
+      // An older vesperctl rejecting it changes nothing.
+      report.running = false
+      report.exited(2, 0)
+      timer.triggered()
+      compare(report.running, true)
+      svc.destroy()
+    }
+
     function test_the_tray_never_reports_the_lock_screen_for_a_parent() {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")
