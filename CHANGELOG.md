@@ -18,7 +18,7 @@ Update the children's Omarchy laptops to get these fixes. Older Hubs and laptops
 - **Omarchy tray settings (`manifest.json`)**: the **vesperctl binary** and **vesperd socket path** settings are gone, and saved values are ignored. The tray finds both by itself. If `vesperctl` is not in `/usr/bin` or `/usr/local/bin`, it has to be on the `PATH`.
 
 ### Fixed
-- **Omarchy (`Overlay.qml`, `Service.qml`)**: the lock screen stays until the child may continue.
+- **Omarchy (`Overlay.qml`, `Service.qml`)**: fixes some cases where the lock screen closed too early.
 - **Omarchy (`Service.qml`)**: on a child's computer, the tray always shows that computer's own limits. Parents' trays still follow their Hub sign-in.
 
 ## [0.18.9] — 2026-12-27
