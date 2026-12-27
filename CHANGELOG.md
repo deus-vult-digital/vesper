@@ -4,6 +4,10 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **One Hub in charge (`vesperd`)**: a Hub restored from a backup signs that it is in charge now. Laptops that have followed it ignore the Hub it replaced, and any other copy of the same backup, until they are paired again.
+  - After a restore, don't put the Hub back to v0.18.8 or older. Laptops that have followed it would ignore it. Older laptops and tablets sync as before.
+
 ## [0.18.14] — 2026-12-27
 
 Update the Hub to get these changes, then `vesperctl` on parents' computers. Older laptops and tablets keep syncing.

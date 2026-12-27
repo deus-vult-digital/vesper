@@ -679,6 +679,7 @@ impl SpokeEngine {
             recent_web_visits: Vec::new(),
             pin_unlocks,
             local_ai_check: None,
+            hub_term: None,
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();
@@ -1869,6 +1870,7 @@ mod tests {
             redirect_hub_url: None,
             hub_pin: None,
             device_sync_key: None,
+            hub_term: None,
             local_ai_host: None,
         };
 
@@ -2091,6 +2093,7 @@ mod tests {
             redirect_hub_url: None,
             hub_pin: None,
             device_sync_key: None,
+            hub_term: None,
             local_ai_host: None,
         };
         let res = engine

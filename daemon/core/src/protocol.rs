@@ -745,6 +745,9 @@ pub struct SyncHeartbeatRequest {
     pub pin_unlocks: Vec<SpokePinUnlock>,
     /// Whether this laptop can use the shared Local AI model (`None` when no child here has it).
     pub local_ai_check: Option<LocalAiCheck>,
+    /// The newest Hub term this device has followed, sent back unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_term: Option<SignedHubTerm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,6 +794,18 @@ pub struct SyncHeartbeatResponse {
     /// connection is encrypted. The laptop uses it from its next sync on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_sync_key: Option<String>,
+    /// Which Hub is in charge. `None` until a Hub first moves or is restored from a backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_term: Option<SignedHubTerm>,
+}
+
+/// A Hub's term, signed with its own key. All three fields are base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedHubTerm {
+    pub signed: String,
+    /// The Hub's public key (SPKI, DER).
+    pub key: String,
+    pub sig: String,
 }
 
 /// The Hub key a device remembers, for one Hub address only.

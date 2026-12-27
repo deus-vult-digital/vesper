@@ -707,12 +707,14 @@ impl DaemonState {
             std::fs::write(&tmp, bytes).map_err(|e| format!("failed to stage snapshot: {e}"))?;
         }
 
-        let res = {
-            let mut store = self.lock_store();
-            let r = store
-                .restore_sqlite_snapshot(&tmp)
-                .map_err(|e| format!("failed to restore Hub snapshot: {e}"));
-            if r.is_ok() {
+        // Prepared in memory first, so the live database changes in one write: a Hub is never in charge
+        // with a backup's old term.
+        let ready = tmp.with_extension("ready");
+        let res = (|| {
+            let failed = |e| format!("failed to restore Hub snapshot: {e}");
+            let mut store = Store::open_in_memory().map_err(failed)?;
+            store.restore_sqlite_snapshot(&tmp).map_err(failed)?;
+            {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
                 let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
                 let _ = store.turn_off_bedtime_logout();
@@ -725,9 +727,16 @@ impl DaemonState {
                     "restored full Hub database snapshot (migrated state, policies, and sync credentials)",
                 );
             }
-            r
-        };
+            let lan_url = store.get_setting(SETTING_WEB_LAN_ENABLED).ok().flatten().filter(|v| v == "true").and_then(|_| probe_lan_ipv4_addrs().into_iter().next()).map(|ip| {
+                let port = store.get_setting(SETTING_WEB_LOCAL_PORT).ok().flatten().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_LOCAL_WEB_PORT);
+                format!("http://{ip}:{port}")
+            });
+            crate::term::take_charge(&store, lan_url.as_deref(), probe_tailscale(&self.web_socket_path).serve_url.as_deref())?;
+            store.export_sqlite_snapshot(&ready).map_err(failed)?;
+            self.lock_store().restore_sqlite_snapshot(&ready).map_err(failed)
+        })();
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&ready);
         res?;
 
         // Invalidate stale in-memory sessions/tickets and apply restored web/LAN/remote policies.
@@ -1003,6 +1012,7 @@ impl DaemonState {
                 store.set_setting(k, v).map_err(|e| e.to_string())?;
             }
             store.delete_setting(SETTING_SPOKE_DEVICE_KEY).map_err(|e| e.to_string())?;
+            crate::term::forget_hub(&store).map_err(|e| e.to_string())?;
             if let Some(hub) = hub_pin.as_deref().and_then(|pin| TrustedHub::new(clean_url, pin)) {
                 store.set_setting(SETTING_SPOKE_TRUSTED_HUB, &serde_json::json!(hub).to_string()).map_err(|e| e.to_string())?;
             }
@@ -3385,6 +3395,9 @@ impl DaemonState {
                 if let Err(e) = store.delete_setting(k) {
                     return db_err(e);
                 }
+            }
+            if let Err(e) = crate::term::forget_hub(&store) {
+                return db_err(e);
             }
             let mut cleared = 0usize;
             if !keep_children {

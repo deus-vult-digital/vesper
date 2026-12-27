@@ -683,6 +683,7 @@ pub fn handle_hub_heartbeat(
         local_ai_host,
         hub_pin: state.hub_pin(),
         device_sync_key: None,
+        hub_term: state.signed_hub_term(),
     })
 }
 
@@ -846,6 +847,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let today = Local::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let dev_name = state.effective_device_name();
+    let hub_term = state.followed_hub_term();
     let store = state.lock_store();
 
     let children = store.list_children().unwrap_or_default();
@@ -949,6 +951,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         recent_web_visits,
         pin_unlocks,
         local_ai_check: state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()),
+        hub_term,
     }
 }
 
@@ -994,7 +997,7 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                             (u.starts_with("https://") || u.starts_with("http://"))
                                 && u != hub_url.trim_end_matches('/')
                         });
-                    let offered = resp.hub_pin.as_deref().filter(|_| trusted.is_none()).and_then(|pin| TrustedHub::new(&hub_url, pin));
+                    let offered = resp.hub_pin.as_deref().filter(|pin| trusted.is_none() && state.known_hub_key().is_none_or(|k| k == *pin)).and_then(|pin| TrustedHub::new(&hub_url, pin));
                     if let Err(e) = apply_spoke_bundle(&state, resp) {
                         warn!("failed to apply hub sync bundle: {e}");
                     } else {
@@ -1042,8 +1045,9 @@ async fn try_cutover_spoke_hub(
     // A Hub moved by export and import keeps its key. A laptop that encrypts its connection to the
     // old Hub expects that key at the new address too, and never sends its keys there unencrypted.
     let current = state.trusted_hub(old_hub_url);
-    let trusted = state.trusted_hub(new_hub_url).or_else(|| current.as_ref().and_then(|t| TrustedHub::new(new_hub_url, &t.pin)));
-    if current.is_some() && trusted.is_none() && !new_hub_url.starts_with("https://") {
+    let key = current.map(|t| t.pin).or_else(|| state.known_hub_key());
+    let trusted = state.trusted_hub(new_hub_url).or_else(|| key.as_deref().and_then(|k| TrustedHub::new(new_hub_url, k)));
+    if key.is_some() && trusted.is_none() && !new_hub_url.starts_with("https://") {
         warn!(new_hub = %new_hub_url, "not following the Hub move: the new address cannot be encrypted (keeping {old_hub_url})");
         return;
     }
@@ -1095,15 +1099,17 @@ async fn sync_with_hub(
     payload: &SyncHeartbeatRequest,
 ) -> Result<SyncHeartbeatResponse, String> {
     let household = state.effective_sync_token();
-    let Some(own) = state.get_spoke_device_key() else {
-        return post_heartbeat(hub_url, trusted, household.as_deref(), payload).await;
+    let resp = match state.get_spoke_device_key() {
+        None => post_heartbeat(hub_url, trusted, household.as_deref(), payload).await?,
+        Some(own) => match post_heartbeat(hub_url, trusted, Some(&own), payload).await {
+            Err(e) if e.contains("returned error: 403") && household.is_some() => {
+                post_heartbeat(hub_url, trusted, household.as_deref(), payload).await.map_err(|_| e)?
+            }
+            result => result?,
+        },
     };
-    match post_heartbeat(hub_url, trusted, Some(&own), payload).await {
-        Err(e) if e.contains("returned error: 403") && household.is_some() => {
-            post_heartbeat(hub_url, trusted, household.as_deref(), payload).await.map_err(|_| e)
-        }
-        result => result,
-    }
+    state.follow_hub_term(hub_url, trusted, &resp)?;
+    Ok(resp)
 }
 
 async fn post_heartbeat(
