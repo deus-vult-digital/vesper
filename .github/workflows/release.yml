@@ -212,7 +212,11 @@ jobs:
           ./android/gradlew -p android testDebugUnitTest --no-daemon
           mkdir -p dist
           APK_NAME="vesper-android-${VERSION}.apk"
-          if [[ -n "${VESPER_KEYSTORE_B64:-}" && -n "${VESPER_KEYSTORE_PASSWORD:-}" ]]; then
+          if [[ -z "${VESPER_KEYSTORE_B64:-}" && -n "${VESPER_KEYSTORE_PASSWORD:-}" || -n "${VESPER_KEYSTORE_B64:-}" && -z "${VESPER_KEYSTORE_PASSWORD:-}" ]]; then
+            echo "::error::Set both VESPER_KEYSTORE_B64 and VESPER_KEYSTORE_PASSWORD, or neither."
+            exit 1
+          fi
+          if [[ -n "${VESPER_KEYSTORE_B64:-}" ]]; then
             echo "$VESPER_KEYSTORE_B64" | base64 -d > /tmp/vesper-release.jks
             VESPER_KEYSTORE_PATH=/tmp/vesper-release.jks \
               ./android/gradlew -p android assembleRelease --no-daemon

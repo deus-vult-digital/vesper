@@ -32,13 +32,15 @@ android {
         }
     }
 
-    val keystorePath = System.getenv("VESPER_KEYSTORE_PATH")
-    val keystorePassword = System.getenv("VESPER_KEYSTORE_PASSWORD")
-    val keyAliasName = System.getenv("VESPER_KEY_ALIAS")
-    val keyPasswordVal = System.getenv("VESPER_KEY_PASSWORD")
+    // An unset GitHub secret arrives as an empty string, so blank counts as missing.
+    fun setting(name: String) = System.getenv(name)?.takeIf { it.isNotBlank() }
+    val keystorePath = setting("VESPER_KEYSTORE_PATH")
+    val keystorePassword = setting("VESPER_KEYSTORE_PASSWORD")
+    val keyAliasName = setting("VESPER_KEY_ALIAS")
+    val keyPasswordVal = setting("VESPER_KEY_PASSWORD")
 
     signingConfigs {
-        if (!keystorePath.isNullOrBlank() && File(keystorePath).exists() && !keystorePassword.isNullOrBlank()) {
+        if (keystorePath != null && File(keystorePath).exists() && keystorePassword != null) {
             create("release") {
                 storeFile = File(keystorePath)
                 storePassword = keystorePassword
