@@ -416,7 +416,8 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     if head.method == "GET" && head.path == "/api/events" {
         let headers = head.headers;
-        let signed_in = || authenticate_headers(&headers, transport, &state, &config).is_ok();
+        // A parent's computer that listened when this Hub moved asks again, and hears where it went.
+        let signed_in = || authenticate_headers(&headers, transport, &state, &config).is_ok_and(|(_, _, mode)| mode != "token" || state.moved().is_none());
         handle_sse(&mut write_half, &state, signed_in).await;
         return;
     }

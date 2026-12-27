@@ -1277,8 +1277,12 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   laptop.ctl('sam', ['login', HUB_URL], { input: `${token}\n`, env: { VESPER_GUARDIAN_TOKEN: token } });
   await old.stop(); await old.start(); // Forgets that this address was just refused.
   Object.assign(parent, await session());
+  // Sam's tray listens for requests all the time.
+  const listen = (seen = { out: '' }) => { const p = spawn(...laptop.wrap('sam', ['vesperctl', 'watch'])); p.stdout.on('data', (d) => { seen.out += d; }); return Object.assign(seen, { p }); };
+  const listening = listen();
   const moving = move();
   const { request_id } = await asked(moving);
+  assert.equal(listening.p.exitCode, null);
   const wrong = await api(`/api/moves/${request_id}`, { approve: true }, parent);
   assert.equal(wrong.status, 403, wrong.text);
   assert.equal((await api(`/api/moves/${request_id}`, { approve: true, pin: '000000' }, parent)).status, 401);
@@ -1296,12 +1300,17 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   // A parent's computer follows on its next command, and remembers.
   assert.match(laptop.ctl('sam', ['kid', 'list']), /leo/i);
   assert.equal(JSON.parse(fs.readFileSync(`${laptop.dir}/home/sam/.config/vesper/client.json`, 'utf8')).hub_url, 'http://192.168.77.2:8480');
+  await until('the old Hub to end that connection', () => listening.p.exitCode !== null, 40_000);
+  const listeningThere = listen();
   assert.equal(next.json('pat', ['setup', 'status']).owner.tailscale_login, OWNER);
   const numbers = Object.fromEntries(next.json('pat', ['kid', 'list']).children.map((c) => [c.username, c.uid]));
   assert.equal(numbers.leo, 3005, "limits follow the account's name");
   assert.ok(numbers.alex >= 1_000_000, 'and never land on whoever has that number here');
   next.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '30', '--weekend', '30', '--window', '00:00-23:59']);
   await until("the laptop to get the new Hub's limits", () => limit() === 1800, 60_000);
+  laptop.ctl('alex', ['requests', 'submit', '5']);
+  await until('sam to hear of the request', () => /"alex"/.test(listeningThere.out) && /request/i.test(listeningThere.out), 30_000);
+  listeningThere.p.kill();
   assert.equal(laptop.json('sam', ['--local', 'sync', 'status']).hub_url, 'http://192.168.77.2:8480');
 
   // A parent takes charge again on the old computer while the new one is on. The new one has stopped by the answer.
