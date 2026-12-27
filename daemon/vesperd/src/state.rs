@@ -3426,9 +3426,15 @@ impl DaemonState {
             let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_started", &format!("{clean_guardian} started Gliff screen assist for {}{peer_note}", child.username));
             child
         };
-        self.remote_sessions.lock().expect("remote sessions lock").entry(child.uid).or_default().push(
-            ActiveRemoteSession { child_uid: child.uid, username: child.username.clone(), guardian_name: clean_guardian.clone(), peer: clean_peer.clone(), started_at: Utc::now() },
-        );
+        {
+            let mut all = self.remote_sessions.lock().expect("remote sessions lock");
+            let views = all.entry(child.uid).or_default();
+            // The child's account reports these, so it could report them without end.
+            if views.len() >= 8 {
+                views.remove(0);
+            }
+            views.push(ActiveRemoteSession { child_uid: child.uid, username: child.username.clone(), guardian_name: clean_guardian.clone(), peer: clean_peer.clone(), started_at: Utc::now() });
+        }
         self.emit(Event::RemoteSessionChanged { child_uid: child.uid, username: child.username, active: true, guardian_name: clean_guardian.clone(), peer: clean_peer });
         Response::ok(ResponseData::RemoteSessionRecorded { active: true, guardian_name: clean_guardian })
     }

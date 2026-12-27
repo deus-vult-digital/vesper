@@ -741,6 +741,11 @@ mod tests {
         view(false, "Mom");
         assert_eq!(viewer().as_deref(), Some("Dad"));
 
+        // Vesper keeps the latest eight, so the one that ends below is the last.
+        (0..9).for_each(|_| view(true, "Dad"));
+        (0..7).for_each(|_| view(false, "Dad"));
+        assert_eq!(viewer().as_deref(), Some("Dad"));
+
         // A view that was open when a parent turned access off still takes its notice down.
         turn(false);
         view(false, "Dad");
