@@ -837,8 +837,8 @@ mod tests {
         let chal_resp: PairPollResponse = serde_json::from_str(r_chal.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert!(chal_resp.status == "challenge" && chal_resp.hub_name.is_some());
 
-        let (code_digits, display_code, _) = spoke.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
-        assert!(spoke.get_pair_code_info(false).challenge_hub_name.as_deref() == Some("odin"));
+        let (code_digits, display_code, _) = spoke.activate_incoming_pair_challenge("family-hub", &format!("http://{addr}"));
+        assert!(spoke.get_pair_code_info(false).challenge_hub_name.as_deref() == Some("family-hub"));
         let announce_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
@@ -891,7 +891,7 @@ mod tests {
         // then succeeds once the Spoke announces its commitment and returns the encrypted grant!
         assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true }), Response::Ok { .. }));
         assert_eq!(hub.poll_unclaimed_grant("sam-pc-id", &nonce2).status, "challenge");
-        let (code2, _, _) = spoke2.activate_incoming_pair_challenge("odin", &format!("http://{addr}"));
+        let (code2, _, _) = spoke2.activate_incoming_pair_challenge("family-hub", &format!("http://{addr}"));
         let acc_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"{code2}\"}}");
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &acc_body)).await.starts_with("HTTP/1.1 409"));
         let ann2_commit = serde_json::to_string(&PairAnnounceBody {
