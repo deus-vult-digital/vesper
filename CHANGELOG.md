@@ -4,9 +4,22 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.11] — 2026-12-27
+
+Update the children's Omarchy laptops to get this change, both `vesperd` and the tray. Older Hubs and laptops keep syncing in the meantime.
+
+**On Omarchy, a child's session now ends, and unsaved work is lost**, if their time is up and Vesper's lock screen hasn't shown for two minutes. Tell your children to save their work when the time warning appears.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** this change on a real laptop. It was tested on Omarchy in a virtual machine.
+
 ### Security
+- **Omarchy lock screen (`vesperd`, `vesperctl`, `Overlay.qml`, `Service.qml`)**: when a child's time is up, Vesper's lock screen has to be showing. If it hasn't shown for two minutes after the warning ends, Vesper ends that child's session. Time asleep doesn't count, and an open lock screen keeps the session. Parents and children with time left are never logged out this way. Other desktops are unchanged.
 - **Log out at bedtime (`vesperd`)**: Vesper logs out only the child's own account. If a deleted child's account number now belongs to another account, that account's screen locks instead.
-- **Omarchy lock screen (`vesperd`, `vesperctl`)**: when a child's time is up and Vesper's lock screen hasn't shown for about two minutes after the warning, Vesper ends that child's session, and unsaved work is lost. This only happens on Omarchy, and only for a child whose Vesper tray has shown the lock screen on that computer before, so a computer with an older tray isn't affected. Update the tray along with vesperd.
+
+### Fixed
+- **Linux time limits (`vesperd`)**: when a child has several sessions open on one computer, limits now follow the one on the screen while it is in use.
 
 ## [0.18.10] — 2026-12-27
 
