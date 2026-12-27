@@ -102,9 +102,13 @@ pub fn handle_hub_heartbeat(
         .chain(req.active_users.iter().cloned())
         .collect();
     let confirmed = |username: &str| bound.is_none_or(|b| b.iter().any(|c| c == username));
-    req.usage_today.retain(|u| confirmed(&u.username));
-    req.app_usage_today.retain(|u| confirmed(&u.username));
-    req.web_usage_today.retain(|u| confirmed(&u.username));
+    // Time counts toward shared limits at once, as it did before devices had their own keys. It can
+    // only use up a child's time, never add to it. What a parent reads or approves waits for them:
+    // the pages behind website time, visits, requests, unlocks and Time Bank use.
+    for w in req.web_usage_today.iter_mut().filter(|w| !confirmed(&w.username)) {
+        w.usage.last_url.clear();
+        w.usage.last_title.clear();
+    }
     req.recent_web_visits.retain(|v| confirmed(&v.username));
     req.pending_requests.retain(|r| confirmed(&r.username));
     req.pin_unlocks.retain(|u| confirmed(&u.username));
@@ -1324,6 +1328,40 @@ mod tests {
     }
 
     #[test]
+    fn time_on_a_laptop_waiting_for_a_parents_ok_still_counts_on_the_other_laptop() {
+        let make = |role: SyncRole, id: &str| {
+            let mut s = DaemonState::new(Store::open_in_memory().unwrap(), 15, 30);
+            s.sync = SyncConfig { role, device_id: id.into(), device_name: id.into(), hub_url: None, sync_token: Some("super-secret-sync-token-1234".into()), interval_secs: 30 };
+            s
+        };
+        let (hub, waiting, allowed) = (make(SyncRole::Hub, "hub-pc"), make(SyncRole::Spoke, "laptop-a"), make(SyncRole::Spoke, "laptop-b"));
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        for node in [&hub, &waiting, &allowed] {
+            node.handle_request(&admin, Request::AddChild { username: "alex".into(), uid: Some(2001), display_name: Some("Alex".into()) });
+            node.handle_request(&admin, Request::SetSchedule { username: "alex".into(), schedules: vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: Some(60), allowed_windows: vec![] }] });
+        }
+        let today = Local::now().date_naive();
+        waiting.lock_store().record_usage(2001, today, 20 * 60, 0).unwrap();
+        waiting.lock_store().record_app_usage(2001, today, "flatpak:com.mojang.Minecraft", "Minecraft", Some("games"), 20 * 60).unwrap();
+        let alex = vec!["alex".to_string()];
+
+        // Laptop A's key doesn't cover Alex yet; laptop B's does.
+        handle_hub_heartbeat(&hub, build_spoke_heartbeat(&waiting), Some(&[])).unwrap();
+        let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&allowed), Some(&alex)).unwrap();
+        apply_spoke_bundle(&allowed, resp).unwrap();
+        match allowed.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => {
+                assert_eq!(children[0].access.remaining_secs, Some(40 * 60), "laptop A's 20 minutes count on laptop B");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match hub.handle_request(&admin, Request::GetAppUsage { username: "alex".into(), days: 1 }) {
+            Response::Ok { data } => assert!(format!("{data:?}").contains("Minecraft"), "app time counts too: {data:?}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn hub_and_spoke_pool_screen_time_without_double_counting() {
         let hub_store = Store::open_in_memory().unwrap();
         let mut hub = DaemonState::new(hub_store, 15, 30);
@@ -1625,7 +1663,9 @@ mod tests {
         let reply = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), Some(&["alex".to_string()])).unwrap();
         let seen: Vec<(&str, bool)> = reply.children.iter().map(|b| (b.username.as_str(), b.local_ai.enabled)).collect();
         assert_eq!(seen, [("alex", true), ("sam", false)], "a child the device reports gets limits only; others nothing");
-        assert_eq!((domains("alex"), domains("sam")), (1, 0), "what the device reports for an unconfirmed child is held back");
+        assert_eq!((domains("alex"), domains("sam")), (1, 1), "time reported for an unconfirmed child counts at once");
+        let sam = format!("{:?}", hub.handle_request(&admin, Request::GetWebActivity { username: "sam".into(), days: 7 }));
+        assert!(!sam.contains("https://sam.example.org/"), "but which pages waits for a parent's OK: {sam}");
 
         // The Console lists the child as waiting, and one confirmation lets the laptop manage it fully.
         hub.issue_device_key(Some("laptop-a"), "Laptop A", &["alex".into()], None).unwrap();
