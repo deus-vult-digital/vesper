@@ -8,6 +8,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
 use vesper_common::http_client::http_post_text;
+use crate::phone_alerts::{self, Alert};
 use crate::state::DaemonState;
 
 /// Optional outbound phone notification settings (ntfy or generic HTTPS webhook).
@@ -131,7 +132,7 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
             match rx.recv().await {
                 Ok(evt) => {
                     let cfg = state.get_notification_config();
-                    if cfg.webhook_url.trim().is_empty() {
+                    if !has_destination(&state, &cfg) {
                         continue;
                     }
                     match evt {
@@ -170,22 +171,20 @@ pub fn spawn_notification_dispatcher(state: Arc<DaemonState>) {
                                 &request,
                                 target_override.as_deref(),
                             );
-                            if let Err(e) =
-                                post_notification(&cfg, &title, &body, "high", Some("requests")).await
-                            {
+                            // A phone's lock screen shows what was asked for, but not the child's own words.
+                            let for_app = format!("For {} minutes. Tap to answer.", request.requested_mins);
+                            let phone = Alert {
+                                title: title.trim_start_matches("Vesper: "),
+                                body: if request.kind == RequestKind::UnlockApp { &for_app } else { "Tap to answer." },
+                                route: "requests",
+                            };
+                            if let Err(e) = deliver(&state, &cfg, &title, &body, "high", &phone).await {
                                 warn!("outbound notification failed: {e}");
                             }
                         }
                         Event::SecurityAlert { message, .. } if cfg.on_security_alerts => {
-                            if let Err(e) = post_notification(
-                                &cfg,
-                                "Vesper Security Alert",
-                                &message,
-                                "urgent",
-                                Some("activity/all/security"),
-                            )
-                            .await
-                            {
+                            let phone = Alert { title: "Security Alert", body: &message, route: "activity/all/security" };
+                            if let Err(e) = deliver(&state, &cfg, "Vesper Security Alert", &message, "urgent", &phone).await {
                                 warn!("outbound security alert failed: {e}");
                             }
                         }
@@ -232,17 +231,18 @@ pub fn build_weekly_digest_text(state: &DaemonState) -> String {
 pub async fn dispatch_weekly_digest(state: &DaemonState) -> Result<(), String> {
     let cfg = state.get_notification_config();
     validate_notification_config(&cfg)?;
-    if cfg.webhook_url.trim().is_empty() {
-        return Err("webhook_url is not configured".to_string());
+    if !has_destination(state, &cfg) {
+        return Err(NOWHERE.to_string());
     }
     let body = build_weekly_digest_text(state);
-    post_notification(&cfg, "Vesper Weekly Family Summary", &body, "default", Some("activity")).await
+    let phone = Alert { title: "Weekly Family Summary", body: "This week's screen time is ready. Tap to see it.", route: "activity" };
+    deliver(state, &cfg, "Vesper Weekly Family Summary", &body, "default", &phone).await
 }
 
 async fn maybe_send_scheduled_weekly_digest(state: &DaemonState) {
     use chrono::{Datelike, Local, Timelike, Weekday};
     let cfg = state.get_notification_config();
-    if !cfg.weekly_digest || cfg.webhook_url.trim().is_empty() {
+    if !cfg.weekly_digest || !has_destination(state, &cfg) {
         return;
     }
     let now = Local::now();
@@ -271,19 +271,33 @@ async fn maybe_send_scheduled_weekly_digest(state: &DaemonState) {
     }
 }
 
-pub async fn dispatch_test_notification(cfg: &NotificationConfig) -> Result<(), String> {
-    validate_notification_config(cfg)?;
-    if cfg.webhook_url.trim().is_empty() {
-        return Err("webhook_url is not configured".to_string());
+pub async fn dispatch_test_notification(state: &DaemonState) -> Result<(), String> {
+    let cfg = state.get_notification_config();
+    validate_notification_config(&cfg)?;
+    if !has_destination(state, &cfg) {
+        return Err(NOWHERE.to_string());
     }
-    post_notification(
-        cfg,
-        "Vesper Test Notification",
-        "Phone approvals and alerts are connected.",
-        "default",
-        Some("settings/alerts"),
-    )
-    .await
+    let body = "Phone approvals and alerts are connected.";
+    let phone = Alert { title: "Test Alert", body, route: "settings/alerts" };
+    deliver(state, &cfg, "Vesper Test Notification", body, "default", &phone).await
+}
+
+const NOWHERE: &str = "alerts are not turned on for any phone or alert service";
+
+fn has_destination(state: &DaemonState, cfg: &NotificationConfig) -> bool {
+    !cfg.webhook_url.trim().is_empty() || phone_alerts::any(state)
+}
+
+/// Sends to the family's alert service, if they set one up, and to parents' phones. One failing doesn't stop the other.
+async fn deliver(state: &DaemonState, cfg: &NotificationConfig, title: &str, body: &str, priority: &str, phone: &Alert<'_>) -> Result<(), String> {
+    let service = async {
+        if cfg.webhook_url.trim().is_empty() { Ok(()) } else { post_notification(cfg, title, body, priority, Some(phone.route)).await }
+    };
+    let (service, phones) = tokio::join!(service, phone_alerts::send(state, phone));
+    match (service, phones) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (a, b) => a.and(b),
+    }
 }
 
 async fn post_notification(

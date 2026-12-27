@@ -10,8 +10,10 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -511,6 +513,108 @@ test('alert settings save, and test alerts and the weekly summary are delivered'
   sink.close();
 });
 
+test("a parent's phone gets encrypted alerts until it or the parent is removed", { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no phone alerts' }, async () => {
+  // A stand-in for Google's push service at its real address, trusted only by this Hub.
+  const files = path.join(tmp, 'push');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2', '-subj', '/CN=fcm.googleapis.com', '-addext', 'subjectAltName=DNS:fcm.googleapis.com', '-keyout', `${files}.key`, '-out', `${files}.crt`], { stdio: 'ignore' });
+  fs.appendFileSync(path.join(hub.dir, 'etc/hosts'), `\n${LAN_IP} fcm.googleapis.com\n`);
+  fs.appendFileSync(path.join(hub.dir, 'etc/ssl/certs/ca-certificates.crt'), fs.readFileSync(`${files}.crt`));
+  const got = [];
+  let answer = 201;
+  const push = https.createServer({ key: fs.readFileSync(`${files}.key`), cert: fs.readFileSync(`${files}.crt`) }, (q, s) => {
+    const chunks = [];
+    q.on('data', (c) => chunks.push(c));
+    q.on('end', () => { got.push({ path: q.url, headers: q.headers, body: Buffer.concat(chunks) }); s.writeHead(answer).end(); });
+  });
+  await new Promise((r) => push.listen(443, LAN_IP, r));
+
+  const route = '/api/settings/notifications/phones';
+  const tailscale = (login, method, url, body) => request(method, `http://hub${url}`, { body, socketPath: `/proc/${hub.pid}/root/run/vesper/web.sock`, headers: { 'Tailscale-User-Login': login } });
+  const phone = () => { const keys = crypto.createECDH('prime256v1'); keys.generateKeys(); return { keys, auth: crypto.randomBytes(16) }; };
+  const subscription = (p, name) => ({ name, endpoint: `https://fcm.googleapis.com/fcm/send/${name}`, keys: { p256dh: p.keys.getPublicKey('base64url'), auth: p.auth.toString('base64url') } });
+  /** Opens an alert the way a phone does (RFC 8291). */
+  const open = (p, { body }) => {
+    const hkdf = (secret, salt, info, n) => Buffer.from(crypto.hkdfSync('sha256', secret, salt, info, n));
+    const salt = body.subarray(0, 16), sender = body.subarray(21, 86), sealed = body.subarray(86, -16);
+    const secret = hkdf(p.keys.computeSecret(sender), p.auth, Buffer.concat([Buffer.from('WebPush: info\0'), p.keys.getPublicKey(), sender]), 32);
+    const d = crypto.createDecipheriv('aes-128-gcm', hkdf(secret, salt, 'Content-Encoding: aes128gcm\0', 16), hkdf(secret, salt, 'Content-Encoding: nonce\0', 12));
+    d.setAuthTag(body.subarray(-16));
+    const text = Buffer.concat([d.update(sealed), d.final()]);
+    return JSON.parse(text.subarray(0, text.lastIndexOf(2)));
+  };
+  const ask = async (note) => {
+    // Refused until the last answer reaches the laptop.
+    await until('the laptop to ask', () => kid.run('leo', ['vesperctl', 'requests', 'submit', '15', '--note', note]).code === 0);
+    const r = await until('the request', async () => (await web('GET', '/api/overview')).pending_requests.find((x) => x.note === note));
+    await web('POST', `/api/requests/${r.id}/resolve`, { approve: false });
+  };
+
+  try {
+    const pat = phone(), robin = phone();
+    await web('POST', '/api/setup/guardians', { login: 'robin@example.com' });
+    const { key } = (await tailscale(OWNER, 'GET', route)).json;
+    assert.equal((await tailscale('kid@example.com', 'POST', route, subscription(pat, 'kid'))).status, 403);
+    const wifi = await request('POST', `http://127.0.0.1:8480${route}`, { body: subscription(pat, 'wifi'), headers: { Cookie: cookie } });
+    assert.equal(wifi.status, 400);
+    assert.match(wifi.json.error, /Tailscale/);
+    const elsewhere = await tailscale(OWNER, 'POST', route, { ...subscription(pat, 'x'), endpoint: `https://${LAN_IP}/x` });
+    assert.equal(elsewhere.status, 400, 'the Hub calls only the push services browsers use');
+    assert.equal(got.length, 0);
+
+    // Turning alerts on sends the first one.
+    assert.equal((await tailscale(OWNER, 'POST', route, subscription(pat, 'pat'))).status, 200);
+    assert.equal(open(pat, got[0]).title, 'Alerts are on');
+    assert.equal((await tailscale('robin@example.com', 'POST', route, subscription(robin, 'robin'))).status, 200);
+    const [, jwt, k] = got[0].headers.authorization.match(/^vapid t=(\S+), k=(\S+)$/);
+    assert.equal(k, key, 'signed with the key the phone was given');
+    const [head, claims, sig] = jwt.split('.'), point = Buffer.from(k, 'base64url');
+    const signer = crypto.createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33).toString('base64url') } });
+    assert.ok(crypto.verify('sha256', Buffer.from(`${head}.${claims}`), { key: signer, dsaEncoding: 'ieee-p1363' }, Buffer.from(sig, 'base64url')));
+    const { aud, exp } = JSON.parse(Buffer.from(claims, 'base64url'));
+    assert.equal(aud, 'https://fcm.googleapis.com');
+    assert.ok(exp * 1000 - Date.now() < 24 * 3600e3 && exp * 1000 > Date.now());
+
+    // A request reaches both parents, without the child's own words.
+    for (const r of (await web('GET', '/api/overview')).pending_requests) await web('POST', `/api/requests/${r.id}/resolve`, { approve: false });
+    got.length = 0;
+    await ask('my secret reason');
+    await until('both phones', () => got.length === 2);
+    const to = (name) => got.find((g) => g.path.endsWith(name));
+    for (const [p, name] of [[pat, 'pat'], [robin, 'robin']]) {
+      const alert = open(p, to(name));
+      assert.match(alert.title, /^Leo asked for \+15m$/);
+      assert.equal(alert.route, 'requests');
+      assert.doesNotMatch(JSON.stringify(alert), /secret/);
+    }
+    assert.throws(() => open(robin, to('pat')), 'one phone cannot open the alert of another');
+    assert.equal(to('pat').body.length, to('robin').body.length);
+
+    // Removing a parent stops their phone at once.
+    got.length = 0;
+    await web('DELETE', '/api/setup/guardians/robin%40example.com');
+    await ask('after removal');
+    await until('the remaining phone', () => got.length > 0);
+    await sleep(500);
+    assert.deepEqual(got.map((g) => g.path), ['/fcm/send/pat']);
+    await web('POST', '/api/setup/guardians', { login: 'robin@example.com' });
+    assert.deepEqual((await web('GET', route)).phones.map((p) => p.name), ['pat'], 'adding the parent again does not bring the phone back');
+    await web('DELETE', '/api/setup/guardians/robin%40example.com');
+
+    // The push service says the phone is gone.
+    answer = 410;
+    await web('POST', '/api/settings/notifications/test');
+    assert.deepEqual((await web('GET', route)).phones, []);
+    answer = 503;
+    assert.equal((await tailscale(OWNER, 'POST', route, subscription(pat, 'pat'))).status, 400);
+    assert.deepEqual((await web('GET', route)).phones, [], 'not on unless a first alert went out');
+
+    answer = 201;
+    const { id } = (await tailscale(OWNER, 'POST', route, subscription(pat, 'pat'))).json;
+    assert.equal((await tailscale(OWNER, 'DELETE', `${route}/${id}`)).status, 200);
+    assert.deepEqual((await web('GET', route)).phones, []);
+  } finally { push.close(); push.closeAllConnections(); }
+});
+
 test('updates, installs and restarts run on the Hub and on the laptop', async () => {
   const device = hub.json('pat', ['sync', 'status']).devices[0].device_id;
   hub.refused('pat', ['maint', 'install', 'blender; reboot'], /package/i);
@@ -735,7 +839,7 @@ test("a parent's own computer signs in to the Hub, runs commands there and signs
   assert.ok(!(await web('GET', '/api/tokens')).tokens.some((t) => t.id === made.record.id));
 });
 
-test("a parent's own computer signs in without a token once a parent allows the code it shows", { skip: process.env.VESPER_HUB_BIN && 'older Hubs ask for a token' }, async () => {
+test("a parent's own computer signs in without a token once a parent allows the code it shows", { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions ask for a token' }, async () => {
   // `vesperctl login` as someone types it in a terminal.
   const login = (user) => {
     const [bin, args] = kid.wrap(user, ['script', '-qec', `vesperctl login ${HUB_URL}`, '/dev/null']);

@@ -191,6 +191,31 @@ pub async fn curl_request_raw(
     Ok((status, out.stdout, raw_hdrs))
 }
 
+/// POSTs to a secret address and returns the HTTP status. The address and headers stay out of argv.
+pub async fn curl_post_private(url: &str, timeout_secs: u64, headers: &[(&str, &str)], body: &[u8]) -> Result<u16, String> {
+    let mut lines = vec![format!("url = \"{}\"", escape_curl_cfg_val(url)?)];
+    for (k, v) in headers {
+        lines.push(format!("header = \"{k}: {}\"", escape_curl_cfg_val(v)?));
+    }
+    let cfg = CurlSecretFile::create(&(lines.join("\n") + "\n"))?;
+    let mut child = Command::new("curl")
+        .args(["-sS", "--globoff", "--proto", "=https", "--max-time", &timeout_secs.to_string(), "-o", "/dev/null", "-w", "%{http_code}", "--data-binary", "@-", "-K"])
+        .arg(cfg.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body).await;
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("curl wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| "no HTTP status".to_string())
+}
+
 /// Spawns a long-lived `curl -fsSN --no-buffer` child streaming an SSE endpoint (`GET /api/events`).
 /// Returns both the `Child` and the secret `-K` guard (which must be kept alive until the child finishes
 /// reading its config, or for the lifetime of the stream).

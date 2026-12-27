@@ -182,7 +182,25 @@ Run `vesperctl doctor` to verify daemon health, non-admin child isolation, NTP c
 
 - Child accounts must **not** be in `wheel`, `sudo`, or `vesper-admin`. On the Hub, Vesper would take such a child for a parent. Doctor and the console's **Overview** both warn about it, and Vesper leaves the account as it is.
 - Keep `/var/lib/vesper` (`0700 root:root`), `/run/vesper/web.sock` (`0600 root:root`), and `/etc/vesper/vesperd.env` (`0600 root:root`).
-- Configure an outbound ntfy/webhook URL, quiet hours, and request alert pacing in **Setup → 06 · Alerts** for phone notifications on time requests, 3-strikes failed PIN alerts, and optional weekly summaries.
+- Turn on phone alerts for time requests, repeated wrong PINs and the optional weekly summary in **Setup → 06 · Alerts**. See [Phone alerts](#phone-alerts).
+
+### Phone alerts
+
+Open Vesper on your phone over Tailscale, go to **Setup → 06 · Alerts**, tap **Get Alerts on This Phone** and allow notifications. On an iPhone or iPad, first add Vesper to the Home Screen from Safari's Share menu and open it from there. Alerts can't have an Approve button on iPhones, so tapping one opens the request.
+
+Phones allow this only from a secure address, which Tailscale provides. If you use Vesper only over home Wi-Fi, use an [ntfy](https://ntfy.sh) or webhook address under **Use an Alert Service Instead (Advanced)**. You can use both.
+
+| Alert | What the phone shows |
+| --- | --- |
+| A child asks for time or an app | The child's name, the minutes, and the app's name. Not the child's note. |
+| Repeated wrong PINs | The same text as in the audit log, with the computer's name |
+| Weekly summary | That it is ready. The numbers are in Vesper. |
+
+- **Who can read it:** the Hub encrypts each alert for one phone. The phone maker's push service (Google, Apple, Mozilla or Microsoft) sees that the Hub sent something, when, and to which phone, but not what it says. An ntfy or webhook service can read its alerts, and they include the child's note.
+- **Where the keys are:** in the Hub's database, `/var/lib/vesper/state.db`, which only root can read. `vesperctl hub export` includes them in its encrypted file.
+- **When a parent is removed:** their phones stop getting alerts with the next alert, and the Hub forgets them. Alerts already on the phone stay there. Adding the parent again doesn't turn their phone back on.
+- **Lost phone:** click **Remove** next to it in **Setup → 06 · Alerts**, and remove the phone from your Tailscale network.
+- **Firewalls:** the Hub needs outgoing HTTPS to `fcm.googleapis.com`, `*.push.apple.com`, `*.push.services.mozilla.com` or `*.notify.windows.com`.
 
 ## 7. Multi-Machine Family Sync (1-Click Claim & Auto-Enrollment)
 

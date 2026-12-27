@@ -10,6 +10,11 @@ All notable changes to **Vesper** are documented in this file.
   - It happens once each bedtime. If the child signs in again, the screen locks.
   - Daily limits and a parent's lock still lock the screen. Tablets and older laptops also lock as before.
 - **Administrator warning (`vesperctl doctor`, `web/app.js`)**: **Overview** and `vesperctl doctor` now warn when an enrolled child has an administrator account on the Hub computer. Vesper takes that child for a parent, so they could change every rule. Vesper does not change the account.
+- **Phone alerts from one button (`vesperd`, `web/app.js`, `web/sw.js`)**: open Vesper on your phone over Tailscale, go to **Setup → 06 · Alerts** and tap **Get Alerts on This Phone**. No alert app and no addresses to copy.
+  - An iPhone needs Vesper on its Home Screen first. The card says how.
+  - An alert says who asked and for what, but not the note the child wrote. It is encrypted for that phone, so Google, Apple or Mozilla pass it on without being able to read it.
+  - Alerts belong to the parent who turned them on. They stop when that parent is removed, or when you click **Remove** next to the phone.
+  - An ntfy or webhook address you already set up keeps working. It is now under **Use an Alert Service Instead (Advanced)**. Homes without Tailscale still use one.
 
 ### Changed
 - **Tablet warnings**: a tablet now gives one warning, 5 minutes before screen time or bedtime runs out, as laptops do. It used to give three, at 15, 5 and 1 minutes. The Vesper notification still shows the minutes left.

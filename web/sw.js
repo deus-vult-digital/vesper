@@ -41,3 +41,28 @@ self.addEventListener("fetch", (event) => {
       .catch(() => caches.match(event.request))
   );
 });
+
+// Alerts from the Hub. Every push must show something, or the phone turns alerts off.
+self.addEventListener("push", (event) => {
+  let alert = {};
+  try { alert = event.data.json(); } catch (_) {}
+  event.waitUntil(
+    self.registration.showNotification(alert.title || "Vesper", {
+      body: alert.body || "Open Vesper to see what's new.",
+      icon: "/icon.svg",
+      data: { route: alert.route || "overview" },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const url = new URL(`/#${event.notification.data.route}`, self.location.origin).href;
+  event.waitUntil((async () => {
+    const [open] = await self.clients.matchAll({ type: "window" });
+    if (open) {
+      try { await ((await open.navigate(url)) || open).focus(); return; } catch (_) {}
+    }
+    await self.clients.openWindow(url);
+  })());
+});

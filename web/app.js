@@ -406,6 +406,94 @@
     return data;
   }
 
+  // --- Alerts on this phone --------------------------------------------------------------------
+  const ALERT_PHONE_KEY = "vesper_alert_phone";
+  function thisDevice() {
+    const ua = navigator.userAgent;
+    if (/iPhone/.test(ua)) return { name: "iPhone", noun: "phone", title: "Phone", apple: true };
+    // iPads say they are Macs, but only iPads have a touch screen.
+    if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return { name: "iPad", noun: "iPad", title: "iPad", apple: true };
+    if (/Android/.test(ua)) return { name: "Android phone", noun: "phone", title: "Phone" };
+    return { name: /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows computer" : "Linux computer", noun: "computer", title: "Computer" };
+  }
+  function alertPhoneId() { try { return localStorage.getItem(ALERT_PHONE_KEY); } catch (_) { return null; } }
+  function setAlertPhoneId(id) { try { if (id) localStorage.setItem(ALERT_PHONE_KEY, id); else localStorage.removeItem(ALERT_PHONE_KEY); } catch (_) {} }
+
+  async function turnOnAlerts(device) {
+    state.alertsBusy = true;
+    try {
+      // First, because iPhones only ask in direct answer to the tap.
+      const allowed = await Notification.requestPermission();
+      if (allowed !== "granted") {
+        showToast(allowed === "denied" ? "Alerts were not allowed" : "Alerts are still off");
+        return;
+      }
+      renderSettings();
+      await navigator.serviceWorker.register("/sw.js");
+      const { pushManager } = await navigator.serviceWorker.ready;
+      const { key } = await api("GET", "/api/settings/notifications/phones");
+      const old = await pushManager.getSubscription();
+      if (old) await old.unsubscribe();
+      const sub = await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      try {
+        const { id } = await api("POST", "/api/settings/notifications/phones", { ...sub.toJSON(), name: device.name });
+        setAlertPhoneId(id);
+      } catch (err) { await sub.unsubscribe(); throw err; }
+      showToast(`Alerts are on for this ${device.noun}`);
+    } catch (err) {
+      showToast(`Alerts are off: ${err.message}`);
+    } finally {
+      state.alertsBusy = false;
+      await refreshOverview();
+      renderSettings();
+    }
+  }
+
+  async function turnOffAlerts(phone, device) {
+    if (phone.id === alertPhoneId()) {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      const sub = await reg?.pushManager?.getSubscription();
+      if (sub) await sub.unsubscribe().catch(() => {});
+      setAlertPhoneId(null);
+    }
+    act("DELETE", `/api/settings/notifications/phones/${enc(phone.id)}`, undefined, device ? `Alerts are off for this ${device.noun}` : `${phone.name} gets no more alerts`);
+  }
+
+  /** Phones only allow alerts from a secure address, and the Hub ties them to a parent's Tailscale login. */
+  function canGetAlertsHere() { return window.isSecureContext && state.overview.auth_mode === "tailscale"; }
+
+  /** What a parent can do about alerts on the device they are holding. */
+  function thisDeviceAlerts(phones, tailscaleUrl) {
+    const device = thisDevice();
+    const here = phones.find((p) => p.id === alertPhoneId());
+    const say = (title, text, ...actions) => el("div", { id: "alerts-here" },
+      el("div", { class: "row-title" }, title), el("div", { class: "kid-sub" }, text),
+      actions.length ? el("div", { class: "btn-row mt-10" }, ...actions) : null);
+    const secure = canGetAlertsHere();
+    if (!secure && tailscaleUrl) {
+      return say("Open Vesper over Tailscale to get alerts", "Phones only allow alerts from a secure address, and this page is not open over one. On your phone, connect Tailscale and open this address:",
+        codeLine(tailscaleUrl, "Address copied"));
+    }
+    if (!secure) {
+      return say("Phone alerts need Tailscale", "Phones only allow alerts from a secure address, and home Wi-Fi alone doesn't have one. Set up Tailscale, or use an alert service below.",
+        btn("Set Up Tailscale", "sm", () => navigate("settings/access")));
+    }
+    if (!("PushManager" in window) || !("Notification" in window)) {
+      return device.apple
+        ? say("Add Vesper to your Home Screen", `An ${device.name} only sends alerts for apps on the Home Screen. In Safari, tap Share, then Add to Home Screen. Open Vesper from there and come back to this page.`)
+        : say("This browser can't show alerts", "Open Vesper in Chrome, Firefox or Safari instead.");
+    }
+    if (Notification.permission === "denied") {
+      return say("Alerts from Vesper are blocked", `Allow notifications for Vesper in this ${device.noun}'s settings, then open this page again.`);
+    }
+    if (here && Notification.permission === "granted") {
+      return say(`Alerts are on for this ${device.noun}`, "Tapping an alert opens the request.",
+        btn(`Turn Off on This ${device.title}`, "sm", () => turnOffAlerts(here, device)));
+    }
+    return say("Know when a child asks for time", `Your ${device.noun} asks once for permission.`,
+      btn(state.alertsBusy ? "Turning On…" : `Get Alerts on This ${device.title}`, "hot", () => turnOnAlerts(device), { disabled: state.alertsBusy }));
+  }
+
   async function act(method, path, body, toastMsg, { refresh = true, onSuccess } = {}) {
     try {
       const res = await api(method, path, body);
@@ -3667,9 +3755,32 @@
     );
     cooldownSel.value = String(notif.min_request_interval_mins || 0);
     const hasQuiet = Boolean(notif.quiet_start && notif.quiet_end);
-    out.push(collapsibleCard("alerts", "06 · Alerts", "Phone Push via ntfy / Webhook", "Notifications & Quiet Hours",
-      makePill(notif.webhook_url ? "ok" : "", notif.webhook_url ? (hasQuiet ? `Active · Quiet ${notif.quiet_start}–${notif.quiet_end}` : "Active") : "Not Set"),
+    const alertPhones = state.overview.alert_phones || [], myPhone = alertPhoneId();
+    const alertsOn = Boolean(notif.webhook_url || alertPhones.length);
+    // Open for families who use a service, and where it is the only choice. Toggled in place to keep unsaved edits.
+    const serviceFields = el("div", { class: "form-grid two mt-10" },
+      field("ntfy or webhook address", hookInput),
+      field("Address that tapping an alert opens", pwaInput));
+    const serviceBtn = btn("", "sm mt-10", () => showService(!state.showAlertService));
+    const showService = (open) => {
+      state.showAlertService = open;
+      serviceFields.style.display = open ? "" : "none";
+      serviceBtn.textContent = open ? "Hide Alert Service" : "Use an Alert Service Instead (Advanced)";
+    };
+    showService(state.showAlertService ?? Boolean(notif.webhook_url || (!ts.serve_url && !canGetAlertsHere())));
+    out.push(collapsibleCard("alerts", "06 · Alerts", "Requests & Warnings", "Phone Alerts & Quiet Hours",
+      makePill(alertsOn ? "ok" : "", alertsOn ? (hasQuiet ? `On · Quiet ${notif.quiet_start}–${notif.quiet_end}` : "On") : "Off"),
       false,
+      thisDeviceAlerts(alertPhones, ts.serve_url),
+      ...alertPhones.filter((p) => p.id !== myPhone).map((p) => el("div", { class: "list-row" },
+        el("div", null,
+          el("div", { class: "row-title" }, p.name),
+          el("div", { class: "kid-sub" }, `${p.login} · added ${fmtAuditTime(p.added_at)}`)
+        ),
+        btn("Remove", "danger sm", () => turnOffAlerts(p))
+      )),
+      notif.webhook_url && alertPhones.length ? el("div", { class: "kid-sub mt-8" }, "Your alert service below gets every alert too. To stop that, clear its address and save.") : null,
+      el("div", { class: "divider" }),
       el("form", {
         onSubmit: (e) => {
           e.preventDefault();
@@ -3692,8 +3803,6 @@
         },
       },
         el("div", { class: "form-grid" },
-          field("ntfy or webhook URL", hookInput),
-          field("PWA click-through URL", pwaInput),
           onReqsBox.row,
           onSecBox.row,
           weeklyDigestBox.row
@@ -3702,6 +3811,8 @@
           el("div", { class: "field" }, el("span", null, "Quiet hours for request pushes (optional)"), el("div", { class: "time-range" }, quietStartIn, el("span", { class: "time-sep" }, "to"), quietEndIn)),
           field("Request alert pacing (5-kid calm mode)", cooldownSel)
         ),
+        serviceBtn,
+        serviceFields,
         el("div", { class: "btn-row mt-12" },
           submitBtn("Save Alerts", "hot sm"),
           btn("Send Test", "sm", () => act("POST", "/api/settings/notifications/test", undefined, "Test notification sent", { refresh: false })),

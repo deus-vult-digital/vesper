@@ -4,6 +4,7 @@ mod maint;
 mod notify;
 mod openpages;
 mod pair;
+mod phone_alerts;
 mod remote;
 mod server;
 mod sessions;
@@ -92,6 +93,7 @@ async fn main() {
     let sync_token = args.sync_token_file.as_ref().map(|p| {
         load_sync_token(p).unwrap_or_else(|e| { error!("{e}"); std::process::exit(1); })
     });
+    daemon_state.allowed_parents = args.allowed_parents.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     daemon_state.sync = SyncConfig {
         role: args.sync_role.into(),
         device_id,
@@ -155,7 +157,7 @@ async fn main() {
             std::process::exit(1);
         });
         let web_cfg = Arc::new(WebConfig {
-            allowed_parents: args.allowed_parents.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            allowed_parents: state.allowed_parents.clone(),
             allow_dev_unauth: args.allow_dev_unauth_web,
         });
         let unix_h = tokio::spawn(serve_web(web_listener, Arc::clone(&state), Arc::clone(&web_cfg)));

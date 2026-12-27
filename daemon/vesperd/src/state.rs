@@ -189,6 +189,8 @@ pub struct DaemonState {
     pub web_socket_path: PathBuf,
     pub remote_keys_dir: PathBuf,
     pub maint_dir: PathBuf,
+    /// Tailscale logins from `--allowed-parents`.
+    pub allowed_parents: Vec<String>,
     remote_sessions: Mutex<HashMap<u32, ActiveRemoteSession>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
@@ -256,6 +258,7 @@ impl DaemonState {
             web_socket_path: PathBuf::from(DEFAULT_WEB_SOCKET),
             remote_keys_dir: PathBuf::from(DEFAULT_REMOTE_KEYS_DIR),
             maint_dir: PathBuf::from(DEFAULT_MAINT_DIR),
+            allowed_parents: Vec::new(),
             remote_sessions: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),

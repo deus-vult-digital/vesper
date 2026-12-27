@@ -19,6 +19,7 @@ use vesper_common::protocol::{
     WebFilterPolicy,
 };
 
+use crate::phone_alerts;
 use crate::notify::{NotificationConfig, dispatch_test_notification, dispatch_weekly_digest};
 use crate::pair::{PairAnnounceBody, PairLocalDecisionBody};
 use crate::state::DaemonState;
@@ -860,6 +861,12 @@ fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<Strin
     })
 }
 
+/// Whether this Tailscale login may manage the Hub.
+pub fn is_parent_login(login: &str, allowed_parents: &[String], owner_login: Option<&str>, co_guardians: &[String]) -> bool {
+    let mut parents = allowed_parents.iter().chain(co_guardians).map(String::as_str).chain(owner_login).peekable();
+    parents.peek().is_none() || parents.any(|p| p.eq_ignore_ascii_case(login))
+}
+
 fn authenticate_tailscale_parent(
     headers: &HashMap<String, String>,
     config: &WebConfig,
@@ -873,11 +880,7 @@ fn authenticate_tailscale_parent(
 
     match login {
         Some(user) => {
-            let restricted = !config.allowed_parents.is_empty() || owner_login.is_some() || !co_guardians.is_empty();
-            let allowed = config.allowed_parents.iter().any(|a| a.eq_ignore_ascii_case(&user))
-                || owner_login.is_some_and(|o| o.eq_ignore_ascii_case(&user))
-                || co_guardians.iter().any(|cg| cg.eq_ignore_ascii_case(&user));
-            if restricted && !allowed {
+            if !is_parent_login(&user, &config.allowed_parents, owner_login, co_guardians) {
                 return Err(format!("Tailscale user '{user}' is not an authorized household guardian"));
             }
             Ok(user)
@@ -1130,10 +1133,27 @@ async fn route_api(
             Err(e) => bad(e),
         },
         ("POST", ["api", "settings", "notifications", "test"]) => {
-            match dispatch_test_notification(&state.get_notification_config()).await {
+            match dispatch_test_notification(state).await {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err(e) => bad(e),
             }
+        }
+        ("GET", ["api", "settings", "notifications", "phones"]) => match phone_alerts::public_key(state) {
+            Ok(key) => (200, json!({ "key": key, "phones": phone_alerts::list(state) })),
+            Err(e) => (500, json!({ "error": e })),
+        },
+        ("POST", ["api", "settings", "notifications", "phones"]) => {
+            // A phone's alerts belong to a Tailscale login, so they end when that parent is removed.
+            if auth_mode != "tailscale" {
+                return bad("open Vesper over Tailscale to get alerts on this device".to_string());
+            }
+            match parse_json(&req.body) {
+                Ok(phone) => phone_alerts::add(state, actor, phone).await.map_or_else(bad, |v| (200, v)),
+                Err(e) => bad(e),
+            }
+        }
+        ("DELETE", ["api", "settings", "notifications", "phones", id]) => {
+            if phone_alerts::remove(state, id, actor, "turned off alerts on") { (200, json!({ "ok": true })) } else { (404, json!({ "error": "that phone is not on the list" })) }
         }
         ("POST", ["api", "settings", "notifications", "digest"]) => match dispatch_weekly_digest(state).await {
             Ok(()) => (200, json!({ "ok": true })),
@@ -1393,6 +1413,7 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             "pending_requests": requests,
             "audit": audit,
             "notifications": state.get_notification_config(),
+            "alert_phones": phone_alerts::list(state),
             "sync": sync_info,
             "setup": state.build_setup_status(),
             "remote": state.build_remote_status(),
