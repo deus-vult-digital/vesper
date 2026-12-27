@@ -484,6 +484,93 @@ Item {
       svc.destroy()
     }
 
+    function test_the_lock_screen_comes_back_after_the_desktop_restarts() {
+      var ready = true
+      var overlay = create("Overlay.qml")
+      var start = function() {
+        overlay.close()
+        var svc = create("Service.qml", { shell: ({
+          summon: function(id, json) { if (ready) overlay.open(json); return ready },
+          hide: function(id) { overlay.close() }
+        }) })
+        overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+        return svc
+      }
+      var poll = function(svc, payload) {
+        var proc = findChild(svc, "statusProc")
+        proc.stdout.text = payload ? JSON.stringify({ type: "ok", data: { kind: "status", payload: payload } }) : ""
+        proc.stdout.streamFinished()
+        proc.running = false
+        proc.exited(payload ? 0 : 9, 0)
+      }
+      var alex = function(reason, next) {
+        return { managed: true, is_admin: false, caller_is_child: true, children: [{ child: { username: "alex", display_name: "Alex" },
+          access: { allowed: !reason, lock_reason: reason || null, next_allowed: next || null } }] }
+      }
+      var lock = JSON.stringify({ event: "lock_overlay", username: "alex", reason: "daily_limit_reached", grace_secs: 60, message: "Announced" })
+
+      // A failed first poll and a shell that isn't ready only delay it.
+      var svc = start()
+      poll(svc, null)
+      compare(overlay.opened, false)
+      ready = false
+      poll(svc, alex("daily_limit_reached", "tomorrow 07:00"))
+      compare(overlay.opened, false)
+      ready = true
+      poll(svc, alex("daily_limit_reached", "tomorrow 07:00"))
+      verify(overlay.opened)
+      compare(overlay.mode, "lock")
+      compare(overlay.reason, "daily_limit_reached")
+      compare(overlay.message, "Daily screen time limit reached. Next allowed at tomorrow 07:00.")
+      compare(overlay.graceRemaining, 0)
+      overlay.dismiss()
+      verify(overlay.opened, "the child must not be able to close it")
+      // Later statuses leave the PIN form a parent has opened alone, and a grant closes it.
+      overlay.showPinForm = true
+      poll(svc, alex("daily_limit_reached", "tomorrow 07:00"))
+      compare(overlay.showPinForm, true)
+      poll(svc, alex())
+      compare(overlay.opened, false)
+      // A later lockout whose announcement was missed shows too.
+      poll(svc, alex("outside_allowed_hours", "tomorrow 07:00"))
+      verify(overlay.opened)
+      compare(overlay.message, "Screen time is paused for downtime until tomorrow 07:00.")
+      svc.destroy()
+
+      // An announced lockout keeps its countdown, whether it comes before the first status or after it.
+      for (const first of [null, alex(), alex("daily_limit_reached")]) {
+        svc = start()
+        if (first) poll(svc, first)
+        svc.handleWatchLine(lock)
+        if (first) poll(svc, first) // One that was already running.
+        poll(svc, alex("daily_limit_reached"))
+        poll(svc, alex("daily_limit_reached"))
+        compare(overlay.message, "Announced")
+        verify(overlay.graceRemaining > 50)
+        svc.destroy()
+      }
+
+      // Also when the shell was not ready for the first status.
+      svc = start()
+      ready = false
+      poll(svc, alex("daily_limit_reached"))
+      ready = true
+      svc.handleWatchLine(lock)
+      poll(svc, alex("daily_limit_reached"))
+      compare(overlay.message, "Announced")
+      svc.destroy()
+
+      // Nothing opens for a child with time left, an account without limits or a parent.
+      var parent = Object.assign(alex("daily_limit_reached"), { is_admin: true, caller_is_child: false })
+      for (const payload of [alex(), { managed: false, is_admin: false, caller_is_child: true, children: [] }, parent]) {
+        svc = start()
+        poll(svc, payload)
+        compare(overlay.opened, false)
+        svc.destroy()
+      }
+      overlay.destroy()
+    }
+
     function test_an_event_during_a_poll_polls_again() {
       var svc = create("Service.qml")
       var statusProc = findChild(svc, "statusProc")

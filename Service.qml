@@ -58,6 +58,7 @@ Item {
   // Whether a status has ever said whose account this is. Failed polls keep the last answer.
   readonly property bool accountKnown: familyState.managed || familyState.isAdmin || (familyState.daemonReachable && !familyState.errorMessage)
   property var heldWatchLines: []
+  property bool lockScreenShown: false
   property var setupState: Model.defaultSetupState()
   property bool actionBusy: false
   property bool setupBusy: false
@@ -190,8 +191,15 @@ Item {
 
   function summonOverlay(payloadObj) {
     if (!root.shell || typeof root.shell.summon !== "function") return false
-    root.shell.summon(root.pluginId, JSON.stringify(payloadObj || ({ mode: "status" })))
-    return true
+    return root.shell.summon(root.pluginId, JSON.stringify(payloadObj || ({ mode: "status" }))) !== false
+  }
+
+  // vesperd announces a lockout once. A tray that missed it, as when either was restarting, takes the lock screen
+  // from the status instead. Once shown, statuses leave it alone, as they would wipe its countdown.
+  function checkLockScreen() {
+    const s = root.familyState
+    if (root.lockScreenShown || !s.daemonReachable || Model.isParentView(s) || !s.managed || s.allowed) return
+    root.lockScreenShown = summonOverlay({ mode: "lock", reason: s.lockReason, message: Model.lockMessage(s), graceSecs: 0, enforced: true })
   }
 
   function hideOverlay() {
@@ -410,8 +418,9 @@ Item {
       }
       refresh()
     } else if (evt.event === "lock_overlay") {
-      if (!isParent && isForCurrentChild(evt)) {
-        summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, logsOut: evt.logsOut, enforced: true })
+      if (!isParent && isForCurrentChild(evt)
+          && summonOverlay({ mode: "lock", reason: evt.reason, message: evt.message, graceSecs: evt.graceSecs, logsOut: evt.logsOut, enforced: true })) {
+        root.lockScreenShown = true
       }
       refresh()
     } else if (evt.event === "security_alert") {
@@ -528,6 +537,7 @@ Item {
           }
         } else {
           if (wasBlocked && next.managed && next.allowed) {
+            root.lockScreenShown = false
             root.hideOverlay()
           }
           if (next.daemonReachable && next.managed) {
@@ -550,6 +560,7 @@ Item {
       }
       if (root.accountKnown) {
         for (const held of root.heldWatchLines.splice(0)) root.handleWatchLine(held)
+        checkLockScreen()
       }
       if (root.refreshAgain && !statusProc.running) root.refresh()
     }

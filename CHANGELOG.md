@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Lock screen (`Service.qml`)**: the lock screen comes back after the desktop restarts.
+
 ## [0.18.8] — 2026-12-27
 
 Update the Hub first, then the children's laptops and parents' own computers. Older ones keep syncing in the meantime.
