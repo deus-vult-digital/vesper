@@ -67,8 +67,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     let today_s = now_local.date_naive().format("%Y-%m-%d").to_string();
     let cutoff_utc = now_local.to_utc() - chrono::Duration::hours(24);
     let mut visits: Vec<WebVisitRecord> = Vec::new();
-    let mut visits_by_domain_today: HashMap<String, u32> = HashMap::new();
-    let mut latest_by_domain_today: HashMap<String, (DateTime<Utc>, String, String)> = HashMap::new();
+    let mut today: HashMap<String, WebDomainUsageDay> = HashMap::new();
 
     let mut roots: Vec<_> = discover_chromium_roots(home_dir).into_iter().map(|(browser, root)| (browser, root, "History", CHROMIUM_VISITS)).collect();
     roots.extend([
@@ -93,16 +92,29 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
         let rows = read_history(&path, uid, cutoff_utc, &today_s, sql, &budget.share(count - i));
         incomplete |= rows.is_err() && !is_empty(&path);
         for (url_raw, title_raw, visited_at, _) in rows.unwrap_or_default() {
-            ingest_row(
-                browser,
-                &url_raw,
-                &title_raw,
-                visited_at,
-                &today_s,
-                &mut visits,
-                &mut visits_by_domain_today,
-                &mut latest_by_domain_today,
-            );
+            let Some((domain, url)) = normalize_url(&url_raw) else {
+                continue;
+            };
+            let title = sanitize_title(&title_raw);
+            let date = visited_at.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
+            if date == today_s {
+                let day = today.entry(domain.clone()).or_insert_with(|| WebDomainUsageDay {
+                    date: date.clone(),
+                    domain: domain.clone(),
+                    visits: 0,
+                    active_secs: 0,
+                    last_url: String::new(),
+                    last_title: String::new(),
+                    last_visited_at: None,
+                });
+                day.visits += 1;
+                if day.last_visited_at < Some(visited_at) {
+                    day.last_visited_at = Some(visited_at);
+                    day.last_url = url.clone();
+                    day.last_title = title.clone();
+                }
+            }
+            visits.push(WebVisitRecord { date, domain, url, title, browser: browser.to_string(), visited_at });
         }
     }
 
@@ -110,23 +122,7 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     visits.dedup_by(|a, b| a.visited_at == b.visited_at && a.url == b.url);
     visits.truncate(80);
 
-    let mut domains_today: Vec<WebDomainUsageDay> = visits_by_domain_today
-        .into_iter()
-        .map(|(domain, count)| {
-            let (last_visited_at, last_url, last_title) = latest_by_domain_today
-                .remove(&domain)
-                .map_or((None, String::new(), String::new()), |(ts, u, t)| (Some(ts), u, t));
-            WebDomainUsageDay {
-                date: today_s.clone(),
-                domain,
-                visits: count,
-                active_secs: 0,
-                last_url,
-                last_title,
-                last_visited_at,
-            }
-        })
-        .collect();
+    let mut domains_today: Vec<_> = today.into_values().collect();
     domains_today.sort_by(|a, b| {
         b.visits
             .cmp(&a.visits)
@@ -135,43 +131,6 @@ pub fn scan_user_browser_history(home_dir: &Path, uid: u32, now_local: DateTime<
     domains_today.truncate(50);
 
     ScannedWebHistory { incomplete, domains_today, recent_visits: visits }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ingest_row(
-    browser: &str,
-    url_raw: &str,
-    title_raw: &str,
-    visited_at: DateTime<Utc>,
-    today_s: &str,
-    visits: &mut Vec<WebVisitRecord>,
-    visits_by_domain_today: &mut HashMap<String, u32>,
-    latest_by_domain_today: &mut HashMap<String, (DateTime<Utc>, String, String)>,
-) {
-    let Some((domain, clean_url)) = normalize_url(url_raw) else {
-        return;
-    };
-    let clean_title = sanitize_title(title_raw);
-    let local_date = visited_at.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
-    if local_date == today_s {
-        *visits_by_domain_today.entry(domain.clone()).or_insert(0) += 1;
-        latest_by_domain_today
-            .entry(domain.clone())
-            .and_modify(|cur| {
-                if visited_at > cur.0 {
-                    *cur = (visited_at, clean_url.clone(), clean_title.clone());
-                }
-            })
-            .or_insert_with(|| (visited_at, clean_url.clone(), clean_title.clone()));
-    }
-    visits.push(WebVisitRecord {
-        date: local_date,
-        domain,
-        url: clean_url,
-        title: clean_title,
-        browser: browser.to_string(),
-        visited_at,
-    });
 }
 
 fn discover_chromium_roots(home_dir: &Path) -> Vec<(&'static str, PathBuf)> {
