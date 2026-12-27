@@ -200,6 +200,7 @@ jobs:
           ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}" ./android/build-rust.sh
 
       - name: Run Android unit + JNI tests and assemble APK
+        id: apk
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           VESPER_KEYSTORE_B64: ${{ secrets.VESPER_KEYSTORE_B64 }}
@@ -217,18 +218,22 @@ jobs:
               ./android/gradlew -p android assembleRelease --no-daemon
             cp android/app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
             rm -f /tmp/vesper-release.jks
+            (
+              cd dist
+              sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+              sha256sum -c "${APK_NAME}.sha256"
+            )
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::VESPER_KEYSTORE_* secrets are missing, so this APK gets a throwaway key. Tablets on any other version cannot update to it."
+            # A debug build has a throwaway key and can be debugged over USB. Tablets could not update
+            # to it, so it is built only as a check and the release goes out without a tablet app.
+            echo "::warning::VESPER_KEYSTORE_* secrets are missing, so this release has no tablet app. Tablets stay on their version until a signed release."
             ./android/gradlew -p android assembleDebug --no-daemon
-            cp android/app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
-          (
-            cd dist
-            sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
-            sha256sum -c "${APK_NAME}.sha256"
-          )
 
       - name: Upload Android APK artifact
+        if: steps.apk.outputs.signed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-android-apk
@@ -256,6 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          shopt -s nullglob
           LC_ALL=C sha256sum *.tar.gz *.apk > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
@@ -303,6 +309,8 @@ jobs:
               Or download the tarball matching your architecture (`x86_64` or `aarch64`), verify `SHA256SUMS`, and run `sudo ./packaging/install.sh`."""
           )
           body_parts.append(install_notes)
+          if not any(n.endswith(".apk") for n in os.listdir("dist")):
+              body_parts.append("This release has no tablet app. Tablets keep their current version.")
 
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write("\n\n".join(body_parts) + "\n")
@@ -315,12 +323,14 @@ jobs:
           IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          FILES=(dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.apk dist/*.apk.sha256 dist/SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.apk dist/*.apk.sha256 dist/SHA256SUMS --clobber
+            gh release upload "$TAG" "${FILES[@]}" --clobber
           else
             ARGS=(
               release create "$TAG"
-              dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.apk dist/*.apk.sha256 dist/SHA256SUMS
+              "${FILES[@]}"
               --title "Vesper $TAG"
               --notes-file release-notes.md
             )
