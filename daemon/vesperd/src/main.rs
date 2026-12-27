@@ -4103,6 +4103,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_hub_shows_which_tray_a_laptop_really_runs() {
+        const TRAY: i32 = 4242;
+        let mut laptop = make_state(15);
+        laptop.started_by_shell = |pid, _| pid == Some(TRAY);
+        let mut hub = make_state(15);
+        hub.sync = sync::SyncConfig { role: vesper_common::protocol::SyncRole::Hub, device_id: "hub".into(), ..hub.sync.clone() };
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&laptop, &admin, "alex", 1001, "Alex");
+        enroll(&laptop, &admin, "maya", 1002, "Maya");
+        let says = |peer: PeerIdentity, version: &str| match laptop.handle_request(&peer, Request::TrayRunning { version: version.into() }) {
+            Response::Error { code, .. } => Some(code),
+            Response::Ok { .. } => None,
+        };
+        let tray = |uid, name: &str| PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(uid, name, false) };
+        let shown = || {
+            let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&laptop), None).unwrap();
+            hub.build_maint_overview().devices.into_iter().find(|d| d.device_id == laptop.sync.device_id).unwrap().tray_version
+        };
+
+        assert_eq!(shown(), None, "no tray has said anything");
+        assert_eq!(says(PeerIdentity { pid: Some(7), ..tray(1001, "alex") }, "0.18.13"), Some(ErrorCode::Forbidden));
+        assert_eq!(says(tray(1000, "parent"), "0.18.13"), Some(ErrorCode::Forbidden));
+        assert_eq!(says(tray(1001, "alex"), "<b>new</b>"), Some(ErrorCode::BadRequest));
+        assert_eq!(shown(), None);
+
+        assert_eq!(says(tray(1002, "maya"), "0.18.10"), None);
+        assert_eq!(says(tray(1001, "alex"), "0.18.9"), None);
+        assert_eq!(shown().as_deref(), Some("0.18.9"), "the oldest one still needs a restart");
+        assert_eq!(says(tray(1001, "alex"), "0.18.15"), None);
+        assert_eq!(shown().as_deref(), Some("0.18.10"));
+
+        // A laptop can't put words of its own in front of a parent.
+        for (sent, kept) in [("0.18.9-some words", Some("0.18.9")), ("not a version", None)] {
+            let mut heartbeat = build_spoke_heartbeat(&laptop);
+            heartbeat.maint_status.as_mut().unwrap().tray_version = Some(sent.into());
+            let _ = handle_hub_heartbeat(&hub, heartbeat, None).unwrap();
+            assert_eq!(hub.build_maint_overview().devices.into_iter().find(|d| d.device_id == laptop.sync.device_id).unwrap().tray_version.as_deref(), kept);
+        }
+    }
+
     /// On Omarchy Vesper's lock screen is the only lock, so a blocked child whose lock screen stays away for two
     /// minutes is logged out. Only the child's own tray can say it is showing, and older trays never cause it.
     #[test]
@@ -4733,6 +4774,7 @@ mod tests {
                 last_checked_at: None,
                 last_updated_at: None,
                 active_job_id: None,
+                tray_version: None,
             }).unwrap();
         }
         let snap = old_hub.export_hub_snapshot_bytes().unwrap();
@@ -4778,6 +4820,7 @@ mod tests {
             last_checked_at: None,
             last_updated_at: None,
             active_job_id: None,
+            tray_version: None,
         }).unwrap();
         new_hub.lock_store().upsert_sync_device("nix-spoke", "nix-spoke", SyncRole::Spoke, "0.14.0", chrono::Utc::now()).unwrap();
 
@@ -4938,6 +4981,7 @@ mod tests {
             last_checked_at: None,
             last_updated_at: None,
             active_job_id: None,
+            tray_version: None,
         };
 
         // Spoke A is ALREADY on the latest release (99.0.0), ahead of the older NixOS Hub.

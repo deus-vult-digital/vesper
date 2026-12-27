@@ -655,6 +655,7 @@ impl SpokeEngine {
             last_checked_at: None,
             last_updated_at: None,
             active_job_id: None,
+            tray_version: None,
         });
 
         let req = SyncHeartbeatRequest {

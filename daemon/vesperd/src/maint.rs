@@ -76,7 +76,7 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, supports_health_check};
+pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, supports_health_check};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -125,6 +125,7 @@ pub fn probe_local_maint_status(
         last_checked_at: existing.and_then(|e| e.last_checked_at),
         last_updated_at: existing.and_then(|e| e.last_updated_at),
         active_job_id,
+        tray_version: existing.and_then(|e| e.tray_version.clone()),
     }
 }
 

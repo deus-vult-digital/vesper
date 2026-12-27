@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Updates (`vesperd`, `vesperctl`, `web/app.js`)**: the console shows when an Omarchy computer still runs the tray from before an update and needs a restart.
+
 ## [0.18.16] — 2026-12-27
 
 Update the Hub and the children's computers to get these changes. Older Hubs, laptops and tablets keep syncing.

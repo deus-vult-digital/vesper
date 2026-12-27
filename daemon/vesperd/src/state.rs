@@ -47,7 +47,7 @@ use crate::local_ai::{
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
-    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
+    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
     read_log_tail, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
@@ -75,6 +75,8 @@ const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
 const SETTING_LOCAL_AI_HOST_REPORT: &str = "local_ai_host_report";
 const SETTING_NOTIFICATIONS: &str = "notification_config";
 const SETTING_OWNER_RECORD: &str = "owner_record";
+/// A tray that has been silent for longer isn't running, or its child signed out.
+const TRAY_REPORT_LASTS: Duration = Duration::from_secs(15 * 60);
 const SETTING_WEB_LAN_ENABLED: &str = "web_lan_enabled";
 const SETTING_WEB_LOCAL_PORT: &str = "web_local_port";
 const SETTING_HUB_ENABLED: &str = "sync_hub_enabled";
@@ -259,6 +261,8 @@ pub struct DaemonState {
     pub tray_session: fn(Option<i32>, u32) -> Option<String>,
     /// When each child's tray last said Vesper's lock screen was showing, and from which session.
     lock_screen_seen: Mutex<HashMap<u32, (Instant, Option<String>)>>,
+    /// The version each child's tray last said it runs. Shown to parents and never used for limits.
+    trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
     pub linger_dir: PathBuf,
     /// The account name for a user number on this computer.
@@ -395,6 +399,7 @@ impl DaemonState {
             started_by_shell: started_by_desktop_shell,
             tray_session: desktop_shell_session,
             lock_screen_seen: Mutex::new(HashMap::new()),
+            trays_running: Mutex::default(),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
             linger_retry: Mutex::new(HashMap::new()),
@@ -2031,18 +2036,44 @@ impl DaemonState {
             }
             Request::GetMyLocalAiGrant => self.handle_get_my_local_ai_grant(peer),
             Request::LockScreenShown => self.handle_lock_screen_shown(peer),
+            Request::TrayRunning { version } => self.handle_tray_running(peer, &version),
         }
     }
 
-    /// Only the child's own tray may say so: a command the desktop shell started, running as that child.
-    fn handle_lock_screen_shown(&self, peer: &PeerIdentity) -> Response {
+    /// The child whose own tray is asking: a command the desktop shell started, running as that child.
+    fn child_of_tray(&self, peer: &PeerIdentity) -> Result<ChildRecord, Box<Response>> {
         let child = self.lock_store().get_child_by_uid(peer.uid).ok().flatten().filter(|c| c.uid < REMOTE_UID_BASE && c.username == peer.username);
-        let Some(child) = child else {
-            return Response::err(ErrorCode::Forbidden, "only a child's own Vesper tray can report this");
-        };
+        let child = child.ok_or_else(|| Box::new(Response::err(ErrorCode::Forbidden, "only a child's own Vesper tray can report this")))?;
         if !(self.started_by_shell)(peer.pid, peer.uid) {
-            return Response::err(ErrorCode::Forbidden, "only Vesper's tray can report this");
+            return Err(Box::new(Response::err(ErrorCode::Forbidden, "only Vesper's tray can report this")));
         }
+        Ok(child)
+    }
+
+    fn handle_tray_running(&self, peer: &PeerIdentity, version: &str) -> Response {
+        let child = match self.child_of_tray(peer) {
+            Ok(child) => child,
+            Err(refusal) => return *refusal,
+        };
+        let Some(version) = plain_version(version) else {
+            return Response::err(ErrorCode::BadRequest, "that is not a version");
+        };
+        self.trays_running.lock().expect("trays lock").insert(child.uid, (Instant::now(), version));
+        Response::ok(ResponseData::LockScreenNoted)
+    }
+
+    /// The oldest version among the trays that reported lately. Trays report every five minutes.
+    pub fn running_tray(&self) -> Option<String> {
+        let mut trays = self.trays_running.lock().expect("trays lock");
+        trays.retain(|_, (at, _)| at.elapsed() < TRAY_REPORT_LASTS);
+        trays.values().map(|(_, v)| v).min_by_key(|v| parse_semver_triple(v)).cloned()
+    }
+
+    fn handle_lock_screen_shown(&self, peer: &PeerIdentity) -> Response {
+        let child = match self.child_of_tray(peer) {
+            Ok(child) => child,
+            Err(refusal) => return *refusal,
+        };
         let session = (self.tray_session)(peer.pid, peer.uid);
         self.lock_screen_seen.lock().expect("lock screen lock").insert(child.uid, (Instant::now(), session));
         if let Err(e) = self.lock_store().note_tray_confirms_lock(child.uid) {
@@ -3355,7 +3386,6 @@ impl DaemonState {
         let existing_local = store.get_device_maint_status(&self.sync.device_id).ok().flatten();
         let local_active = active_job_for(&self.sync.device_id);
         let had_existing_local = existing_local.is_some();
-        #[allow(unused_mut)]
         let mut local_status = match (probe_fresh_local, existing_local) {
             (false, Some(mut st)) => {
                 st.device_name = self.sync.device_name.clone();
@@ -3382,6 +3412,7 @@ impl DaemonState {
         if probe_fresh_local || !had_existing_local {
             let _ = store.upsert_device_maint_status(&local_status);
         }
+        local_status.tray_version = self.running_tray();
 
         let mut devices = vec![local_status];
         let mut seen = HashSet::from([self.sync.device_id.clone()]);
@@ -3411,7 +3442,7 @@ impl DaemonState {
                     platform: sd.platform, distro: distro.to_string(), is_omarchy: false, pkg_manager: pkg_manager.to_string(),
                     has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0,
                     pending_packages_sample: Vec::new(), reboot_required: false,
-                    last_checked_at: None, last_updated_at: None, active_job_id: active_job_for(&sd.device_id),
+                    last_checked_at: None, last_updated_at: None, active_job_id: active_job_for(&sd.device_id), tray_version: None,
                 });
             }
         }

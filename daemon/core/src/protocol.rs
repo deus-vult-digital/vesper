@@ -1207,6 +1207,9 @@ pub struct DeviceMaintStatus {
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_updated_at: Option<DateTime<Utc>>,
     pub active_job_id: Option<String>,
+    /// The oldest tray version that children's trays there say they run. Only for showing to parents: a child can
+    /// change their tray. `None` when no tray has said so lately.
+    pub tray_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1238,6 +1241,11 @@ pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
     Some((major, minor, patch))
+}
+
+/// `raw` as its three numbers only, without anything else that was sent along.
+pub fn plain_version(raw: &str) -> Option<String> {
+    parse_semver_triple(raw).map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
 }
 
 /// True when `candidate` is strictly newer than `current` by semantic version.
@@ -2070,6 +2078,8 @@ pub enum Request {
     GetMyLocalAiGrant,
     /// The tray says Vesper's lock screen is showing for the calling child now.
     LockScreenShown,
+    /// The tray says which version of it is running, which an update doesn't change until the desktop shell restarts.
+    TrayRunning { version: String },
 }
 
 /// Daemon -> Client response enum.

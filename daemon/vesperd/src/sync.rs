@@ -1,9 +1,9 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use vesper_common::protocol::{
     AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, DevicePlatform, Event, Grant, GrantKind, HubMovedTo, MaintJobStatus, RequestStatus,
+    ChildWebSyncVisit, DeviceMaintStatus, DevicePlatform, Event, Grant, GrantKind, HubMovedTo, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
-    SyncedRequestResolution, is_newer_semver,
+    SyncedRequestResolution, is_newer_semver, plain_version,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -176,6 +176,7 @@ pub fn handle_hub_heartbeat(
         st.platform = req.platform;
         st.is_local = false;
         st.online = true;
+        st.tray_version = st.tray_version.as_deref().and_then(plain_version);
         let _ = store.upsert_device_maint_status(&st);
     }
 
@@ -910,12 +911,10 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         .list_running_maint_jobs_for_device(&state.sync.device_id)
         .ok()
         .and_then(|v| v.into_iter().next().map(|j| j.id));
-    let maint_status = Some(probe_local_maint_status(
-        &state.sync.device_id,
-        &dev_name,
-        existing_maint.as_ref(),
-        running_job_id,
-    ));
+    let maint_status = Some(DeviceMaintStatus {
+        tray_version: state.running_tray(),
+        ..probe_local_maint_status(&state.sync.device_id, &dev_name, existing_maint.as_ref(), running_job_id)
+    });
     let maint_job_updates = store
         .list_unsynced_maint_jobs_for_device(&state.sync.device_id, 5)
         .unwrap_or_default();

@@ -90,6 +90,9 @@ enum Commands {
     /// Used by Vesper's tray: reports that its lock screen is showing.
     #[command(hide = true)]
     LockScreen { #[command(subcommand)] action: LockScreenAction },
+    /// Used by Vesper's tray: reports the version of it that is running.
+    #[command(hide = true)]
+    TrayRunning { version: String },
     /// Enroll, list, or remove child Linux accounts.
     Kid { #[command(subcommand)] action: KidAction },
     /// Configure weekday/weekend limits and allowed time windows.
@@ -649,7 +652,7 @@ fn resolve_transport_with(
         return Transport::Local(sock.clone());
     }
     // Only this computer's vesperd can use the tray's report, whatever Hub the account points at.
-    if matches!(cli.command, Commands::LockScreen { .. }) {
+    if matches!(cli.command, Commands::LockScreen { .. } | Commands::TrayRunning { .. }) {
         return Transport::Local(default_sock);
     }
 
@@ -944,6 +947,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
         Commands::LockScreen { action: LockScreenAction::Shown } => Request::LockScreenShown,
+        Commands::TrayRunning { version } => Request::TrayRunning { version },
         Commands::Doctor
         | Commands::Watch
         | Commands::Tailscale { .. }
@@ -2898,9 +2902,10 @@ mod tests {
             Transport::Local(_)
         ));
 
-        let cli_lock = Cli::try_parse_from(["vesperctl", "lock-screen", "shown"]).unwrap();
-        let env_hub = Some("https://other.ts.net:8443".to_string());
-        assert!(matches!(resolve_transport_with(&cli_lock, Some(loaded.clone()), env_hub, None), Transport::Local(_)), "the tray's report never leaves this computer");
+        for report in [["vesperctl", "lock-screen", "shown"], ["vesperctl", "tray-running", "0.18.15"]] {
+            let env_hub = Some("https://other.ts.net:8443".to_string());
+            assert!(matches!(resolve_transport_with(&Cli::try_parse_from(report).unwrap(), Some(loaded.clone()), env_hub, None), Transport::Local(_)), "the tray's report never leaves this computer");
+        }
 
         // Explicit --hub to a different host does NOT leak saved token from the other Hub!
         let cli_other_hub = Cli::try_parse_from(["vesperctl", "--hub", "https://other.ts.net:8443", "status"]).unwrap();
@@ -3038,6 +3043,7 @@ mod tests {
                                 last_checked_at: None,
                                 last_updated_at: None,
                                 active_job_id: None,
+                                tray_version: None,
                             },
                             DeviceMaintStatus {
                                 device_id: "laptop-1".into(),
@@ -3056,6 +3062,7 @@ mod tests {
                                 last_checked_at: None,
                                 last_updated_at: None,
                                 active_job_id: None,
+                                tray_version: None,
                             },
                         ],
                         jobs: vec![],

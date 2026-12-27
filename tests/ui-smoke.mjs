@@ -112,8 +112,8 @@ function buildFixture() {
     maint: {
       devices: [
         { device_id: 'hub-server', device_name: 'hub-server', platform: 'linux', is_local: true, online: true, distro: 'nixos', is_omarchy: false, pkg_manager: 'nixos', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
-        { device_id: 'alex-laptop', device_name: 'alex-laptop', platform: 'linux', is_local: false, online: false, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
-        { device_id: 'maya-desktop', device_name: 'maya-desktop', platform: 'linux', is_local: false, online: true, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'alex-laptop', device_name: 'alex-laptop', tray_version: '0.10.9', platform: 'linux', is_local: false, online: false, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: true, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
+        { device_id: 'maya-desktop', device_name: 'maya-desktop', tray_version: '0.10.9', platform: 'linux', is_local: false, online: true, distro: 'omarchy', is_omarchy: true, pkg_manager: 'pacman', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
         { device_id: 'leo-tablet', device_name: 'leo-tablet', platform: 'android', is_local: false, online: true, distro: 'android', is_omarchy: false, pkg_manager: 'apk', has_flatpak: false, pending_system_updates: 0, pending_flatpak_updates: 0, reboot_required: false },
       ],
       jobs: [],
@@ -990,16 +990,19 @@ async function main() {
       const androidButtons = androidRow ? Array.from(androidRow.querySelectorAll('button')).map((b) => b.textContent) : [];
       const androidSelfManaged = Boolean(androidRow && androidRow.textContent.includes('Android (app self-updates)') && !androidButtons.includes('Update Now') && !androidButtons.includes('Check') && !androidButtons.includes('Reboot'));
       const offlineRow = Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('alex-laptop'));
+      const restartNote = 'The tray still runs v0.10.9. Restart this computer to finish the update to v0.11.0.';
+      const oldTray = [mayaRow, offlineRow].map((r) => Boolean(r?.textContent.includes(restartNote)));
       const showsOffline = Boolean(offlineRow && offlineRow.textContent.includes('offline'));
       const targetOpts = Array.from(document.querySelectorAll('#sec-settings-maint select')[0]?.options || []).map((o) => o.value);
       const nixExcludedFromPkgSelect = !targetOpts.includes('hub-server') && !targetOpts.includes('leo-tablet') && targetOpts.includes('maya-desktop');
       const hasQuietPill = txt.includes('Quiet 21:30–07:00');
       const localAiTxt = document.getElementById('sec-settings-local_ai')?.textContent || '';
       const hasLocalAiHost = localAiTxt.includes('dad-spark') && localAiTxt.includes('Qwen3.8 27B') && localAiTxt.includes('Allow OMP --auto-approve');
-      return { sections, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill, hasLocalAiHost };
+      return { sections, oldTray, outdatedHot, mayaHasReboot, nixDeclarative, androidSelfManaged, showsOffline, nixExcludedFromPkgSelect, hasQuietPill, hasLocalAiHost };
     })()`);
     assert.equal(setupCheck.sections, true, 'Setup must show unified 01-08 section numbers');
     assert.equal(setupCheck.outdatedHot, true, 'A Spoke behind the Hub must highlight Update Now, even when the last release check is older');
+    assert.deepEqual(setupCheck.oldTray, [true, false], 'An online computer with an old tray running asks for a restart; an offline one starts the new tray anyway');
     assert.equal(setupCheck.mayaHasReboot, true, 'Non-declarative Spoke must still show Reboot button');
     assert.equal(setupCheck.nixDeclarative, true, 'NixOS host must display NixOS (declarative) with Declarative pill and no Check, Update Now, or Reboot buttons');
     assert.equal(setupCheck.androidSelfManaged, true, 'Android Spoke must display Android (app self-updates) with no Linux maintenance buttons');

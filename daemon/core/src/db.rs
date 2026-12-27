@@ -43,7 +43,7 @@ const PIN_ESCALATION_THRESHOLD: usize = 3;
 const CHILD_COLS: &str = "uid, username, display_name, enabled, manual_lock_until, created_at";
 const REQUEST_SELECT: &str = "SELECT r.id, r.child_uid, c.username, r.kind, r.target, r.requested_mins, r.note, r.status, r.created_at, r.resolved_at, r.resolved_by FROM requests r JOIN children c ON c.uid = r.child_uid";
 const MAINT_JOB_COLS: &str = "id, device_id, device_name, action, source, package_name, requested_by, status, exit_code, summary, log_tail, created_at, started_at, finished_at";
-const DEVICE_MAINT_COLS: &str = "device_id, device_name, platform, distro, is_omarchy, pkg_manager, has_flatpak, pending_system_updates, pending_flatpak_updates, pending_packages_json, reboot_required, last_checked_at, last_updated_at, active_job_id";
+const DEVICE_MAINT_COLS: &str = "device_id, device_name, platform, distro, is_omarchy, pkg_manager, has_flatpak, pending_system_updates, pending_flatpak_updates, pending_packages_json, reboot_required, last_checked_at, last_updated_at, active_job_id, tray_version";
 
 #[derive(Debug, Clone)]
 pub struct NewGrant<'a> {
@@ -379,6 +379,7 @@ impl Store {
             ("sync_devices", "refused_at", "TEXT"),
             ("sync_devices", "refused_reason", "TEXT"),
             ("device_maint_status", "platform", "TEXT NOT NULL DEFAULT 'linux'"),
+            ("device_maint_status", "tray_version", "TEXT"),
             ("children", "focus_until", "TEXT"),
             ("children", "focus_pause_budget", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "focus_reason", "TEXT"),
@@ -2215,16 +2216,16 @@ impl Store {
 
     pub fn upsert_device_maint_status(&self, st: &DeviceMaintStatus) -> DbResult<()> {
         self.conn.execute(
-            &format!("INSERT INTO device_maint_status ({DEVICE_MAINT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            &format!("INSERT INTO device_maint_status ({DEVICE_MAINT_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name, platform=excluded.platform, distro=excluded.distro, is_omarchy=excluded.is_omarchy,
              pkg_manager=excluded.pkg_manager, has_flatpak=excluded.has_flatpak, pending_system_updates=excluded.pending_system_updates,
              pending_flatpak_updates=excluded.pending_flatpak_updates, pending_packages_json=excluded.pending_packages_json,
              reboot_required=excluded.reboot_required, last_checked_at=COALESCE(excluded.last_checked_at, device_maint_status.last_checked_at),
-             last_updated_at=COALESCE(excluded.last_updated_at, device_maint_status.last_updated_at), active_job_id=excluded.active_job_id"),
+             last_updated_at=COALESCE(excluded.last_updated_at, device_maint_status.last_updated_at), active_job_id=excluded.active_job_id, tray_version=excluded.tray_version"),
             params![
                 st.device_id, st.device_name, st.platform.as_str(), st.distro, i64::from(st.is_omarchy), st.pkg_manager, i64::from(st.has_flatpak),
                 i64::from(st.pending_system_updates), i64::from(st.pending_flatpak_updates), serde_json::to_string(&st.pending_packages_sample)?,
-                i64::from(st.reboot_required), st.last_checked_at.map(|d| d.to_rfc3339()), st.last_updated_at.map(|d| d.to_rfc3339()), st.active_job_id,
+                i64::from(st.reboot_required), st.last_checked_at.map(|d| d.to_rfc3339()), st.last_updated_at.map(|d| d.to_rfc3339()), st.active_job_id, st.tray_version,
             ],
         )?;
         Ok(())
@@ -2432,6 +2433,7 @@ fn row_to_device_maint_status(row: &Row<'_>) -> rusqlite::Result<DeviceMaintStat
         last_checked_at: row.get::<_, Option<String>>(11)?.as_deref().map(parse_dt),
         last_updated_at: row.get::<_, Option<String>>(12)?.as_deref().map(parse_dt),
         active_job_id: row.get(13)?,
+        tray_version: row.get(14)?,
     })
 }
 

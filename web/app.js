@@ -3813,6 +3813,9 @@
             : declarative
               ? `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
               : `${d.distro || "Linux"} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`;
+        // An update replaces the tray's files, but the one that is running stays until the desktop restarts.
+        const tray = d.online && d.is_omarchy ? d.tray_version : null;
+        const oldTray = Boolean(tray) && semverNewer(devVer, tray);
         const statusTail = selfManaged
           ? `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
           : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
@@ -3820,6 +3823,7 @@
           el("div", null,
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
             el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`),
+            oldTray ? el("div", { class: "kid-sub" }, `The tray still runs v${tray}. Restart this computer to finish the update to v${devVer}.`) : null,
             fullFirst ? el("div", { class: "kid-sub" }, "Needs one full system update. After that, Update Now works.") : null
           ),
           el("div", { class: "btn-row gap-6" },
