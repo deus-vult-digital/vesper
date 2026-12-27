@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
 ```
 
-The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. The parent desktop finds the Hub and shows a code; click **Allow** in Vesper on your phone when both codes match. Moving an existing Hub? Press Enter at the PIN question, then click **Move** in Vesper on the old one ([how it works](docs/SETUP.md#moving-your-hub-to-another-computer)).
+The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. The parent desktop finds the Hub and shows a code; click **Allow** in Vesper on your phone when both codes match. Moving an existing Hub? Press Enter when it finds the old one, then click **Move** in Vesper on the old one ([how it works](docs/SETUP.md#moving-your-hub-to-another-computer)).
 
 **Option B · Desktop Hub** *(single PC or parent-hosted desktop)*:
 

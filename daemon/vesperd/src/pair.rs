@@ -354,7 +354,8 @@ pub struct LocalPairSession {
     pub nonce: String,
     pub code_expires_at: Option<Instant>,
     pub manual_hub_urls: Vec<String>,
-    pub discovered_hubs: Vec<String>,
+    /// `None` until the first search ends.
+    pub discovered_hubs: Option<Vec<String>>,
     pub challenge_hub_name: Option<String>,
     pub challenge_hub_url: Option<String>,
     pub pending_decision: Option<LocalPairDecision>,
@@ -367,7 +368,7 @@ impl LocalPairSession {
             nonce: generate_random_hex(16),
             code_expires_at: None,
             manual_hub_urls: Vec::new(),
-            discovered_hubs: Vec::new(),
+            discovered_hubs: None,
             challenge_hub_name: None,
             challenge_hub_url: None,
             pending_decision: None,
@@ -429,7 +430,8 @@ impl LocalPairSession {
         SpokePairCodeInfo {
             eligible: true,
             expires_in_secs: rem,
-            discovered_hubs: self.discovered_hubs.clone(),
+            discovered_hubs: self.discovered_hubs.clone().unwrap_or_default(),
+            searching: self.discovered_hubs.is_none(),
             reason: active_code
                 .is_none()
                 .then(|| "Ready to pair — click Claim on your parent Hub to generate a code".to_string()),

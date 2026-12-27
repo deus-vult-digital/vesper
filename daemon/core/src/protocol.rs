@@ -526,6 +526,9 @@ pub struct SpokePairCodeInfo {
     pub expires_in_secs: u64,
     #[serde(default)]
     pub discovered_hubs: Vec<String>,
+    /// The first search for Hubs is still running, so an empty list means nothing yet.
+    #[serde(default)]
+    pub searching: bool,
     pub reason: Option<String>,
     pub challenge_hub_name: Option<String>,
 }

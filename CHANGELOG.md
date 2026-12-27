@@ -4,6 +4,12 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **One Hub per family (`vesperctl`, `Panel.qml`, `web/app.js`, `packaging/`)**: installing Vesper on another computer used to offer to make it a Hub, even when your home already had one. The installer, the Omarchy bar and the console now look for your Hub first, on home Wi-Fi and Tailscale, and ask what the new computer is.
+  - **A parent's computer** signs in to your Hub once you click **Allow** there. **A child's computer** waits for you to click **Claim**. Moving the Hub or setting up a second one is under **Something else**.
+  - `sudo vesperctl setup hub` offers to move the Hub it finds before it asks for a PIN. `vesperctl setup claim-owner` asks first when you type it in a terminal. Installs without a terminal never wait for an answer.
+  - If no Hub is found, setup works as before.
+
 ### Changed
 - **Moving a Hub keeps the bedtime switches (`vesperd`)**: **Log out at bedtime** and **Stop sign-ins at bedtime** stay as they were for each child. Before, a move turned both off for everyone. Restoring a backup still does. After a move the switches also count on the new computer, for any ordinary account there that has the same username as a child. Administrators are never refused.
 

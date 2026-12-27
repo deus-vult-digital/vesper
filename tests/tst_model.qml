@@ -220,6 +220,14 @@ TestCase {
     verify(st.pamInstalled)
     verify(st.pairEligible)
     compare(st.pairCode, "482-917")
+    compare(st.pairHub, "")
+    verify(!st.pairSearching)
+
+    var found = JSON.parse(raw)
+    found.data.payload.pair_code = { eligible: true, searching: false, discovered_hubs: ["study (upstairs) (Tailscale)", "study (upstairs) (Home Wi-Fi)"] }
+    compare(Model.parseSetupResponse(JSON.stringify(found)).pairHub, "study (upstairs)")
+    found.data.payload.pair_code = { eligible: true, searching: true, discovered_hubs: [] }
+    verify(Model.parseSetupResponse(JSON.stringify(found)).pairSearching)
   }
 
   function test_focus_mode_and_family_lock_parsing() {

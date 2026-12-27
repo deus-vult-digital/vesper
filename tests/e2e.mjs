@@ -902,6 +902,78 @@ test("a parent's own computer signs in without a token once a parent allows the 
   assert.ok(!fs.existsSync(saved));
 });
 
+test('a new computer in a home with a Hub asks what it is, and makes a second Hub only when told to', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions do not ask' }, async () => {
+  const pc = new Machine('new-pc', [['sam', 3000, true]], defaultBin, ['--no-local-web'], '192.168.77.9');
+  movers.push(pc);
+  fs.writeFileSync(path.join(pc.dir, 'bin/sudo'), '#!/bin/sh\necho "$@" >> /tmp/sudo.log\n', { mode: 0o755 });
+  await pc.start();
+  // As typed in a terminal. `script` ends with the command's own exit code.
+  const type = (user, args, input) => {
+    const [bin, argv] = pc.wrap(user, ['script', '-qefc', `vesperctl ${args}`, '/dev/null']);
+    const run = { out: '' };
+    const p = spawn(bin, argv, { stdio: ['pipe', 'pipe', 'inherit'] });
+    p.stdout.on('data', (d) => { run.out += d; });
+    p.stdin.write(input);
+    run.exited = new Promise((r) => p.once('exit', r));
+    return run;
+  };
+  const answers = async (args, input, pattern, code = 0) => {
+    const run = type('sam', args, input);
+    assert.equal(await run.exited, code, run.out);
+    assert.match(run.out, pattern);
+  };
+  const setup = () => pc.json('sam', ['--local', 'setup', 'status']);
+
+  await web('POST', '/api/setup/lan', { enabled: false });
+  const none = pc.run('sam', ['vesperctl', 'setup', 'start']);
+  assert.equal(none.code, 3, 'without a Hub the installer goes on as before');
+  assert.doesNotMatch(none.out, /already has/);
+  await web('POST', '/api/setup/lan', { enabled: true });
+
+  await until('the tray and console to know the Hub', () => setup().pair_code.discovered_hubs.some((h) => h.startsWith('hub ')));
+  assert.equal(setup().pair_code.searching, false);
+  const unattended = pc.run('sam', ['vesperctl', 'setup', 'start']);
+  assert.equal(unattended.code, 0);
+  assert.match(unattended.out, /already has a Vesper Hub: hub\.[\s\S]*vesperctl setup parent/);
+  await answers('setup start', '\n', /Nothing was changed/);
+  await answers('setup start', '9\n2\n', /isn't a number from 1 to 3[\s\S]*Click Claim/);
+  await answers('setup start', '3\n', /sudo vesperctl setup hub[\s\S]*hub import/);
+  await answers('setup claim-owner', '\n', /already has a Vesper Hub: hub\.[\s\S]*Nothing was changed/);
+  pc.refused('root', ['setup', 'parent', HUB_URL], /without sudo/);
+  assert.equal(setup().owner, null);
+  assert.equal(setup().pair_code.eligible, true);
+
+  const waiting = async () => (await web('GET', '/api/overview')).sign_ins;
+  const parent = async (approve) => {
+    const run = type('sam', 'setup start', '1\n');
+    const [asked] = await until('sign-in request', async () => { const w = await waiting(); return w.length && w; });
+    assert.equal(asked.computer, 'new-pc (sam)');
+    await until('its code', () => /\d{3} \d{3}/.test(run.out));
+    await web('POST', `/api/sign-ins/${asked.request_id}`, { approve });
+    run.code = await run.exited;
+    return run;
+  };
+  const log = path.join('/proc', String(pc.pid), 'root/tmp/sudo.log');
+  fs.rmSync(log, { force: true });
+  const allowed = await parent(true);
+  assert.equal(allowed.code, 0, allowed.out);
+  assert.equal(fs.readFileSync(log, 'utf8'), 'systemctl disable --now vesperd.service\n');
+  fs.rmSync(log);
+  assert.equal(pc.json('sam', ['setup', 'status']).owner.display_name, 'Pat', "commands go to the family's Hub");
+  assert.equal(setup().owner, null);
+  const token = (await web('GET', '/api/tokens')).tokens.find((t) => t.label === 'new-pc (sam)');
+  await web('DELETE', `/api/tokens/${token.id}`);
+  pc.ctl('sam', ['logout']);
+  const refused = await parent(false);
+  assert.notEqual(refused.code, 0);
+  assert.ok(!fs.existsSync(log), 'a refused computer keeps its service');
+
+  await answers('setup claim-owner', '1\n', /second Hub anyway/);
+  assert.equal(setup().owner.username, 'sam');
+  assert.equal(pc.run('sam', ['vesperctl', 'setup', 'start']).code, 3, 'a computer that is set up is not asked');
+  await pc.stop();
+});
+
 test('settings back up to a file without secrets and restore', async () => {
   hub.ctl('pat', ['backup', 'export', '--output', '/home/pat/backup.json']);
   const raw = fs.readFileSync(path.join(hub.dir, 'home/pat/backup.json'), 'utf8');

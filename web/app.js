@@ -198,6 +198,7 @@
     showCopyRules: false,
     editingFocusWinId: "",
     showAddComputer: false,
+    secondHub: false,
     showAddAccount: false,
     kidMoreMenu: "",
     auditCategory: "all",
@@ -863,6 +864,25 @@
     ? el("div", { class: "btn-row mb-10" }, ...candidates.map((c) => btn(`+ 1-Click Enroll ${c.display_name} (@${c.username})`, "hot sm", () => enrollChildWithPreset(c.username, c.display_name, state.enrollPreset))))
     : null;
 
+  // The Hub this home already has, while this computer is set up as nothing yet. Empty once a parent asks for a second one.
+  const foundHub = (setup) => setup.owner || state.secondHub ? "" : (setup.pair_code?.discovered_hubs?.[0] || "").replace(/ \([^()]*\)$/, "");
+
+  function renderFoundHubCard(hub) {
+    const choice = (title, sub, ...body) => el("div", { class: "setup-step" },
+      el("div", { class: "step-head" }, el("div", { class: "step-title" }, title)), el("div", { class: "kid-sub" }, sub), ...body);
+    return el("div", { class: "card hotp", style: "margin-bottom:16px;" },
+      cardHead("New Computer", null, `Your family already has a Vesper Hub: ${hub}`, "One is enough. What is this computer?"),
+      el("div", { class: "setup-steps" },
+        choice("A parent's computer", "Run this in a terminal here. A parent then allows this computer on the Hub.",
+          codeLine("vesperctl setup parent", "Command copied", "Copy", "mt-10")),
+        choice("A child's computer", "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes."),
+        choice("Something else", "To move your Hub to this computer, run this in a terminal here. A family doesn't need a second Hub.",
+          codeLine("sudo vesperctl setup hub", "Command copied", "Copy", "mt-10"),
+          el("div", { class: "btn-row mt-10" }, btn("Set Up a Second Hub", "sm", () => { state.secondHub = true; renderCurrentTab(); })))
+      )
+    );
+  }
+
   // Shown only while the owner, the PIN or remote access is missing, and lists only the missing steps.
   function renderSetupWizardCard() {
     const setup = state.overview.setup || {};
@@ -1359,7 +1379,7 @@
       ));
     }
 
-    if (kids.length === 0 && unclaimed.length === 0 && pairedUnenrolled.length === 0) {
+    if (kids.length === 0 && unclaimed.length === 0 && pairedUnenrolled.length === 0 && !foundHub(setup)) {
       const lanOn = Boolean(setup.web_access?.lan_enabled);
       const tsOn = Boolean(setup.tailscale?.serve_active);
       out.push(el("div", { class: "card" },
@@ -1381,7 +1401,7 @@
       ));
     }
     const needsCoreSetup = !prog.ownerDone || !prog.pinDone || (!prog.tsDone && !setup.web_access?.lan_enabled);
-    if (needsCoreSetup) out.push(renderSetupWizardCard());
+    if (needsCoreSetup) out.push(foundHub(setup) ? renderFoundHubCard(foundHub(setup)) : renderSetupWizardCard());
     if (kids.length === 0) { mountKeepScroll(root, out); return; }
 
     const anyLocked = kids.some((k) => k.status?.access?.lock_reason === "manual_lock");
@@ -3518,7 +3538,10 @@
       ),
       accessNeedsAttention,
       el("div", { class: "form-grid two" },
-        el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false, claimPin); } },
+        foundHub(setup) ? el("div", null,
+          el("div", { class: "kid-sub" }, `Your family already has a Vesper Hub: ${foundHub(setup)}.`),
+          el("div", { class: "btn-row mt-8" }, btn("Choose What This Computer Is", "sm", () => navigate("overview")))
+        ) : el("form", { onSubmit: (e) => { e.preventDefault(); claimOwner(ownerEdit.value, false, claimPin); } },
           field("Primary Guardian Name", ownerEdit),
           claimPin ? el("div", { class: "mt-10" }, field("Parent PIN", claimPin)) : null,
           el("div", { class: "btn-row mt-8" }, submitBtn(owner ? "Update Owner" : "Claim Ownership", owner ? "sm" : "hot sm", { disabled: state.busyTailscale }))

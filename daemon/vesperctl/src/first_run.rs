@@ -1,0 +1,107 @@
+//! What a new computer is for, in a home that may already have a Hub. The installers run `setup start`.
+
+use crate::{run_login, send_request_local, sign_in};
+use std::io::{BufRead, IsTerminal, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::Command;
+use vesper_common::protocol::{Request, Response, ResponseData};
+
+const SOMETHING_ELSE: &str = "To move your Hub to this computer, run: sudo vesperctl setup hub\nTo restore it from a backup, run: sudo vesperctl hub import <file>\nTo set up a second Hub, which a family doesn't need, run: vesperctl setup claim-owner";
+const CHILD: &str = "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes.";
+
+/// Returns `false` when there is nothing to ask: no Hub was found, or this computer is already set up.
+pub async fn start(socket: &Path) -> Result<bool, String> {
+    if !is_unused(socket).await {
+        return Ok(false);
+    }
+    println!("Looking for a Vesper Hub in your home...");
+    let hubs = sign_in::search().await;
+    let Some(names) = names(&hubs) else { return Ok(false) };
+    println!("\nYour family already has a Vesper Hub: {names}. One is enough.");
+    if !std::io::stdin().is_terminal() {
+        println!("\nIf this is a parent's computer, run: vesperctl setup parent\nIf this is a child's computer: {CHILD}\n{SOMETHING_ELSE}");
+        return Ok(true);
+    }
+    println!("\nWhat is this computer?\n  1. A parent's computer\n  2. A child's computer\n  3. Something else");
+    match choose(3, "decide later")? {
+        Some(1) => parent(socket, if let [(url, _)] = hubs.as_slice() { Some(url) } else { None }).await?,
+        Some(2) => println!("\n{CHILD}"),
+        Some(_) => println!("\n{SOMETHING_ELSE}"),
+        None => println!("\nNothing was changed. To choose later, run: vesperctl setup start"),
+    }
+    Ok(true)
+}
+
+/// Signs this computer in to the family's Hub, where a parent has to allow it.
+pub async fn parent(socket: &Path, hub_url: Option<&str>) -> Result<(), String> {
+    if is_root() {
+        return Err("run this from your own account, without sudo: vesperctl setup parent".to_string());
+    }
+    run_login(hub_url, false, None, None, false).await?;
+    if !is_unused(socket).await {
+        return Ok(());
+    }
+    // Left on, Vesper's service would keep offering this computer to the Hub as a child's.
+    println!("\nTurning off the part of Vesper that only a child's computer needs. This may ask for your password.");
+    let run_as_root = if std::io::stdin().is_terminal() { "sudo" } else { "pkexec" };
+    let off = Command::new(run_as_root).args(["systemctl", "disable", "--now", "vesperd.service"]).status();
+    if !off.is_ok_and(|s| s.success()) {
+        return Err("this computer is signed in, but your Hub still lists it as a child's. To stop that, run: sudo systemctl disable --now vesperd".to_string());
+    }
+    println!("This computer is signed in to your Hub.");
+    Ok(())
+}
+
+/// Whether to go on making this computer a Hub. Asks only a person, and only when the family has one already.
+pub async fn wants_hub(socket: &Path) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() || !is_unused(socket).await {
+        return Ok(true);
+    }
+    println!("Looking for a Vesper Hub in your home...");
+    let Some(names) = names(&sign_in::search().await) else { return Ok(true) };
+    println!("\nYour family already has a Vesper Hub: {names}. One is enough.\n  1. Set up a second Hub anyway");
+    let anyway = choose(1, "stop")?.is_some();
+    if !anyway {
+        println!("\nNothing was changed. To choose what this computer is, run: vesperctl setup start");
+    }
+    Ok(anyway)
+}
+
+/// The names to show, or `None` without a Hub.
+pub fn names(hubs: &[(String, String)]) -> Option<String> {
+    let mut names: Vec<&str> = hubs.iter().map(|(_, name)| name.as_str()).collect();
+    names.dedup();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// Asks for a number up to `last`. `None` when the parent only presses Enter, which does what `enter` says.
+pub fn choose(last: usize, enter: &str) -> Result<Option<usize>, String> {
+    loop {
+        print!("Type a number, or press Enter to {enter}: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+        match line.trim() {
+            "" => {
+                if read == 0 {
+                    println!();
+                }
+                return Ok(None);
+            }
+            typed => match typed.parse() {
+                Ok(n) if (1..=last).contains(&n) => return Ok(Some(n)),
+                _ => println!("That isn't a number from 1 to {last}."),
+            },
+        }
+    }
+}
+
+pub fn is_root() -> bool {
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+/// No owner, no children, and not paired with a Hub.
+async fn is_unused(socket: &Path) -> bool {
+    matches!(send_request_local(socket, &Request::GetSetupStatus).await, Ok(Response::Ok { data: ResponseData::SetupStatus(s) }) if s.pair_code.as_ref().is_some_and(|p| p.eligible))
+}

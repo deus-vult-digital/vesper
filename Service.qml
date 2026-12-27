@@ -187,6 +187,13 @@ Item {
     return runSetup("claim", args, true)
   }
 
+  // Signing in shows a code and may ask for a password, so it runs in a terminal.
+  function signInAsParent() {
+    if (parentSignInProc.running) return false
+    parentSignInProc.running = true
+    return true
+  }
+
   function openDashboard(route) {
     if (openProc.running) return false
     const cleanRoute = typeof route === "string" ? route.trim().replace(/^#?\/?/, "") : ""
@@ -825,6 +832,12 @@ Item {
   }
 
   Timer { id: setupTimeout; interval: 8000; onTriggered: { root.setupBusy = false; if (setupProc.running) setupProc.signal(9) } }
+
+  Process {
+    id: parentSignInProc
+    objectName: "parentSignInProc"
+    command: ["omarchy-launch-floating-terminal-with-presentation", "vesperctl setup parent"]
+  }
 
   Process {
     id: openProc

@@ -294,6 +294,8 @@ Parent management is completely separate from machine-level Spoke sync. A kid's 
    ```
 2. The installer finds your Hub and shows a 6-digit code. Open Vesper where you are already signed in, such as on your phone. **Overview** shows this computer's name and a code. If the codes match, click **Allow**. If they don't, or you didn't start this, click **Refuse**.
 
+**Installed without `--parent`?** If your home already has a Hub, the installer, the Omarchy bar and the console ask what the new computer is: a parent's, a child's, or something else. **A parent's computer** signs it in as above. A family needs only one Hub, so moving yours or setting up a second one is under **Something else**. To get the question again, run `vesperctl setup start`. If Vesper finds no Hub, it offers to make this computer the Hub. It can't find one that is off, or that has home Wi-Fi access off and isn't on this computer's Tailscale network. In that case run `vesperctl setup parent <hub-url>`.
+
 To sign in later, or on another Linux desktop, run `vesperctl login`. If it doesn't find the Hub, add the address: `vesperctl login https://vesper-hub.your-tailnet.ts.net:8443`. A request lasts 5 minutes, and an enrolled child's account can't ask. Over Tailscale, the codes match only when the Hub and this computer are both on v0.18.8 or newer, or both older.
 
 Each computer gets its own access, saved in `~/.config/vesper/client.json` with mode `0600`. To take it away, click **Sign Out** next to its name in **Setup → 03 · Access & Security → Parents' Computers**.
@@ -327,7 +329,7 @@ Leave the old Hub on, and run this in a terminal on the new computer:
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
 ```
 
-1. Press **Enter** when it asks for a Parent PIN. It finds the old Hub and shows a 6-digit code. If Vesper is already installed there, run `sudo vesperctl setup hub` instead.
+1. It finds the old Hub. Press **Enter** to move it, and it shows a 6-digit code. If it asks for a Parent PIN instead, it found no Hub: check that the old one is on, and press **Enter** to look again. If Vesper is already installed there, run `sudo vesperctl setup hub` instead.
 2. Open Vesper as usual. **Overview** shows the request with a code.
 3. If the codes match, enter the Parent PIN and click **Move**.
 
@@ -483,6 +485,8 @@ vesperctl ai harnesses [--json]
 ```bash
 # Setup, pairing, remote parent desktop & Hub migration
 vesperctl setup status
+vesperctl setup start                      # what is this new computer: a parent's, a child's, or something else
+vesperctl setup parent [<hub-url>]         # sign this parent's computer in to your Hub
 vesperctl setup claim-owner [--enable-tailscale] [--https-port 8443]
 vesperctl setup lan --enable | --disable
 vesperctl setup tailscale --https-port 8443

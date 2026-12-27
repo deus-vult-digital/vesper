@@ -13,9 +13,8 @@ use vesper_common::protocol::{SignInProof, SignInStart, SignInStarted};
 
 const HUB_PORT: u16 = 8480;
 
-/// The Hub to sign in to, asking only when there are several.
-pub async fn find_hub() -> Result<String, String> {
-    eprintln!("Looking for your Vesper Hub...");
+/// Every Hub that answers, as `(url, name)`. Finding none doesn't prove there is none.
+pub async fn search() -> Vec<(String, String)> {
     let lan = async {
         let quick = discover_lan_hubs_udp().await;
         if quick.is_empty() { discover_lan_hubs_tcp(HUB_PORT).await } else { quick }
@@ -27,6 +26,13 @@ pub async fn find_hub() -> Result<String, String> {
             hubs.push(hub);
         }
     }
+    hubs
+}
+
+/// The Hub to sign in to, asking only when there are several.
+pub async fn find_hub() -> Result<String, String> {
+    eprintln!("Looking for your Vesper Hub...");
+    let hubs = search().await;
     match hubs.as_slice() {
         [] => Err("no Vesper Hub found on this network or on Tailscale. Turn on Home Wi-Fi in the Hub's console".to_string()),
         [(url, name)] => {

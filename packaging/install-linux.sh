@@ -140,6 +140,14 @@ elif (( SPOKE_MODE == 1 )); then
   printf '\nThis kid machine (%s) is paired to %s.\nVerify sync with: vesperctl sync status\n' "$DEVICE_NAME" "$HUB_URL"
 else
   wait_daemon || true
+  # In a home that already has a Hub, ask what this computer is. An older vesperctl can't, and 3 means there is nothing to ask.
+  if vesperctl setup start --help >/dev/null 2>&1; then
+    TERMINAL=/dev/null
+    if { : </dev/tty; } 2>/dev/null; then TERMINAL=/dev/tty; fi
+    code=0; vesperctl setup start <"$TERMINAL" || code=$?
+    (( code == 0 || code == 3 )) || log "Vesper is installed. To choose again, run: vesperctl setup start"
+    (( code == 3 )) || exit 0
+  fi
   PAIR_ELIGIBLE="0"
   if command -v vesperctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     PAIR_ELIGIBLE="$($SUDO vesperctl --json setup pair-code 2>/dev/null | python3 -c 'import json,sys; p=json.load(sys.stdin).get("data",{}).get("payload",{}); print("1" if p.get("eligible") else "0")' 2>/dev/null || echo 0)"

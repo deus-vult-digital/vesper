@@ -832,6 +832,38 @@ Item {
       svc.destroy()
     }
 
+    function test_a_new_computer_asks_what_it_is_when_the_home_has_a_hub() {
+      var svc = create("Service.qml")
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: false, isAdmin: true })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      function setup(more) { svc.setupState = Object.assign({}, svc.setupState, { loaded: true, pairEligible: true, ownerClaimed: false, pairSearching: false, pairHub: "" }, more) }
+      function button(text) { return itemsWhere(panel, i => i.text === text && typeof i.clicked === "function" && i.visible)[0] || null }
+      const claim = "admin.claimOwner", parent = "admin.isParent", child = "admin.isChild", other = "admin.isOther", second = "admin.secondHub", back = "admin.back"
+      function shown() { return [claim, parent, child, other, second, back].filter(t => button(t) !== null) }
+
+      setup({ pairSearching: true })
+      compare(shown(), [])
+      setup({})
+      compare(shown(), [claim])
+      setup({ pairHub: "study-pc" })
+      compare(shown(), [parent, child, other])
+      button(child).clicked()
+      compare(shown(), [back])
+      button(back).clicked()
+      button(other).clicked()
+      compare(shown(), [second, back])
+      button(back).clicked()
+      button(parent).clicked()
+      compare(findChild(svc, "parentSignInProc").command.slice(-1), ["vesperctl setup parent"])
+      compare(findChild(svc, "parentSignInProc").running, true)
+      setup({ ownerClaimed: true })
+      compare(shown(), [])
+      panel.destroy()
+      svc.destroy()
+      fakeBar.shell = null
+    }
+
     function test_programs_that_cannot_start_are_noticed() {
       var svc = create("Service.qml")
       var watchProc = findChild(svc, "watchProc")

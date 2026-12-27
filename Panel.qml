@@ -135,6 +135,10 @@ Ui.Panel {
 
   property string localFeedback: ""
   property bool showGamePicker: false
+  // What a parent said this new computer is, in a home that already has a Hub: "", "child" or "other".
+  property string newComputerIs: ""
+  readonly property bool isUnclaimed: setupState.loaded && !setupState.ownerClaimed
+  readonly property bool asksWhatThisIs: isUnclaimed && setupState.pairHub !== ""
   onOpenedChanged: {
     if (!opened) showGamePicker = false
   }
@@ -939,21 +943,44 @@ Ui.Panel {
           visible: root.famState.daemonReachable && root.famState.isAdmin && !root.isKidView && root.famState.movedTo === ""
 
           SectionHeader {
-            text: (root.setupState.loaded && !root.setupState.ownerClaimed) ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
+            text: root.asksWhatThisIs ? strings.t("admin.newComputer") : root.isUnclaimed ? strings.t("admin.onboardingTitle") : strings.t("admin.section")
           }
 
           BodyLabel {
-            visible: root.setupState.loaded && !root.setupState.ownerClaimed
+            visible: root.isUnclaimed
             opacity: 0.76
-            text: strings.t("admin.onboardingHint")
+            text: root.setupState.pairSearching ? strings.t("admin.searchingHub")
+              : !root.asksWhatThisIs ? strings.t("admin.onboardingHint")
+              : root.newComputerIs === "child" ? strings.t("admin.childHint")
+              : root.newComputerIs === "other" ? strings.t("admin.otherHint")
+              : strings.t("admin.hubFound").arg(root.setupState.pairHub)
           }
 
           ActionBtn {
-            visible: root.setupState.loaded && !root.setupState.ownerClaimed
+            visible: root.asksWhatThisIs && root.newComputerIs === ""
             active: true
-            text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp") : strings.t("admin.claimOwner")
+            text: strings.t("admin.isParent")
+            onClicked: { if (root.famService && root.famService.signInAsParent()) root.close() }
+          }
+          ActionBtn {
+            visible: root.asksWhatThisIs && root.newComputerIs === ""
+            active: true
+            text: strings.t("admin.isChild")
+            onClicked: root.newComputerIs = "child"
+          }
+
+          ActionBtn {
+            visible: root.isUnclaimed && !root.setupState.pairSearching && (!root.asksWhatThisIs || root.newComputerIs === "other")
+            active: !root.asksWhatThisIs
+            text: (root.famService && root.famService.setupBusy) ? strings.t("admin.settingUp")
+              : root.asksWhatThisIs ? strings.t("admin.secondHub") : strings.t("admin.claimOwner")
             enabled: !root.famService || !root.famService.setupBusy
             onClicked: { if (root.famService) root.famService.claimOwnerAndSetup(root.setupState.tailscaleRunning) }
+          }
+          ActionBtn {
+            visible: root.asksWhatThisIs
+            text: root.newComputerIs === "" ? strings.t("admin.isOther") : strings.t("admin.back")
+            onClicked: root.newComputerIs = root.newComputerIs === "" ? "other" : ""
           }
 
           // Unclaimed Spoke Pair Code box
@@ -998,19 +1025,19 @@ Ui.Panel {
 
           // Show setup checklist rows only while first-run setup is incomplete
           InfoRow {
-            visible: root.setupState.loaded && !root.setupState.ownerClaimed
+            visible: root.isUnclaimed && !root.asksWhatThisIs
             label: strings.t("admin.tailscale")
             value: root.setupState.serveActive ? (":" + root.setupState.servePort)
               : (root.setupState.tailscaleRunning ? strings.t("admin.notExposed") : strings.t("admin.offline"))
           }
           InfoRow {
-            visible: root.setupState.loaded && !root.setupState.pinConfigured
+            visible: root.setupState.loaded && !root.setupState.pinConfigured && !root.asksWhatThisIs
             label: strings.t("admin.pin")
             value: strings.t("admin.notSet")
           }
 
           ActionBtn {
-            visible: root.setupState.loaded
+            visible: root.setupState.loaded && !root.asksWhatThisIs
             active: root.setupState.ownerClaimed
             text: strings.t("admin.openDashboard")
             onClicked: {

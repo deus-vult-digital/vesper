@@ -1,3 +1,4 @@
+mod first_run;
 mod hub_setup;
 mod local_ai;
 mod sign_in;
@@ -319,6 +320,10 @@ enum RemoteKeyAction {
 #[derive(Debug, Subcommand)]
 enum SetupCliAction {
     Status,
+    /// Ask what this new computer is for, when your home already has a Hub.
+    Start,
+    /// Sign this parent's computer in to your Hub.
+    Parent { hub_url: Option<String> },
     Tailscale { #[arg(long, default_value_t = 8443)] https_port: u16, #[arg(long)] disable: bool },
     ClaimOwner {
         #[arg(long)] display_name: Option<String>,
@@ -530,6 +535,8 @@ fn is_strictly_local_command(cmd: &Commands) -> bool {
         cmd,
         Commands::Setup {
             action: SetupCliAction::Pam { .. }
+                | SetupCliAction::Start
+                | SetupCliAction::Parent { .. }
                 | SetupCliAction::Hub { .. }
                 | SetupCliAction::PairCode { .. }
                 | SetupCliAction::PairAccept
@@ -716,6 +723,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
             return run_setup_pam(enable, for_switch, cli.json);
         }
+        Commands::Setup { action: SetupCliAction::ClaimOwner { .. } } if matches!(&transport, Transport::Local(socket) if !first_run::wants_hub(socket).await?) => return Ok(()),
+        Commands::Setup { action: action @ (SetupCliAction::Start | SetupCliAction::Parent { .. }) } => {
+            let Transport::Local(socket) = &transport else { return Err("run this on the new computer itself, without --hub".to_string()) };
+            if let SetupCliAction::Parent { hub_url } = action {
+                return first_run::parent(socket, hub_url.as_deref()).await;
+            }
+            // The installers give their usual advice after exit code 3.
+            if !first_run::start(socket).await? {
+                std::process::exit(3);
+            }
+            return Ok(());
+        }
         Commands::Setup { action: SetupCliAction::Hub { owner, tailscale, https_port } } => {
             let Transport::Local(socket) = &transport else { return Err("run this on the Hub itself, without --hub".to_string()) };
             return hub_setup::run(socket, owner, tailscale, https_port).await;
@@ -890,7 +909,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             SetupCliAction::Join { hub_url } => Request::JoinHubManual { hub_url },
             SetupCliAction::SetHub { hub_url } => Request::SetSpokeHubUrl { hub_url },
             SetupCliAction::Unpair { keep_children } => Request::UnpairSpoke { keep_children },
-            SetupCliAction::Pam { .. } | SetupCliAction::Hub { .. } => unreachable!(),
+            SetupCliAction::Start | SetupCliAction::Parent { .. } | SetupCliAction::Pam { .. } | SetupCliAction::Hub { .. } => unreachable!(),
         },
         Commands::Remote { action } => match action {
             RemoteCliAction::Status => Request::GetRemoteStatus,

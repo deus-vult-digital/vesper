@@ -1,15 +1,14 @@
 //! `vesperctl setup hub`: asks a new Hub's only question, the Parent PIN, then prints the address to open.
 //! Runs in the terminal that installs the Hub, so no setup link or code exists that someone else could use.
 
-use crate::{lan_problem_text, read_secret_from_stdin, send_request_local};
+use crate::{first_run, lan_problem_text, read_secret_from_stdin, send_request_local, sign_in};
 use std::io::IsTerminal;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use vesper_common::protocol::{HubMove, Request, Response, ResponseData, SetupStatus};
 
 pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, https_port: u16) -> Result<(), String> {
-    if !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+    if !first_run::is_root() {
         return Err("run this as an administrator: sudo vesperctl setup hub".to_string());
     }
     let mut status = send(socket, Request::GetSetupStatus).await?;
@@ -31,6 +30,15 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
     }
     // An unattended install asks for Tailscale by name and has nobody to type a PIN, which Tailscale doesn't need.
     let unattended = tailscale_only && !std::io::stdin().is_terminal();
+    if !status.pin_configured && std::io::stdin().is_terminal() {
+        println!("Looking for a Vesper Hub in your home...");
+        if let Some(names) = first_run::names(&sign_in::search().await) {
+            println!("\nYour family already has a Vesper Hub: {names}. One is enough.\n  1. Move it to this computer\n  2. Set up a second Hub");
+            if first_run::choose(2, "move it")? != Some(2) {
+                return move_here(socket, &status, https_port).await;
+            }
+        }
+    }
     let has_pin = status.pin_configured || choose_pin(socket).await?;
     if !has_pin && !unattended {
         if std::io::stdin().is_terminal() {
@@ -74,9 +82,9 @@ pub async fn run(socket: &Path, owner: Option<String>, tailscale_only: bool, htt
 /// Takes over from the old Hub. Nothing changes on either computer until a parent allows it there.
 async fn move_here(socket: &Path, status: &SetupStatus, https_port: u16) -> Result<(), String> {
     let nothing = |e: String| format!("{e}\n\nNothing is set up yet. To try the move again or start fresh, run: sudo vesperctl setup hub\nIf the old Hub is gone, use its backup: sudo vesperctl hub import <file>");
-    let hub_url = crate::sign_in::find_hub().await.map_err(nothing)?;
-    let hub_key = if hub_url.starts_with("https://") { None } else { crate::sign_in::offered_key(&hub_url).await };
-    let proof = crate::sign_in::ask_to_move(&hub_url, hub_key.as_deref()).await.map_err(nothing)?;
+    let hub_url = sign_in::find_hub().await.map_err(nothing)?;
+    let hub_key = if hub_url.starts_with("https://") { None } else { sign_in::offered_key(&hub_url).await };
+    let proof = sign_in::ask_to_move(&hub_url, hub_key.as_deref()).await.map_err(nothing)?;
 
     // The old Hub checks that it can reach this computer. Not opened earlier, because a Hub without an owner
     // lets in everyone on the tailnet.
