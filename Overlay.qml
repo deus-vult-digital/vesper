@@ -53,14 +53,15 @@ Item {
 
   // The lock screen is reported only once it is really in use: freshly drawn on every monitor that is on, holding the
   // keyboard, and under the pointer. prove() starts over when the lock opens, the desktop comes back to the screen, a
-  // monitor lights up or an input device appears. Until it succeeds nothing is reported. With several real monitors
-  // none of this happens yet, and a drawn lock screen on the child's desktop is enough.
+  // monitor lights up, an input device appears or the computer wakes. Until it succeeds nothing is reported. With
+  // several real monitors none of this happens yet, and a drawn lock screen on the child's desktop is enough.
   //
   // Hyprland hands the keyboard and the pointer to a window only when something changes, so prove() opens a clear
   // helper window over every monitor for a moment. It takes both, and closing it gives them to the lock window under
   // the pointer. The helper drops whatever it receives, and none of that proves anything.
   property var desk: null          // Model.parseDesk's last answer
   property bool deskKnown: false   // and whether it is recent
+  property double deskSeenAt: 0    // and when it came, by the wall clock
   property bool proven: false
   property bool helping: false     // the helper windows are open
   property int helperFrames: 0
@@ -85,10 +86,13 @@ Item {
     deskKnown = true
     readsWithoutInputs = now.active && now.inputs.length === 0 ? readsWithoutInputs + 1 : 0
     if (readsWithoutInputs > 0 && readsWithoutInputs < 5) now.active = false
+    // The watch stands still while the computer sleeps, so a long gap means it has just woken up.
+    var woke = Date.now() - deskSeenAt > 25000
+    deskSeenAt = Date.now()
     var was = desk
     desk = now
     if (!now.active || severalMonitors) { proven = false; helping = false }
-    else if (Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    else if (woke || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
   }
 

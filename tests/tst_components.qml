@@ -879,6 +879,20 @@ Item {
       overlay.destroy()
     }
 
+    function test_the_lock_screen_is_checked_again_after_sleep() {
+      var overlay = lockedOverlay(["one"])
+      overlay.deskSeenAt -= 15000
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, true, "only a slow answer")
+      overlay.deskSeenAt -= 30000
+      overlay.deskSeen(desk())
+      compare(overlay.lockOnScreen, false)
+      compare(overlay.helping, true)
+      prove(overlay, ["one"])
+      compare(overlay.lockOnScreen, true)
+      overlay.destroy()
+    }
+
     function test_two_real_monitors_are_reported_as_before() {
       var overlay = lockedOverlay(["one"])
       overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2, inputs: ["m2", "k2"] }))
