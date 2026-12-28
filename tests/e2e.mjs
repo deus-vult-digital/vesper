@@ -1299,6 +1299,29 @@ test('uninstalling Vesper removes the login gate, its firewall rules and keys, a
   assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
   assert.equal(fs.readFileSync(pam, 'utf8'), original);
   for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+
+  // Without a vesperd that works, both scripts still take out the browser limits, and only those.
+  fs.rmSync(downloaded);
+  const limits = ['brave', 'chromium', 'opt/chrome', 'vivaldi'].map((b) => path.join(kid.dir, 'etc', b, 'policies/managed/vesper.json'));
+  const firefox = path.join(kid.dir, 'etc/firefox/policies/policies.json');
+  const [ours, theirs] = [{ policies: {}, vesper: {} }, { policies: { DisablePocket: true } }].map((p) => JSON.stringify(p, null, 2));
+  for (const f of [...limits, firefox]) fs.mkdirSync(path.dirname(f), { recursive: true });
+  const removals = { 'install.sh': () => {
+    fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    return uninstall();
+  }, 'vesper.install': () => kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']) };
+  for (const [script, remove] of Object.entries(removals)) {
+    for (const [now, kept, after] of [[ours, theirs, theirs], [ours, null, null], [theirs, null, theirs]]) {
+      for (const f of limits) fs.writeFileSync(f, '{}');
+      fs.writeFileSync(firefox, now);
+      if (kept) fs.writeFileSync(`${firefox}.before-vesper`, kept);
+      const r = remove();
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(limits.filter((f) => fs.existsSync(f)), [], script);
+      assert.equal(fs.existsSync(firefox) ? fs.readFileSync(firefox, 'utf8') : null, after, script);
+      assert.ok(!fs.existsSync(`${firefox}.before-vesper`), script);
+    }
+  }
 });
 
 /** Saves rules the way `ufw` does. `systemd-run` runs it here directly, as there is no systemd. */
