@@ -1572,6 +1572,8 @@ pub struct CandidateAccount {
     /// OpenSSH refuses the account, so no parent can see its screen. Only a paired laptop says so, to its Hub.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub password_locked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_expired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

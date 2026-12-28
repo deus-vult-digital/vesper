@@ -214,6 +214,12 @@ fn started_by_desktop_shell_in(proc_root: &Path, pid: i32, uid: u32, trusted_own
     parent_pid(proc_root, pid).is_some_and(|ppid| ppid > 1 && runs_trusted_binary(&proc_root.join(ppid.to_string()), uid, trusted_owner, DESKTOP_SHELLS))
 }
 
+/// Whether the process `ancestor` started `pid`, directly or through others that still run. A process that outlives
+/// the one that started it no longer counts.
+pub fn descends_from(proc_root: &Path, pid: i32, ancestor: u32) -> bool {
+    std::iter::successors(parent_pid(proc_root, pid), |p| parent_pid(proc_root, i32::try_from(*p).ok()?)).take(64).any(|p| p == ancestor)
+}
+
 fn parent_pid(proc_root: &Path, pid: i32) -> Option<u32> {
     fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
         .ok()
@@ -426,6 +432,19 @@ mod tests {
         proc(31, 30, b"");
         assert_eq!(desktop_shell_session_in(root, 31), None);
         assert_eq!(desktop_shell_session_in(root, 99), None);
+    }
+
+    #[test]
+    fn a_process_descends_only_from_those_that_started_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The service's sshd (50) runs a view (51 to 53). The child's own terminal is 60, and 70 was left behind by a view.
+        for (pid, ppid) in [(1, 0), (50, 1), (51, 50), (52, 51), (53, 52), (60, 1), (61, 60), (70, 1), (80, 81), (81, 80)] {
+            let dir = tmp.path().join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("status"), format!("Name:\tx\nPPid:\t{ppid}\n")).unwrap();
+        }
+        let from_service: Vec<_> = [51, 53, 50, 61, 70, 80, 99].into_iter().filter(|pid| descends_from(tmp.path(), *pid, 50)).collect();
+        assert_eq!(from_service, [51, 53]);
     }
 
     #[test]

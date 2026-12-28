@@ -404,6 +404,7 @@ impl SpokeEngine {
                 display_name: disp,
                 admin: false,
                 password_locked: false,
+                account_expired: false,
             });
         }
         let body = PairAnnounceBody {
@@ -565,6 +566,7 @@ impl SpokeEngine {
                     display_name: child.display_name.clone(),
                     admin: false,
                     password_locked: false,
+                    account_expired: false,
                 });
             }
             let recent_events = store

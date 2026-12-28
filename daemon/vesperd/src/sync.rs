@@ -947,7 +947,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();
     let mut local_users = discover_spoke_accounts(&HashSet::new());
-    local_users.iter_mut().for_each(|u| u.password_locked = crate::remote::password_locked(&u.username));
+    local_users.iter_mut().for_each(|u| (u.password_locked, u.account_expired) = crate::remote::refused_account(&u.username));
     let env = probe_remote_environment();
     let gliff_ready = env.ready_for_older_hubs(ssh_host.as_deref(), lan_ip.as_deref());
     let remote_host_key = state.screen_host_key();
@@ -1781,7 +1781,7 @@ mod tests {
         let key = hub.lock_store().active_device_key("laptop-a").unwrap().unwrap();
         assert!(hub.lock_store().confirm_device_key(&key.id, "laptop-a", Utc::now()).unwrap());
         let mut beat = build_spoke_heartbeat(&spoke);
-        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into(), admin: false, password_locked: false }];
+        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }];
         handle_hub_heartbeat(&hub, beat.clone(), Some(&key.children)).unwrap();
         let waiting = || {
             let devices = hub.lock_store().list_sync_devices(Utc::now()).unwrap();

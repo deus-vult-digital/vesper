@@ -143,13 +143,23 @@ pub fn screen_host_key(dir: &Path) -> Option<String> {
     validate_ssh_public_key(&fs::read_to_string(dir.join("host_key.pub")).ok()?).ok()
 }
 
+/// Whether `pid`, which says that a parent's view starts, can be part of one. The child's account runs the assist
+/// helper, so the child could say it too. A view through the screen service is started by that service. One through
+/// this computer's own SSH, as older Vesper versions use, looks like the child's own sign-in, so it is believed
+/// where that SSH is set up for it.
+pub fn can_start_view(pid: Option<i32>) -> bool {
+    pid.zip(screen_service_pid()).is_some_and(|(pid, service)| crate::sessions::descends_from(Path::new("/proc"), pid, service))
+        || (Path::new(SSHD_REMOTE_CONF_PATH).is_file() && sshd_is_active())
+}
+
+fn screen_service_pid() -> Option<u32> {
+    let out = Command::new("systemctl").args(["show", "--property=MainPID", "--value", SCREEN_UNIT]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|pid| *pid != 0)
+}
+
 /// Whether the service's own process holds the port, and not some other program.
 fn screen_service_runs() -> bool {
-    let Ok(out) = Command::new("systemctl").args(["show", "--property=MainPID", "--value", SCREEN_UNIT]).output() else { return false };
-    let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if pid.is_empty() || pid == "0" {
-        return false;
-    }
+    let Some(pid) = screen_service_pid() else { return false };
     let sockets = listening_sockets(&fs::read_to_string("/proc/net/tcp").unwrap_or_default(), REMOTE_SSH_PORT);
     let Ok(files) = fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
     files.flatten().filter_map(|f| fs::read_link(f.path()).ok()).any(|l| sockets.iter().any(|s| l == Path::new(s)))
@@ -193,14 +203,21 @@ pub fn locked_password_problem(computer: &str, name: &str, username: &str) -> St
     format!("{name}'s password on {computer} is locked or was never set, so you can't see the screen there. To set one, open a terminal on {computer} as an administrator and run: sudo passwd {username}")
 }
 
-/// Whether OpenSSH refuses this account because its password is locked or was never set.
-pub fn password_locked(username: &str) -> bool {
-    locked_in(&fs::read_to_string("/etc/shadow").unwrap_or_default(), username)
+pub fn expired_account_problem(computer: &str, name: &str, username: &str) -> String {
+    format!("{name}'s account on {computer} has expired, so you can't see the screen there. To keep the account, open a terminal on {computer} as an administrator and run: sudo chage -E -1 {username}")
 }
 
-/// OpenSSH on Linux takes a leading `!` for a locked account. `*` and an empty password still let keys in.
-fn locked_in(shadow: &str, username: &str) -> bool {
-    shadow.lines().filter_map(|l| l.split_once(':')).any(|(user, rest)| user == username && rest.starts_with('!'))
+/// Whether OpenSSH refuses this account because its password is locked or was never set, and because it has expired.
+pub fn refused_account(username: &str) -> (bool, bool) {
+    refused_in(&fs::read_to_string("/etc/shadow").unwrap_or_default(), username, chrono::Utc::now().timestamp() / 86400)
+}
+
+/// OpenSSH on Linux takes a leading `!` for a locked account. `*` and an empty password still let keys in. The
+/// eighth field is the last day, counted from 1970, that the account works.
+fn refused_in(shadow: &str, username: &str, today: i64) -> (bool, bool) {
+    let Some(line) = shadow.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == username) else { return (false, false) };
+    let last_day = line.get(7).and_then(|day| day.parse::<i64>().ok()).filter(|day| *day >= 0);
+    (line.get(1).is_some_and(|p| p.starts_with('!')), last_day.is_some_and(|day| day < today))
 }
 
 /// Validates and normalizes a human-readable guardian name/label (e.g. "Dad", "Mom", "Jordan").
@@ -482,10 +499,14 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_password_is_what_openssh_refuses() {
+    fn a_locked_password_and_a_past_expiry_date_are_what_openssh_refuses() {
         let shadow = "alex:!$y$j9T$x:20000:0:99999:7:::\nalexa:$y$j9T$x:20000::::::\nmaya:!:20000::::::\nleo:*:20000::::::\nsam::20000::::::\n";
-        let locked: Vec<_> = ["alex", "alexa", "maya", "leo", "sam", "nobody"].into_iter().filter(|u| locked_in(shadow, u)).collect();
+        let locked: Vec<_> = ["alex", "alexa", "maya", "leo", "sam", "nobody"].into_iter().filter(|u| refused_in(shadow, u, 20_500).0).collect();
         assert_eq!(locked, ["alex", "maya"]);
+        // The seventh field, days after the password ages out, is another setting.
+        let shadow = "alex:x:20000:0:99999:7::20499:\nalexa:x:20000:0:99999:7::20500:\nmaya:x:20000:0:99999:7:1::\nleo:x:20000:0:99999:7::-1:\nsam:!:20000:0:99999:7::0:\n";
+        let expired: Vec<_> = ["alex", "alexa", "maya", "leo", "sam", "nobody"].into_iter().filter(|u| refused_in(shadow, u, 20_500).1).collect();
+        assert_eq!(expired, ["alex", "sam"], "an account still works on its last day");
     }
 
     #[test]

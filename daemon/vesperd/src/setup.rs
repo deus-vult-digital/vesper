@@ -275,6 +275,7 @@ where
             display_name,
             admin: false,
             password_locked: false,
+            account_expired: false,
         });
     }
     out.sort_by(|a, b| a.username.cmp(&b.username));
