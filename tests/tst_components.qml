@@ -1320,6 +1320,52 @@ Item {
       svc.destroy()
     }
 
+    function test_the_lock_screen_goes_away_only_for_a_child_removed_from_vesper() {
+      var svc = create("Service.qml"), overlay = create("Overlay.qml"), statusProc = findChild(svc, "statusProc")
+      svc.shell = overlay.shell = ({
+        services: ({ "dev.deusvult.vesper": svc }),
+        summon: function(id, json) { overlay.open(json); return true },
+        hide: function(id) { overlay.close() }
+      })
+      var blocked = { managed: true, is_admin: false, caller_is_child: true, children: [{ child: { username: "alex" }, access: { allowed: false, lock_reason: "manual_lock" } }] }
+      var removed = { managed: false, is_admin: false, caller_is_child: false, children: [] }
+      var said = function(text, exitCode) {
+        statusProc.stdout.text = text
+        statusProc.running = false
+        statusProc.stdout.streamFinished()
+        statusProc.exited(exitCode, 0)
+      }
+      var stays = function(why) {
+        overlay.dismiss()
+        compare([overlay.opened, overlay.held], [true, true], why)
+        if (!statusProc.running) svc.refresh()
+        compare(statusProc.local, true, why)
+      }
+      answer(svc, blocked)
+      stays("blocked")
+
+      said("", 9); stays("no answer")
+      said("", 1); stays("vesperd isn't running")
+      said(JSON.stringify({ type: "ok", data: { kind: "status", payload: removed } }).slice(0, -3), 9); stays("half an answer")
+      said(JSON.stringify({ type: "error", code: "internal", message: "database is locked" }), 1); stays("vesperd failed")
+      said(JSON.stringify({ type: "ok", data: { kind: "pong" } }), 0); stays("an answer to something else")
+
+      // An account with admin rights, and then the Hub fails.
+      answer(svc, Object.assign({}, removed, { is_admin: true }))
+      compare([overlay.opened, overlay.held, statusProc.local], [true, true, false], "another account")
+      said("", 1)
+      svc.refresh()
+      answer(svc, blocked)
+      stays("still blocked")
+
+      answer(svc, removed)
+      compare([overlay.opened, svc.childHere], [false, false], "removed from Vesper")
+      said("", 1)
+      compare([overlay.opened, overlay.held], [false, false], "also when the Hub can't be asked")
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_the_lock_screen_shows_why_and_what_to_do() {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")
