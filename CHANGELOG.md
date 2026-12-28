@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Removing Vesper takes it out of the Omarchy bar (`packaging/vesper.install`)**: its entry and its plugin link used to stay in each person's settings. Your other bar settings and your own copy of the plugin stay.
+
 ## [0.18.26] — 2026-12-29
 
 **Please install this update soon if a child uses Omarchy.** Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.

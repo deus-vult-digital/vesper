@@ -1388,6 +1388,49 @@ test('uninstalling Vesper removes the login gate, its firewall rules and keys, a
   }
 });
 
+test("removing the Arch package takes Vesper out of everyone's Omarchy bar, and an update doesn't", () => {
+  const id = 'dev.deusvult.vesper', packaged = '/usr/share/vesper/omarchy-plugin';
+  const json = (...right) => `${JSON.stringify({ version: 1, bar: { layout: { left: [{ id: 'omarchy.menu' }], right } }, plugins: [{ id: 'mine' }] }, null, 2)}\n`;
+  const [withVesper, without] = [json({ id: 'omarchy.tray' }, { id }, 'clock'), json({ id: 'omarchy.tray' }, 'clock')];
+  const cfg = (u) => path.join(kid.dir, 'home', u, '.config/omarchy');
+  const set = (u, text, target = packaged) => {
+    fs.rmSync(cfg(u), { recursive: true, force: true });
+    kid.run(u, ['mkdir', '-p', `/home/${u}/.config/omarchy/plugins`]);
+    kid.run(u, ['ln', '-s', target, `/home/${u}/.config/omarchy/plugins/${id}`]);
+    if (text != null) kid.run(u, ['tee', `/home/${u}/.config/omarchy/shell.json`], { input: text });
+  };
+  const now = (u) => [fs.readFileSync(path.join(cfg(u), 'shell.json'), 'utf8'), fs.existsSync(path.join(cfg(u), 'plugins')) && fs.readdirSync(path.join(cfg(u), 'plugins')).length, fs.readdirSync(cfg(u)).length];
+  const script = (step) => { const r = kid.run('root', ['bash', '-c', `. /var/lib/src/packaging/vesper.install && ${step}`]); assert.equal(r.code, 0, r.err); };
+
+  for (const u of ['sam', 'alex']) set(u, withVesper);
+  script('pre_upgrade && post_upgrade');
+  for (const u of ['sam', 'alex']) assert.deepEqual(now(u), [withVesper, 1, 2], `${u} keeps it after an update`);
+  script('pre_remove');
+  for (const u of ['sam', 'alex']) assert.deepEqual(now(u), [without, 0, 2], u);
+  assert.equal(fs.statSync(path.join(cfg('alex'), 'shell.json')).uid, fs.statSync(path.join(kid.dir, 'home/alex')).uid);
+
+  set('sam', withVesper, '/home/sam/src/vesper');
+  set('alex', `${withVesper}{ "bar": `);
+  script('pre_remove');
+  assert.deepEqual(now('sam'), [withVesper, 1, 2], "a developer's own link stays");
+  assert.deepEqual(now('alex'), [`${withVesper}{ "bar": `, 0, 2], 'a file that is not JSON is left alone');
+
+  // A child can't make root change a file for them, or keep the removal from finishing.
+  const secret = path.join(kid.dir, 'etc/parents.json');
+  fs.writeFileSync(secret, withVesper, { mode: 0o644 });
+  set('alex');
+  kid.run('alex', ['ln', '-s', '/etc/parents.json', '/home/alex/.config/omarchy/shell.json']);
+  script('pre_remove');
+  assert.equal(fs.readFileSync(secret, 'utf8'), withVesper);
+  fs.rmSync(secret);
+  set('alex');
+  kid.run('alex', ['mkfifo', '/home/alex/.config/omarchy/shell.json']);
+  set('sam', withVesper);
+  script('pre_remove');
+  assert.deepEqual(now('sam'), [without, 0, 2], 'the others are still done');
+  for (const u of ['sam', 'alex']) fs.rmSync(path.join(kid.dir, 'home', u, '.config/omarchy'), { recursive: true });
+});
+
 test('a new Hub asks only for a PIN, prints the address to open, and is set up once', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no setup command' }, async () => {
   hub.refused('root', ['setup', 'hub', '--owner', 'robin@example.com'], /already belongs to/);
   await hub.stop();
