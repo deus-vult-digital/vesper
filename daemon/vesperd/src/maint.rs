@@ -213,17 +213,9 @@ fn launch_maint_unit(job_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn maint_unit_is_active(job_id: &str) -> bool {
-    let unit = format!("vesper-maint@{job_id}.service");
-    let Ok(out) = Command::new("systemctl")
-        .args(["is-active", &unit])
-        .output()
-    else {
-        return false;
-    };
-    let state = String::from_utf8_lossy(&out.stdout);
-    // `Type=oneshot` units remain in `activating` (exit code 3) for the entire duration of ExecStart.
-    matches!(state.trim(), "active" | "activating" | "reloading")
+/// No answer isn't "gone": an update restarts vesperd, which also kills the `systemctl` that is asking.
+fn maint_unit_is_gone(answer: std::io::Result<std::process::Output>) -> bool {
+    answer.is_ok_and(|out| matches!(String::from_utf8_lossy(&out.stdout).trim(), "inactive" | "failed"))
 }
 
 pub fn read_log_tail(dir: &Path, job_id: &str) -> String {
@@ -499,7 +491,8 @@ pub fn poll_local_maint_jobs(state: &DaemonState) {
         // If the unit is no longer active and the job has been running > 5s without an exit file,
         // mark it failed (e.g. systemd failed to start the unit or crashed unexpectedly).
         let started_age = job.started_at.map_or(0, |s| (now - s).num_seconds());
-        let unit_gone = started_age > 5 && !maint_unit_is_active(&job.id) && !state.dry_run;
+        let unit = format!("vesper-maint@{}.service", job.id);
+        let unit_gone = started_age > 5 && !state.dry_run && maint_unit_is_gone(Command::new("systemctl").args(["is-active", &unit]).output());
         // Look for the exit file once more, in case the runner finished between the two checks.
         if unit_gone && parse_exit_file(maint_dir, &job.id).is_none() {
             let summary = "Maintenance unit exited unexpectedly without writing status";
@@ -768,6 +761,18 @@ mod tests {
         );
         assert!(validate_package_name(PackageSource::Flatpak, "notanappid").is_err());
         assert!(validate_package_name(PackageSource::Flatpak, "org.gimp;id").is_err());
+    }
+
+    #[test]
+    fn a_job_ends_without_its_result_only_when_systemd_says_so() {
+        let gone = |stdout: &str| maint_unit_is_gone(Ok(std::process::Output { status: Default::default(), stdout: stdout.into(), stderr: vec![] }));
+        for answer in ["inactive\n", "failed\n"] {
+            assert!(gone(answer), "{answer}");
+        }
+        for answer in ["active\n", "activating\n", "deactivating\n", "reloading\n", "unknown\n", ""] {
+            assert!(!gone(answer), "{answer}");
+        }
+        assert!(!maint_unit_is_gone(Err(std::io::ErrorKind::NotFound.into())));
     }
 
     #[test]

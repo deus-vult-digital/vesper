@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Updates wrongly shown as failed (`vesperd`)**: updating Vesper on a laptop restarts it, and the Hub could show that update as failed although it had worked. The Hub now waits for the real result. An update that really stops halfway still shows as failed.
+
 ## [0.18.20] — 2026-12-28
 
 Update children's Omarchy laptops, then **restart each one once**. Older Hubs, laptops and tablets keep syncing in the meantime.
