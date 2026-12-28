@@ -4,8 +4,18 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.25] — 2026-12-28
+
+Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Vesper's text is now readable in every Omarchy theme.** Some themes made labels, warnings and small print too faint, in Vesper Console and in the popout.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop.
+
 ### Fixed
-- **Faint text in Vesper Console (`vesperd`)**: in 8 of Omarchy's 24 themes, some labels, such as "Pending", "Blocked" and the time left, were too faint to read. Such a colour now gets darker or lighter and keeps its hue.
+- **Faint text in Vesper Console (`vesperd`, `web/app.css`)**: in some Omarchy themes, labels such as "Pending", "Blocked" and the time left were too faint to read, and so were the key hints and the labels on a tile under the mouse. They are now readable in all 24 themes, and a colour that changes keeps its hue.
 - **Faint text in the popout (`Panel.qml`)**: in themes whose colours are too faint for text, such as Rose Pine and Miasma, warnings, used-up limits and small print are now readable. Other themes look almost the same.
 
 ## [0.18.24] — 2026-12-28
