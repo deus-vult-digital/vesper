@@ -37,6 +37,9 @@ pre_remove() {
   for file in $(grep -lsE 'pam_exec\.so.*vesper-pam-check|# vesper-login-gate$' /etc/pam.d/*); do
     sed -i -E '/pam_exec\.so.*vesper-pam-check|# vesper-login-gate$/d' "$file"
   done
+  # The parent's own Firefox policies, which waited while Vesper's limits were in their place.
+  local kept=/etc/firefox/policies/policies.json.before-vesper
+  if [ -e "$kept" ] || [ -L "$kept" ]; then mv -f "$kept" "${kept%.before-vesper}"; fi
 }
 
 post_remove() {

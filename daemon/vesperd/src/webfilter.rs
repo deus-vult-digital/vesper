@@ -1,7 +1,8 @@
 use vesper_common::protocol::WebFilterPolicy;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,6 +18,12 @@ const CHROMIUM_FAMILY_POLICY_PATHS: &[&str] = &[
     "/etc/vivaldi/policies/managed/vesper.json",
 ];
 const FIREFOX_POLICY_PATH: &str = "/etc/firefox/policies/policies.json";
+/// Where a parent's own Firefox policy file waits, untouched, while Vesper's is in its place.
+const FIREFOX_KEPT_NAME: &str = "policies.json.before-vesper";
+/// Firefox reads only `policies` in its file. This entry beside it holds what Vesper put in, and marks the file as Vesper's.
+const FIREFOX_MARK: &str = "vesper";
+/// The Firefox policies that Vesper sets or, for the last one, takes out.
+const FIREFOX_KEYS: [&str; 5] = ["DisablePrivateBrowsing", "DisableDeveloperTools", "DNSOverHTTPS", "WebsiteFilter", "PrivateBrowsingModeAvailability"];
 
 /// Strictly validates DNS server IPs and domain patterns before persistence or nftables rendering.
 pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
@@ -219,23 +226,139 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
         .filter(|p| p.apply_browser_policies || !p.blocked_domains.is_empty() || (p.enabled && p.block_doh_dot))
         .collect();
 
+    let merged = merge_browser_policies(&active_browser);
+    if let Err(e) = apply_firefox_policy(Path::new(FIREFOX_POLICY_PATH), &policies_in(&render_firefox_policy(&merged))) {
+        warn!(path = FIREFOX_POLICY_PATH, "failed to change managed browser policy: {e}");
+    }
     if active_browser.is_empty() {
-        for path in CHROMIUM_FAMILY_POLICY_PATHS.iter().copied().chain([FIREFOX_POLICY_PATH]) {
+        for path in CHROMIUM_FAMILY_POLICY_PATHS {
             let _ = fs::remove_file(path);
         }
         return;
     }
 
-    let merged = merge_browser_policies(&active_browser);
     let chromium_json = render_chromium_policy(&merged);
-    let firefox_json = render_firefox_policy(&merged);
-
-    let chromium = CHROMIUM_FAMILY_POLICY_PATHS.iter().map(|path| (*path, &chromium_json));
-    for (path, policy) in chromium.chain([(FIREFOX_POLICY_PATH, &firefox_json)]) {
-        if let Err(e) = write_json_atomic(Path::new(path), policy) {
+    for path in CHROMIUM_FAMILY_POLICY_PATHS {
+        if let Err(e) = write_json_atomic(Path::new(path), &chromium_json) {
             warn!(path, "failed to write managed browser policy: {e}");
         }
     }
+}
+
+/// Adds the limits to the Firefox policies a parent set themselves. Without limits, puts the parent's file back.
+fn apply_firefox_policy(path: &Path, limits: &Map<String, Value>) -> Result<(), String> {
+    let kept = path.with_file_name(FIREFOX_KEPT_NAME);
+    let bytes = fs::read(path).unwrap_or_default();
+    let current: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if let Some(mark) = current.get(FIREFOX_MARK).and_then(Value::as_object) {
+        keep_edits(&kept, &current, mark)?;
+    } else if is_from_older_vesper(&bytes, &current) {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    } else if path.symlink_metadata().is_ok() {
+        if limits.is_empty() {
+            let _ = fs::remove_file(&kept);
+            return Ok(());
+        }
+        // A rename also keeps a link, the owner and the permissions.
+        fs::rename(path, &kept).map_err(|e| e.to_string())?;
+    }
+    // From here on the parent's file is the kept one, if they have any.
+    if !limits.is_empty() {
+        let mut policies = json!({ "policies": add_limits(&policies_in(&read_json(&kept)), limits) });
+        policies[FIREFOX_MARK] = json!(limits);
+        return if policies == current && path.exists() { Ok(()) } else { write_json_atomic(path, &policies) };
+    }
+    let done = if kept.symlink_metadata().is_ok() { fs::rename(&kept, path) } else { fs::remove_file(path) };
+    done.or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) })
+}
+
+/// A parent, or a program of theirs, may change the file while Vesper's limits are in it. Moves those changes to the kept file.
+fn keep_edits(kept: &Path, current: &Value, mark: &Map<String, Value>) -> Result<(), String> {
+    let own_file = read_json(kept);
+    if kept.symlink_metadata().is_ok() && !own_file["policies"].is_object() {
+        return Ok(()); // Vesper can't read the parent's file, so it doesn't write to it either.
+    }
+    let own = policies_in(&own_file);
+    let written = add_limits(&own, mark);
+    let mut policies = policies_in(current);
+    if policies == written {
+        return Ok(());
+    }
+    for key in FIREFOX_KEYS {
+        if policies.get(key) != written.get(key) {
+            if key == "WebsiteFilter" && let Some(filter) = policies.get_mut(key) {
+                *filter = json!(["Block", "Exceptions"].into_iter().map(|list| {
+                    let (ours, theirs) = (strings(mark.get(key), list), strings(own.get(key), list));
+                    let rest = strings(Some(filter), list).into_iter().filter(|p| !ours.contains(p) || theirs.contains(p)).collect();
+                    (list, rest)
+                }).collect::<BTreeMap<_, Vec<_>>>());
+            }
+        } else if let Some(value) = own.get(key) {
+            policies.insert(key.to_string(), value.clone());
+        } else {
+            policies.remove(key);
+        }
+    }
+    if policies.is_empty() && own.is_empty() {
+        return Ok(());
+    }
+    let mut file = current.clone();
+    file["policies"] = Value::Object(policies);
+    if let Some(entries) = file.as_object_mut() {
+        entries.remove(FIREFOX_MARK);
+    }
+    write_json_atomic(kept, &file)
+}
+
+/// Where the two conflict, the limit wins.
+fn add_limits(own: &Map<String, Value>, limits: &Map<String, Value>) -> Map<String, Value> {
+    let mut all = own.clone();
+    all.extend(limits.clone());
+    if limits.contains_key("DisablePrivateBrowsing") {
+        all.remove("PrivateBrowsingModeAvailability");
+    }
+    if let (Some(theirs), Some(ours)) = (own.get("WebsiteFilter"), limits.get("WebsiteFilter")) {
+        let lists = |filter| (strings(Some(filter), "Block"), strings(Some(filter), "Exceptions"));
+        let ((mut block, ours_open), (theirs_block, theirs_open)) = (lists(ours), lists(theirs));
+        // In Firefox an exception beats any block, so neither side's may open what the other blocks.
+        let mut open: Vec<String> = ours_open.into_iter().filter(|e| !theirs_block.iter().any(|b| overlap(e, b))).collect();
+        open.extend(theirs_open.into_iter().filter(|e| !block.iter().any(|b| overlap(e, b))));
+        // Firefox reads the first 1000 entries, so Vesper's come first.
+        block.extend(theirs_block);
+        all.insert("WebsiteFilter".to_string(), json!({ "Block": block, "Exceptions": open }));
+    }
+    all
+}
+
+/// Whether two of Firefox's address patterns can match the same website.
+fn overlap(a: &str, b: &str) -> bool {
+    let host = |pattern: &str| {
+        let host = pattern.split_once("://").map_or("", |(_, rest)| rest).split('/').next().unwrap_or_default().to_ascii_lowercase();
+        let host = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit() || b == b'*')).map_or(&*host, |(name, _)| name);
+        host.trim_start_matches('*').trim_start_matches('.').to_string()
+    };
+    let (a, b) = (host(a), host(b));
+    a.is_empty() || b.is_empty() || domain_in(&a, &b) || domain_in(&b, &a)
+}
+
+/// Vesper before 0.18.22 replaced the whole file and left no mark. It wrote only its four policies, always in this form.
+fn is_from_older_vesper(bytes: &[u8], file: &Value) -> bool {
+    file.as_object().is_some_and(|f| f.len() == 1)
+        && file["policies"].as_object().is_some_and(|p| p.keys().all(|k| FIREFOX_KEYS[..4].contains(&k.as_str())))
+        && serde_json::to_vec_pretty(file).is_ok_and(|written| written == bytes)
+}
+
+fn read_json(path: &Path) -> Value {
+    fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn policies_in(file: &Value) -> Map<String, Value> {
+    file.get("policies").and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+fn strings(filter: Option<&Value>, list: &str) -> Vec<String> {
+    let entries = filter.and_then(|f| f.get(list)).and_then(Value::as_array);
+    entries.into_iter().flatten().filter_map(|e| e.as_str().map(str::to_string)).collect()
 }
 
 fn merge_browser_policies(policies: &[&WebFilterPolicy]) -> WebFilterPolicy {
@@ -307,6 +430,123 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applies a child's limits, or none, the way `apply_web_policies` does, and returns what Firefox then reads.
+    fn firefox(path: &Path, policy: Option<&WebFilterPolicy>) -> Value {
+        let limits = policy.map(|p| policies_in(&render_firefox_policy(p))).unwrap_or_default();
+        apply_firefox_policy(path, &limits).unwrap();
+        read_json(path)["policies"].clone()
+    }
+
+    fn child_limits() -> WebFilterPolicy {
+        WebFilterPolicy {
+            disable_incognito: true,
+            block_doh_dot: true,
+            disable_devtools: false,
+            blocked_domains: vec!["tiktok.com".into()],
+            allowed_domains: vec!["news.example".into()],
+            ..WebFilterPolicy::default()
+        }
+    }
+
+    #[test]
+    fn a_parents_own_firefox_policies_stay_under_vespers_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.json");
+        let own = r#"{ "policies": { "Homepage": {"URL": "https://home.example"}, "PrivateBrowsingModeAvailability": 2,
+            "DNSOverHTTPS": {"Enabled": true, "ProviderURL": "https://dns.example"},
+            "WebsiteFilter": {"Block": ["*://news.example/*", "*://games.example/*"],
+                "Exceptions": ["*://school.example/*", "*://m.tiktok.com/*", "*://tiktok.com:443/*", "*://*/*", "<all_urls>"]} } }"#;
+        // A link stays a link, as on systems that keep /etc elsewhere.
+        fs::write(dir.path().join("mine"), own).unwrap();
+        std::os::unix::fs::symlink("mine", &path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(firefox(&path, Some(&child_limits())), json!({
+                "Homepage": {"URL": "https://home.example"},
+                "DisablePrivateBrowsing": true,
+                "DNSOverHTTPS": {"Enabled": false, "Locked": true},
+                "WebsiteFilter": {
+                    "Block": ["*://tiktok.com/*", "*://*.tiktok.com/*", "*://news.example/*", "*://games.example/*"],
+                    "Exceptions": ["*://school.example/*"]
+                }
+            }));
+        }
+        assert_eq!(fs::read_to_string(dir.path().join("mine")).unwrap(), own);
+        firefox(&path, None);
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("mine"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), own);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        // Starting without any web rules changes nothing.
+        firefox(&path, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), own);
+    }
+
+    #[test]
+    fn firefox_limits_leave_nothing_behind_without_a_file_of_the_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.json");
+        assert_eq!(firefox(&path, Some(&child_limits())), render_firefox_policy(&child_limits())["policies"]);
+        firefox(&path, None);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        firefox(&path, None);
+    }
+
+    #[test]
+    fn firefox_limits_from_before_the_mark_are_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.json");
+        let old = render_firefox_policy(&WebFilterPolicy { blocked_domains: vec!["old.example".into()], ..child_limits() });
+        write_json_atomic(&path, &old).unwrap();
+        assert_eq!(firefox(&path, Some(&child_limits())), render_firefox_policy(&child_limits())["policies"]);
+        firefox(&path, None);
+        assert!(!path.exists());
+        write_json_atomic(&path, &old).unwrap();
+        firefox(&path, None);
+        assert!(!path.exists());
+        // The same policies typed by a parent aren't Vesper's.
+        fs::write(&path, r#"{"policies": {"DisableDeveloperTools": true}}"#).unwrap();
+        assert_eq!(firefox(&path, None), json!({"DisableDeveloperTools": true}));
+    }
+
+    #[test]
+    fn a_firefox_policy_file_vesper_cannot_read_is_kept() {
+        for own in [&b"{ \"policies\": { // a comment\n } }"[..], b"\xff\xfe", b"[]", br#"{"policies": 3}"#, b""] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policies.json");
+            fs::write(&path, own).unwrap();
+            for _ in 0..2 {
+                assert_eq!(firefox(&path, Some(&child_limits())), render_firefox_policy(&child_limits())["policies"]);
+            }
+            firefox(&path, None);
+            assert_eq!(fs::read(&path).unwrap(), own);
+        }
+    }
+
+    #[test]
+    fn changes_a_parent_makes_while_firefox_limits_are_on_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policies.json");
+        fs::write(&path, r#"{"policies": {"DisableTelemetry": true, "WebsiteFilter": {"Block": ["*://games.example/*"]}}}"#).unwrap();
+        firefox(&path, Some(&child_limits()));
+        let mut file = read_json(&path);
+        file["policies"]["Homepage"] = json!({"URL": "https://home.example"});
+        file["policies"].as_object_mut().unwrap().remove("DisableTelemetry");
+        file["policies"]["WebsiteFilter"]["Block"].as_array_mut().unwrap().push(json!("*://ads.example/*"));
+        write_json_atomic(&path, &file).unwrap();
+
+        let limited = firefox(&path, Some(&WebFilterPolicy { blocked_domains: vec!["new.example".into()], ..child_limits() }));
+        assert_eq!(limited["WebsiteFilter"]["Block"], json!(["*://new.example/*", "*://*.new.example/*", "*://games.example/*", "*://ads.example/*"]));
+        let after = firefox(&path, None);
+        assert_eq!(after["Homepage"]["URL"], "https://home.example");
+        assert_eq!(after["WebsiteFilter"]["Block"], json!(["*://games.example/*", "*://ads.example/*"]));
+        assert!(["DisableTelemetry", "DisablePrivateBrowsing", "DNSOverHTTPS"].iter().all(|k| after.get(k).is_none()));
+
+        // A file the parent replaced completely is theirs again.
+        firefox(&path, Some(&child_limits()));
+        fs::write(&path, r#"{"policies": {"BlockAboutConfig": true}}"#).unwrap();
+        assert_eq!(firefox(&path, None), json!({"BlockAboutConfig": true}));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn validates_dns_and_rejects_malicious_domains() {

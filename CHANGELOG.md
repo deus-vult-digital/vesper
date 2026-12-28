@@ -3,8 +3,12 @@
 All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
+
 ### Changed
 - **Asking comes first on the lock screen (`Overlay.qml`)**: it now says that a parent can approve from their phone, with **Use the PIN here instead** below. When the computer can't reach your Hub, the PIN comes first.
+
+### Fixed
+- **Your own Firefox policies (`vesperd`)**: Vesper replaced or deleted a `/etc/firefox/policies/policies.json` you had written yourself. It now adds a child's limits to your settings, and puts your file back as it was when the last limit goes. Files that older versions wrote are cleaned up. Settings that an older version already replaced can't be brought back.
 
 ## [0.18.21] — 2026-12-28
 

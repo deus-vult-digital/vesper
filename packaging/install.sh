@@ -60,6 +60,9 @@ if [[ "$ACTION" == "uninstall" ]]; then
     echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. No files were removed." >&2
     exit 1
   fi
+  # The parent's own Firefox policies, which waited while Vesper's limits were in their place.
+  kept=/etc/firefox/policies/policies.json.before-vesper
+  if [[ -e "$kept" || -L "$kept" ]]; then mv -f "$kept" "${kept%.before-vesper}"; fi
   rm -f \
     "$BIN_DIR/vesperd" \
     "$BIN_DIR/vesperctl" \
