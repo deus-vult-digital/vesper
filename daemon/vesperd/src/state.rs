@@ -273,6 +273,8 @@ pub struct DaemonState {
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// Whether the last sync with the Hub worked. A laptop that has just started expects it to.
     pub hub_answers: AtomicBool,
+    /// Whether phones could open the console over Tailscale at the last look, once a minute.
+    pub on_tailscale: AtomicBool,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
     pub linger_dir: PathBuf,
     /// The account name for a user number on this computer.
@@ -413,6 +415,7 @@ impl DaemonState {
             idle_lock_places: Places::default(),
             trays_running: Mutex::default(),
             hub_answers: AtomicBool::new(true),
+            on_tailscale: AtomicBool::new(false),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
             linger_retry: Mutex::new(HashMap::new()),
@@ -1568,6 +1571,7 @@ impl DaemonState {
     pub fn local_ssh_host_and_lan_ip(&self) -> (Option<String>, Option<String>) {
         let ts = probe_tailscale(&self.web_socket_path);
         let lan_ip = probe_lan_ipv4_addrs().into_iter().next();
+        self.on_tailscale.store(ts.running && ts.serve_active, Ordering::Relaxed);
         let host = ts.dns_name.or_else(|| lan_ip.clone());
         self.local_ssh_host.lock().expect("ssh host lock").clone_from(&host);
         (host, lan_ip)
@@ -2534,7 +2538,7 @@ impl DaemonState {
     fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
         let moved_to = self.moved().map(|m| m.computer);
         let phone_can_approve = match self.effective_sync_role() {
-            SyncRole::Hub => self.stopped().is_none(),
+            SyncRole::Hub => self.stopped().is_none() && (self.tcp_web_binding().0 || self.on_tailscale.load(Ordering::Relaxed)),
             SyncRole::Spoke => self.hub_answers.load(Ordering::Relaxed),
             SyncRole::Standalone => false,
         };

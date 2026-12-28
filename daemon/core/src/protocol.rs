@@ -2165,7 +2165,7 @@ pub enum ResponseData {
         /// A child has Local AI turned on, so the parent computer with the model should share it.
         #[serde(default)]
         local_ai_wanted: bool,
-        /// This computer is the Hub, or its Hub answered last time, so a parent's phone can approve a request.
+        /// This computer is a Hub that phones can open, or its Hub answered last time, so a parent's phone can approve a request.
         #[serde(default)]
         phone_can_approve: bool,
     },
