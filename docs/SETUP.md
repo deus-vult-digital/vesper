@@ -203,7 +203,7 @@ While Home Wi-Fi is on, a Hub with `ufw` adds rules for its own port (8480/tcp) 
 
 If Vesper is stopped while it changes the rules, it finishes at its next start. A single Vesper rule that you delete therefore comes back. To keep one network out, block it instead, for example with `sudo ufw deny proto tcp from 10.0.0.0/8 to any port 8480`. Vesper leaves that rule alone.
 
-If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a port below 1024. Before you uninstall Vesper, turn Home Wi-Fi off to remove the rules.
+If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a Home Wi-Fi port below 1024. Before you uninstall Vesper, turn Home Wi-Fi off to remove the rules.
 
 ### Phone alerts
 
@@ -378,16 +378,23 @@ On another computer it also asks for the Parent PIN, and so does `hub import` wh
 
 Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or assist a child's desktop session over SSH (Tailscale or Home Wi-Fi) from **Setup → 05 · Remote Screen Assist** or the CLI:
 
-- **Tamper-proof keys**: `/etc/ssh/sshd_config.d/90-vesper-remote.conf` puts `/etc/vesper/authorized_keys/%u` ahead of `~/.ssh/authorized_keys`. Children cannot delete or edit guardian keys, and each key is locked with `restrict,command="/usr/bin/vesper-remote-gliff --label '<guardian>'"` (no interactive shell, no port forwarding).
+- **Nothing to set up by hand**: turn it on for a child in **Setup → 05**, then click **View Screen** while they use their computer. A notification names the child and the computer: click **View** there. Vesper asks because any web page could open the same link. Your computer needs Gliff and Vesper, [signed in to the Hub](#parent-access-on-a-separate-desktop-omarchy-bar-vesper-console-vesperctl). The first time, it makes its own key and gives it to the Hub, which can take about 30 seconds. Signing that computer out of Vesper removes its key.
+- **Vesper's own SSH service**: the child's computer needs OpenSSH installed, but its own SSH can stay off, and Vesper never changes it. Vesper runs a separate service on port 822, only while assist is on for a child there and a parent has a key. It accepts only parents' keys, only for those children, and only to show the screen: no shell, files or forwarding.
+- **The right computer**: the laptop tells the Hub its service's key when it syncs, and your computer connects only to a laptop that has that key.
+- **Firewall**: if `ufw` is on, Vesper lets private home networks reach port 822, with rules named `Vesper Screen Assist`, and removes them when the service stops. A rule of your own that blocks the port wins. Over Tailscale, any device that your access rules let through can reach the port, but still needs a parent's key. Before you uninstall Vesper, turn assist off for every child so that the rules go too.
+- **Clipboard**: it stays private, because a child's computer could read passwords from it. To share it for one view, choose **View and Share Clipboard** in the notification.
+- **Limits**: a view is not a sign-in. It uses none of the child's time, works while they are paused or at bedtime, and unlocks nothing.
+- **Passwords**: the child's account needs a password. OpenSSH refuses an account that is locked or never had one.
+- **Tamper-proof keys**: parents' keys are in `/etc/vesper/authorized_keys/<child>`, which a child can't edit. Laptops on older versions use the computer's own SSH with the same files, through `/etc/ssh/sshd_config.d/90-vesper-remote.conf`. There you need SSH running and your own key added under **Setup → 05**.
 - **Hub → Spoke automatic sync**: Guardian keys and per-child enable flags sync automatically to every paired Spoke PC, and Spokes report active child logins, their SSH host and what they still lack. **Setup → 05** shows this for each of a child's computers, and offers the command only for the one the child is using.
 - **Visible transparency**: Whenever a guardian connects, the child's desktop immediately shows who is viewing in the Omarchy bar pill, popout banner, and desktop notification, and `vesperd` audits session start, end, and duration.
 
 ```bash
-vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
 vesperctl remote enable alex
 vesperctl remote status             # each child's computers, and what is missing on them
-vesperctl remote view alex          # opens the computer Alex is using now
+vesperctl remote view alex          # opens the computer Alex is using now; add --clipboard to share yours
 vesperctl remote disable alex
+vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub   # only for laptops on older versions
 ```
 
 ## 10. Remote System Updates & App Installs (No Kid Sudo Required)
@@ -530,7 +537,7 @@ vesperctl pin set
 vesperctl report <kid> --days 7 [--json]
 vesperctl backup export [--output backup.json] | import <file>
 vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
-vesperctl remote enable <kid> | disable <kid> | view <kid> [--host <ssh-host>]
+vesperctl remote enable <kid> | disable <kid> | view <kid> [--clipboard] [--host <ssh-host>]
 vesperctl ai status | publish | clear | enable <kid> [--recipes r1,r2] [--harness auto|pi|omp] [--omp-auto-approve] | disable <kid>
 vesperctl ai apply | launch <host>/<recipe> [--harness auto|pi|omp] | harnesses
 vesperctl maint status | check | check-release | update | update-all | auto-update --enable | install <pkg> | reboot | health-check [--device <machine>]

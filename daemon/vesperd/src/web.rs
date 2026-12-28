@@ -465,6 +465,11 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Ok(rpc_req) => {
                 let resp = state.handle_request(&admin, rpc_req);
+                if let Response::Ok { data: ResponseData::RemoteKey(key) } = &resp
+                    && let Some(token) = req.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer "))
+                {
+                    state.link_remote_key(&key.id, token);
+                }
                 match serde_json::to_value(resp) {
                     Ok(v) => {
                         let _ = write_json(&mut write_half, 200, &v, None).await;

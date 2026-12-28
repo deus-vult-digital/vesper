@@ -673,7 +673,7 @@ impl SpokeEngine {
             lan_ip: lan_ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             active_users,
             local_users,
-            gliff_ready: false, remote_needs: None,
+            gliff_ready: false, remote_needs: None, remote_host_key: None,
             installed_apps: converted_apps,
             bank_redemptions,
             app_usage_today,

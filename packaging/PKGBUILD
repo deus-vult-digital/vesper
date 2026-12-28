@@ -9,6 +9,7 @@ install=vesper.install
 depends=('systemd' 'curl')
 optdepends=(
   'tailscale: expose the Guardian Console PWA securely over Tailscale Serve'
+  'openssh: parent screen viewing and remote assist'
   'gliff: Omarchy first-class parent screen viewing and remote assist over SSH'
   'nftables: per-UID DNS filtering and DoT blocking'
   'libnotify: desktop countdown notifications'

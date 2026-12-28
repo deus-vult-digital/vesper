@@ -122,6 +122,8 @@ pub const DEFAULT_LOCAL_WEB_PORT: u16 = 8480;
 /// Synthetic UID range used on a Hub for child accounts that live on remote Spoke computers
 /// rather than in this Hub's local `/etc/passwd`.
 pub const REMOTE_UID_BASE: u32 = 1_000_000;
+/// The screen service's key and settings.
+const SCREEN_DIR: &str = "/var/lib/vesper/remote";
 
 pub fn synthetic_remote_uid(username: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -1782,6 +1784,47 @@ impl DaemonState {
             Ok(lost) => lost.iter().filter_map(|name| uid_for_username(name)).for_each(|uid| self.end_remote_views(uid)),
             Err(e) => warn!("failed to sync remote authorized_keys: {e}"),
         }
+        let let_in: Vec<String> = entries.into_iter().filter(|(_, on)| *on && !keys.is_empty()).map(|(name, _)| name).collect();
+        self.sync_screen_service(&helper, &let_in);
+    }
+
+    /// Runs Vesper's screen service while a parent can view somebody here, with the firewall open to homes for it.
+    fn sync_screen_service(&self, helper: &str, let_in: &[String]) {
+        if self.dry_run {
+            return;
+        }
+        let _changing = self.firewall_change.lock().expect("firewall lock");
+        let ran = self.screen_host_key().is_some();
+        if let Err(e) = crate::remote::sync_screen_service(std::path::Path::new(SCREEN_DIR), &self.remote_keys_dir, helper, let_in) {
+            warn!("could not change the screen service: {e}");
+        }
+        let runs = self.screen_host_key().is_some();
+        let (action, what) = if runs { ("firewall_opened", "let home networks through the firewall to") } else { ("firewall_closed", "removed Vesper's firewall rules for") };
+        self.audit_firewall("system", vesper_common::protocol::REMOTE_SSH_PORT, action, what, crate::firewall::set_screen(runs, &probe_lan_ipv4_addrs()));
+        if runs && !ran {
+            self.wake_spoke_sync(); // A parent may be waiting for the key.
+        } else if ran && !runs {
+            // A view that was just opening may have closed without saying so.
+            let children = self.lock_store().list_children().unwrap_or_default();
+            children.iter().for_each(|c| self.end_remote_views(c.uid));
+        }
+    }
+
+    /// A parent's computer added this key itself. Signing it out removes the key too.
+    pub fn link_remote_key(&self, key_id: &str, token: &str) {
+        if let Some(rec) = self.authenticate_guardian_token(token) {
+            let _ = self.lock_store().link_remote_key(key_id, &rec.id);
+        }
+    }
+
+    pub fn screen_host_key(&self) -> Option<String> {
+        if self.dry_run { None } else { crate::remote::screen_host_key(std::path::Path::new(SCREEN_DIR)) }
+    }
+
+    pub fn screen_service_wanted(&self) -> bool {
+        let store = self.lock_store();
+        !store.list_remote_keys().unwrap_or_default().is_empty()
+            && store.list_children().unwrap_or_default().iter().any(|c| c.uid < REMOTE_UID_BASE && store.is_child_remote_enabled(c.uid).unwrap_or(false))
     }
 
     /// Ends open views of a child's screen, for access that a parent took away. The notice on the child's bar goes
@@ -1862,6 +1905,8 @@ impl DaemonState {
     pub fn build_remote_status(&self) -> RemoteStatus {
         let env = probe_remote_environment();
         let (host, lan_ip) = self.local_ssh_host_and_lan_ip();
+        let host_key_here = self.screen_host_key();
+        let needs_here = env.needs(host.as_deref(), lan_ip.as_deref(), (self.screen_service_wanted(), host_key_here.is_some()));
         let using_here = self.local_active_child_usernames();
         let name_here = self.effective_device_name();
         let (keys, rows, devices) = {
@@ -1878,13 +1923,16 @@ impl DaemonState {
                 .collect();
             (keys, rows, store.list_sync_devices(Utc::now()).unwrap_or_default())
         };
-        let computers = |c: &ChildRecord| {
+        let newest_key = keys.iter().map(|k| k.created_at).max();
+        let computers = |c: &ChildRecord, enabled: bool| {
             let here = (c.uid < REMOTE_UID_BASE).then(|| RemoteComputer {
                 device_name: name_here.clone(),
                 host: host.clone(),
                 online: true,
                 in_use: using_here.contains(&c.username),
-                problem: remote_problem(&name_here, host.as_deref(), Some(&env.needs(host.as_deref(), lan_ip.as_deref()))),
+                problem: remote_problem(&name_here, host.as_deref(), Some(&needs_here)),
+                getting_ready: enabled && host_key_here.is_none(),
+                host_key: host_key_here.clone(),
             });
             let has_child = |d: &&DeviceRecord| {
                 d.platform == DevicePlatform::Linux
@@ -1894,7 +1942,10 @@ impl DaemonState {
             let paired = devices.iter().filter(has_child).map(|d| {
                 let host = d.ssh_host.clone().or_else(|| d.lan_ip.clone());
                 let needs = d.remote_needs.clone().or_else(|| d.gliff_ready.then(Vec::new));
+                let behind = d.remote_host_key.is_none() || newest_key.is_some_and(|t| d.last_seen <= t);
                 RemoteComputer {
+                    getting_ready: enabled && d.remote_needs.is_some() && behind,
+                    host_key: d.remote_host_key.clone(),
                     device_name: d.device_name.clone(),
                     problem: remote_problem(&d.device_name, host.as_deref(), needs.as_deref()),
                     host,
@@ -1914,7 +1965,7 @@ impl DaemonState {
         let children = rows
             .into_iter()
             .map(|(c, enabled)| RemoteChildAccess {
-                computers: Some(computers(&c)),
+                computers: Some(computers(&c, enabled)),
                 active_session: active_map.get(&c.uid).and_then(|v| v.last().cloned()).or_else(|| viewed_elsewhere(&c)),
                 username: c.username,
                 display_name: c.display_name,
@@ -5092,6 +5143,8 @@ impl DaemonState {
                     "guardian_token_revoked",
                     &format!("revoked Guardian API token '{label}' ({clean})"),
                 );
+                drop(store);
+                self.sync_remote_authorized_keys(); // The computer's key for viewing screens went with it.
                 Response::ok(ResponseData::GuardianTokenRevoked {
                     token_id: clean.to_string(),
                 })

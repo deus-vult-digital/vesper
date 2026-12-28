@@ -1,9 +1,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use vesper_common::protocol::{RemoteKey, RemoteNeed};
+use vesper_common::protocol::{REMOTE_SSH_PORT, RemoteKey, RemoteNeed};
 
 use crate::apps::ProcessProvider;
 
@@ -35,20 +35,131 @@ pub struct RemoteEnvProbe {
 }
 
 impl RemoteEnvProbe {
-    /// What is missing here before a parent can connect to `host`. Tailscale lets its own traffic past the
-    /// firewall, so the firewall only matters when `host` is the home network address.
-    pub fn needs(&self, host: Option<&str>, lan_ip: Option<&str>) -> Vec<RemoteNeed> {
+    /// What is missing here before a parent can connect to `host`. `service` says whether the screen service should
+    /// run now, and whether it does. Tailscale lets its own traffic past the firewall, so the firewall only matters
+    /// when `host` is the home network address.
+    pub fn needs(&self, host: Option<&str>, lan_ip: Option<&str>, service: (bool, bool)) -> Vec<RemoteNeed> {
         let at_home = host.is_none() || host == lan_ip;
+        let (wanted, runs) = service;
         [
             (!self.gliff_server_installed, RemoteNeed::GliffServer),
-            (!self.sshd_active, RemoteNeed::Sshd),
-            (!self.sshd_config_installed, RemoteNeed::SshdConfig),
-            (at_home && crate::firewall::blocks_ssh(&lan_ip.map(ToOwned::to_owned).into_iter().collect::<Vec<_>>()), RemoteNeed::Firewall),
+            (sshd_path().is_none() || (wanted && !runs), RemoteNeed::Sshd),
+            (wanted && at_home && crate::firewall::blocks_screen(&lan_ip.map(ToOwned::to_owned).into_iter().collect::<Vec<_>>()), RemoteNeed::Firewall),
         ]
         .into_iter()
         .filter_map(|(missing, need)| missing.then_some(need))
         .collect()
     }
+
+    /// Whether a parent whose Hub is older than the screen service can connect through this computer's own SSH.
+    pub fn ready_for_older_hubs(&self, host: Option<&str>, lan_ip: Option<&str>) -> bool {
+        let at_home = host.is_none() || host == lan_ip;
+        self.gliff_server_installed && self.sshd_active && self.sshd_config_installed
+            && !(at_home && crate::firewall::blocks_ssh(&lan_ip.map(ToOwned::to_owned).into_iter().collect::<Vec<_>>()))
+    }
+}
+
+/// Vesper's own screen service: an `sshd` that only parents' keys open, only for children with Remote Screen Assist
+/// on, and only to run the assist helper. The computer's own SSH stays as it is.
+const SCREEN_UNIT: &str = "vesper-remote.service";
+
+fn sshd_path() -> Option<PathBuf> {
+    ["/usr/bin", "/usr/sbin", "/usr/local/sbin", "/run/current-system/sw/bin"].iter().map(|d| Path::new(d).join("sshd")).find(|p| p.is_file())
+}
+
+/// Without PAM, a parent's view is not a sign-in of the child: it uses none of their time and works at bedtime.
+fn screen_config(dir: &Path, keys_dir: &Path, helper: &str, children: &[String]) -> String {
+    format!(
+        "# Written by vesperd for Remote Screen Assist. Changes here are overwritten.\n\
+         Port {REMOTE_SSH_PORT}\nAddressFamily inet\nPidFile none\nHostKey {key}\n\
+         AuthorizedKeysFile {keys}/%u\nAuthenticationMethods publickey\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+         AllowUsers {children}\nPermitRootLogin no\nStrictModes yes\nUsePAM no\n\
+         ForceCommand {helper} --from-key\nExposeAuthInfo yes\n\
+         PermitTTY no\nDisableForwarding yes\nPermitUserEnvironment no\nPermitUserRC no\n\
+         MaxAuthTries 3\nLoginGraceTime 20\nMaxStartups 4:50:10\nMaxSessions 1\nClientAliveInterval 10\nClientAliveCountMax 3\n",
+        key = dir.join("host_key").display(),
+        keys = keys_dir.display(),
+        children = children.join(" "),
+    )
+}
+
+/// Starts, updates or stops the screen service so that it lets in exactly `children`. Safe to repeat.
+pub fn sync_screen_service(dir: &Path, keys_dir: &Path, helper: &str, children: &[String]) -> Result<(), String> {
+    let config = dir.join("sshd_config");
+    let children: Vec<String> = children.iter().filter(|c| is_safe_username(c)).cloned().collect();
+    if children.is_empty() {
+        if config.exists() {
+            // Stopping it closes open views too.
+            run("systemctl", &["stop", SCREEN_UNIT])?;
+            fs::remove_file(&config).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let sshd = sshd_path().ok_or("OpenSSH is not installed")?;
+    fs::create_dir_all(dir).and_then(|()| fs::set_permissions(dir, fs::Permissions::from_mode(0o700))).map_err(|e| e.to_string())?;
+    let key = dir.join("host_key");
+    if !key.is_file() {
+        run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-C", "vesper", "-f", &key.display().to_string()])?;
+    }
+    let wanted = screen_config(dir, keys_dir, helper, &children);
+    let changed = fs::read_to_string(&config).unwrap_or_default() != wanted;
+    if changed {
+        fs::write(&config, wanted).map_err(|e| e.to_string())?;
+    }
+    if screen_service_runs() {
+        // It reads the new list of children, and views that are open stay open.
+        return if changed { run("systemctl", &["kill", "--signal=HUP", "--kill-whom=main", SCREEN_UNIT]) } else { Ok(()) };
+    }
+    let _ = run("systemctl", &["stop", SCREEN_UNIT]);
+    run("systemd-run", &[
+        "--quiet", "--collect", &format!("--unit={SCREEN_UNIT}"), "--description=Vesper Remote Screen Assist",
+        "--property=BindsTo=vesperd.service", "--property=After=vesperd.service", "--property=Restart=on-failure",
+        // Debian's sshd needs this folder, which its own SSH service shares.
+        "--property=RuntimeDirectory=sshd", "--property=RuntimeDirectoryMode=0755", "--property=RuntimeDirectoryPreserve=yes",
+        &sshd.display().to_string(), "-D", "-e", "-f", &config.display().to_string(),
+    ])?;
+    // The firewall opens and the Hub hears of it only once the port is held.
+    for _ in 0..30 {
+        if screen_service_runs() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(format!("{SCREEN_UNIT} did not open port {REMOTE_SSH_PORT}"))
+}
+
+/// The screen service's public key, if the service runs.
+pub fn screen_host_key(dir: &Path) -> Option<String> {
+    if !dir.join("sshd_config").exists() || !screen_service_runs() {
+        return None;
+    }
+    validate_ssh_public_key(&fs::read_to_string(dir.join("host_key.pub")).ok()?).ok()
+}
+
+/// Whether the service's own process holds the port, and not some other program.
+fn screen_service_runs() -> bool {
+    let Ok(out) = Command::new("systemctl").args(["show", "--property=MainPID", "--value", SCREEN_UNIT]).output() else { return false };
+    let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if pid.is_empty() || pid == "0" {
+        return false;
+    }
+    let sockets = listening_sockets(&fs::read_to_string("/proc/net/tcp").unwrap_or_default(), REMOTE_SSH_PORT);
+    let Ok(files) = fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
+    files.flatten().filter_map(|f| fs::read_link(f.path()).ok()).any(|l| sockets.iter().any(|s| l == Path::new(s)))
+}
+
+/// `/proc/net/tcp` rows look like `0: 00000000:0336 00000000:0000 0A … uid timeout inode`.
+fn listening_sockets(table: &str, port: u16) -> Vec<String> {
+    let port = format!(":{port:04X}");
+    table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| f.len() > 9 && f[1].ends_with(&port) && f[3] == "0A")
+        .map(|f| format!("socket:[{}]", f[9]))
+        .collect()
+}
+
+fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(program).args(args).output().map_err(|e| format!("could not run {program}: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
 /// Why a parent can't see a screen on this computer, for them to read. `needs` is `None` from versions that
@@ -61,9 +172,8 @@ pub fn remote_problem(name: &str, host: Option<&str>, needs: Option<&[RemoteNeed
         .iter()
         .map(|n| match n {
             RemoteNeed::GliffServer => "Gliff isn't installed",
-            RemoteNeed::Sshd => "SSH is off",
-            RemoteNeed::SshdConfig => "Vesper's SSH settings are missing",
-            RemoteNeed::Firewall => "its firewall keeps SSH out",
+            RemoteNeed::Sshd => "OpenSSH isn't installed or didn't start",
+            RemoteNeed::Firewall => "its firewall keeps parents out",
             RemoteNeed::Other => "it needs something this Hub is too old to name",
         })
         .chain(host.is_none().then_some("it has no network address"))
@@ -333,6 +443,20 @@ mod tests {
         assert_eq!(sync(false, &keys), ["alex"]);
         assert!(!dir.path().join("alex").exists());
         assert!(sync(false, &keys).is_empty());
+    }
+
+    #[test]
+    fn the_screen_service_lets_in_only_children_with_assist_on() {
+        let config = screen_config(Path::new("/var/lib/vesper/remote"), Path::new("/etc/vesper/authorized_keys"), "/usr/bin/vesper-remote-gliff", &["alex".into(), "maya".into()]);
+        for line in ["Port 822", "AllowUsers alex maya", "ForceCommand /usr/bin/vesper-remote-gliff --from-key", "UsePAM no", "PermitRootLogin no", "DisableForwarding yes", "StrictModes yes", "PasswordAuthentication no"] {
+            assert!(config.lines().any(|l| l == line), "{line}\n{config}");
+        }
+        assert!(!config.contains("Subsystem"));
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 00000000:0336 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4711 1 0\n\
+            1: 0100007F:0336 0100007F:D2F0 01 00000000:00000000 00:00000000 00000000     0        0 4712 1 0\n\
+            2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4713 1 0\n";
+        assert_eq!(listening_sockets(table, 822), ["socket:[4711]"]);
     }
 
     #[test]

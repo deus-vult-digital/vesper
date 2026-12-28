@@ -172,6 +172,7 @@ pub fn handle_hub_heartbeat(
         local_users_opt,
         req.gliff_ready,
         req.remote_needs.as_deref(),
+        req.remote_host_key.as_deref().and_then(|k| crate::remote::validate_ssh_public_key(k).ok()).as_deref(),
         apps_opt,
     );
 
@@ -946,7 +947,10 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();
     let local_users = discover_spoke_accounts(&HashSet::new());
-    let remote_needs = probe_remote_environment().needs(ssh_host.as_deref(), lan_ip.as_deref());
+    let env = probe_remote_environment();
+    let gliff_ready = env.ready_for_older_hubs(ssh_host.as_deref(), lan_ip.as_deref());
+    let remote_host_key = state.screen_host_key();
+    let remote_needs = env.needs(ssh_host.as_deref(), lan_ip.as_deref(), (state.screen_service_wanted(), remote_host_key.is_some()));
     let installed_apps = state.cached_local_installed_apps();
 
     SyncHeartbeatRequest {
@@ -962,8 +966,9 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         lan_ip,
         active_users,
         local_users,
-        gliff_ready: remote_needs.is_empty(),
+        gliff_ready,
         remote_needs: Some(remote_needs),
+        remote_host_key,
         installed_apps,
         bank_redemptions,
         app_usage_today,

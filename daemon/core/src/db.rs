@@ -376,6 +376,8 @@ impl Store {
             ("sync_devices", "local_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "gliff_ready", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "remote_needs_json", "TEXT"),
+            ("sync_devices", "remote_host_key", "TEXT"),
+            ("remote_keys", "token_id", "TEXT"),
             ("sync_devices", "installed_apps_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "refused_at", "TEXT"),
             ("sync_devices", "refused_reason", "TEXT"),
@@ -1392,6 +1394,7 @@ impl Store {
         local_users: Option<&[CandidateAccount]>,
         gliff_ready: bool,
         remote_needs: Option<&[RemoteNeed]>,
+        remote_host_key: Option<&str>,
         installed_apps: Option<&[InstalledApp]>,
     ) -> DbResult<()> {
         let users_json = serde_json::to_string(active_users)?;
@@ -1399,8 +1402,8 @@ impl Store {
         let needs_json = remote_needs.map(serde_json::to_string).transpose()?;
         let apps_json = installed_apps.map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, local_users_json = COALESCE(?5, local_users_json), gliff_ready = ?6, installed_apps_json = COALESCE(?7, installed_apps_json), remote_needs_json = ?8 WHERE device_id = ?1",
-            params![device_id, ssh_host, lan_ip, users_json, local_users_json, i64::from(gliff_ready), apps_json, needs_json],
+            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, local_users_json = COALESCE(?5, local_users_json), gliff_ready = ?6, installed_apps_json = COALESCE(?7, installed_apps_json), remote_needs_json = ?8, remote_host_key = ?9 WHERE device_id = ?1",
+            params![device_id, ssh_host, lan_ip, users_json, local_users_json, i64::from(gliff_ready), apps_json, needs_json, remote_host_key],
         )?;
         Ok(())
     }
@@ -1453,7 +1456,7 @@ impl Store {
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason, login_gate, remote_needs_json
+                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1473,6 +1476,7 @@ impl Store {
                     local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     gliff_ready: r.get::<_, i64>(10)? != 0,
                     remote_needs: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()),
+                    remote_host_key: r.get(15)?,
                     // A refused computer retries every sync, so an older refusal means it stopped.
                     refused_at: r.get::<_, Option<String>>(11)?.map(|s| parse_dt(&s)).filter(|t| now - *t < chrono::Duration::days(1)),
                     refused_reason: r.get(12)?,
@@ -1953,6 +1957,12 @@ impl Store {
         }
         self.conn.execute("INSERT INTO remote_keys (id, label, public_key, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, label, public_key, now.to_rfc3339()])?;
         Ok(RemoteKey { id, label: label.to_string(), public_key: public_key.to_string(), created_at: now })
+    }
+
+    /// Notes which parent's computer added a key, so that signing it out removes the key as well.
+    pub fn link_remote_key(&self, key_id: &str, token_id: &str) -> DbResult<()> {
+        self.conn.execute("UPDATE remote_keys SET token_id = ?2 WHERE id = ?1", params![key_id, token_id])?;
+        Ok(())
     }
 
     pub fn remove_remote_key(&self, key_id: &str) -> DbResult<String> {
@@ -2507,6 +2517,7 @@ impl Store {
     }
 
     pub fn revoke_guardian_token(&self, token_id: &str) -> DbResult<Option<String>> {
+        self.conn.execute("DELETE FROM remote_keys WHERE token_id = ?1", params![token_id])?;
         self.query_opt("DELETE FROM guardian_tokens WHERE id = ?1 RETURNING label", params![token_id], |r| r.get(0))
     }
 

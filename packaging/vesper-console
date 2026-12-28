@@ -22,6 +22,15 @@ tray_version() {
 
 # The Guardian Console's "Update Now" for this PC opens vesper://update. A web page can only
 # ask: the link carries no options, and vesper-self-update decides who may update.
+# "View Screen" opens vesper://view/<child>. Any page can open that too, so it only names a child:
+# --ask gets the computer from the Hub, and asks the parent before it does anything.
+if [[ "${1:-}" =~ ^vesper://view/([A-Za-z0-9_][A-Za-z0-9_-]{0,63})/?$ ]]; then
+  if ! result="$(vesperctl remote view "${BASH_REMATCH[1]}" --ask 2>&1)"; then
+    notify_err "${result##*$'\n'}"
+    exit 1
+  fi
+  exit 0
+fi
 if [[ "${1:-}" == vesper:* ]]; then
   if [[ "${1%/}" != "vesper://update" ]]; then
     notify_err "Unknown Vesper link."

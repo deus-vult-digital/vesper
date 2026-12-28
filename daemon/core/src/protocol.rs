@@ -376,6 +376,9 @@ pub struct DeviceRecord {
     pub gliff_ready: bool,
     /// What Remote Screen Assist still needs there. `None` from versions that report only `gliff_ready`.
     pub remote_needs: Option<Vec<RemoteNeed>>,
+    /// The public key of Vesper's screen service, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host_key: Option<String>,
     /// The device syncs with its own key rather than the household's shared one.
     #[serde(default)]
     pub own_key: bool,
@@ -752,6 +755,9 @@ pub struct SyncHeartbeatRequest {
     #[serde(default)]
     pub gliff_ready: bool,
     pub remote_needs: Option<Vec<RemoteNeed>>,
+    /// The public key of Vesper's screen service, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host_key: Option<String>,
     #[serde(default)]
     pub installed_apps: Vec<InstalledApp>,
     #[serde(default)]
@@ -1003,14 +1009,17 @@ impl RemoteChildAccess {
     }
 }
 
+/// Where Vesper's own screen service listens. A child's program can't take a port below 1024.
+pub const REMOTE_SSH_PORT: u16 = 822;
+
 /// Something a computer still needs before a parent can see a child's screen on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteNeed {
     GliffServer,
+    /// OpenSSH isn't installed, or Vesper's screen service didn't start.
     Sshd,
-    SshdConfig,
-    /// The computer's firewall keeps SSH out, and it has no Tailscale to come in through.
+    /// The computer's firewall keeps parents out, and it has no Tailscale to come in through.
     Firewall,
     /// Reported by a newer version.
     #[serde(other)]
@@ -1026,6 +1035,13 @@ pub struct RemoteComputer {
     pub in_use: bool,
     /// Why a parent can't see a screen there, for them to read. `None` if it is ready.
     pub problem: Option<String>,
+    /// The key that Vesper's screen service there proves itself with. `None` from versions that use the computer's
+    /// own SSH, and until the service runs.
+    #[serde(default)]
+    pub host_key: Option<String>,
+    /// It hasn't fetched the newest key or started its screen service yet, which takes until its next sync.
+    #[serde(default)]
+    pub getting_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

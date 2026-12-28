@@ -7,10 +7,12 @@ use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use vesper_common::discovery::DISCOVERY_UDP_PORT;
+use vesper_common::protocol::REMOTE_SSH_PORT;
 
 /// Private home networks. A rule never opens the Hub to any other address.
 const HOME_NETWORKS: [&str; 3] = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"];
 const TAG: &str = "Vesper Home Wi-Fi";
+const SCREEN_TAG: &str = "Vesper Screen Assist";
 const RULES: &str = "/etc/ufw/user.rules";
 
 /// What one rule lets in: a home network, to one port.
@@ -31,6 +33,37 @@ pub fn blocks_home_wifi(port: u16, addresses: &[String]) -> bool {
 /// Whether the firewall keeps other computers at home from reaching this one over SSH.
 pub fn blocks_ssh(addresses: &[String]) -> bool {
     is_on() && !lets_in_each(&read(RULES), &[("tcp", 22)], addresses)
+}
+
+/// Whether the firewall keeps parents' computers at home from Vesper's screen service.
+pub fn blocks_screen(addresses: &[String]) -> bool {
+    is_on() && !lets_in_each(&read(RULES), &[("tcp", REMOTE_SSH_PORT)], addresses)
+}
+
+/// Lets home networks reach Vesper's screen service, or removes the rules for it. Safe to repeat, which also finishes
+/// a change that was interrupted. Returns how many rules changed.
+pub fn set_screen(open: bool, addresses: &[String]) -> Result<usize, String> {
+    let rules = read(RULES);
+    if !open {
+        return change(screen_openings().filter(|o| find(&rules, *o).is_some_and(|r| is_tagged(r, SCREEN_TAG))), &["delete"], &[]);
+    }
+    if !is_on() {
+        return Ok(0);
+    }
+    change(missing_screen(&rules, addresses).into_iter(), &[], &["comment", SCREEN_TAG])
+}
+
+fn screen_openings() -> impl Iterator<Item = Opening> {
+    HOME_NETWORKS.into_iter().map(|net| (net, "tcp", REMOTE_SSH_PORT))
+}
+
+/// As `missing`: none if a parent's own rules already let home networks in, and never one that a parent blocked.
+fn missing_screen(rules: &str, addresses: &[String]) -> Vec<Opening> {
+    let any_ours = screen_openings().any(|o| find(rules, o).is_some_and(|r| is_tagged(r, SCREEN_TAG)));
+    if lets_in_each(rules, &[("tcp", REMOTE_SSH_PORT)], addresses) && !any_ours {
+        return Vec::new();
+    }
+    screen_openings().filter(|o| find_any(rules, *o).is_none()).collect()
 }
 
 /// Adds the rules that are missing. Returns how many.
@@ -112,7 +145,8 @@ fn change(openings: impl Iterator<Item = Opening>, before: &[&str], after: &[&st
         }
         .map_err(|e| format!("could not run ufw: {e}"))?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if said.is_empty() { "ufw took too long".to_string() } else { said });
         }
         done += 1;
     }
@@ -136,7 +170,11 @@ fn find(rules: &str, opening: Opening) -> Option<Vec<&str>> {
 }
 
 fn is_ours(rule: Vec<&str>) -> bool {
-    let tag: String = TAG.bytes().map(|b| format!("{b:02x}")).collect();
+    is_tagged(rule, TAG)
+}
+
+fn is_tagged(rule: Vec<&str>, tag: &str) -> bool {
+    let tag: String = tag.bytes().map(|b| format!("{b:02x}")).collect();
     rule.last().is_some_and(|f| f.strip_prefix("comment=") == Some(&tag))
 }
 
@@ -213,6 +251,20 @@ mod tests {
         }
         let everywhere = rule("deny tcp 8480 0.0.0.0/0 any 0.0.0.0/0 in");
         assert!(!lets_in(&(everywhere + &ours(&all)), 8480, &[]), "a parent's block is still reported");
+    }
+
+    #[test]
+    fn opens_the_screen_port_to_homes_only_and_respects_a_parents_block() {
+        let all: Vec<_> = screen_openings().collect();
+        let tag: String = SCREEN_TAG.bytes().map(|b| format!("{b:02x}")).collect();
+        let ours = |o: &[Opening]| o.iter().map(|(net, proto, port)| rule(&format!("allow {proto} {port} 0.0.0.0/0 any {net} in comment={tag}"))).collect::<String>();
+        assert_eq!(missing_screen("", &[]), all);
+        assert_eq!(missing_screen(&ours(&all), &[]), []);
+        assert_eq!(missing_screen(&ours(&all[1..]), &[]), all[..1], "stopped while adding");
+        let denied = rule("deny tcp 822 0.0.0.0/0 any 192.168.0.0/16 in");
+        assert_eq!(missing_screen(&denied, &[]), all[1..]);
+        assert_eq!(missing_screen(&rule("allow tcp 822 0.0.0.0/0 any 0.0.0.0/0 in"), &[]), [], "a parent's own rule is enough");
+        assert!(!unfinished(&ours(&all), Some(8480)) && super::ours(&ours(&all)).is_empty(), "Home Wi-Fi leaves these alone");
     }
 
     #[test]

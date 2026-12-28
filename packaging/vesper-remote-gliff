@@ -14,6 +14,13 @@ while [[ $# -gt 0 ]]; do
       LABEL="${2:-Guardian}"
       shift 2
       ;;
+    --from-key)
+      # Vesper's screen service runs this for every key and says which one it was. The parent's name is with the key.
+      read -r _ key_type key _ <"${SSH_USER_AUTH:-/dev/null}" || true
+      LABEL="$(awk -v key="$key_type $key" 'length(key) > 40 && substr($0, length($0) - length(key) + 1) == key { split($0, part, "\047"); print part[2]; exit }' "/etc/vesper/authorized_keys/$(id -un)")"
+      LABEL="${LABEL:-Guardian}"
+      shift
+      ;;
     *)
       shift
       ;;
@@ -35,13 +42,6 @@ if [[ -n "$PEER" ]]; then
   SESSION_ARGS+=(--peer "$PEER")
 fi
 
-# Verify with vesperd that remote assist is currently enabled for this child UID,
-# record audit start, and show "<Guardian> is viewing" on the child's Omarchy bar.
-if ! vesperctl remote session-start "${SESSION_ARGS[@]}" </dev/null >/dev/null; then
-  echo "vesper-remote-gliff: remote screen assist is disabled or unauthorized for this account." >&2
-  exit 1
-fi
-
 CHILD_PID=""
 cleanup() {
   if [[ -n "$CHILD_PID" ]]; then
@@ -60,6 +60,14 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Verify with vesperd that remote assist is currently enabled for this child UID,
+# record audit start, and show "<Guardian> is viewing" on the child's Omarchy bar.
+if ! vesperctl remote session-start "${SESSION_ARGS[@]}" </dev/null >/dev/null; then
+  echo "vesper-remote-gliff: remote screen assist is disabled or unauthorized for this account." >&2
+  trap - EXIT
+  exit 1
+fi
 
 # Discover the child's active Hyprland Wayland session if not already exported.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"

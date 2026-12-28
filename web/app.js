@@ -406,11 +406,15 @@
 
   function remoteAccess(username) { return (state.overview.remote?.children || []).find((c) => c.username === username); }
 
-  function canView(pc) { return !pc.problem && (state.overview.remote?.keys || []).length > 0; }
+  // Gliff needs a computer, and a page can't tell whether this one has it.
+  const onTouchDevice = () => window.matchMedia("(pointer: coarse)").matches;
 
-  function copyViewBtn(label, cls, username, pc) {
-    const cmd = `gliff ${username}@${pc.host}`;
-    return btn(label, cls, () => copyText(cmd, `Copied: ${cmd}`), { title: `Copy ${cmd}` });
+  // vesper-console opens the link. It asks first, because any page could open it.
+  function viewBtn(label, cls, username) {
+    return btn(label, cls, () => {
+      showToast(`Choose View in the notification. If none appears, run: vesperctl remote view ${username}`);
+      window.location.href = `vesper://view/${username}`;
+    }, { title: `See and control ${username}'s screen` });
   }
 
   async function api(method, path, body) {
@@ -1623,9 +1627,9 @@
                 btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
                   () => act("POST", `/api/kids/${uEnc}/holiday`, { enabled: !st.holiday_today }, !st.holiday_today ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`),
                   { title: "Use weekend schedule for today only" }),
-                st.remote_enabled && remotePc ? (canView(remotePc)
-                  ? copyViewBtn(activeRemote ? "Viewing" : "Gliff Assist", activeRemote ? "hot sm" : "sm", child.username, remotePc)
-                  : btn("Set Up Gliff Assist", "sm", () => navigate("settings/gliff"), { title: remotePc.problem || "Add your SSH key first" })) : null
+                st.remote_enabled && remotePc ? (remotePc.problem
+                  ? btn("Set Up Screen Assist", "sm", () => navigate("settings/gliff"), { title: remotePc.problem })
+                  : onTouchDevice() ? null : viewBtn(activeRemote ? "Viewing" : "View Screen", activeRemote ? "hot sm" : "sm", child.username)) : null
               )
             )
           : null,
@@ -3784,14 +3788,14 @@
 
     // 5. Collapsible: Remote Screen Assist (Gliff)
     const remote = state.overview.remote || { keys: [], children: [] };
-    const keyCount = (remote.keys || []).length;
+    const keyCount = (remote.keys || []).length, onFor = (remote.children || []).filter((c) => c.enabled).length;
     const keyLabel = el("input", { type: "text", maxlength: "48", placeholder: "Guardian name (e.g. Dad)", required: "true" });
     const keyPub = el("input", { type: "text", class: "mono", placeholder: "ssh-ed25519 AAAA... guardian@laptop", required: "true" });
     out.push(collapsibleCard("gliff", "05 · Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
-      makePill(keyCount ? "ok" : "warn", keyCount ? `${keyCount} Key${keyCount === 1 ? "" : "s"}` : "Needs Your Key"),
+      makePill(onFor ? "ok" : "", onFor ? `On For ${onFor}` : "Off"),
       false,
-      el("div", { class: "kid-sub mb-12" }, "See and control a child's screen from a computer that has Gliff, which Omarchy includes. Click Copy Command while the child is using their computer, and paste it into a terminal on yours. Their bar shows that you are viewing."
-        + (keyCount ? "" : " Add your SSH key below first.")),
+      el("div", { class: "kid-sub mb-12" }, "See and control a child's screen from a computer that has Vesper and Gliff, which Omarchy includes. Click View Screen while the child is using their computer. Their bar shows that you are viewing. Vesper asks you first, and shares your clipboard only if you choose that."
+        + (onTouchDevice() ? " Phones and tablets can't view." : "")),
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Child Remote Access"),
       ...((remote.children || []).length === 0 ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
         : remote.children.map((rk) => {
@@ -3803,7 +3807,7 @@
                 ...pcs.map((pc) => el("div", { class: "kid-sub", style: pc.problem ? "color:var(--warn);" : "" },
                   pc.problem || `${pc.device_name}: ${pc.in_use ? "in use now" : pc.online ? "ready, not in use" : "offline"}`))),
               el("div", { class: "btn-row gap-6" },
-                rk.enabled && pcNow && canView(pcNow) ? copyViewBtn("Copy Command", "hot sm", rk.username, pcNow) : null,
+                ...(rk.enabled && pcNow && !pcNow.problem && !onTouchDevice() ? [viewBtn("View Screen", "hot sm", rk.username)] : []),
                 pcs.length === 0 && !rk.enabled ? null : btn(rk.enabled ? "Disable" : "Enable", rk.enabled ? "danger sm" : "ok sm", () =>
                   act("POST", `/api/kids/${enc(rk.username)}/remote`, { enabled: !rk.enabled }, `${!rk.enabled ? "Enabled" : "Disabled"} Gliff screen assist for ${rk.display_name}`))
               )
@@ -3811,7 +3815,7 @@
           })),
       el("div", { class: "divider" },
         el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Authorized Guardian SSH Keys (${keyCount})`),
-        ...(keyCount === 0 ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet.")]
+        ...(keyCount === 0 ? [el("div", { class: "empty" }, "None yet. A parent's computer adds its own the first time it views a screen.")]
           : remote.keys.map((k) => el("div", { class: "list-row" },
               el("div", null, el("div", { class: "row-title" }, k.label),
                 el("div", { class: "kid-sub mono" }, k.public_key.length > 56 ? `${k.public_key.slice(0, 32)}…${k.public_key.slice(-18)}` : k.public_key)),

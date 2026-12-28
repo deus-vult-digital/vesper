@@ -1511,12 +1511,12 @@ async function main() {
       assert.deepEqual(await submit(scope, confirm), [request]);
     }
 
-    // Remote Screen Assist offers the command only for the computer a child is using, if it can share its screen.
+    // Remote Screen Assist offers a view only for the computer a child is using, if it can share its screen.
     await cdp.eval(`window.location.hash = '#settings/gliff'`);
     await cdp.waitFor(() => document.getElementById('sec-settings-gliff')?.textContent.includes('Alex'));
-    const assist = await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-gliff .list-row')).slice(0, 3).map((r) => [r.textContent, r.querySelector('button[title^="Copy gliff"]')?.title])`);
-    assert.equal(assist[0][1], 'Copy gliff alex@alex-laptop.family.ts.net');
-    assert.ok(assist[1][0].includes('SSH is off') && !assist[1][1], 'a computer that lacks something says what, and offers no command');
+    const assist = await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-gliff .list-row')).slice(0, 3).map((r) => [r.textContent, Array.from(r.querySelectorAll('button')).map((b) => b.textContent).filter((t) => t.startsWith('View'))])`);
+    assert.deepEqual(assist[0][1], ['View Screen']);
+    assert.ok(assist[1][0].includes('SSH is off') && assist[1][1].length === 0, 'a computer that lacks something says what, and offers no view');
     assert.ok(assist[2][0].includes("Tablets can't share their screen") && !assist[2][0].includes('Enable'));
     await cdp.eval(`window.location.hash = '#overview'`);
     await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
@@ -1525,9 +1525,9 @@ async function main() {
       const more = () => Array.from(card().querySelectorAll('button')).find((b) => b.textContent.startsWith('More'));
       if (!Array.from(card().querySelectorAll('button')).some((b) => b.textContent.startsWith('No School'))) more().click();
       await new Promise((r) => setTimeout(r, 50));
-      return Array.from(card().querySelectorAll('button')).find((b) => b.textContent.includes('Gliff Assist'))?.textContent || null;
+      return Array.from(card().querySelectorAll('button')).find((b) => /View Screen|Screen Assist/.test(b.textContent))?.textContent || null;
     })()`);
-    assert.deepEqual([await assistOn('Alex'), await assistOn('Maya'), await assistOn('Leo')], ['Gliff Assist', 'Set Up Gliff Assist', null]);
+    assert.deepEqual([await assistOn('Alex'), await assistOn('Maya'), await assistOn('Leo')], ['View Screen', 'Set Up Screen Assist', null]);
 
     // Sign Out closes the live stream, and signing in opens one again.
     await cdp.eval(`window.location.hash = '#settings/access'`);

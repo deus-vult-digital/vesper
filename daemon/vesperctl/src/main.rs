@@ -17,7 +17,7 @@ use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
-    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, Request, RequestBlockReason, RequestEligibility,
+    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
@@ -250,7 +250,16 @@ enum RemoteCliAction {
     Key { #[command(subcommand)] action: RemoteKeyAction },
     Enable { username: String },
     Disable { username: String },
-    View { target: String, #[arg(long)] host: Option<String>, #[arg(long)] video: Option<String> },
+    /// See and control a child's screen. Needs Gliff on this computer.
+    View {
+        target: String,
+        #[arg(long)] host: Option<String>,
+        #[arg(long)] video: Option<String>,
+        /// Share this computer's clipboard with the child's, for this view only.
+        #[arg(long)] clipboard: bool,
+        /// Ask in a notification first, and whether to share the clipboard. For links, which any web page can open.
+        #[arg(long, hide = true, conflicts_with_all = ["host", "video", "clipboard"])] ask: bool,
+    },
     #[command(hide = true)]
     SessionStart { #[arg(long)] guardian: String, #[arg(long)] peer: Option<String> },
     #[command(hide = true)]
@@ -718,8 +727,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Doctor => return run_doctor(&transport, cli.json).await,
         Commands::Tailscale { action } => return run_tailscale(action, cli.json),
         Commands::Watch => return run_watch(&transport).await,
-        Commands::Remote { action: RemoteCliAction::View { target, host, video } } => {
-            return run_remote_view(&transport, &target, host.as_deref(), video.as_deref()).await;
+        Commands::Remote { action: RemoteCliAction::View { target, host, video, clipboard, ask } } => {
+            return run_remote_view(&transport, &target, host.as_deref(), video.as_deref(), clipboard, ask).await;
         }
         Commands::Setup { action: SetupCliAction::Pam { enable, disable, for_switch } } => {
             if !enable && !disable { return Err("specify either --enable or --disable".to_string()); }
@@ -1033,24 +1042,119 @@ fn resolve_ssh_key_input(raw: Option<String>) -> Result<String, String> {
         .ok_or_else(|| "no SSH public key provided".to_string())
 }
 
-async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>, video: Option<&str>) -> Result<(), String> {
-    let ssh_target = if target.contains('@') {
+async fn remote_access(transport: &Transport, child: &str) -> Result<(RemoteChildAccess, Vec<RemoteKey>), String> {
+    let status = match send_request(transport, &Request::GetRemoteStatus).await? {
+        Response::Ok { data: ResponseData::RemoteStatus(r) } => r,
+        Response::Error { message, .. } => return Err(message),
+        _ => return Err("unexpected reply from vesperd".to_string()),
+    };
+    let access = status.children.into_iter().find(|c| c.username == child).ok_or_else(|| format!("{child} isn't a child in Vesper"))?;
+    Ok((access, status.keys))
+}
+
+/// This computer's own key for viewing screens, made the first time.
+fn screen_key(dir: &Path) -> Result<String, String> {
+    let key = dir.join("screen_key");
+    if !key.is_file() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "vesper", "-f"]).arg(&key).status()
+            .map_err(|e| format!("could not run ssh-keygen ({e}). Install OpenSSH."))?;
+        if !made.success() { return Err("could not make a key for viewing screens".to_string()); }
+    }
+    let public = std::fs::read_to_string(dir.join("screen_key.pub")).map_err(|e| format!("could not read this computer's key: {e}"))?;
+    Ok(public.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+}
+
+/// Asks the parent outside the browser. Returns whether to share the clipboard too.
+fn ask_to_view(child: &str, device: &str) -> Result<bool, String> {
+    // The names go in the title, which unlike the text can't hold markup.
+    // No time limit: Omarchy keeps the card after its sender gives up, with buttons that do nothing.
+    let answer = Command::new("notify-send").args(["-a", "Vesper", "-u", "critical", "-A", "view=View", "-A", "clipboard=View and Share Clipboard", "--"])
+        .arg(format!("View {child}'s screen on {device}?"))
+        .arg("Programs there can read a clipboard you share.")
+        .output().map_err(|e| format!("could not run notify-send to ask you first ({e})"))?;
+    match String::from_utf8_lossy(&answer.stdout).trim() {
+        "view" => Ok(false),
+        "clipboard" => Ok(true),
+        _ => Err(format!("{child}'s screen was not opened.")),
+    }
+}
+
+/// Gives the Hub this computer's key if it lacks it, and waits until `device`, which the child is using, has it too.
+async fn prepare_view(transport: &Transport, child: &str, device: &str, dir: &Path) -> Result<(String, String), String> {
+    let public = screen_key(dir)?;
+    let (_, keys) = remote_access(transport, child).await?;
+    if !keys.iter().any(|k| k.public_key == public) {
+        let user = std::env::var("USER").unwrap_or_default();
+        let mut label: String = user.chars().filter(char::is_ascii_alphanumeric).take(48).collect();
+        if let Some(first) = label.get_mut(..1) { first.make_ascii_uppercase(); }
+        let label = if label.is_empty() { "Parent".to_string() } else { label };
+        if let Response::Error { message, .. } = send_request(transport, &Request::AddRemoteKey { label, public_key: public }).await? {
+            return Err(message);
+        }
+    }
+    for tried in 0..45 {
+        let (access, _) = remote_access(transport, child).await?;
+        let pc = access.viewable()?;
+        if pc.device_name != device { return Err(format!("{child} has moved to {}. Try again to see it.", pc.device_name)); }
+        match (&pc.host, &pc.host_key) {
+            (Some(host), Some(key)) if !pc.getting_ready => return Ok((host.clone(), key.clone())),
+            _ if tried == 0 => eprintln!("Getting {} ready. The first time can take a minute.", pc.device_name),
+            _ => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    Err(format!("{child}'s computer didn't get ready in time. Check that it is on and connected, then try again."))
+}
+
+/// Gliff starts `ssh` by name and has no options for it. This folder comes first in its PATH, with an `ssh` that
+/// accepts only the key the Hub vouches for. The parent's own SSH settings stay out of it.
+fn write_view_ssh(dir: &Path, child: &str, host: &str, host_key: &str) -> Result<(PathBuf, String), String> {
+    let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !plain(child) || !plain(host) || dir.display().to_string().contains(['"', '\n']) {
+        return Err(format!("can't connect to {child} at {host}"));
+    }
+    let (view, name) = (dir.join("views").join(child), format!("vesper-{child}"));
+    write_private_file_atomic(&view.join("known_hosts"), format!("{name} {host_key}\n").as_bytes())?;
+    write_private_file_atomic(&view.join("config"), format!(
+        "Host {name}\n  HostName {host}\n  Port {REMOTE_SSH_PORT}\n  User {child}\n  AddressFamily inet\n  ConnectTimeout 15\n\
+         \x20 IdentityFile \"{key}\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  BatchMode yes\n  ForwardAgent no\n\
+         \x20 HostKeyAlias {name}\n  UserKnownHostsFile \"{hosts}\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n",
+        key = dir.join("screen_key").display(), hosts = view.join("known_hosts").display()).as_bytes())?;
+    let ssh = view.join("ssh");
+    write_private_file_atomic(&ssh, b"#!/bin/sh\nhere=$(dirname \"$0\")\nPATH=${PATH#*:}\nexport PATH\nexec ssh -F \"$here/config\" \"$@\"\n")?;
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
+    Ok((view, name))
+}
+
+async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>, video: Option<&str>, mut clipboard: bool, ask: bool) -> Result<(), String> {
+    let mut path = std::env::var("PATH").unwrap_or_default();
+    let ssh_target = if target.contains('@') && !ask {
         target.trim().to_string()
     } else if let Some(h) = host.filter(|h| !h.trim().is_empty()) {
         format!("{}@{}", target.trim(), h.trim())
     } else {
         let child = target.trim();
-        let access = match send_request(transport, &Request::GetRemoteStatus).await? {
-            Response::Ok { data: ResponseData::RemoteStatus(r) } => r.children.into_iter().find(|c| c.username == child),
-            Response::Error { message, .. } => return Err(message),
-            _ => return Err("unexpected reply from vesperd".to_string()),
-        }
-        .ok_or_else(|| format!("{child} isn't a child in Vesper"))?;
+        let (access, keys) = remote_access(transport, child).await?;
         if !access.enabled {
             return Err(format!("Remote Screen Assist is off for {child}. Turn it on with `vesperctl remote enable {child}`."));
         }
         let host = if access.computers.is_some() {
-            access.viewable()?.host.clone()
+            let pc = access.viewable()?;
+            if ask { clipboard = ask_to_view(&access.display_name, &pc.device_name)?; }
+            if pc.getting_ready || pc.host_key.is_some() {
+                let dir = client_config_path()?.with_file_name("screen");
+                let (host, key) = prepare_view(transport, child, &pc.device_name, &dir).await?;
+                let (view, name) = write_view_ssh(&dir, child, &host, &key)?;
+                path = format!("{}:{path}", view.display());
+                Some(name)
+            } else if keys.is_empty() {
+                return Err(format!("{} runs an older Vesper. Update it, then try again.", pc.device_name));
+            } else {
+                pc.host.clone()
+            }
+        } else if ask {
+            return Err("Your Hub runs an older Vesper. Update it, then try again.".to_string());
         } else {
             // A Hub from before it listed computers still says where the child is.
             match send_request(transport, &Request::GetStatus { username: Some(child.to_string()) }).await? {
@@ -1059,11 +1163,15 @@ async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>
             }
         };
         match host {
+            Some(h) if h == format!("vesper-{child}") => h,
             Some(h) => format!("{child}@{h}"),
             None => return Err(format!("{child} isn't using a computer now. To name one yourself, pass `--host <hostname>`.")),
         }
     };
     let mut cmd = Command::new("gliff");
+    cmd.env("PATH", path);
+    // A child's computer could read passwords from it.
+    if !clipboard { cmd.arg("--no-clipboard"); }
     if let Some(v) = video.filter(|v| !v.trim().is_empty()) { cmd.args(["--video", v.trim()]); }
     let status = cmd.arg(&ssh_target).status().map_err(|e| format!("failed to launch `gliff` ({e}). Install gliff (included with Omarchy, or https://github.com/omacom/gliff)."))?;
     if status.success() { Ok(()) } else { Err(format!("gliff exited with status {status}")) }
@@ -3186,7 +3294,7 @@ mod tests {
                             lan_ip: None,
                             active_users: vec![],
                             local_users: vec![],
-                            gliff_ready: false, remote_needs: None,
+                            gliff_ready: false, remote_needs: None, remote_host_key: None,
                             own_key: false,
                             unconfirmed_children: vec![],
                             refused_at: None,
