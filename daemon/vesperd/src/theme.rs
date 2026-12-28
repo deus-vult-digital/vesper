@@ -425,6 +425,20 @@ mod tests {
         places.iter().flat_map(|p| [(*p).clone(), mix_hex(p, &t.fg, 0.05)]).map(|p| contrast_ratio(color, &p)).fold(f64::INFINITY, f64::min)
     }
 
+    /// Not a test: tests/themes/run.sh gives the parent page the colors that vesperd makes of each theme.
+    #[test]
+    #[ignore = "needs VESPER_THEMES"]
+    fn writes_the_parent_pages_colors() {
+        let dir = PathBuf::from(std::env::var("VESPER_THEMES").unwrap());
+        let themes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+            serde_json::from_str(&fs::read_to_string(dir.join("themes.json")).unwrap()).unwrap();
+        let page: Vec<_> = themes.iter().map(|(name, colors)| {
+            let raw: String = colors.iter().map(|(key, value)| format!("{key} = \"{value}\"\n")).collect();
+            parse_omarchy_colors_toml(name, &raw)
+        }).collect();
+        fs::write(dir.join("page.json"), serde_json::to_string(&page).unwrap()).unwrap();
+    }
+
     #[test]
     fn a_named_pipe_as_theme_name_does_not_stall_vesperd() {
         let dir = tempfile::tempdir().unwrap();

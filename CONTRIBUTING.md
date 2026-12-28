@@ -39,6 +39,12 @@ bash -n packaging/install.sh packaging/vesper-console
 node --check web/app.js && node --check web/sw.js
 ```
 
+After changing a color in the tray, the lock screen or the web console, measure every text in every Omarchy theme:
+
+```bash
+tests/themes/run.sh
+```
+
 To test the Omarchy shell plugin from a local checkout:
 
 ```bash
