@@ -2,6 +2,7 @@ mod apps;
 mod firewall;
 mod hub_move;
 mod hub_receive;
+mod idle_lock;
 mod local_ai;
 mod login_gate;
 mod maint;
@@ -4321,6 +4322,79 @@ mod tests {
             elsewhere.tick(&sess2, &procs, Duration::from_secs(5), Local::now());
         }
         assert_eq!(sess2.sessions.lock().unwrap().len(), 1);
+    }
+
+    /// Vesper's lock screen can't confirm itself under Omarchy's own lock, so with nobody at the computer the child
+    /// stays signed in. The two minutes only stand still: they go on, never back, once someone is there.
+    #[test]
+    fn omarchys_own_lock_with_nobody_there_never_logs_a_child_out() {
+        const TRAY: i32 = 4242;
+        let admin = PeerIdentity::synthetic(4_000_000, "parent", true);
+        let procs = FakeProcessProvider::new(vec![]);
+        let blocked = |on_omarchys_lock: bool| {
+            let desktop = idle_lock::fake::Desktop::new();
+            if !on_omarchys_lock {
+                desktop.say(r#"{"locked": false}"#);
+            }
+            let mut state = make_state(15);
+            state.is_omarchy = true;
+            state.started_by_shell = |pid, _| pid == Some(TRAY);
+            state.tray_session = |_, _| Some("d".into());
+            state.idle_lock_places = desktop.places.clone();
+            enroll(&state, &admin, "alex", desktop.uid, "Alex");
+            set_daily_limit(&state, &admin, "alex", 60);
+            state.lock_store().record_usage(desktop.uid, Local::now().date_naive(), 60 * 60, 0).unwrap();
+            let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(desktop.uid, "alex", false) };
+            // A tray that has confirmed before, on an earlier day.
+            assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+            let sess = FakeProvider::new(vec![active_session("d", desktop.uid, "alex")]);
+            (state, sess, desktop, tray)
+        };
+        let signed_in = |state: &DaemonState, sess: &FakeProvider, desktop: &idle_lock::fake::Desktop, secs: u64| {
+            sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            state.backdate_lock_attempt(desktop.uid, Duration::from_secs(secs));
+            state.tick(sess, &procs, Duration::from_secs(secs), Local::now());
+            state.finish_idle_looks();
+            !sess.sessions.lock().unwrap().is_empty()
+        };
+
+        // Bedtime starts under Omarchy's lock, and an hour passes.
+        let (state, sess, desktop, _) = blocked(true);
+        let after = |secs: u64| signed_in(&state, &sess, &desktop, secs);
+        assert!(after(0) && after(15));
+        assert!((0..120).all(|_| after(30)), "an hour with nobody there");
+        // A key wakes the display. From then on it counts until nobody was there for a while.
+        desktop.press("event0");
+        assert!(after(0));
+        desktop.release("event0");
+        assert!(after(10), "10 seconds");
+        assert!((0..20).all(|_| after(30)), "nobody there again");
+        // The child unlocks it, and Vesper's lock screen stays away: 110 seconds are left.
+        desktop.say(r#"{"locked": false}"#);
+        assert!(after(0));
+        assert!(after(30) && after(30) && after(30) && after(19) && !after(1), "the wait gave nothing back");
+
+        // Someone who keeps using the computer behind that lock is logged out as before.
+        let (state, sess, desktop, _) = blocked(true);
+        let after = |secs: u64| signed_in(&state, &sess, &desktop, secs);
+        assert!(after(0) && after(15));
+        desktop.press("event0");
+        assert!(after(0));
+        assert!((0..11).all(|_| after(10)) && after(9) && !after(1));
+
+        // A report from the tray still starts the count again.
+        let (state, sess, desktop, tray) = blocked(false);
+        let after = |secs: u64| signed_in(&state, &sess, &desktop, secs);
+        assert!(after(0) && after(15) && after(30) && after(30) && after(30) && after(29));
+        assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        assert!(after(30) && after(30) && after(30) && after(29) && !after(1), "nobody touches it, but it isn't locked");
+
+        // A text console in front of the locked desktop counts.
+        let (state, sess, desktop, _) = blocked(true);
+        let after = |secs: u64| signed_in(&state, &sess, &desktop, secs);
+        assert!(after(0) && after(15));
+        sess.sessions.lock().unwrap()[0].text_console = true;
+        assert!(after(30) && after(30) && after(30) && after(29) && !after(1));
     }
 
     /// GNOME and similar desktops can report a lock screen that isn't there. Vesper locks at the limit

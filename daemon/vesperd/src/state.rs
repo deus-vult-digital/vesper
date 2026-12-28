@@ -54,6 +54,7 @@ use crate::maint::{
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::openpages::{Look, Seen};
 use crate::hub_move::Stopped;
+use crate::idle_lock::{IdleLock, Places};
 use crate::sign_in::{Polled, SignIns};
 use crate::pair::{
     ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
@@ -263,6 +264,9 @@ pub struct DaemonState {
     pub tray_session: fn(Option<i32>, u32) -> Option<String>,
     /// When each child's tray last said Vesper's lock screen was showing, and from which session.
     lock_screen_seen: Mutex<HashMap<u32, (Instant, Option<String>)>>,
+    /// Blocked children on Omarchy, whose own lock may cover Vesper's.
+    idle_locks: Mutex<HashMap<u32, IdleLock>>,
+    pub idle_lock_places: Places,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
@@ -401,6 +405,8 @@ impl DaemonState {
             started_by_shell: started_by_desktop_shell,
             tray_session: desktop_shell_session,
             lock_screen_seen: Mutex::new(HashMap::new()),
+            idle_locks: Mutex::default(),
+            idle_lock_places: Places::default(),
             trays_running: Mutex::default(),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
@@ -534,6 +540,15 @@ impl DaemonState {
         if let Some((t, _)) = self.lock_screen_seen.lock().expect("lock screen lock").get_mut(&child_uid) {
             *t -= by;
         }
+        if let Some(desktop) = self.idle_locks.lock().expect("idle locks").get_mut(&child_uid) {
+            desktop.backdate(by);
+        }
+    }
+
+    /// Waits for the look at each child's desktop that the last tick started.
+    #[cfg(test)]
+    pub(crate) fn finish_idle_looks(&self) {
+        self.idle_locks.lock().expect("idle locks").values_mut().for_each(IdleLock::finish_look);
     }
 
     pub(crate) fn build_child_status_event(&self, store: &Store, child: &ChildRecord) -> Option<Event> {
@@ -5162,6 +5177,7 @@ impl DaemonState {
         let today_s = today.format("%Y-%m-%d").to_string();
         self.stop_children_lingering(provider, &children, now_mono, today);
         let mut allowed_active_uids: HashSet<u32> = HashSet::new();
+        let mut asked_desktops: HashSet<u32> = HashSet::new();
         let gate_mode = login_gate::mode();
         let all_locks = matches!(gate_mode, login_gate::Mode::AllLocks | login_gate::Mode::OldAllLocks);
         let (mut switch_on, mut no_login) = (false, Vec::new());
@@ -5294,7 +5310,8 @@ impl DaemonState {
                     Some(_) => {}
                 }
                 // Only time in use after the grace period counts, by the clamped tick time, so sleep doesn't count.
-                // On the tray's desktop a new report starts the count again; time anywhere else adds up.
+                // On the tray's desktop a new report starts the count again; time anywhere else adds up. Behind
+                // Omarchy's own lock, with nobody at the computer, it stands still.
                 let mut lock_screen_missing = false;
                 if let Some(gs) = deadlines.get_mut(&child.uid) && s.active && !s.locked {
                     let mut counted = delta_secs.min(now_mono.saturating_duration_since(gs.deadline).as_secs());
@@ -5307,7 +5324,11 @@ impl DaemonState {
                             gs.missing_on_desktop = 0;
                             counted = counted.min(now_mono.saturating_duration_since(t).as_secs());
                         }
-                        gs.missing_on_desktop += counted;
+                        let untouched = self.is_omarchy && !logs_out && {
+                            asked_desktops.insert(child.uid);
+                            self.idle_locks.lock().expect("idle locks").entry(child.uid).or_default().untouched(child.uid, &self.idle_lock_places)
+                        };
+                        gs.missing_on_desktop += if untouched { 0 } else { counted };
                     }
                     lock_screen_missing = gs.missing_on_desktop.max(gs.missing_elsewhere) >= LOCK_SCREEN_MISSING_SECS;
                 }
@@ -5354,6 +5375,7 @@ impl DaemonState {
             }
         }
 
+        self.idle_locks.lock().expect("idle locks").retain(|uid, _| asked_desktops.contains(uid));
         login_gate::write_list(&self.web_socket_path.with_file_name("no-login"), &no_login);
         if !self.dry_run {
             login_gate::apply(gate_mode, switch_on);

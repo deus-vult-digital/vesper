@@ -259,7 +259,7 @@ fn trusted_locker_running(proc_root: &Path, uid: u32, trusted_owner: u32, locker
 
 /// True when the process at `proc_dir` runs as `uid` from one of `names`, in a binary owned by
 /// `trusted_owner` that nobody else can write.
-fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&str]) -> bool {
+pub fn runs_trusted_binary(proc_dir: &Path, uid: u32, trusted_owner: u32, names: &[&str]) -> bool {
     let real_uid = fs::read_to_string(proc_dir.join("status")).ok().and_then(|status| {
         status
             .lines()
