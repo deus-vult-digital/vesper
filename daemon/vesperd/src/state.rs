@@ -2727,16 +2727,18 @@ impl DaemonState {
             };
         }
         // A failed lookup must not look like a child whom a parent removed, because the tray then takes the lock screen down.
-        let caller_is_child = match store.get_child_by_uid(peer.uid) {
-            Ok(child) => child.is_some(),
+        let own = match store.get_child_by_uid(peer.uid) {
+            Ok(child) => child,
             Err(e) => return db_err(e),
         };
+        let caller_is_child = own.is_some();
         let targets = match username {
             Some(ref u) => match require_child(&store, u) {
                 Ok(c) => vec![c],
                 Err(r) => return *r,
             },
-            None => match store.list_children() {
+            // The tray takes the first child for the one signed in, so a child with administrator rights gets only their own.
+            None => match own.map_or_else(|| store.list_children(), |c| Ok(vec![c])) {
                 Ok(l) => l,
                 Err(e) => return db_err(e),
             },

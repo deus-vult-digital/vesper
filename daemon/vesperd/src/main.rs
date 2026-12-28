@@ -1726,6 +1726,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_with_admin_rights_gets_their_own_status_first() {
+        let state = Arc::new(make_state(15));
+        let root = PeerIdentity::synthetic(0, "root", true);
+        enroll(&state, &root, "aaron", 1002, "Aaron");
+        enroll(&state, &root, "alex", 1001, "Alex");
+        let names = |peer: &PeerIdentity, username: Option<&str>| match state.handle_request(peer, Request::GetStatus { username: username.map(Into::into) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => children.into_iter().map(|c| c.child.username).collect::<Vec<_>>(),
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // The tray takes the first child in the answer for the one signed in.
+        let alex = PeerIdentity::synthetic(1001, "alex", true);
+        assert_eq!(names(&alex, None), ["alex"]);
+        assert_eq!(names(&alex, Some("aaron")), ["aaron"]);
+        assert_eq!(names(&PeerIdentity::synthetic(1000, "parent", true), None), ["aaron", "alex"]);
+        assert_eq!(names(&root, None), ["aaron", "alex"]);
+    }
+
+    #[tokio::test]
     async fn grant_time_near_bedtime_extends_window_immediately() {
         use chrono::Timelike;
         let state = Arc::new(make_state(15));

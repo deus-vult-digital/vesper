@@ -6,6 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **A child with administrator rights removed from Vesper (`vesperd`, `Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away for these accounts too, also while another child is blocked.
+- **A child with administrator rights on the Hub or an unpaired computer (`vesperd`)**: they now see their own time and lock screen. Before, with several children in Vesper, they could get a brother's or sister's instead. For such an account, `vesperctl status` now shows only that child; add `--user` for another.
 
 ## [0.18.23] — 2026-12-28
 
