@@ -12,7 +12,8 @@ notify_err() {
   local msg="$1"
   echo "vesper-console: $msg" >&2
   if command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "Vesper" -u normal -- "Vesper" "$msg" || true
+    # A message can hold a name that a child's computer chose, and notifications read markup. Without `<` there is none.
+    notify-send -a "Vesper" -u normal -- "Vesper" "${msg//</}" || true
   fi
 }
 
@@ -26,7 +27,8 @@ tray_version() {
 # --ask gets the computer from the Hub, and asks the parent before it does anything.
 if [[ "${1:-}" =~ ^vesper://view/([A-Za-z0-9_][A-Za-z0-9_-]{0,63})/?$ ]]; then
   if ! result="$(vesperctl remote view "${BASH_REMATCH[1]}" --ask 2>&1)"; then
-    notify_err "${result##*$'\n'}"
+    result="${result##*$'\n'}"
+    notify_err "${result#vesperctl: }"
     exit 1
   fi
   exit 0

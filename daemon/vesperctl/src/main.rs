@@ -1081,7 +1081,7 @@ fn ask_to_view(child: &str, device: &str) -> Result<bool, String> {
 }
 
 /// Gives the Hub this computer's key if it lacks it, and waits until `device`, which the child is using, has it too.
-async fn prepare_view(transport: &Transport, child: &str, device: &str, dir: &Path) -> Result<(String, String), String> {
+async fn prepare_view(transport: &Transport, child: &str, device: &str, dir: &Path, on_wait: impl Fn()) -> Result<(String, String), String> {
     let public = screen_key(dir)?;
     let (_, keys) = remote_access(transport, child).await?;
     if !keys.iter().any(|k| k.public_key == public) {
@@ -1099,7 +1099,7 @@ async fn prepare_view(transport: &Transport, child: &str, device: &str, dir: &Pa
         if pc.device_name != device { return Err(format!("{child} has moved to {}. Try again to see it.", pc.device_name)); }
         match (&pc.host, &pc.host_key) {
             (Some(host), Some(key)) if !pc.getting_ready => return Ok((host.clone(), key.clone())),
-            _ if tried == 0 => eprintln!("Getting {} ready. The first time can take a minute.", pc.device_name),
+            _ if tried == 0 => on_wait(),
             _ => {}
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1145,7 +1145,12 @@ async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>
             if ask { clipboard = ask_to_view(&access.display_name, &pc.device_name)?; }
             if pc.getting_ready || pc.host_key.is_some() {
                 let dir = client_config_path()?.with_file_name("screen");
-                let (host, key) = prepare_view(transport, child, &pc.device_name, &dir).await?;
+                let (host, key) = prepare_view(transport, child, &pc.device_name, &dir, || {
+                    let (news, more) = (format!("Getting {} ready", pc.device_name), "The first time can take a minute.");
+                    eprintln!("{news}. {more}");
+                    // After a link there is no terminal to read it in.
+                    if ask { let _ = Command::new("notify-send").args(["-a", "Vesper", "--", &news, more]).spawn(); }
+                }).await?;
                 let (view, name) = write_view_ssh(&dir, child, &host, &key)?;
                 path = format!("{}:{path}", view.display());
                 Some(name)
