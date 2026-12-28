@@ -307,6 +307,12 @@
     const info = (release?.outdated_devices || []).find((x) => x.device_id === d.device_id);
     return Boolean(info && info.online && (info.platform || "linux") === "linux" && !info.declarative && !info.can_remote_update);
   };
+  const isDeclarativeHost = (d) => d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
+  const isMobileHost = (d) => (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore";
+  const isSelfManagedHost = (d) => isDeclarativeHost(d) || isMobileHost(d);
+  const installedVersion = (d) => (d.is_local ? state.overview.version : (state.overview.sync?.devices || []).find((x) => x.device_id === d.device_id)?.version) || "";
+  const isOutdated = (d) => !isSelfManagedHost(d) && semverNewer(targetVersion(), installedVersion(d));
+  const canUpdateNow = (d) => d.online && !d.active_job_id && isOutdated(d) && !needsFullUpdateFirst(state.overview.maint?.release, d);
   // `vesperctl console-url` adds ?pc=<version> when a parent PC opens a remote Hub's console. The Hub
   // can't update that PC, so the button opens vesper://update, which vesper-console handles there.
   const thisPcUpdateCard = (rerender) => {
@@ -512,6 +518,11 @@
     }
   }
 
+  /** Runs several requests as one action: one message and one refresh, or the first error. */
+  async function runSteps(steps, toastMsg) {
+    try { await steps(); showToast(toastMsg); refreshOverview(); } catch (err) { showToast(err.message); }
+  }
+
   async function setHomeWifi(enabled, port) {
     if (state.busyWifi) return;
     state.busyWifi = true;
@@ -706,24 +717,8 @@
   }
 
   async function loadAllReports() {
-    const kids = state.overview?.children || [];
-    if (kids.length === 0) return;
-    try {
-      const data = await api("GET", "/api/activity/report?days=7");
-      if (data && data.children && typeof data.children === "object") {
-        for (const [u, rep] of Object.entries(data.children)) {
-          state.reportCache[u] = rep;
-        }
-        if (state.tab === "activity") renderActivity();
-        return;
-      }
-    } catch (err) {
-      if (err && err.status !== 404) {
-        showToast(err.message);
-        return;
-      }
-    }
-    await Promise.all(kids.map((k) => loadReport(k.status.child.username)));
+    const data = await act("GET", "/api/activity/report?days=7", undefined, null, { refresh: false });
+    if (data) { Object.assign(state.reportCache, data.children); if (state.tab === "activity") renderActivity(); }
   }
 
   function loadActivityReports() {
@@ -791,36 +786,21 @@
     } else if (parsed.tab === "activity") {
       state.activityKid = "";
       state.expandedWebDomain = "";
-      if (parsed.seg1) {
-        const s1 = parsed.seg1.toLowerCase();
-        if (s1 === "all") {
-          state.activityKid = "";
-        } else if (hasKid(parsed.seg1)) {
-          state.activityKid = canonicalKid(parsed.seg1);
-        } else if (s1 === "websites" || s1 === "urls") {
-          state.webActivityView = s1 === "urls" ? "urls" : "domains";
+      [parsed.seg1, parsed.seg2].forEach((seg, i) => {
+        const s = seg.toLowerCase();
+        if (i === 0 && s !== "all" && hasKid(seg)) {
+          state.activityKid = canonicalKid(seg);
+        } else if (s === "websites" || s === "urls") {
+          state.webActivityView = s === "urls" ? "urls" : "domains";
           focusId = "sec-activity-web";
-        } else if (s1 === "apps") {
+        } else if (s === "apps") {
           focusId = "sec-activity-apps";
-        } else if (AUDIT_CATEGORIES.some((c) => c.id === s1)) {
-          state.auditCategory = s1;
+        } else if ((i === 1 || s !== "all") && AUDIT_CATEGORIES.some((c) => c.id === s)) {
+          state.auditCategory = s;
           state.auditVisibleCount = 20;
           focusId = "sec-activity-audit";
         }
-      }
-      if (parsed.seg2) {
-        const s2 = parsed.seg2.toLowerCase();
-        if (s2 === "websites" || s2 === "urls") {
-          state.webActivityView = s2 === "urls" ? "urls" : "domains";
-          focusId = "sec-activity-web";
-        } else if (s2 === "apps") {
-          focusId = "sec-activity-apps";
-        } else if (AUDIT_CATEGORIES.some((c) => c.id === s2)) {
-          state.auditCategory = s2;
-          state.auditVisibleCount = 20;
-          focusId = "sec-activity-audit";
-        }
-      }
+      });
     } else if (parsed.tab === "settings" && parsed.seg1) {
       const sec = parsed.seg1.toLowerCase();
       if (["access", "maint", "gliff", "alerts", "advanced", "local_ai"].includes(sec)) {
@@ -1310,67 +1290,29 @@
 
     const pcCard = thisPcUpdateCard(renderOverview);
     if (pcCard) out.push(pcCard);
-    const isSelfManagedDev = (d) =>
-      (d.platform && d.platform !== "linux") ||
-      d.pkg_manager === "apk" ||
-      d.pkg_manager === "appstore" ||
-      d.pkg_manager === "nixos" ||
-      (d.distro || "").toLowerCase() === "nixos";
-
-    const hubVer = state.overview.version || "";
     const maintDevs = state.overview.maint?.devices || [];
-    const release = state.overview.maint?.release || null;
-    const latestTargetVer = targetVersion();
-    const anyMaintRunning = maintDevs.some((d) => Boolean(d.active_job_id));
-    if (release && release.update_available && release.latest_version) {
-      const onlineReady = maintDevs.filter((d) => {
-        if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
-        const sd = syncDevices.find((x) => x.device_id === d.device_id);
-        const devVer = d.is_local ? hubVer : (sd?.version || "");
-        return semverNewer(latestTargetVer, devVer) && !needsFullUpdateFirst(release, d);
-      });
-      const label = onlineReady.length > 1 ? `Update All (${onlineReady.length} PCs)` : "Update Now";
+    const release = state.overview.maint?.release;
+    const updateCard = (cls, eyebrow, title, sub, action) => out.push(el("div", { class: `card ${cls}` },
+      el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
+        el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
+          eyebrow, el("div", { class: "row-title", style: "margin-top:4px;" }, title), el("div", { class: "kid-sub" }, sub)),
+        action)));
+    const updateAll = (label, cls, toast) => btn(label, cls, () => act("POST", "/api/maint/update-all", { only_outdated: true }, toast));
+    if (release?.update_available && release.latest_version) {
+      const ready = maintDevs.filter(canUpdateNow);
       const localDev = maintDevs.find((d) => d.is_local);
-      const hubDeclarative = localDev ? isSelfManagedDev(localDev) : false;
-      const subText = onlineReady.length === 0 && hubDeclarative
-        ? `Hub (${localDev?.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
-        : `Running v${release.current_version} · Signed update via ${release.source || "pkg.deusvult.dev"}. Only Vesper is updated.`;
-      out.push(el("div", { class: "card hotp" },
-        el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
-          el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
-            makeEyebrow("Vesper Update Available", `v${release.latest_version}`),
-            el("div", { class: "row-title", style: "margin-top:4px;" }, `Vesper v${release.latest_version} is ready`),
-            el("div", { class: "kid-sub" }, subText)
-          ),
-          el("div", { class: "btn-row gap-6" },
-            anyMaintRunning
-              ? btn("Updating…", "sm", () => navigate("settings/maint"))
-              : (onlineReady.length > 0
-                ? btn(label, "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${release.latest_version} update`))
-                : btn("Details", "sm", () => navigate("settings/maint")))
-          )
-        )
-      ));
+      updateCard("hotp", makeEyebrow("Vesper Update Available", `v${release.latest_version}`), `Vesper v${release.latest_version} is ready`,
+        ready.length === 0 && localDev && isSelfManagedHost(localDev)
+          ? `Hub (${localDev.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
+          : `Running v${release.current_version} · Signed update via ${release.source || "pkg.deusvult.dev"}. Only Vesper is updated.`,
+        maintDevs.some((d) => d.active_job_id) ? btn("Updating…", "sm", () => navigate("settings/maint"))
+          : ready.length > 0 ? updateAll(ready.length > 1 ? `Update All (${ready.length} PCs)` : "Update Now", "hot sm", `Queued Vesper v${release.latest_version} update`)
+            : btn("Details", "sm", () => navigate("settings/maint")));
     } else {
-      const outdatedFleet = maintDevs.filter((d) => {
-        if (!d.online || d.active_job_id || isSelfManagedDev(d)) return false;
-        const sd = syncDevices.find((x) => x.device_id === d.device_id);
-        const verBehind = !d.is_local && sd && latestTargetVer && semverNewer(latestTargetVer, sd.version);
-        return verBehind && !needsFullUpdateFirst(release, d);
-      });
-      if (outdatedFleet.length > 0) {
-        out.push(el("div", { class: "card subtle-notice" },
-          el("div", { class: "card-head", style: "margin-bottom:0;align-items:center;flex-wrap:wrap;" },
-            el("div", { style: "min-width:0;flex:1 1 260px;cursor:pointer;", onClick: () => navigate("settings/maint"), title: "Open System Maintenance" },
-              makeEyebrow("Vesper Updates", `${outdatedFleet.length} machine${outdatedFleet.length === 1 ? "" : "s"} ready`),
-              el("div", { class: "row-title", style: "margin-top:4px;" }, outdatedFleet.map((d) => d.device_name).join(", ")),
-              el("div", { class: "kid-sub" }, "These machines run an older Vesper. Only Vesper is updated.")
-            ),
-            btn(`Update All (${outdatedFleet.length})`, "sm", () =>
-              act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued updates on ${outdatedFleet.length} machine(s)`))
-          )
-        ));
-      }
+      const ready = maintDevs.filter((d) => !d.is_local && canUpdateNow(d));
+      if (ready.length > 0) updateCard("subtle-notice", makeEyebrow("Vesper Updates", `${ready.length} machine${ready.length === 1 ? "" : "s"} ready`),
+        ready.map((d) => d.device_name).join(", "), "These machines run an older Vesper. Only Vesper is updated.",
+        updateAll(`Update All (${ready.length})`, "sm", `Queued updates on ${ready.length} machine(s)`));
     }
 
     if (reqs.length > 0) {
@@ -1470,6 +1412,15 @@
     const sortedKids = [...kids].sort((a, b) =>
       (kidRank(a) - kidRank(b)) || a.status.child.display_name.localeCompare(b.status.child.display_name)
     );
+    // Opens one panel on a child's card, or closes it, and closes the others.
+    const togglePanel = (key, username, inMoreMenu) => {
+      const next = state[key] === username ? "" : username;
+      state.focusPickerKid = state.appGrantPickerKid = state.bankPickerKid = "";
+      if (!inMoreMenu) state.kidMoreMenu = "";
+      state[key] = next;
+      renderOverview();
+    };
+    const GRANTS = [[15, "+15m", "15 minutes", "ok sm"], [30, "+30m", "30 minutes", "ok sm"], [60, "+1h", "1 hour", "sm"]];
     const grid = el("div", { class: "grid" });
     for (const item of sortedKids) {
       const st = item.status, child = st.child, access = st.access, wp = item.web_policy || {};
@@ -1597,17 +1548,7 @@
         isUnlimitedDaytime
           ? el("div", {
               class: access.allowed ? "unlimited-strip" : "unlimited-strip paused",
-              onClick: () => {
-                if (appLimits.length > 0) {
-                  state.appGrantPickerKid = state.appGrantPickerKid === child.username ? "" : child.username;
-                  state.focusPickerKid = "";
-                  state.bankPickerKid = "";
-                  state.kidMoreMenu = "";
-                  renderOverview();
-                } else {
-                  navigate(`rules/${uEnc}/apps`);
-                }
-              },
+              onClick: () => (appLimits.length > 0 ? togglePanel("appGrantPickerKid", child.username) : navigate(`rules/${uEnc}/apps`)),
               title: appLimits.length > 0
                 ? `Click to grant temporary game/app time or manage rules for ${child.display_name}`
                 : (access.allowed
@@ -1622,46 +1563,26 @@
           : el("div", { class: "progress-track" }, el("div", { class: fillClass, style: `width:${pct}%` })),
         topApps.length > 0 ? el("div", { style: "margin-bottom:14px;" }, ...topApps.map((a) => el("div", { class: "list-row clickable", onClick: () => navigate(`rules/${uEnc}/apps`), title: `Manage app rules for ${child.display_name}` }, el("span", { style: "font-size:13px;" }, a.app_label), el("span", { class: "mono", style: "font-size:12.5px;color:var(--mute);" }, fmtSecs(a.active_secs))))) : null,
         el("div", { class: "btn-row kid-actions" },
-          btn("+15m", "ok sm", () => doGrant(15), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +15m" : "Grant +15m screen time") }),
-          btn("+30m", "ok sm", () => doGrant(30), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +30m" : "Grant +30m screen time") }),
-          btn("+1h", "sm", () => doGrant(60), { disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : (isBedtimeGrant ? "Extend bedtime by +1h" : "Grant +1h screen time") }),
+          ...GRANTS.map(([m, lbl, , cls]) => btn(lbl, cls, () => doGrant(m), {
+            disabled: isNoTimeCapAtAll, title: isNoTimeCapAtAll ? "No daily cap or bedtime set" : isBedtimeGrant ? `Extend bedtime by ${lbl}` : `Grant ${lbl} screen time`,
+          })),
           btn(focusMode ? "End Focus" : "Focus", focusMode ? "hot sm" : "sm", () => {
             if (focusMode) act("POST", `/api/kids/${uEnc}/focus`, { minutes: null, pause_budget: false }, `Ended Focus Mode for ${child.display_name}`);
-            else {
-              state.focusPickerKid = state.focusPickerKid === child.username ? "" : child.username;
-              state.appGrantPickerKid = "";
-              state.bankPickerKid = "";
-              state.kidMoreMenu = "";
-              renderOverview();
-            }
+            else togglePanel("focusPickerKid", child.username);
           }, { title: focusMode ? "End Homework / Focus Mode" : "Start Homework / Focus Mode (blocks games & chat)" }),
           btn(access.lock_reason === "manual_lock" ? "Unlock" : "Lock", access.lock_reason === "manual_lock" ? "hot sm" : "danger sm", () => {
             const ep = access.lock_reason === "manual_lock" ? "unlock" : "lock";
             act("POST", `/api/kids/${uEnc}/${ep}`, {}, ep === "lock" ? `Locked ${child.display_name}` : `Unlocked ${child.display_name}`);
           }),
-          btn(state.kidMoreMenu === child.username ? "Less ▴" : "More ▾", state.kidMoreMenu === child.username ? "chip selected sm" : "sm", () => {
-            state.kidMoreMenu = state.kidMoreMenu === child.username ? "" : child.username;
-            state.focusPickerKid = "";
-            state.appGrantPickerKid = "";
-            if (state.kidMoreMenu !== child.username) state.bankPickerKid = "";
-            renderOverview();
-          }, { title: "App Time, Rewards, Time Bank, No School & Remote Assist" }),
+          btn(state.kidMoreMenu === child.username ? "Less ▴" : "More ▾", state.kidMoreMenu === child.username ? "chip selected sm" : "sm", () => togglePanel("kidMoreMenu", child.username), { title: "App Time, Rewards, Time Bank, No School & Remote Assist" }),
           btn("Rules →", "sm ml-auto", () => navigate(`rules/${uEnc}`))
         ),
         state.kidMoreMenu === child.username
           ? el("div", { class: "sub-box" },
               el("div", { class: "btn-row gap-6" },
-                appLimits.length > 0 ? btn("App Time…", state.appGrantPickerKid === child.username ? "hot sm" : "ok sm", () => {
-                  state.appGrantPickerKid = state.appGrantPickerKid === child.username ? "" : child.username;
-                  state.bankPickerKid = "";
-                  renderOverview();
-                }, { title: `Grant temporary access to blocked or limited games & apps for ${child.display_name}` }) : null,
+                appLimits.length > 0 ? btn("App Time…", state.appGrantPickerKid === child.username ? "hot sm" : "ok sm", () => togglePanel("appGrantPickerKid", child.username, true), { title: `Grant temporary access to blocked or limited games & apps for ${child.display_name}` }) : null,
                 ...rewardPresets.slice(0, 3).map((rp) => btn(`${rp.label} +${rp.minutes}m`, "chip sm", () => doGrant(rp.minutes, rp.label), { title: `Grant +${rp.minutes}m (${rp.label})` })),
-                btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Time Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => {
-                  state.bankPickerKid = state.bankPickerKid === child.username ? "" : child.username;
-                  state.appGrantPickerKid = "";
-                  renderOverview();
-                }, { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
+                btn(st.time_bank_mins > 0 ? `Bank (${st.time_bank_mins}m)…` : "Time Bank…", st.time_bank_mins > 0 ? "ok sm" : "sm", () => togglePanel("bankPickerKid", child.username, true), { title: "Award earned chore/allowance minutes to this child's self-redeemable Time Bank" }),
                 btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
                   () => act("POST", `/api/kids/${uEnc}/holiday`, { enabled: !st.holiday_today }, !st.holiday_today ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`),
                   { title: "Use weekend schedule for today only" }),
@@ -1690,9 +1611,7 @@
                     el("div", { class: "kid-sub mono", style: `color:${statusColor};` }, statusText)
                   ),
                   el("div", { class: "btn-row gap-6" },
-                    btn("+15m", "ok sm", () => grantApp(child, al.label, targetKey, 15), { title: `Unlock ${al.label} for 15 minutes` }),
-                    btn("+30m", "ok sm", () => grantApp(child, al.label, targetKey, 30), { title: `Unlock ${al.label} for 30 minutes` }),
-                    btn("+1h", "sm", () => grantApp(child, al.label, targetKey, 60), { title: `Unlock ${al.label} for 1 hour` })
+                    ...GRANTS.map(([m, lbl, long, cls]) => btn(lbl, cls, () => grantApp(child, al.label, targetKey, m), { title: `Unlock ${al.label} for ${long}` }))
                   )
                 );
               }),
@@ -1735,7 +1654,7 @@
                 el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Earned Time Bank · ${st.time_bank_mins || 0}m saved (child can redeem from their Omarchy bar):`),
                 el("div", { class: "btn-row mb-8" }, bankReason),
                 el("div", { class: "btn-row" },
-                  ...[[15, "+15m"], [30, "+30m"], [60, "+1h"]].map(([m, lbl]) => btn(`Award ${lbl}`, "ok sm", () => awardBank(m))),
+                  ...GRANTS.map(([m, lbl]) => btn(`Award ${lbl}`, "ok sm", () => awardBank(m))),
                   st.time_bank_mins >= 15 ? btn("Redeem 15m Now", "hot sm", () => act("POST", `/api/kids/${uEnc}/bank/redeem`, { minutes: 15 }, `Redeemed 15m from ${child.display_name}'s bank`)) : null,
                   st.time_bank_mins >= 15 ? btn("-15m", "danger sm", () => awardBank(-15)) : null,
                   btn("Close", "sm ml-auto", () => { state.bankPickerKid = ""; renderOverview(); })
@@ -2170,7 +2089,7 @@
       const cpWeb = makeCheckbox(true, `Website Rules & DNS Policy (${(current.web_rules || []).length} rules)`);
       copyCard = el("form", {
         class: "card",
-        onSubmit: async (e) => {
+        onSubmit: (e) => {
           e.preventDefault();
           const targets = sibBoxes.filter((x) => x.box.input.checked).map((x) => x.kid);
           if (targets.length === 0) { showToast("Select at least one sibling"); return; }
@@ -2178,7 +2097,7 @@
             showToast("Select at least one rule section to copy");
             return;
           }
-          try {
+          runSteps(async () => {
             for (const t of targets) {
               const tEnc = enc(t.status.child.username);
               if (cpSched.input.checked && (current.schedules || []).length > 0) {
@@ -2216,11 +2135,7 @@
               }
             }
             state.showCopyRules = false;
-            showToast(`Copied rules from ${current.status.child.display_name} to ${targets.map((t) => t.status.child.display_name).join(", ")}`);
-            refreshOverview();
-          } catch (err) {
-            showToast(err.message);
-          }
+          }, `Copied rules from ${current.status.child.display_name} to ${targets.map((t) => t.status.child.display_name).join(", ")}`);
         },
       },
         el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
@@ -2326,29 +2241,11 @@
     const socialDomains = SITE_GROUPS[0].domains;
     const existingWebSet = new Set((current.web_rules || []).map((r) => String(r.domain || "").toLowerCase()));
     const missingSocialDomains = socialDomains.filter((d) => !existingWebSet.has(d));
-    const applyNoGamesOrSocial = async () => {
-      try {
-        let added = 0;
-        if (!hasGamesRule) {
-          await api("POST", `/api/kids/${kidEnc}/apps`, { label: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null });
-          added += 1;
-        }
-        if (!hasChatRule) {
-          await api("POST", `/api/kids/${kidEnc}/apps`, { label: "Chat & Social Apps", match_type: "category", match_value: "chat", action: "block", daily_limit_mins: null });
-          added += 1;
-        }
-        for (const domain of missingSocialDomains) {
-          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
-          added += 1;
-        }
-        showToast(added > 0
-          ? `Blocked games & social media for ${current.status.child.display_name}`
-          : `Games & social media are already covered for ${current.status.child.display_name}`);
-        refreshOverview();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
+    const applyNoGamesOrSocial = () => runSteps(async () => {
+      if (!hasGamesRule) await api("POST", `/api/kids/${kidEnc}/apps`, { label: "All Games", match_type: "category", match_value: "games", action: "block", daily_limit_mins: null });
+      if (!hasChatRule) await api("POST", `/api/kids/${kidEnc}/apps`, { label: "Chat & Social Apps", match_type: "category", match_value: "chat", action: "block", daily_limit_mins: null });
+      for (const domain of missingSocialDomains) await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
+    }, `Blocked games & social media for ${current.status.child.display_name}`);
 
     const ovDaySel = el("select", null, ...DAY_BITS.map(([b, lbl]) => el("option", { value: String(b) }, lbl)));
     ovDaySel.value = String(1 << 4); // Default Friday (most common late-bedtime override)
@@ -2475,15 +2372,37 @@
     );
 
     // 2. Scheduled Focus Windows
-    const fwLabel = el("input", { type: "text", placeholder: "e.g. Homework Focus", value: "Homework", required: "true" });
-    const fwDays = el("select", null,
-      el("option", { value: String(0b0011111) }, "Weekdays (Mon–Fri)"),
-      el("option", { value: String(0b1100000) }, "Weekends (Sat–Sun)"),
-      el("option", { value: String(0b1111111) }, "Every Day")
-    );
-    const fwStart = el("input", { type: "time", value: "15:30", required: "true" });
-    const fwEnd = el("input", { type: "time", value: "17:00", required: "true" });
-    const fwPause = makeCheckbox(true, "Pause daily play-budget burn during this window");
+    const focusForm = (fw) => {
+      const label = el("input", { type: "text", placeholder: "e.g. Homework Focus", value: fw ? fw.label : "Homework", required: "true" });
+      const days = el("select", null, ...[[0b0011111, "Weekdays (Mon–Fri)"], [0b1100000, "Weekends (Sat–Sun)"], [0b1111111, "Every Day"]].map(([v, text]) => el("option", { value: String(v) }, text)));
+      selectDays(days, fw?.day_mask || 0b0011111);
+      const start = el("input", { type: "time", value: String(fw?.window?.start || "15:30").slice(0, 5), required: "true" });
+      const end = el("input", { type: "time", value: String(fw?.window?.end || "17:00").slice(0, 5), required: "true" });
+      const pause = makeCheckbox(fw?.pause_budget !== false, "Pause daily play-budget burn during this window");
+      return el("form", {
+        class: fw ? "sub-box" : "divider",
+        onSubmit: (e) => {
+          e.preventDefault();
+          const name = label.value.trim();
+          runSteps(async () => {
+            await api("POST", `/api/kids/${kidEnc}/focus-windows`, { label: name, day_mask: Number(days.value), window: `${start.value}-${end.value}`, pause_budget: pause.input.checked });
+            if (fw) await api("DELETE", `/api/focus-windows/${enc(fw.id)}`);
+            state[fw ? "editingFocusWinId" : "showAddFocusWin"] = "";
+          }, `${fw ? "Updated" : "Added"} Focus window "${name}"`);
+        },
+      },
+        el("div", { class: "form-grid two" },
+          field("Window label", label),
+          field("Days", days),
+          el("div", { class: "field" }, el("span", null, "Focus hours"), el("div", { class: "time-range" }, start, el("span", { class: "time-sep" }, "to"), end))
+        ),
+        el("div", { class: "mt-10" }, pause.row),
+        el("div", { class: "btn-row mt-10" },
+          submitBtn(fw ? "Save Changes" : "Add Focus Window", "hot sm"),
+          fw ? btn("Cancel", "sm", () => { state.editingFocusWinId = ""; renderRules(); }) : null
+        )
+      );
+    };
     const focusWinCard = el("div", { id: "sec-rules-focus", class: "card" },
       el("div", { class: "card-head", style: "margin-bottom:8px;align-items:center;" },
         makeEyebrow("03", "Scheduled Focus Windows"),
@@ -2495,75 +2414,19 @@
       ...((current.focus_windows || []).length === 0
         ? [el("div", { class: "kid-sub" }, "No scheduled Focus windows. Click + Add Window to automatically block games & chat during homework hours.")]
         : current.focus_windows.map((fw) => {
-            const editing = state.editingFocusWinId === fw.id;
-            if (!editing) {
-              return el("div", { class: "list-row" },
-                el("div", null,
-                  el("div", { class: "row-title" }, fw.label),
-                  el("div", { class: "kid-sub mono" }, `${fmtDayMask(fw.day_mask)} · ${fmtWin(fw.window)}${fw.pause_budget ? " · pauses budget" : ""}`)
-                ),
-                el("div", { class: "btn-row gap-6" },
-                  btn("Edit", "sm", () => { state.editingFocusWinId = fw.id; renderRules(); }),
-                  btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
-                )
-              );
-            }
-            const eLabel = el("input", { type: "text", value: fw.label, required: "true" });
-            const eDays = el("select", null,
-              el("option", { value: String(0b0011111) }, "Weekdays (Mon–Fri)"),
-              el("option", { value: String(0b1100000) }, "Weekends (Sat–Sun)"),
-              el("option", { value: String(0b1111111) }, "Every Day")
-            );
-            selectDays(eDays, fw.day_mask || 0b0011111);
-            const eStart = el("input", { type: "time", value: String(fw.window?.start || "15:30").slice(0, 5), required: "true" });
-            const eEnd = el("input", { type: "time", value: String(fw.window?.end || "17:00").slice(0, 5), required: "true" });
-            const ePause = makeCheckbox(fw.pause_budget !== false, "Pause daily play-budget burn during this window");
-            return el("form", {
-              class: "sub-box",
-              onSubmit: async (e) => {
-                e.preventDefault();
-                try {
-                  await api("POST", `/api/kids/${kidEnc}/focus-windows`, {
-                    label: eLabel.value.trim(), day_mask: Number(eDays.value),
-                    window: `${eStart.value}-${eEnd.value}`, pause_budget: ePause.input.checked,
-                  });
-                  await api("DELETE", `/api/focus-windows/${enc(fw.id)}`);
-                  state.editingFocusWinId = "";
-                  showToast(`Updated Focus window "${eLabel.value.trim()}"`);
-                  refreshOverview();
-                } catch (err) { showToast(err.message); }
-              },
-            },
-              el("div", { class: "form-grid two" },
-                field("Window label", eLabel),
-                field("Days", eDays),
-                el("div", { class: "field" }, el("span", null, "Focus hours"), el("div", { class: "time-range" }, eStart, el("span", { class: "time-sep" }, "to"), eEnd))
+            if (state.editingFocusWinId === fw.id) return focusForm(fw);
+            return el("div", { class: "list-row" },
+              el("div", null,
+                el("div", { class: "row-title" }, fw.label),
+                el("div", { class: "kid-sub mono" }, `${fmtDayMask(fw.day_mask)} · ${fmtWin(fw.window)}${fw.pause_budget ? " · pauses budget" : ""}`)
               ),
-              el("div", { class: "mt-10" }, ePause.row),
-              el("div", { class: "btn-row mt-10" },
-                submitBtn("Save Changes", "hot sm"),
-                btn("Cancel", "sm", () => { state.editingFocusWinId = ""; renderRules(); })
+              el("div", { class: "btn-row gap-6" },
+                btn("Edit", "sm", () => { state.editingFocusWinId = fw.id; renderRules(); }),
+                btn("Remove", "danger sm", () => act("DELETE", `/api/focus-windows/${enc(fw.id)}`, undefined, `Removed Focus window "${fw.label}"`))
               )
             );
           })),
-      state.showAddFocusWin ? el("form", {
-        class: "divider",
-        onSubmit: (e) => {
-          e.preventDefault();
-          act("POST", `/api/kids/${kidEnc}/focus-windows`, {
-            label: fwLabel.value.trim(), day_mask: Number(fwDays.value),
-            window: `${fwStart.value}-${fwEnd.value}`, pause_budget: fwPause.input.checked,
-          }, `Added Focus window "${fwLabel.value.trim()}"`, { onSuccess: () => { state.showAddFocusWin = false; } });
-        },
-      },
-        el("div", { class: "form-grid two" },
-          field("Window label", fwLabel),
-          field("Days", fwDays),
-          el("div", { class: "field" }, el("span", null, "Focus hours"), el("div", { class: "time-range" }, fwStart, el("span", { class: "time-sep" }, "to"), fwEnd))
-        ),
-        el("div", { class: "mt-10" }, fwPause.row),
-        el("div", { class: "btn-row mt-12" }, submitBtn("Add Focus Window", "hot sm"))
-      ) : null
+      state.showAddFocusWin ? focusForm() : null
     );
 
     // 4. DNS & browser safety
@@ -2620,20 +2483,10 @@
       syncDnsUi();
     });
 
-    const migrateLegacyDomains = async () => {
-      try {
-        for (const dom of legacyBlocked) {
-          await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain: dom, action: "block" });
-        }
-        await api("PUT", `/api/kids/${kidEnc}/web-filter`, {
-          ...wp, dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, disable_devtools: false, blocked_domains: [],
-        });
-        showToast(`Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Limits`);
-        refreshOverview();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
+    const migrateLegacyDomains = () => runSteps(async () => {
+      for (const domain of legacyBlocked) await api("POST", `/api/kids/${kidEnc}/web-rules`, { domain, action: "block" });
+      await api("PUT", `/api/kids/${kidEnc}/web-filter`, { ...wp, dns_server: wp.dns_server || null, dns_hostname: wp.dns_hostname || null, disable_devtools: false, blocked_domains: [] });
+    }, `Moved ${legacyBlocked.length} domain${legacyBlocked.length === 1 ? "" : "s"} to Limits`);
 
     const dnsForm = el("form", {
       onSubmit: (e) => {
@@ -2977,14 +2830,10 @@
               act("POST", `/api/kids/${enc(a.username)}/apps`, {
                 label: a.app_label, match_type: match.mType, match_value: match.mVal,
                 action, daily_limit_mins: mins || null,
-              }, `${verb} ${a.app_label}${forSuffix}`, {
-                onSuccess: () => loadReport(a.username),
-              });
+              }, `${verb} ${a.app_label}${forSuffix}`);
             };
             const removeDirectRule = (rule) =>
-              act("DELETE", `/api/apps/${enc(rule.id)}`, undefined, `Removed rule for ${rule.label}${isAllKids ? ` (${a.displayName})` : ""}`, {
-                onSuccess: () => loadReport(a.username),
-              });
+              act("DELETE", `/api/apps/${enc(rule.id)}`, undefined, `Removed rule for ${rule.label}${isAllKids ? ` (${a.displayName})` : ""}`);
             const inheritedBlock = Boolean(match.rule && match.inherited && match.rule.action === "block");
             const controls = (match.rule && !match.inherited)
               ? el("div", { class: "btn-row" },
@@ -3104,13 +2953,9 @@
     const mergedDomains = Array.from(domainAgg.values()).sort((a, b) => (b.active_secs - a.active_secs) || (b.visits - a.visits));
 
     const quickWebRule = (username, displayName, domain, action, extra, msg) =>
-      act("POST", `/api/kids/${enc(username)}/web-rules`, { domain, action, ...extra }, `${msg}${isAllKids ? ` for ${displayName}` : ""}`, {
-        onSuccess: () => loadReport(username),
-      });
+      act("POST", `/api/kids/${enc(username)}/web-rules`, { domain, action, ...extra }, `${msg}${isAllKids ? ` for ${displayName}` : ""}`);
     const clearWebRule = (username, displayName, rule) =>
-      act("DELETE", `/api/web-rules/${enc(rule.id)}`, undefined, `Removed rule for ${rule.domain}${isAllKids ? ` (${displayName})` : ""}`, {
-        onSuccess: () => loadReport(username),
-      });
+      act("DELETE", `/api/web-rules/${enc(rule.id)}`, undefined, `Removed rule for ${rule.domain}${isAllKids ? ` (${displayName})` : ""}`);
 
     const webRuleControls = (username, displayName, domain) => {
       const existing = getKidWebRule(username, domain);
@@ -3723,10 +3568,6 @@
     // 4. Collapsible: System Updates & Remote App Installs
     const maint = state.overview.maint || { devices: [], jobs: [] };
     const maintDevices = maint.devices || [], maintJobs = maint.jobs || [];
-    const isDeclarativeHost = (d) => d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
-    const isMobileHost = (d) => (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore";
-    const isSelfManagedHost = (d) => isDeclarativeHost(d) || isMobileHost(d);
-    const updatableDevices = maintDevices.filter((d) => !isSelfManagedHost(d));
     const pkgTargetDevices = maintDevices.filter((d) => !isSelfManagedHost(d) || (isDeclarativeHost(d) && d.has_flatpak));
     const totalPending = maintDevices.reduce((a, d) => a + (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0), 0);
     const anyReboot = maintDevices.some((d) => d.reboot_required);
@@ -3745,20 +3586,14 @@
       pkgInput.value = "";
     };
     const hubVerSet = state.overview.version || "";
-    const syncList = state.overview.sync?.devices || [];
     const relInfo = maint.release || { current_version: hubVerSet, latest_version: null, update_available: false, auto_update: { enabled: false, only_when_idle: true, include_spokes: true } };
     const maintTargetVer = targetVersion();
     const autoPol = relInfo.auto_update || { enabled: false, only_when_idle: true, include_spokes: true };
     const autoEn = makeCheckbox(autoPol.enabled === true, "Auto-update Vesper when a new signed release is published (never the whole system)");
     const autoIdle = makeCheckbox(autoPol.only_when_idle !== false, "Only auto-update when no kids are actively using a PC (recommended)");
     const autoSpokes = makeCheckbox(autoPol.include_spokes !== false, "Include paired kids' computers");
-    const isDeviceBehind = (d) => {
-      const sd = syncList.find((x) => x.device_id === d.device_id);
-      const devVer = d.is_local ? hubVerSet : (sd?.version || "");
-      return Boolean(devVer && maintTargetVer && semverNewer(maintTargetVer, devVer));
-    };
-    const anyOutdated = maintDevices.some((d) => !isSelfManagedHost(d) && !d.is_local && isDeviceBehind(d));
-    const updatableOutdated = updatableDevices.filter((d) => d.online && !d.active_job_id && isDeviceBehind(d) && !needsFullUpdateFirst(relInfo, d));
+    const anyOutdated = maintDevices.some((d) => !d.is_local && isOutdated(d));
+    const updatableOutdated = maintDevices.filter(canUpdateNow);
     const maintBadgeText = relInfo.update_available ? `v${relInfo.latest_version} Ready`
       : anyReboot ? "Reboot Needed" : totalPending > 0 ? `${totalPending} Updates` : anyOutdated ? "Outdated Spoke" : "Up to Date";
     out.push(collapsibleCard("maint", "04 · System Maintenance", "Updates & App Installs Without Giving Kids Sudo", "Remote Updates & App Installs",
@@ -3798,12 +3633,11 @@
       ),
       ...maintDevices.map((d) => {
         const pend = (d.pending_system_updates || 0) + (d.pending_flatpak_updates || 0);
-        const sd = syncList.find((x) => x.device_id === d.device_id);
-        const devVer = d.is_local ? hubVerSet : (sd?.version || "");
+        const devVer = installedVersion(d);
         const declarative = isDeclarativeHost(d);
         const mobile = isMobileHost(d);
         const selfManaged = declarative || mobile;
-        const isOutdated = !selfManaged && isDeviceBehind(d);
+        const outdated = isOutdated(d);
         const fullFirst = needsFullUpdateFirst(relInfo, d);
         const mobileLabel = d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : "Android";
         const osLabel = d.is_omarchy
@@ -3818,7 +3652,7 @@
         const oldTray = Boolean(tray) && semverNewer(devVer, tray);
         const statusTail = selfManaged
           ? `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
-          : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${isOutdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
+          : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${outdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
           el("div", null,
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
@@ -3834,7 +3668,7 @@
               ? null
               : d.active_job_id
                 ? btn("Running…", "sm", () => {}, { disabled: true })
-                : isOutdated && !fullFirst
+                : outdated && !fullFirst
                   ? btn("Update Now", "hot sm", () => triggerMaint({ device_id: d.device_id, action: "install_package", source: "system", package_name: "vesper" }, `Queued Vesper update on ${d.device_name}`), { title: "Updates only Vesper" })
                   : null,
             selfManaged || d.active_job_id
