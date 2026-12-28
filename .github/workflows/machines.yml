@@ -1,0 +1,46 @@
+name: Machines
+
+# Installs, updates and removes each release on the systems Vesper supports, with the commands in the guides.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  pull_request:
+    paths: [tests/machines.sh, .github/workflows/machines.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  machine:
+    name: ${{ matrix.os }}
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [omarchy, debian-13, ubuntu-24.04, fedora-45]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          sudo chmod 666 /dev/kvm
+      - name: Find the latest release and the one before it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --exclude-pre-releases --exclude-drafts -L 2 --json tagName --jq '"VERSION=\(.[0].tagName)", "OLDER=\(.[1].tagName)"' | tee -a "$GITHUB_ENV"
+      - name: Wait for the signed Arch package
+        if: matrix.os == 'omarchy'
+        run: |
+          for _ in $(seq 60); do
+            curl -fsSI "https://pkg.deusvult.dev/x86_64/vesper-${VERSION#v}-1-x86_64.pkg.tar.zst.sig" >/dev/null && exit
+            sleep 60
+          done
+          echo "The Arch package of $VERSION did not appear within an hour" >&2; exit 1
+      - name: Install, update and remove Vesper
+        run: tests/machines.sh "${{ matrix.os }}" "$VERSION" "$OLDER"
