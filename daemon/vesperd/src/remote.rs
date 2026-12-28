@@ -133,6 +133,13 @@ pub fn screen_host_key(dir: &Path) -> Option<String> {
     if !dir.join("sshd_config").exists() || !screen_service_runs() {
         return None;
     }
+    // Debian's own SSH service deletes this folder when it stops. Without it nobody can connect, and a reload ends the
+    // screen service. vesperd's unit can't write there, so systemd makes it.
+    if !Path::new("/run/sshd").is_dir()
+        && let Err(e) = run("systemd-run", &["--quiet", "--collect", "--wait", "mkdir", "-p", "-m", "0755", "/run/sshd"])
+    {
+        tracing::warn!("could not restore /run/sshd: {e}");
+    }
     validate_ssh_public_key(&fs::read_to_string(dir.join("host_key.pub")).ok()?).ok()
 }
 
