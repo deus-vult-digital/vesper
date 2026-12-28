@@ -4,11 +4,24 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.22] — 2026-12-28
+
+Update your Hub first, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**The lock screen on Omarchy starts with asking a parent.** It says that a parent can approve from their phone, with **Use the PIN here instead** below. When the computer can't reach your Hub, or is a Hub that phones can't open, the PIN comes first.
+
+**Your own Firefox policies stay.** If you wrote `/etc/firefox/policies/policies.json` yourself, Vesper used to replace or delete it. It now adds a child's limits to your settings, and puts your file back when the last limit goes or when you remove Vesper. Settings that an older version already replaced can't be brought back.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested on Omarchy in a virtual machine.
+
 ### Changed
-- **Asking comes first on the lock screen (`Overlay.qml`)**: it now says that a parent can approve from their phone, with **Use the PIN here instead** below. When the computer can't reach your Hub, or is a Hub that phones can't open, the PIN comes first.
+- **Asking comes first on the lock screen (`Overlay.qml`, `vesperd`)**: a Hub counts as open to phones when home Wi-Fi access is on or Vesper is shared over Tailscale. It doesn't know whether a parent has signed in on a phone yet.
 
 ### Fixed
-- **Your own Firefox policies (`vesperd`)**: Vesper replaced or deleted a `/etc/firefox/policies/policies.json` you had written yourself. It now adds a child's limits to your settings, and puts your file back as it was when the last limit goes. Files that older versions wrote are cleaned up. Settings that an older version already replaced can't be brought back.
+- **Your own Firefox policies (`vesperd`, `packaging/`)**: your file waits beside Vesper's as `policies.json.before-vesper`. Where the two conflict, the child's limit wins. Files that older versions wrote are cleaned up. If you edit the file while limits are on and then remove Vesper, edits made since Vesper last applied its rules are lost.
+- **Waiting updates (`vesperctl`)**: `vesperctl maint status` called an update that waits for a child "running". It now says "waiting".
 
 ## [0.18.21] — 2026-12-28
 
