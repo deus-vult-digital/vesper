@@ -679,7 +679,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         vesper_common::http_client::http_get_json::<PairPollResponse>(&poll_url, 3).await
                     {
                         if poll.status == "challenge" {
-                            let hub_name = poll.hub_name.unwrap_or_else(|| "Vesper Hub".to_string());
+                            let hub_name = sanitize_label(poll.hub_name.as_deref().unwrap_or(""), "Vesper Hub", 64);
                             let (fresh_digits, display_code, expires_in_secs) =
                                 state.activate_incoming_pair_challenge(&hub_name, hub_url);
                             let fresh_commit = compute_commitment(&nonce, &fresh_digits);

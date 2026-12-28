@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Hub names from the network (`vesperd`, `vesperctl`)**: `vesperctl login` and `vesperctl setup pair-code` printed names and addresses from other devices on the home network as they came. A device could use that to change what the terminal shows. Vesper now removes control characters from names, and ignores addresses that contain them.
+
 ## [0.18.17] — 2026-12-28
 
 Update Vesper on the children's Omarchy laptops and on the Hub to get these changes. Older Hubs, laptops and tablets keep syncing in the meantime.

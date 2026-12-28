@@ -21,8 +21,15 @@ fn is_hub(answer: &Value) -> bool {
     answer.get("vesper_hub").and_then(Value::as_bool) == Some(true)
 }
 
+// Anything on the network can answer, so neither its name nor its address may control the terminal it is shown in.
 fn hub_name(answer: &Value, fallback: &str) -> String {
-    answer.get("device_name").and_then(Value::as_str).unwrap_or(fallback).to_string()
+    let name = answer.get("device_name").and_then(Value::as_str).unwrap_or_default();
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    if name.is_empty() { fallback.to_string() } else { name }
+}
+
+fn hub_url(answer: &Value) -> Option<&str> {
+    answer.get("hub_url").and_then(Value::as_str).filter(|url| !url.chars().any(|c| c.is_control() || c.is_whitespace()))
 }
 
 async fn ask_hub(base: &str, timeout_secs: u64) -> Option<Value> {
@@ -83,7 +90,7 @@ pub async fn discover_lan_hubs_udp() -> Vec<(String, String)> {
             Ok(Ok((len, _))) => {
                 if let Ok(val) = serde_json::from_slice::<Value>(&buf[..len])
                     && is_hub(&val)
-                    && let Some(url) = val.get("hub_url").and_then(Value::as_str)
+                    && let Some(url) = hub_url(&val)
                     && (url.starts_with("http://") || url.starts_with("https://"))
                     && seen.insert(url.to_string())
                 {
@@ -225,7 +232,7 @@ pub async fn discover_tailscale_hubs() -> Vec<(String, String)> {
     let probes = hosts.into_iter().map(|host| async move {
         for base in [format!("https://{host}:8443"), format!("https://{host}")] {
             if let Some(answer) = ask_hub(&base, 3).await {
-                let url = answer.get("hub_url").and_then(Value::as_str).filter(|u| u.starts_with("https://")).unwrap_or(&base);
+                let url = hub_url(&answer).filter(|u| u.starts_with("https://")).unwrap_or(&base);
                 return Some((url.to_string(), hub_name(&answer, &host)));
             }
         }
@@ -245,6 +252,7 @@ mod tests {
             "127.0.0.2" => r#"{"vesper_hub":true,"device_name":"Den"}"#,
             "127.0.0.3" => r#"{"vesper_hub":true}"#,
             "127.0.0.4" => r#"{"vesper_hub":false,"device_name":"Kid's laptop"}"#,
+            "127.0.0.5" => r#"{"vesper_hub":true,"device_name":"\u001b[31mStudy\r\n\u0007"}"#,
             _ => "a printer",
         };
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -256,9 +264,10 @@ mod tests {
                 let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             }
         });
-        let ips: Vec<Ipv4Addr> = (2..=5).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
+        let ips: Vec<Ipv4Addr> = (2..=6).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
         let hub = |ip: &str, name: &str| (format!("http://{ip}:{port}"), name.to_string());
-        assert_eq!(probe_lan_tcp_candidates(&ips, port).await, [hub("127.0.0.2", "Den"), hub("127.0.0.3", "Vesper Hub")]);
+        assert_eq!(probe_lan_tcp_candidates(&ips, port).await, [hub("127.0.0.2", "Den"), hub("127.0.0.3", "Vesper Hub"), hub("127.0.0.5", "[31mStudy")]);
+        assert_eq!(hub_url(&serde_json::json!({ "hub_url": "http://10.0.0.2:8480/\u{1b}[2J" })), None);
     }
 
     #[test]
