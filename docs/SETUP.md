@@ -163,7 +163,7 @@ Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (o
   - The 5-minute warning tells the child when they will be logged out, and to save. Only that child's sessions end, including one that is locked or in the background.
   - It happens only at bedtime. When daily time runs out or a parent locks the child, the screen locks as before. Extra time and **No School Today** move it.
   - If the child signs in again that night, the screen locks. To refuse the sign-in too, turn on the switch below it (section 5).
-  - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a backup never turns this on: after a full Hub restore, or a move to another computer, it is off for everyone until you turn it on again.
+  - Tablets, and laptops on 0.18.6 or older, still lock. Restoring a full Hub backup turns this off for everyone. Moving the Hub to another computer keeps it.
 
 ## 5. Stop Sign-Ins at Bedtime (Linux, off by default)
 
@@ -175,7 +175,7 @@ Turn on **Stop … signing in at bedtime** in **Rules → 02 · Daily Schedule &
 - **If the computer signs the child in automatically, Vesper locks the screen instead.** Omarchy does this each time it starts, for one account. Refusing it would leave a black screen. The parent PIN opens the lock screen as usual. If the child logs out and types their password, the sign-in is refused.
 - **To reach a parent's account on an Omarchy laptop that signs the child in**, press Ctrl+Alt+F3 and sign in there. For the desktop, then run `/usr/share/omarchy/default/splash/login-session`. Ctrl+Alt+F1 goes back to the child's screen. Omarchy's own login screen offers only one account.
 - On GNOME, a child can still unlock a screen that was already locked. Vesper locks it again within about two minutes. A refused sign-in shows no reason on GNOME's or Omarchy's login screen.
-- Laptops on 0.18.17 or older, and tablets, only lock the screen. Restoring a full Hub backup, or moving the Hub to another computer, turns the switch off for everyone.
+- Laptops on 0.18.17 or older, and tablets, only lock the screen. Restoring a full Hub backup turns the switch off for everyone. Moving the Hub to another computer keeps it.
 - A copy of each changed login file is kept in `/var/lib/vesper/pam-backups/`.
 
 To refuse a child whenever they are locked, also when daily time runs out, run this on the computer itself. It works on other systems too, where it is untested:
@@ -335,7 +335,7 @@ Children, limits, history, paired computers and parents' sign-ins move along. Th
 
 - **Children's computers** on this version follow by themselves. The new Hub's **Overview** lists those that still have to. Leave the old computer on until the list is gone. Update older computers before the move, or pair them again after it.
 - **Android tablets** have to be paired again.
-- **Log out at bedtime** is off for every child after the move, so the screen locks instead. Turn it on again if you use it.
+- **Log out at bedtime** and **Stop … signing in at bedtime** stay as they were for each child. They now also count on the new computer, for children with an account there. If the new computer runs Vesper 0.18.18 or older, both are off after the move.
 - **Parents' computers** that are signed in to the Hub follow on their next command. On the old Hub computer itself, click **Sign In** in Vesper's Omarchy bar panel, or run `vesperctl login`, to keep managing Vesper from there. On a phone, open the new address and sign in with the same PIN.
 - **Children with an account on the new computer** are matched by username. Check that each username belongs to the same child on both computers.
 - **If the new computer breaks**, open the old Hub, choose **Is … broken?** and click **Take Charge Again**. On the old Hub computer itself, **Open the Old Hub** in the bar panel or `vesperctl --local console-url` gets you there, also after you signed in to the new one. Changes made since the move are lost. The new computer stops as soon as the old one reaches it. Until then **Overview** warns you, and you should keep the new one switched off, because both can change rules. Parents' computers that had followed the move stay with the new one, so sign them in to the old Hub again with `vesperctl login <address>`. The bar on the old Hub computer itself goes back by itself.

@@ -1649,8 +1649,13 @@ impl Store {
 
     /// A restored backup turns these on for nobody.
     pub fn turn_off_bedtime_switches(&self) -> DbResult<()> {
-        // Which trays confirm the lock screen belongs to the computer that saw them, not to a backup.
-        self.conn.execute("UPDATE children SET bedtime_logout = 0, bedtime_no_login = 0, tray_confirms_lock = 0", [])?;
+        self.conn.execute("UPDATE children SET bedtime_logout = 0, bedtime_no_login = 0", [])?;
+        Ok(())
+    }
+
+    /// Which trays confirm the lock screen belongs to the computer that saw them, not to a copy of its database.
+    pub fn forget_confirming_trays(&self) -> DbResult<()> {
+        self.conn.execute("UPDATE children SET tray_confirms_lock = 0", [])?;
         Ok(())
     }
 

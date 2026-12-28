@@ -870,7 +870,11 @@ impl DaemonState {
             {
                 let _ = store.set_setting(SETTING_HUB_ENABLED, "true");
                 let _ = store.set_setting(SETTING_DEVICE_ID, &self.sync.device_id);
-                let _ = store.turn_off_bedtime_switches();
+                // A move carries what the parents chose until now. A backup may be older than that.
+                if moved.is_none() {
+                    store.turn_off_bedtime_switches().map_err(failed)?;
+                }
+                let _ = store.forget_confirming_trays();
                 let _ = store.delete_setting(SETTING_HUB_REDIRECT_URL);
                 let _ = store.delete_setting(crate::hub_move::SETTING_MOVED);
                 let _ = store.prune_orphaned_device_maint_statuses(&self.sync.device_id);

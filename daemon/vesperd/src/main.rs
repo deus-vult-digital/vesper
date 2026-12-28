@@ -2273,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn bedtime_switches_sync_and_stay_off_after_a_restore() {
+    fn bedtime_switches_sync_and_survive_a_move_but_not_a_restore() {
         let admin = PeerIdentity::synthetic(1000, "parent", true);
         let (hub, spoke) = (make_state(15), make_state(15));
         for s in [&hub, &spoke] {
@@ -2297,7 +2297,16 @@ mod tests {
         apply_spoke_bundle(&spoke, serde_json::from_value(old).unwrap()).unwrap();
         assert_eq!(on(&spoke), (false, false));
 
+        hub.lock_store().note_tray_confirms_lock(1001).unwrap();
         let snapshot = hub.export_hub_snapshot_bytes().unwrap();
+        let next = make_state(15);
+        next.replace_database(&snapshot, "move", Some((&hub.next_term("http://192.168.1.21:8480", "").unwrap(), ""))).unwrap();
+        let child = next.lock_store().get_child_by_username("alex").unwrap().unwrap().uid;
+        let store = next.lock_store();
+        assert_eq!((store.get_bedtime_logout(child), store.get_bedtime_no_login(child)), (true, true));
+        assert!(!store.tray_confirms_lock(child), "the old computer's tray says nothing about this one");
+        drop(store);
+
         hub.restore_hub_snapshot_bytes(&snapshot, "parent").unwrap();
         assert_eq!(on(&hub), (false, false));
     }

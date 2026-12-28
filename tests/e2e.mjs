@@ -1386,10 +1386,16 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   old.ctl('pat', ['setup', 'lan', '--enable']);
   for (const u of ['alex', 'leo']) old.ctl('pat', ['kid', 'add', u]);
   old.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '45', '--weekend', '45', '--window', '00:00-23:59']);
+  old.ctl('pat', ['schedule', 'set', 'leo', '--weekday', 'unlimited', '--weekend', 'unlimited', '--window', '00:00-00:01', '--weekend-window', '00:00-00:01']); // It is past Leo's bedtime.
 
   const api = (route, body, headers) => request(body ? 'POST' : 'GET', `http://127.0.0.1:8480${route}`, { body, headers });
   const session = async () => ({ Cookie: (await api('/api/auth/login', { pin: PIN })).headers['set-cookie'][0].split(';')[0] });
   const parent = await session();
+  // Leo may not sign in at bedtime, on whichever computer is the Hub.
+  assert.equal((await request('PUT', 'http://127.0.0.1:8480/api/kids/leo/bedtime-no-login', { body: { enabled: true }, headers: parent })).status, 200);
+  const switches = (m) => Object.fromEntries(m.json('pat', ['--local', 'status']).children.map((c) => [c.child.username, c.bedtime_no_login]));
+  const refusedNow = (m) => m.run('root', ['cat', '/run/vesper/no-login']).out;
+  await until('Leo refused on the Hub', () => refusedNow(old) === 'leo\n');
 
   laptop.ctl('sam', ['setup', 'join', HUB_URL]);
   const dev = await until('the laptop to appear', () => old.json('pat', ['sync', 'unclaimed']).devices[0]);
@@ -1420,6 +1426,8 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.match(refused.out, /refused the move[\s\S]*Nothing is set up yet/);
   assert.ok(!next.json('pat', ['setup', 'status']).owner);
   old.ctl('pat', ['kid', 'list']);
+  const stillRefused = () => { assert.deepEqual([switches(old), refusedNow(old), refusedNow(next)], [{ alex: false, leo: true }, 'leo\n', '']); };
+  stillRefused();
 
   const { token } = (await api('/api/tokens', { label: 'Sam PC' }, parent)).json.data?.payload ?? {};
   laptop.ctl('sam', ['login', HUB_URL], { input: `${token}\n`, env: { VESPER_GUARDIAN_TOKEN: token } });
@@ -1441,6 +1449,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.deepEqual(changes.sort(), ['firewall_closed', 'firewall_opened']);
   assert.deepEqual(firewall(), []);
   old.ctl('pat', ['kid', 'list']);
+  stillRefused();
   fs.rmSync(unreachable);
 
   const moving = move();
@@ -1471,6 +1480,11 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   const numbers = Object.fromEntries(next.json('pat', ['kid', 'list']).children.map((c) => [c.username, c.uid]));
   assert.equal(numbers.leo, 3005, "limits follow the account's name");
   assert.ok(numbers.alex >= 1_000_000, 'and never land on whoever has that number here');
+  // The switch came along, so Leo is refused here too, and nobody else. The dry run needs its login files changed by hand.
+  assert.deepEqual(switches(next), { alex: false, leo: true });
+  await until('Leo refused on the new Hub', () => refusedNow(next) === 'leo\n');
+  next.ctl('root', ['--local', 'setup', 'pam', '--enable', '--for-switch']);
+  assert.deepEqual(['root', 'pat', 'guest', 'leo'].map((u) => next.pamLogin(u) === 0), [true, true, true, false]);
   next.ctl('pat', ['schedule', 'set', 'alex', '--weekday', '30', '--weekend', '30', '--window', '00:00-23:59']);
   await until("the laptop to get the new Hub's limits", () => limit() === 1800, 60_000);
   laptop.ctl('alex', ['requests', 'submit', '5']);
@@ -1488,6 +1502,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.match(limits(next, '600').err, /Another copy of this Hub/);
   assert.equal(limits(old, '20').code, 0);
   assert.equal((await overview()).other_copy_on, null, 'nothing to warn about');
+  assert.deepEqual([switches(old), refusedNow(old)], [{ alex: false, leo: true }, 'leo\n'], 'taking charge again keeps the switch');
   await until('the laptop to come back', () => limit() === 1200, 60_000);
 
   // On the new computer a parent says that one is theirs after all, and the old one stops.
@@ -1521,7 +1536,8 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
 
   // Another try, with a third computer. It stops just before it hears that the old Hub stepped down, and starts
   // again without its network. Giving up now would leave no Hub at all.
-  const third = await machine('third-server', [['pat', 3000, true]], defaultBin, ['--sync-role', 'hub', '--headless', '--device-name', 'third-server'], '192.168.77.3');
+  // Its Leo is an administrator, whom the switch never refuses.
+  const third = await machine('third-server', [['pat', 3000, true], ['leo', 3001, true]], defaultBin, ['--sync-role', 'hub', '--headless', '--device-name', 'third-server'], '192.168.77.3');
   const wrapper = path.join(third.dir, 'bin/curl');
   fs.writeFileSync(wrapper, '#!/bin/sh\ncase "$*" in *step-down*) /usr/bin/curl "$@" >/dev/null; kill -9 $PPID;; *) exec /usr/bin/curl "$@";; esac\n', { mode: 0o755 });
   Object.assign(parent, await session());
@@ -1540,6 +1556,7 @@ test('a Hub moves to a new computer with one approval, and its laptop follows wi
   assert.equal(await last.done, 0, last.out);
   await until('the laptop to follow the third computer', () => laptop.json('sam', ['--local', 'sync', 'status']).hub_url === 'http://192.168.77.3:8480', 60_000);
   assert.equal(limit(), 1200, 'with the limits it had');
+  assert.deepEqual([switches(third), refusedNow(third)], [{ alex: false, leo: true }, '']);
 
   // Once everything followed, the old computer is emptied and becomes a child's computer like any other.
   Object.assign(parent, await session());
