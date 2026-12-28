@@ -1806,13 +1806,15 @@ esac
   await refusedErase(/Nothing was erased[\s\S]*start Tailscale/);
   tailscale('touch /run/ts-off');
   const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
-  assert.match(files(), /key_der/);
+  const [, key] = files().match(/key_der":"[0-9a-f]{80}([0-9a-f]{60})/);
   const oldFirewall = addFirewall(old, firewall());
   assert.equal(oldFirewall().length, 6);
   assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);
   assert.ok(old.run('root', ['test', '-e', '/run/ts-off']).code === 0, 'the Tailscale address is closed');
   assert.deepEqual(oldFirewall(), [], 'and the firewall');
-  assert.doesNotMatch(files(), /key_der|parent_pin_hash|hub_moved_to|\balex\b/, "the family's data and the Hub's key are gone");
+  // A laptop that still asks here can make this computer create a new key, which is harmless.
+  assert.ok(!files().includes(key), "the Hub's key is gone");
+  assert.doesNotMatch(files(), /parent_pin_hash|hub_moved_to|\balex\b/, "and the family's data");
   assert.ok(!old.json('pat', ['setup', 'status']).owner);
   assert.equal(old.json('pat', ['sync', 'status']).role, 'standalone');
   old.ctl('pat', ['setup', 'join', 'http://192.168.77.3:8480']);
