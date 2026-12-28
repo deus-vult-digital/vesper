@@ -4,6 +4,18 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.19] — 2026-12-28
+
+Update the Hub and the computer you want to set up or move to. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**A new computer now asks what it is when your home already has a Hub.** Choose a parent's computer, a child's computer or something else. Before, it offered to become a second Hub without mentioning the one you have. The new computer needs this version. If Vesper finds no Hub, setup works as before.
+
+**Moving a Hub keeps each child's bedtime switches.** Update the new computer to this version before you move. If it still runs v0.18.18, both switches are off after the move.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested on Omarchy in a virtual machine and on test computers.
+
 ### Added
 - **One Hub per family (`vesperctl`, `Panel.qml`, `web/app.js`, `packaging/`)**: installing Vesper on another computer used to offer to make it a Hub, even when your home already had one. The installer, the Omarchy bar and the console now look for your Hub first, on home Wi-Fi and Tailscale, and ask what the new computer is.
   - **A parent's computer** signs in to your Hub once you click **Allow** there. **A child's computer** waits for you to click **Claim**. Moving the Hub or setting up a second one is under **Something else**.
@@ -12,6 +24,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Changed
 - **Moving a Hub keeps the bedtime switches (`vesperd`)**: **Log out at bedtime** and **Stop sign-ins at bedtime** stay as they were for each child. Before, a move turned both off for everyone. Restoring a backup still does. After a move the switches also count on the new computer, for any ordinary account there that has the same username as a child. Administrators are never refused.
+- **Hub names from the network (`vesperd`, `vesperctl`)**: invisible characters are now left out, like control characters.
 
 ### Fixed
 - **Taking charge again while signing in (`Service.qml`)**: the Omarchy bar on an old Hub went to the other Hub when a parent finished signing in there after taking charge again. It now goes back once the sign-in window closes.
