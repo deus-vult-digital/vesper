@@ -1018,6 +1018,20 @@ TestCase {
     verify(!Model.parentBarActive(allCurrent, "0.16.0", "0.16.0"))
   }
 
+  function test_a_theme_colour_changes_only_where_text_would_be_too_faint() {
+    var white = Qt.rgba(1, 1, 1, 1), black = Qt.rgba(0, 0, 0, 1), grey = v => Qt.rgba(v, v, v, 1)
+    // On white, grey 0x949494 has 3.03 to 1 and 0x959595 has 2.99.
+    verify(Qt.colorEqual(Model.readable(grey(0x94 / 255), 1, black, [white]), "#949494"))
+    var moved = Model.readable(grey(0xe0 / 255), 1, black, [white])
+    verify(moved.r <= 0x94 / 255 && moved.r > 0x80 / 255, "just enough: " + moved)
+    fuzzyCompare(Model.readable(black, 0.5, black, [white]).r, 0.5, 0.01, "fainter text stays fainter")
+    verify(Model.readable(grey(0x94 / 255), 1, black, [white, grey(0.8)]).r < 0x80 / 255, "the darker surface counts too")
+    var orange = Qt.rgba(0.92, 0.62, 0.2, 1), darker = Model.readable(orange, 1, black, [white]), lighter = Model.readable(Qt.rgba(0.4, 0.2, 0.1, 1), 1, white, [black])
+    verify(darker.r < orange.r && lighter.r > 0.4, "towards the text")
+    fuzzyCompare(darker.hslHue, orange.hslHue, 0.02, "a warning keeps its hue")
+    fuzzyCompare(darker.hslSaturation, orange.hslSaturation, 0.05, "and stays as strong")
+  }
+
   function test_the_desktop_watch_reads_hyprland() {
     var line = ['yes', ' DP-1 DP-2 DP-3', '[{"name": "DP-1","dpmsStatus": true},{"name": "DP-2","dpmsStatus": false},{"name": "HEADLESS-1","dpmsStatus": true}]', '{"mice": [{"address": "0x1","name": "mouse"}],\t"keyboards": [{"address": "0x2","name": "kbd","main": true}],"tablets": [],"touch": [{"address": "0x3","name": "screen"}],"switches": []}\t'].join("\t\t\t")
     var desk = Model.parseDesk(line)

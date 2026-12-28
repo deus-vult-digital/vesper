@@ -6,6 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Faint text in Vesper Console (`vesperd`)**: in 8 of Omarchy's 24 themes, some labels, such as "Pending", "Blocked" and the time left, were too faint to read. Such a colour now gets darker or lighter and keeps its hue.
+- **Faint text in the popout (`Panel.qml`)**: in themes whose colours are too faint for text, such as Rose Pine and Miasma, warnings, used-up limits and small print are now readable. Other themes look almost the same.
 
 ## [0.18.24] — 2026-12-28
 

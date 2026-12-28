@@ -23,6 +23,9 @@ Ui.Panel {
   readonly property color panelAccent: Commons.Color.accent
   readonly property color panelUrgent: Commons.Color.urgent
   readonly property color panelWarning: Commons.Color.warning
+  // What text here can stand on: the popout, a highlighted row and the tinted cards.
+  readonly property var panelSurfaces: [Qt.alpha(panelForeground, 0), Style.selectedFillFor(panelForeground, panelAccent), Qt.alpha(panelAccent, 0.16), Qt.alpha(panelWarning, 0.12)]
+    .map(fill => Qt.tint(Commons.Color.popups.background, fill))
 
   readonly property var famService: {
     var sh = root.bar ? root.bar.shell : null
@@ -325,7 +328,7 @@ Ui.Panel {
           Txt {
             id: heroIcon
             text: root.shieldGlyph
-            color: (root.isUrgent || (root.isParentView && root.famState.pendingRequests > 0))
+            tint: (root.isUrgent || (root.isParentView && root.famState.pendingRequests > 0))
               ? (root.isUrgent ? root.panelUrgent : root.panelAccent)
               : (root.isWarning ? root.panelWarning : root.panelForeground)
             font.pixelSize: Style.font.display
@@ -353,8 +356,8 @@ Ui.Panel {
             Txt {
               width: parent.width
               elide: Text.ElideRight
-              color: root.isUrgent ? root.panelUrgent : root.panelForeground
-              opacity: root.isUrgent ? 0.92 : 0.65
+              tint: root.isUrgent ? root.panelUrgent : root.panelForeground
+              strength: root.isUrgent ? 0.92 : 0.65
               font.pixelSize: Style.font.caption
               font.bold: true
               font.capitalization: Font.AllUppercase
@@ -398,7 +401,7 @@ Ui.Panel {
             id: heroRemaining
             visible: root.isKidView && root.famState.daemonReachable && root.famState.managed && root.remainingLabel !== ""
             text: root.remainingLabel
-            color: root.isUrgent ? root.panelUrgent : (root.isWarning ? root.panelWarning : root.panelForeground)
+            tint: root.isUrgent ? root.panelUrgent : (root.isWarning ? root.panelWarning : root.panelForeground)
             font.pixelSize: Style.font.title
             font.bold: true
             anchors.right: parent.right
@@ -416,7 +419,7 @@ Ui.Panel {
           }
 
           BodyLabel {
-            opacity: 0.78
+            strength: 0.78
             text: strings.t("update.reloadBody")
           }
 
@@ -442,7 +445,7 @@ Ui.Panel {
           }
 
           BodyLabel {
-            opacity: 0.78
+            strength: 0.78
             text: strings.t("update.outdatedBody")
           }
         }
@@ -465,7 +468,7 @@ Ui.Panel {
 
           BodyLabel {
             objectName: "updateCardSummary"
-            opacity: 0.84
+            strength: 0.84
             text: (root.updateSummary && root.updateSummary.summaryLine !== "")
               ? root.updateSummary.summaryLine
               : strings.t("update.availableBody")
@@ -476,7 +479,7 @@ Ui.Panel {
           BodyLabel {
             objectName: "updateCardDetail"
             visible: root.updateSummary && root.updateSummary.detailLine !== ""
-            opacity: 0.68
+            strength: 0.68
             text: root.updateSummary ? root.updateSummary.detailLine : ""
           }
 
@@ -516,7 +519,7 @@ Ui.Panel {
           spacing: Style.space(6)
 
           BodyLabel { font.bold: true; text: strings.t("localAi.needsYou") }
-          BodyLabel { opacity: 0.84; text: root.famService ? root.famService.localAiHost.problem : "" }
+          BodyLabel { strength: 0.84; text: root.famService ? root.famService.localAiHost.problem : "" }
           ActionBtn {
             objectName: "allowSharingBtn"
             visible: root.famService && root.famService.localAiHost.needsOperator
@@ -586,7 +589,7 @@ Ui.Panel {
 
               BodyLabel {
                 visible: reqCard.modelData.note !== ""
-                opacity: 0.78
+                strength: 0.78
                 text: "\u201C" + reqCard.modelData.note + "\u201D"
               }
 
@@ -645,7 +648,7 @@ Ui.Panel {
           // One child's feedback shows under the grant buttons, unless they have no cap and so no buttons.
           BodyLabel {
             visible: root.localFeedback !== "" && (root.famState.childCount !== 1 || (root.famState.managed && !Model.canRequestGeneralTime(root.famState)))
-            opacity: 0.78
+            strength: 0.78
             text: root.localFeedback
           }
         }
@@ -713,8 +716,8 @@ Ui.Panel {
                     id: harnessPillText
                     anchors.centerIn: parent
                     text: harnessPill.modelData.label
-                    color: harnessPill.activeChoice ? root.panelAccent : root.panelForeground
-                    opacity: harnessPill.activeChoice ? 1.0 : 0.65
+                    tint: harnessPill.activeChoice ? root.panelAccent : root.panelForeground
+                    strength: harnessPill.activeChoice ? 1.0 : 0.65
                     font.pixelSize: Style.font.caption
                     font.bold: harnessPill.activeChoice
                   }
@@ -846,13 +849,13 @@ Ui.Panel {
 
           BodyLabel {
             visible: !root.requestBlocked && root.famState.activeAppLimits.length > 0 && root.famState.requestableGames.length === 0
-            opacity: 0.52
+            strength: 0.52
             text: strings.t("rules.tapToAsk")
           }
 
           BodyLabel {
             visible: root.requestBlocked && !Model.canRequestGeneralTime(root.famState) && root.requestBlockedHint !== ""
-            opacity: 0.78
+            strength: 0.78
             text: root.requestBlockedHint
           }
 
@@ -922,13 +925,13 @@ Ui.Panel {
 
           BodyLabel {
             visible: root.requestBlocked && root.requestBlockedHint !== ""
-            opacity: 0.78
+            strength: 0.78
             text: root.requestBlockedHint
           }
 
           BodyLabel {
             visible: root.localFeedback !== "" && (!root.requestBlocked || (root.famService && !root.famService.actionOk))
-            opacity: 0.78
+            strength: 0.78
             text: root.localFeedback
           }
         }
@@ -948,7 +951,7 @@ Ui.Panel {
 
           BodyLabel {
             visible: root.isUnclaimed
-            opacity: 0.76
+            strength: 0.76
             text: root.setupState.pairSearching ? strings.t("admin.searchingHub")
               : !root.asksWhatThisIs ? strings.t("admin.onboardingHint")
               : root.newComputerIs === "child" ? strings.t("admin.childHint")
@@ -991,7 +994,7 @@ Ui.Panel {
             spacing: Style.space(2)
 
             BodyLabel {
-              opacity: 0.78
+              strength: 0.78
               text: strings.t("admin.pairCodeTitle").arg(root.setupState.pairChallengeHub !== "" ? root.setupState.pairChallengeHub : "Vesper Hub")
             }
             Txt {
@@ -1000,7 +1003,7 @@ Ui.Panel {
               font.pixelSize: Style.font.title
               font.bold: true
             }
-            BodyLabel { opacity: 0.72; text: strings.t("admin.pairCodeHint") }
+            BodyLabel { strength: 0.72; text: strings.t("admin.pairCodeHint") }
             ButtonRow {
               visible: root.setupState.pairChallengeHub !== ""
               ActionBtn {
@@ -1072,7 +1075,7 @@ Ui.Panel {
             onClicked: { if (root.famService) root.famService.enableTailscaleServe() }
           }
 
-          BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; opacity: 0.78; text: root.localFeedback }
+          BodyLabel { visible: !root.famState.managed && root.localFeedback !== ""; strength: 0.78; text: root.localFeedback }
         }
 
         // This computer was the Hub. After signing in to the new one, and while that one is off, the old one can
@@ -1084,7 +1087,7 @@ Ui.Panel {
           SectionHeader { visible: root.famState.movedTo !== ""; text: strings.t("moved.section") }
           BodyLabel {
             visible: root.famState.movedTo !== ""
-            opacity: 0.76
+            strength: 0.76
             text: strings.t("moved.hint").arg(root.famState.movedTo)
           }
           ActionBtn {
@@ -1132,7 +1135,7 @@ Ui.Panel {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             text: strings.t("pin.open")
-            opacity: parentUnlockArea.containsMouse ? 0.95 : 0.62
+            strength: parentUnlockArea.containsMouse ? 0.95 : 0.62
 
             MouseArea {
               id: parentUnlockArea
@@ -1148,7 +1151,7 @@ Ui.Panel {
             visible: root.footerVersionLabel !== ""
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            opacity: 0.58
+            strength: 0.58
             text: root.footerVersionLabel
           }
         }
@@ -1186,9 +1189,12 @@ Ui.Panel {
     opacity: enabled ? 1.0 : 0.5
   }
 
+  // `tint` can be a theme colour that isn't meant for text, and a lower `strength` makes text fainter. It stays readable.
   component Txt: Text {
+    property color tint: root.panelForeground
+    property real strength: 1
     textFormat: Text.PlainText
-    color: root.panelForeground
+    color: Model.readable(tint, strength, root.panelForeground, root.panelSurfaces)
     font.family: root.uiFont
     font.pixelSize: Style.font.bodySmall
   }
@@ -1232,13 +1238,13 @@ Ui.Panel {
 
   component InfoRow: Item {
     property alias label: labelText.text
-    property alias labelColor: labelText.color
-    property alias labelOpacity: labelText.opacity
+    property alias labelColor: labelText.tint
+    property alias labelOpacity: labelText.strength
     property alias labelBold: labelText.font.bold
     property int labelIndent: 0
     property alias value: valueText.text
-    property alias valueColor: valueText.color
-    property alias valueOpacity: valueText.opacity
+    property alias valueColor: valueText.tint
+    property alias valueOpacity: valueText.strength
     property alias valueBold: valueText.font.bold
     property alias detail: detailText.text // A quieter second line.
     readonly property real detailHeight: detail !== "" ? detailText.implicitHeight : 0
@@ -1250,7 +1256,7 @@ Ui.Panel {
     Txt {
       id: labelText
       elide: Text.ElideRight
-      opacity: 0.65
+      strength: 0.65
       anchors.left: parent.left
       anchors.leftMargin: parent.inset + parent.labelIndent
       anchors.right: valueText.left
@@ -1270,7 +1276,7 @@ Ui.Panel {
       id: detailText
       visible: text !== ""
       elide: Text.ElideRight
-      opacity: 0.55
+      strength: 0.55
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.leftMargin: parent.inset

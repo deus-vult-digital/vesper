@@ -498,6 +498,38 @@ Item {
       svc.destroy()
     }
 
+    function test_the_popouts_text_is_readable_in_every_theme() {
+      var svc = create("Service.qml", { manifest: { version: "1.2.3" } })
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      answerAll(svc, { managed: true, is_admin: false, caller_is_child: true, daemon_version: "1.2.3", children: [{ child: { username: "alex", display_name: "Alex" },
+        access: { allowed: true, remaining_secs: 240, daily_limit_secs: 7200, active_secs_today: 6960 },
+        active_app_limits: [{ label: "Games", action: "limit", allowed_now: true, remaining_secs: 240 }, { label: "Videos", action: "limit", allowed_now: false, remaining_secs: 0 }],
+        local_ai: { enabled: true, host: "dad-spark", models: [{ recipe: "qwen", unit: "inactive" }] } }] })
+      panel.open()
+      var light = function(c) { return [c.r, c.g, c.b].map(v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0) }
+      var names = ["foreground", "accent", "urgent", "warning", "muted"]
+      var before = names.map(name => Color[name]), paper = Color.popups.background, ink = Color.popups.text
+      for (var theme of [["#faf4ed", "#575279", "#56949f", "#b4637a", "#ea9d34", "#dfdad9"], ["#222222", "#c2c2b0", "#78824b", "#685742", "#b36d43", "#333333"]]) {
+        Color.popups.background = theme[0]
+        Color.popups.text = theme[1]
+        names.forEach((name, i) => Color[name] = theme[i + 1])
+        var texts = itemsWhere(panel, item => item.tint !== undefined && typeof item.text === "string" && item.visible && item.text !== "")
+        for (var tint of theme.slice(1)) {
+          if (tint !== theme[2]) verify(texts.some(t => String(t.tint) === tint), tint + " in " + texts.map(t => t.text + " " + t.tint).join(", "))
+        }
+        for (var t of texts) {
+          var a = light(t.color), b = light(Color.popups.background)
+          verify(t.opacity === 1 && (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3, t.text + " in " + t.color + " on " + theme[0])
+        }
+      }
+      names.forEach((name, i) => Color[name] = before[i])
+      Color.popups.background = paper
+      Color.popups.text = ink
+      panel.destroy(); svc.destroy()
+      fakeBar.shell = null
+    }
+
     function test_the_lock_screen_hides_what_is_behind_it() {
       var overlay = create("Overlay.qml")
       var backdrop = findChild(overlay, "backdrop")
