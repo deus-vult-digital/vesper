@@ -61,7 +61,10 @@ if [[ "$ACTION" == "uninstall" ]]; then
     exit 1
   fi
   # The limits, firewall rules and keys that Vesper put elsewhere on this computer.
-  timeout 120 "$BIN_DIR/vesperd" --clean-up >/dev/null || true
+  # An older vesperd does not know --clean-up, so the one from the same download as this script goes first.
+  for vesperd in "$ROOT/bin/vesperd" "$BIN_DIR/vesperd"; do
+    if [[ -x "$vesperd" ]] && timeout 120 "$vesperd" --clean-up >/dev/null; then break; fi
+  done
   rm -f \
     "$BIN_DIR/vesperd" \
     "$BIN_DIR/vesperctl" \
