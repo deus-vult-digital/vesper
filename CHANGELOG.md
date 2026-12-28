@@ -4,8 +4,24 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.21] — 2026-12-28
+
+Update your Hub first, then children's Omarchy laptops while no child is signed in. Then **restart each laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**A slow laptop is less likely to log a child out by mistake.** On Omarchy, a child who was out of time or past bedtime could be logged out while Vesper's lock screen was showing, because a very busy computer took too long to confirm it. Unsaved work was lost. The lock screen now copes with slow answers. If the desktop gives no answer at all for two minutes, the child is still logged out.
+
+**Updates now wait for a child who is out of time or past bedtime.** While they are signed in on an Omarchy laptop, your Hub holds a Vesper update or full system update for it, for up to 12 hours. The console says whom it waits for, and **Send Now** sends it anyway.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop, including real sleep. They were tested on Omarchy in a virtual machine.
+
+### Added
+- **Updates that wait (`vesperd`, `web/app.js`, `vesperctl`)**: `vesperctl maint status` also says whom an update waits for, and `vesperctl maint send-now <job-id>` sends it. An update started on the laptop itself doesn't wait.
+
 ### Fixed
-- **Updates wrongly shown as failed (`vesperd`)**: updating Vesper on a laptop restarts it, and the Hub could show that update as failed although it had worked. The Hub now waits for the real result. An update that really stops halfway still shows as failed.
+- **Wrong log-outs on slow computers (`Overlay.qml`)**: the lock screen check has more time to finish, slow answers no longer count as the computer waking from sleep, and after a pause in the answers Vesper looks for changes before it confirms the lock screen. A child is still logged out two minutes after the lock screen really goes away.
+- **Updates wrongly shown as failed (`vesperd`)**: updating Vesper on a laptop restarts it, and the Hub could show that update as failed although it had worked. The Hub now waits for the real result. An update that really stops halfway still shows as failed. The laptop needs this version first, so its update to v0.18.21 may still show as failed. Check the version it shows.
 - **Installing on another computer (`packaging/`, `vesperctl`)**: after you answered what the computer is, an older install line went on to ask about a second Hub, or added an entry to your Hub's Activity. Your first answer is now enough. The install lines in the README and on the release page are shorter: they only install, and Vesper itself offers to make the computer your Hub.
   - With `sudo` in the install line, **A parent's computer** signs in the person who ran `sudo`. Before, it stopped with an error.
 
