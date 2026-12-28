@@ -31,3 +31,4 @@
 *.jks
 *.apk
 *.aab
+/tablet-results/

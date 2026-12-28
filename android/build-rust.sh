@@ -7,6 +7,7 @@ set -euo pipefail
 # Usage:
 #   ./android/build-rust.sh              # builds arm64-v8a + armeabi-v7a + x86_64 + Kotlin bindings
 #   ./android/build-rust.sh --arm64-only # faster local build for 64-bit tablets only
+#   ./android/build-rust.sh --x86_64-only # for a simulated tablet
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST="$ROOT/daemon/Cargo.toml"
@@ -21,6 +22,8 @@ fi
 TARGETS=(-t arm64-v8a -t armeabi-v7a -t x86_64)
 if [[ "${1:-}" == "--arm64-only" ]]; then
   TARGETS=(-t arm64-v8a)
+elif [[ "${1:-}" == "--x86_64-only" ]]; then
+  TARGETS=(-t x86_64)
 fi
 
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
