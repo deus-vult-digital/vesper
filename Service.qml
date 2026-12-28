@@ -425,6 +425,23 @@ Item {
     return true
   }
 
+  // Tells a parent about a request once, whether its event or a status poll brings it first. Events sent while the
+  // watch is starting or reconnecting are lost, so the poll makes up for them.
+  property var notifiedRequests: ({})
+  function notifyRequest(req) {
+    if (req.id && root.notifiedRequests[req.id]) return
+    if (req.id) root.notifiedRequests[req.id] = true
+    const kid = Model.listOf(root.familyState.children).find(k => k && k.username === req.username && k.displayName)
+    const who = kid ? kid.displayName : (req.username || "Child")
+    const ask = req.kind === "unlock_app" && req.target
+      ? ("to unlock " + Model.formatAppTarget(req.target, root.familyState) + " (+" + req.requestedMins + "m)")
+      : (req.kind === "downtime_bypass"
+        ? ("for +" + req.requestedMins + "m during downtime")
+        : ("for +" + req.requestedMins + "m"))
+    const body = who + " asked " + ask + (req.note ? (" — \"" + req.note + "\"") : "")
+    sendNotification("Vesper Time Request", body, "normal", "request")
+  }
+
   function handleWatchLine(line) {
     var evt = Model.parseEventLine(line)
     if (!evt) return
@@ -462,17 +479,7 @@ Item {
     } else if (evt.event === "sign_ins_changed") {
       if (isParent && evt.computer) sendNotification("Vesper Parent Sign-In", evt.computer + " wants to manage Vesper. Open Vesper to compare the code and allow it.", "normal", "security")
     } else if (evt.event === "request_created") {
-      if (isParent) {
-        const kid = Model.listOf(root.familyState.children).find(k => k && k.username === evt.username && k.displayName)
-        const who = kid ? kid.displayName : (evt.username || "Child")
-        const ask = evt.requestKind === "unlock_app" && evt.requestTarget
-          ? ("to unlock " + Model.formatAppTarget(evt.requestTarget, root.familyState) + " (+" + evt.requestMins + "m)")
-          : (evt.requestKind === "downtime_bypass"
-            ? ("for +" + evt.requestMins + "m during downtime")
-            : ("for +" + evt.requestMins + "m"))
-        const body = who + " asked " + ask + (evt.requestNote ? (" — \"" + evt.requestNote + "\"") : "")
-        sendNotification("Vesper Time Request", body, "normal", "request")
-      }
+      if (isParent) notifyRequest({ id: evt.requestId, username: evt.username, kind: evt.requestKind, target: evt.requestTarget, requestedMins: evt.requestMins, note: evt.requestNote })
       refresh()
     } else if (evt.event === "status_changed" || evt.event === "request_resolved" || evt.event === "remote_session_changed") {
       refresh()
@@ -534,6 +541,7 @@ Item {
         root.familyState = next
         root.statusUpdated(next)
         if (Model.isParentView(next)) {
+          next.pendingRequestItems.forEach(root.notifyRequest)
           if (root.shellReloadRecommended && Model.needsPluginReload(root.loadedPluginVersion, root.targetReloadVersion)
               && root.targetReloadVersion !== "" && root.targetReloadVersion !== root.notifiedReloadVersion) {
             root.notifiedReloadVersion = root.targetReloadVersion

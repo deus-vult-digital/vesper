@@ -682,6 +682,50 @@ Item {
       }
     }
 
+    function test_a_parent_hears_of_each_request_once() {
+      var svc = create("Service.qml"), notifyProc = findChild(svc, "notifyProc")
+      var request = function(id, mins) { return { id: id, child_uid: 1001, username: "alex", kind: "more_time", requested_mins: mins, note: "", status: "pending" } }
+      var poll = function(requests, parent) {
+        answerAll(svc, { managed: true, is_admin: parent !== false, caller_is_child: parent === false, pending_requests: requests,
+          children: [{ child: { username: "alex", display_name: "Alex" }, access: { allowed: true } }] })
+      }
+      var event = function(req) { svc.handleWatchLine(JSON.stringify({ event: "request_created", request: req })) }
+      var told = function() {
+        var bodies = []
+        while (notifyProc.running) {
+          bodies.push(notifyProc.command[notifyProc.command.length - 1])
+          notifyProc.running = false
+        }
+        return bodies
+      }
+      // Sent while the tray was starting, so no event reached it.
+      poll([request("r1", 10)])
+      compare(told(), ["Alex asked for +10m"])
+      svc.refresh()
+      poll([request("r1", 10)])
+      event(request("r1", 10))
+      compare(told(), [], "a parent already knows")
+
+      event(request("r2", 20))
+      compare(told(), ["Alex asked for +20m"])
+      poll([request("r1", 10)])  // Read before the request.
+      poll([request("r1", 10), request("r2", 20)])
+      compare(told(), [], "the event came first")
+
+      // Two sent while the watch was reconnecting.
+      svc.refresh()
+      poll([request("r2", 20), request("r3", 30), request("r4", 40)])
+      compare(told(), ["Alex asked for +30m", "Alex asked for +40m"])
+      svc.destroy()
+
+      svc = create("Service.qml")
+      notifyProc = findChild(svc, "notifyProc")
+      poll([request("r5", 50)], false)
+      event(request("r5", 50))
+      compare(told(), [], "a child is not told")
+      svc.destroy()
+    }
+
     function test_an_event_during_a_poll_polls_again() {
       var svc = create("Service.qml")
       var statusProc = findChild(svc, "statusProc")

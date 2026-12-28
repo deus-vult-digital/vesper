@@ -4,7 +4,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
-## [0.18.17] — 2026-12-27
+## [0.18.17] — 2026-12-28
 
 Update Vesper on the children's Omarchy laptops and on the Hub to get these changes. Older Hubs, laptops and tablets keep syncing in the meantime.
 
@@ -22,6 +22,7 @@ Update Vesper on the children's Omarchy laptops and on the Hub to get these chan
 - **Updates (`vesperd`, `vesperctl`, `web/app.js`)**: the console shows when an Omarchy computer still runs the tray from before an update and needs a restart. It can tell only for trays from this version on.
 
 ### Fixed
+- **Missed request notices on parents' Omarchy computers (`Service.qml`)**: a request that a child sent while the parent's tray was starting or reconnecting could arrive without a notice. The tray now gives it at its next check, usually within 30 seconds. After a restart, it also gives one notice for each request that is still waiting.
 - **Typing the PIN after a console switch (`Overlay.qml`)**: when someone switched to a text console or another account and back, the Omarchy lock screen could ignore a typed PIN until the PIN box was clicked, sometimes more than once. It now takes the PIN at once.
 - **Omarchy lock screen colors (`Overlay.qml`)**: the lock screen stays readable with a theme whose menu background is transparent.
 
