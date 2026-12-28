@@ -37,10 +37,11 @@ jobs:
           cargo install --locked cargo-ndk@4.1.2
           ./android/build-rust.sh --x86_64-only
           ./android/gradlew -p android assembleDebug --no-daemon
+          cargo build --locked --manifest-path daemon/Cargo.toml --bins
       - name: Start the simulated tablet
         run: tests/tablet/start.sh
       - name: Test the app on it
-        run: tests/tablet/run.sh
+        run: node --test-reporter=spec tests/tablet/tablet.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
