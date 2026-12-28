@@ -26,7 +26,7 @@ mod webhistory;
 
 use chrono::Local;
 use clap::{Parser, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal;
@@ -72,6 +72,16 @@ struct Args {
     #[arg(long)] sync_hub_url: Option<String>,
     #[arg(long)] sync_token_file: Option<PathBuf>,
     #[arg(long, default_value_t = 30)] sync_interval_secs: u64,
+    /// Take out the limits, firewall rules and keys that Vesper put elsewhere on this computer, and exit. For removing Vesper.
+    #[arg(long)] clean_up: bool,
+}
+
+/// Neither removal script needs to know what Vesper changed. Vesper's own data stays.
+fn clean_up() -> Result<(), String> {
+    webfilter::apply_web_policies(&[], false);
+    let keys = remote::sync_authorized_keys_dir(Path::new(remote::DEFAULT_REMOTE_KEYS_DIR), &[], &[], "").map(drop);
+    let screen = firewall::set_screen(false, &[]).map(drop);
+    firewall::close_others(None).map(drop).and(screen).and(keys)
 }
 
 #[tokio::main]
@@ -81,6 +91,13 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    if args.clean_up {
+        if let Err(e) = clean_up() {
+            eprintln!("Vesper could not take out all of its settings: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let store = Store::open(&args.db).unwrap_or_else(|e| {
         error!(db = %args.db.display(), "failed to open state database: {e}");
         std::process::exit(1);

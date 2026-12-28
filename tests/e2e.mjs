@@ -1266,7 +1266,7 @@ test('a headless install or update makes the folder for remote screen keys befor
   assert.equal(fs.readFileSync(path.join(kid.dir, 'lib/keys-at-start'), 'utf8'), 'root 755\n');
 });
 
-test('uninstalling Vesper removes the login gate, and stops at an old one it cannot remove', () => {
+test('uninstalling Vesper removes the login gate, its firewall rules and keys, and stops at an old gate it cannot remove', () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
   const original = fs.readFileSync(pam, 'utf8');
@@ -1276,8 +1276,17 @@ test('uninstalling Vesper removes the login gate, and stops at an old one it can
   assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
   assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
   fs.renameSync(`${vesperctl}.off`, vesperctl);
+  const rule = (port, comment) => `### tuple ### allow tcp ${port} 0.0.0.0/0 any 10.0.0.0/8 in comment=${Buffer.from(comment).toString('hex')}`;
+  const rules = addFirewall(kid, [rule(9000, 'Mine'), rule(8480, 'Vesper Home Wi-Fi'), rule(822, 'Vesper Screen Assist')]);
+  const keys = path.join(kid.dir, 'etc/vesper/authorized_keys');
+  fs.mkdirSync(keys, { recursive: true });
+  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
   const r = uninstall();
   assert.equal(r.code, 0, r.err);
+  if (!process.env.VESPER_KID_BIN) {
+    assert.deepEqual(rules(), [rule(9000, 'Mine')], 'only its own firewall rules go');
+    assert.deepEqual(fs.readdirSync(keys), [], "and parents' keys");
+  }
   assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
   assert.equal(fs.readFileSync(pam, 'utf8'), original);
   for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
