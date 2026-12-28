@@ -533,7 +533,8 @@ class CdpClient {
   async waitFor(fnExpr, timeoutMs = 8000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-      if (await this.eval(`Boolean((${fnExpr})())`)) return;
+      // A page with a request open is about to be drawn again.
+      if (await this.eval(`!window.openRequests && Boolean((${fnExpr})())`)) return;
       await new Promise((r) => setTimeout(r, 60));
     }
     throw new Error(`Timed out waiting for: ${fnExpr}`);
@@ -592,6 +593,23 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
+    // Counts open requests for waitFor. The page draws a reply in the same turn, so with none open it is done.
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+      const send = window.fetch.bind(window);
+      window.openRequests = 0;
+      window.fetch = async (...args) => {
+        window.openRequests += 1;
+        try {
+          const reply = await send(...args);
+          return new Response(await reply.text(), { status: reply.status, headers: reply.headers });
+        } finally { setTimeout(() => { window.openRequests -= 1; }, 20); }
+      };
+    })()` });
+    const idle = () => cdp.waitFor(() => true);
+    const refresh = async () => {
+      await cdp.eval(`document.getElementById('refreshBtn').click()`);
+      await idle();
+    };
     await cdp.setViewport(1280, 900);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
@@ -1044,7 +1062,7 @@ async function main() {
     overview.local_ai.key_holders = [{ username: 'alex', display_name: 'Alex', host: 'dad-spark' }, { username: 'maya', display_name: 'Maya', host: 'dad-spark' }];
     const aiText = () => cdp.eval(`document.getElementById('sec-settings-local_ai')?.textContent || ''`);
     const flipAi = (name) => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('${name}')).querySelector('input[role=switch]').click()`);
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('[data-ai-advanced=alex]') !== null);
     assert.equal(await cdp.eval(`document.querySelector('[data-ai-saved-key]')`), null, 'children still allowed need no warning');
     assert.equal((await aiText()).match(/copied the key|keeps working/g), null, 'the old Advanced note is gone');
@@ -1059,17 +1077,17 @@ async function main() {
     assert.match(await cdp.eval(`document.querySelector('[data-ai-saved-key]').textContent`), /replace ~\/\.config\/omarchy\/agent-local\/key on dad-spark and restart the model there/);
     // Each computer's key is changed on that computer.
     overview.local_ai.key_holders[1].host = 'mom-desk';
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelectorAll('[data-ai-saved-key]').length === 2);
     assert.match(await cdp.eval(`document.querySelectorAll('[data-ai-saved-key]')[1].textContent`), /^Maya had the key to mom-desk's model.*on mom-desk and restart/);
     // Older Hubs send no list, and nothing is shown.
     delete overview.local_ai.key_holders;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('[data-ai-saved-key]') === null);
     overview.local_ai.host = savedAiHost;
     alexEntry.policy.enabled = true;
     overview.local_ai.children[1].policy.enabled = true;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
 
     // Another copy of this Hub took over: Overview asks, and the button sends the PIN.
     overview.replaced_by = { device: "Maya's laptop", url: 'http://192.168.1.20:8480', since: 1796256000 };
@@ -1081,26 +1099,26 @@ async function main() {
     assert.deepEqual(sent.filter(([p]) => p.endsWith('/api/hub/use')), [['POST /api/hub/use', { pin: '482915' }]]);
     // Without a Parent PIN there is nothing to type: the owner's Tailscale sign-in decides.
     overview.setup.pin_configured = false;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.replaced') !== null && document.querySelector('.replaced input') === null);
     assert.match(await cdp.eval(`document.querySelector('.replaced').innerText`), /no Parent PIN, so only .+ can choose it/);
     overview.setup.pin_configured = true;
     delete overview.replaced_by;
     // The other copy didn't answer: the warning stays until it stopped or a parent says it is off.
     overview.other_copy_on = 'new-server';
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.replaced') === null && document.querySelector('.other-copy-on') !== null);
     assert.match(await cdp.eval(`document.querySelector('.other-copy-on').innerText`), /new-server hasn't stopped yet[\s\S]*both can change rules/);
     await cdp.eval(`document.querySelector('.other-copy-on button').click()`);
     await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Vesper stops it'));
     assert.ok(sent.some(([p]) => p === 'POST /api/hub/other-is-off'));
     delete overview.other_copy_on;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.other-copy-on') === null);
 
     // A new computer asks to become the Hub: Move sends the PIN, and the card names what won't follow by itself.
     overview.moves = [{ request_id: 'mv-1', computer: 'new-server', address: '192.168.1.60', code: '735102' }];
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.hub-move') !== null);
     assert.match(await cdp.eval(`document.querySelector('.hub-move').innerText`), /new-server wants to become your Hub[\s\S]*735 102[\s\S]*First update maya-desktop[\s\S]*leo-tablet can't follow by itself/);
     await cdp.eval(`document.querySelector('.hub-move input').value = '482915'; Array.from(document.querySelectorAll('.hub-move button')).find((b) => b.textContent === 'Move').click()`);
@@ -1109,7 +1127,7 @@ async function main() {
     // Afterwards the old Hub points to the new one, and the new one names the devices still to follow.
     overview.moves = [];
     overview.moved = { computer: 'new-server', lan_url: 'http://192.168.1.60:8480', tailscale_url: '', pinned: true, children_here: ['Alex', 'Leo'] };
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.hub-moved') !== null);
     assert.equal(await cdp.eval(`document.querySelector('.hub-moved a').getAttribute('href')`), 'http://192.168.1.60:8480');
     assert.match(await cdp.eval(`document.querySelector('.hub-moved').textContent`), /Alex and Leo have an account here, with no limits from when you erase it[\s\S]*remove --sync-role hub[\s\S]*wipe the whole disk/);
@@ -1122,13 +1140,13 @@ async function main() {
     const synced = overview.sync.devices.filter((d) => !d.last_seen);
     for (const d of synced) d.last_seen = new Date().toISOString();
     overview.moved_here = { from: 'http://192.168.1.40:8480', since: Math.floor(Date.now() / 1000) - 120 };
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.hub-following') !== null && document.querySelector('.hub-moved') === null);
     assert.match(await cdp.eval(`document.querySelector('.hub-following').innerText`), /Waiting for leo-tablet/);
     delete overview.moved_here;
     // After a restore, every device the backup allows is listed until a parent confirms.
     overview.restored_at = new Date().toISOString();
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.hub-restored') !== null && document.querySelector('.hub-following') === null);
     assert.match(await cdp.eval(`document.querySelector('.hub-restored').innerText`), /leo-tablet[\s\S]*Remove[\s\S]*These Are All Ours/);
     await cdp.eval(`document.querySelector('.hub-restored .list-row button').click()`);
@@ -1140,7 +1158,7 @@ async function main() {
     delete overview.restored_at;
     for (const d of synced) delete d.last_seen;
     delete overview.moves;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.hub-restored') === null);
 
     // A computer asking to sign in as a parent shows its code on Overview, and each button sends that decision.
@@ -1157,7 +1175,7 @@ async function main() {
     await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Refused old-laptop'));
     assert.deepEqual(sent.filter(([p]) => p.includes('/sign-ins/')), [['POST /api/sign-ins/si-1', { approve: true }], ['POST /api/sign-ins/si-2', { approve: false }]]);
     delete overview.sign_ins;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.querySelector('.sign-in') === null);
     await cdp.eval(`window.location.hash = '#settings'`);
     await cdp.waitFor(() => document.querySelector('#sec-settings-access') !== null);
@@ -1213,7 +1231,7 @@ async function main() {
 
     // 5. Light mode & 390px narrow layout zero-overflow checks (Overview + Activity All & Single Kid + Setup)
     await fetch(`${baseUrl}/mock/theme?mode=light`);
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => document.documentElement.getAttribute('data-theme-mode') === 'light');
     await cdp.setViewport(390, 844);
     const mobileSetupOverflow = await cdp.eval(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
@@ -1259,11 +1277,16 @@ async function main() {
     cdp.errors = cdp.errors.filter((e) => !e.includes('vesper://update')); // No handler in the test browser.
 
     // 7. Signing in, and what each rule form and confirmation sends to the Hub.
-    const click = (scope, label) => cdp.eval(`(() => {
-      const b = Array.from(document.querySelectorAll('${scope} button')).find((x) => x.textContent === ${JSON.stringify(label)});
-      if (!b) throw new Error(${JSON.stringify(`No "${label}" button in ${scope}`)});
-      b.click();
-    })()`);
+    // The place is a selector, or a selector and the text that tells one row or card from the others.
+    const click = (place, label) => {
+      const [selector, text = ''] = [place].flat();
+      return cdp.eval(`(() => {
+        const b = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).filter((n) => n.textContent.includes(${JSON.stringify(text)}))
+          .flatMap((n) => Array.from(n.querySelectorAll('button'))).find((x) => x.textContent === ${JSON.stringify(label)});
+        if (!b) throw new Error(${JSON.stringify(`No "${label}" button in ${place}`)});
+        b.click();
+      })()`);
+    };
     // Sets fields by the start of their label; an array fills a from/to pair.
     const fill = (scope, values) => cdp.eval(`(() => {
       for (const [label, value] of Object.entries(${JSON.stringify(values)})) {
@@ -1277,12 +1300,12 @@ async function main() {
         });
       }
     })()`);
-    // Clicks, waits for the tab to be drawn again, and returns the writes that reached the Hub.
-    const submit = async (scope, label) => {
+    // Clicks, waits until the page is done, and returns the writes that reached the Hub.
+    const submit = async (place, label) => {
+      await idle();
       sent.length = 0;
-      await cdp.eval(`document.querySelector('.tab-panel.active').firstChild.dataset.old = '1'`);
-      await click(scope, label);
-      await cdp.waitFor(() => !document.querySelector('.tab-panel.active > [data-old]'));
+      await click(place, label);
+      await idle();
       return [...sent];
     };
     const signIn = () => cdp.eval(`document.getElementById('authPinInput').value = '1234'; document.getElementById('authForm').requestSubmit()`);
@@ -1339,13 +1362,13 @@ async function main() {
     mayaSaved.web_rules = [];
     const changeKrita = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-apps .limit-row')).find((row) => row.querySelector('.row-title').textContent === 'Krita').querySelector('[aria-expanded]').click()`);
     const blockedForMaya = structuredClone(mayaSaved.app_rules);
-    await submit('.topbar', 'Refresh R');
+    await refresh();
     await changeKrita();
     assert.deepEqual(await submit('#sec-rules-apps', 'Save'), []);
     await click('#tab-rules .kid-tabs', 'All kids');
     for (const first of [[], [{ ...blockedForMaya[0], id: 'ar7', action: 'limit', daily_limit_mins: 60 }]]) {
       overview.children[0].app_rules = first;
-      await submit('.topbar', 'Refresh R');
+      await refresh();
       await changeKrita();
       assert.deepEqual(await submit('#sec-rules-apps', 'Save'), []);
     }
@@ -1358,7 +1381,7 @@ async function main() {
     await cdp.eval(`Array.from(document.querySelectorAll('#tab-rules .kid-tabs button')).find((b) => b.textContent.includes('Maya')).click()`);
 
     mayaSaved.app_rules = [];
-    await submit('.topbar', 'Refresh R');
+    await refresh();
     await searchLimits('site.example');
     assert.deepEqual(await submit('#sec-rules-apps', '30m'), [['POST /api/kids/maya/web-rules', { domain: 'site.example', action: 'limit', daily_limit_mins: 30 }]]);
     await cdp.waitFor(() => document.getElementById('toast').textContent.includes('site.example'));
@@ -1411,13 +1434,13 @@ async function main() {
       [{ lan_problem: 'port_in_use' }, 'Another program on this computer uses port 8480', 'Change the Port'],
     ]) {
       Object.assign(wifi, changes);
-      await cdp.eval(`document.getElementById('refreshBtn').click()`);
+      await refresh();
       await cdp.waitFor(`() => document.querySelector('#sec-settings-computers .home-wifi')?.textContent.includes(${JSON.stringify(text)})`);
       if (request) assert.deepEqual(await submit('#sec-settings-computers', label), [request]);
       else await cdp.eval(`if (!Array.from(document.querySelectorAll('.home-wifi button')).some((b) => b.textContent === '${label}')) throw new Error('no button')`);
     }
     delete wifi.lan_problem;
-    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await refresh();
     await cdp.waitFor(() => !document.querySelector('.home-wifi'));
     for (const [scope, label, confirm, request] of [
       ['#sec-settings-computers', 'Remove', 'Confirm Remove', ['DELETE /api/sync/devices/alex-laptop', {}]],
@@ -1442,6 +1465,194 @@ async function main() {
     await signIn();
     await cdp.waitFor(() => document.getElementById('sseLabel').textContent === 'Live');
     assert.equal(live.streams.size, 1, 'Signing in again must reopen the live event stream');
+
+    // 8. Everyday buttons: the exact request each one sends.
+    const sends = async (place, label, ...requests) => assert.deepEqual(await submit(place, label), requests, `"${label}" in ${place}`);
+    const toastSays = (text) => cdp.waitFor(`() => document.getElementById('toast').textContent.includes(${JSON.stringify(text)})`);
+    const type = (selector, value) => cdp.eval(`(() => {
+      const input = document.querySelector(${JSON.stringify(selector)});
+      input.value = ${JSON.stringify(value)};
+      for (const type of ['input', 'change']) input.dispatchEvent(new Event(type, { bubbles: true }));
+    })()`);
+    const open = async (route, id) => {
+      await cdp.eval(`window.location.hash = '#${route}'`);
+      await cdp.waitFor(`() => document.querySelector('.tab-panel.active ${id}')`);
+      await idle();
+    };
+
+    const card = (username) => ['#tab-overview .grid .card', `@${username}`];
+    const zoe = overview.children.find((k) => k.status.child.username === 'zoe').status;
+    const leo = overview.children.find((k) => k.status.child.username === 'leo').status;
+    Object.assign(zoe, { time_bank_mins: 30, focus_mode: { active: false } });
+    await open('overview', '.grid .card');
+    const grant = (kid, minutes, kind, reason = 'Granted from Parent PWA') => [`POST /api/kids/${kid}/grant`, { minutes, kind, reason }];
+    await sends(card('alex'), 'End Focus', ['POST /api/kids/alex/focus', { minutes: null, pause_budget: false }]);
+    await sends(card('zoe'), '+15m', grant('zoe', 15, 'screen_time'));
+    await sends(card('zoe'), '+1h', grant('zoe', 60, 'screen_time'));
+    await sends(card('zoe'), 'Lock', ['POST /api/kids/zoe/lock', {}]);
+    await sends(card('zoe'), 'Focus');
+    await sends(card('zoe'), '45m', ['POST /api/kids/zoe/focus', { minutes: 45, pause_budget: true, reason: 'Homework' }]);
+    await sends(card('zoe'), 'Focus');
+    await cdp.eval(`document.querySelector('#tab-overview .sub-box .check-row').click()`);
+    await sends(card('zoe'), '2h', ['POST /api/kids/zoe/focus', { minutes: 120, pause_budget: false, reason: 'Homework' }]);
+    await sends(card('zoe'), 'More ▾');
+    await sends(card('zoe'), 'Chores +30m', grant('zoe', 30, 'screen_time', 'Chores'));
+    await sends(card('zoe'), 'No School', ['POST /api/kids/zoe/holiday', { enabled: true }]);
+    await sends(card('zoe'), 'Bank (30m)…');
+    await type('#tab-overview input[placeholder^="Reason"]', 'Lawn');
+    await sends(card('zoe'), 'Award +1h', ['POST /api/kids/zoe/bank/adjust', { delta_mins: 60, reason: 'Lawn' }]);
+    await sends(card('zoe'), '-15m', ['POST /api/kids/zoe/bank/adjust', { delta_mins: -15, reason: null }]);
+    await sends(card('zoe'), 'Redeem 15m Now', ['POST /api/kids/zoe/bank/redeem', { minutes: 15 }]);
+
+    // Everyone at once. A locked child turns Pause All and Lock into their opposites.
+    await sends('#tab-overview .section-head', 'No School Today', ['POST /api/family/holiday', { enabled: true }]);
+    await sends('#tab-overview .section-head', 'Dinner (1h)', ['POST /api/family/pause', { minutes: 60, reason: 'Dinner' }]);
+    await sends('#tab-overview .section-head', 'Pause All', ['POST /api/family/pause', { minutes: null, reason: 'Family Time' }]);
+    leo.access.lock_reason = 'manual_lock';
+    zoe.holiday_today = true;
+    await refresh();
+    await sends('#tab-overview .section-head', 'Resume All', ['POST /api/family/resume', {}]);
+    await sends(card('leo'), 'Unlock', ['POST /api/kids/leo/unlock', {}]);
+    await sends(card('zoe'), 'No School ✓', ['POST /api/kids/zoe/holiday', { enabled: false }]);
+
+    // Requests: approve as asked, approve another amount, or deny.
+    await open('requests', '.hotp');
+    const asked = (text) => ['#tab-requests .hotp', text];
+    await sends(asked('Maya asked for'), 'Approve +20m', ['POST /api/requests/req-1/resolve', { approve: true, override_mins: 20 }]);
+    await toastSays('Approved +20m for Maya');
+    await sends(asked('Maya asked for'), '+15m', ['POST /api/requests/req-1/resolve', { approve: true, override_mins: 15 }]);
+    await sends(asked('Maya asked for'), 'Deny', ['POST /api/requests/req-1/resolve', { approve: false, override_mins: null }]);
+    await toastSays('Denied request for Maya');
+    await sends(asked('Sam asked to unlock'), '+1h', ['POST /api/requests/req-2/resolve', { approve: true, override_mins: 60 }]);
+    await toastSays('Unlocked Stardew Valley (+60m) for Sam');
+
+    // Activity: rules set from an app or website a child used.
+    const alex = overview.children[0];
+    alex.app_rules = [{ id: 'games', label: 'All Games', match_type: 'category', match_value: 'games', action: 'block' }];
+    alex.web_rules = [];
+    await refresh();
+    await open('activity/alex/apps', '#sec-activity-apps');
+    const stardew = (action, daily_limit_mins) => ['POST /api/kids/alex/apps', { label: 'Stardew Valley', match_type: 'steam_app_id', match_value: '413150', action, daily_limit_mins }];
+    const app = ['#sec-activity-apps .activity-row', 'Stardew Valley'];
+    await sends(app, 'Allow', stardew('allow', null));
+    await sends(app, 'Block', stardew('block', null));
+    const stardewId = alex.app_rules.find((r) => r.match_value === '413150').id;
+    await sends(app, 'Remove Rule', [`DELETE /api/apps/${stardewId}`, {}]);
+    const site = ['#sec-activity-web .activity-row', 'youtube.com'];
+    const youtube = (action, extra) => ['POST /api/kids/alex/web-rules', { domain: 'youtube.com', action, ...extra }];
+    await sends(site, 'Pause 1h', youtube('pause', { pause_mins: 60 }));
+    await sends(site, 'Ban', youtube('block'));
+    await sends(site, 'Unblock', [`DELETE /api/web-rules/${alex.web_rules[0].id}`, {}]);
+    await sends(site, '30m/d', youtube('limit', { daily_limit_mins: 30 }));
+    const found = async (text) => { await type('#sec-activity-web input', text); return cdp.eval(`document.querySelector('#sec-activity-web').textContent`); };
+    assert.match(await found('redstone'), /youtube\.com/, 'the filter searches page titles');
+    assert.match(await found('nosuchpage'), /No matching websites found/);
+    await found('');
+
+    // Claiming a new computer: ask it for a code, then send the code with the children to manage.
+    const newPc = { device_id: 'pc-9', hostname: 'attic-pc', transport: 'lan', version: '0.11.1', distro: 'Arch', address: '192.168.1.70', code_ready: true, candidate_users: [{ username: 'max', display_name: 'Max' }, { username: 'eva', display_name: 'Eva' }] };
+    overview.sync.unclaimed = [newPc];
+    await open('settings/computers', '#sec-settings-computers');
+    await refresh();
+    const pair = (name, body) => [`POST /api/pair/${name}`, { device_id: 'pc-9', ...body }];
+    await sends('#sec-settings-computers', 'Claim', pair('challenge', { device_name: 'attic-pc', kids: ['max', 'eva'], prefer_lan: true }));
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-computers .check-row')).find((r) => r.textContent.includes('@eva')).click()`);
+    await sends('#sec-settings-computers', 'Confirm & Pair');
+    await toastSays('Enter the 6-digit code');
+    await fill('#sec-settings-computers form.sub-box', { '6-digit Pair Code': '482-917', 'Friendly machine name': 'attic' });
+    await sends('#sec-settings-computers', 'Confirm & Pair', pair('approve', { code: '482-917', device_name: 'attic', kids: ['max'], prefer_lan: true }));
+    overview.sync.unclaimed = [];
+
+    // Setup: the PIN, the owner, home Wi-Fi and Tailscale.
+    await open('settings/access', '#sec-settings-access form');
+    await fill('#sec-settings-access', { 'Current Parent PIN': '111111', 'New Parent PIN': '222222' });
+    await sends('#sec-settings-access', 'Rotate PIN', ['POST /api/settings/pin', { pin: '222222', current_pin: '111111' }]);
+    await fill('#sec-settings-access', { 'Primary Guardian Name': 'Jo' });
+    await sends('#sec-settings-access', 'Update Owner', ['POST /api/setup/claim-owner', { display_name: 'Jo', enable_tailscale: false, https_port: 8443 }]);
+    await refresh();
+    await sends('#sec-settings-access', 'Disable LAN', ['POST /api/setup/lan', { enabled: false, port: 8480 }]);
+    await refresh();
+    await sends('#sec-settings-access', 'Update Port', ['POST /api/setup/tailscale', { https_port: 8443, disable: false }]);
+    await refresh();
+    await sends('#sec-settings-access', 'Disable', ['POST /api/setup/tailscale', { https_port: 8443, disable: true }]);
+    await refresh();
+
+    // Setup: updates and packages.
+    overview.maint.jobs = [{ id: 'job-1', device_name: 'maya-desktop', action: 'system_update', status: 'failed', summary: 'Mirror timed out', log_tail: 'error: failed retrieving file' }];
+    await open('settings/maint', '#sec-settings-maint form');
+    await refresh();
+    await sends('#sec-settings-maint', 'Check Release', ['POST /api/maint/check-release', {}]);
+    await toastSays('Up to date (v0.11.1)');
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-maint .check-row')).find((r) => r.textContent.startsWith('Only auto-update')).click()`);
+    await sends('#sec-settings-maint', 'Save Auto-Update', ['POST /api/maint/auto-update', { enabled: true, only_when_idle: false, include_spokes: true }]);
+    for (const [label, action] of [['Install', 'install_package'], ['Remove', 'remove_package']]) {
+      await fill('#sec-settings-maint', { 'Target machine': 'maya-desktop', 'Package source': 'flatpak' });
+      await type('#sec-settings-maint .inline-form input', 'org.kde.krita');
+      await sends('#sec-settings-maint', label, ['POST /api/maint/jobs', { device_id: 'maya-desktop', action, source: 'flatpak', package_name: 'org.kde.krita' }]);
+    }
+    await sends('#sec-settings-maint', 'Log');
+    assert.match(await cdp.eval(`document.querySelector('#sec-settings-maint').textContent`), /System & Omarchy Update · maya-desktopMirror timed outFailedHide Log.*error: failed retrieving file/);
+
+    // Setup: parents' keys for viewing a screen.
+    overview.remote.keys = [{ id: 'k7', label: 'Dad', public_key: 'ssh-ed25519 AAAA dad@laptop' }];
+    await open('settings/gliff', '#sec-settings-gliff form');
+    await refresh();
+    await sends('#sec-settings-gliff', 'Remove', ['DELETE /api/remote/keys/k7', {}]);
+    await fill('#sec-settings-gliff', { 'Guardian name': 'Mom', 'SSH public key': 'ssh-ed25519 BBBB mom@laptop' });
+    await sends('#sec-settings-gliff', 'Add Guardian Key', ['POST /api/remote/keys', { label: 'Mom', public_key: 'ssh-ed25519 BBBB mom@laptop' }]);
+
+    // Setup: alerts.
+    overview.alert_phones = [{ id: 'ph-1', name: "Mom's phone", login: 'sam@example.com', added_at: new Date().toISOString() }];
+    await open('settings/alerts', '#sec-settings-alerts form');
+    await refresh();
+    await sends('#sec-settings-alerts', 'Remove', ['DELETE /api/settings/notifications/phones/ph-1', {}]);
+    await sends('#sec-settings-alerts', 'Send Test', ['POST /api/settings/notifications/test', {}]);
+    await sends('#sec-settings-alerts', 'Send Weekly Summary', ['POST /api/settings/notifications/digest', {}]);
+    await fill('#sec-settings-alerts', { 'Quiet hours': ['22:00', ''] });
+    await sends('#sec-settings-alerts', 'Save Alerts');
+    await toastSays('Set both quiet-hours start and end');
+    await fill('#sec-settings-alerts', { 'Quiet hours': ['22:00', '06:30'], 'Request alert pacing': '15', 'ntfy or webhook': 'https://ntfy.example/new', 'Address that tapping': 'https://hub.example' });
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-alerts .check-row')).find((r) => r.textContent.startsWith('Notify on security')).click()`);
+    await sends('#sec-settings-alerts', 'Save Alerts', ['PUT /api/settings/notifications', {
+      webhook_url: 'https://ntfy.example/new', pwa_url: 'https://hub.example', on_requests: true, on_security_alerts: false, weekly_digest: true,
+      quiet_start: '22:00', quiet_end: '06:30', min_request_interval_mins: 15,
+    }]);
+
+    // Setup: other parents, quick rewards and restoring a settings file.
+    await open('settings/advanced', '#sec-settings-advanced form');
+    await sends('#sec-settings-advanced', 'Remove', ['DELETE /api/setup/guardians/sam%40example.com', {}]);
+    await type('#sec-settings-advanced input[type="email"]', 'pat@example.com');
+    await sends('#sec-settings-advanced', '+ Add Co-Guardian', ['POST /api/setup/guardians', { login: 'pat@example.com' }]);
+    await fill('#sec-settings-advanced', { 'Overview Quick-Grant': 'Dishes:20, Reading, Lawn: 45' });
+    await sends('#sec-settings-advanced', 'Save Reward Presets', ['PUT /api/settings/rewards', { presets: [{ label: 'Dishes', minutes: 20 }, { label: 'Lawn', minutes: 45 }] }]);
+    sent.length = 0;
+    await cdp.eval(`(() => {
+      const files = new DataTransfer(), input = document.querySelector('#sec-settings-advanced input[type="file"]');
+      files.items.add(new File(['{"version":1}'], 'vesper-backup.json'));
+      input.files = files.files;
+      input.dispatchEvent(new Event('change'));
+    })()`);
+    await idle();
+    await toastSays('Imported backup');
+    assert.deepEqual(sent, [['POST /api/backup/import', { version: 1 }]]);
+
+    // First setup: Overview lists the missing steps, and each one sends its own request.
+    const ready = structuredClone(overview.setup);
+    Object.assign(overview.setup, { owner: null, pin_configured: false });
+    Object.assign(overview.setup.tailscale, { serve_active: false });
+    Object.assign(overview.setup.web_access, { lan_enabled: false });
+    await open('overview', '.grid .card');
+    await refresh();
+    await type('#tab-overview .setup-step input[placeholder^="Your name"]', 'Jordan');
+    await sends('#tab-overview', 'Claim Ownership', ['POST /api/setup/claim-owner', { display_name: 'Jordan', enable_tailscale: true, https_port: 8443 }]);
+    await refresh();
+    await sends('#tab-overview', '1-Click Enable Tailscale Serve (:8443)', ['POST /api/setup/tailscale', { https_port: 8443, disable: false }]);
+    await refresh();
+    await type('#tab-overview .setup-step input[placeholder^="Choose a Parent PIN"]', '482915');
+    await sends('#tab-overview', 'Save PIN', ['POST /api/settings/pin', { pin: '482915' }]);
+    Object.assign(overview.setup, ready);
+    await refresh();
+    assert.equal(await cdp.eval(`document.querySelector('#tab-overview .setup-step')`), null, 'a Hub that is set up shows no setup steps');
 
     assert.deepEqual(cdp.errors, [], `Expected zero browser errors, got: ${cdp.errors.join('; ')}`);
     console.log('UI_SMOKE_OK: all 5 tabs, dark+light themes, 1280px+390px viewports, and interactive flows passed.');
