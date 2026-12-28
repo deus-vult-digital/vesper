@@ -1010,6 +1010,29 @@ Item {
       overlay.destroy()
     }
 
+    function test_the_lock_screen_is_checked_again_after_omarchys_own_lock_data() {
+      return [{ tag: "0.18.19", waits: false }, { tag: "", waits: false }, { tag: "0.18.20", waits: true }, { tag: "0.19.0", waits: true }]
+    }
+
+    function test_the_lock_screen_is_checked_again_after_omarchys_own_lock(data) {
+      var overlay = lockedOverlay(["one"])
+      var state = Object.assign({}, overlay.famState, { daemonVersion: data.tag })
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: state } }) })
+      compare(overlay.lockOnScreen, true)
+      overlay.deskSeen(desk({ locked: true }))
+      compare(overlay.lockOnScreen, !data.waits, "an older vesperd still needs the reports")
+      overlay.deskSeen(desk({ locked: true, monitors: [] }))
+      overlay.deskSeen(desk({ locked: true }))
+      compare(overlay.helping, !data.waits, "the display woke")
+      if (data.waits) {
+        overlay.deskSeen(desk())
+        compare([overlay.lockOnScreen, overlay.helping], [false, true], "Omarchy's lock is gone")
+        prove(overlay, ["one"])
+        compare(overlay.lockOnScreen, true)
+      }
+      overlay.destroy()
+    }
+
     function test_the_lock_screen_counts_only_with_everything_in_place_data() {
       return [
         { tag: "all", ok: true },

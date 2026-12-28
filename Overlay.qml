@@ -89,6 +89,9 @@ Item {
     // The watch stands still while the computer sleeps, so a long gap means it has just woken up.
     var woke = Date.now() - deskSeenAt > 25000
     deskSeenAt = Date.now()
+    // Another lock, such as Omarchy's own, holds the keyboard and the pointer, so the desktop isn't in use. An older
+    // vesperd doesn't look for that lock itself and still needs the reports.
+    if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
     if (!now.active || severalMonitors) { proven = false; helping = false }
@@ -164,7 +167,7 @@ Item {
     id: deskWatch
     objectName: "deskWatch"
     // The connectors come last: a monitor is connected before Hyprland lists it.
-    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; printf '%s\\t\\t\\t%s\\t\\t\\t%s' "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; printf '%s\\t\\t\\t%s\\t\\t\\t%s' "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
     stdout: SplitParser {
       onRead: function(line) {
         var now = Model.parseDesk(line)
