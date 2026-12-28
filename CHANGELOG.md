@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Faint text in Vesper Console (`vesperd`)**: in 8 of Omarchy's 24 themes, some labels, such as "Pending", "Blocked" and the time left, were too faint to read. Such a colour now gets darker or lighter and keeps its hue.
+
 ## [0.18.24] — 2026-12-28
 
 Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
