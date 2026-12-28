@@ -7,6 +7,9 @@ All notable changes to **Vesper** are documented in this file.
 ### Changed
 - **Moving a Hub keeps the bedtime switches (`vesperd`)**: **Log out at bedtime** and **Stop sign-ins at bedtime** stay as they were for each child. Before, a move turned both off for everyone. Restoring a backup still does. After a move the switches also count on the new computer, for any ordinary account there that has the same username as a child. Administrators are never refused.
 
+### Fixed
+- **Taking charge again while signing in (`Service.qml`)**: the Omarchy bar on an old Hub went to the other Hub when a parent finished signing in there after taking charge again. It now goes back once the sign-in window closes.
+
 ## [0.18.18] — 2026-12-28
 
 Update the Hub and the children's computers to get these changes. Older Hubs, laptops and tablets keep syncing in the meantime.

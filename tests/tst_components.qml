@@ -770,6 +770,12 @@ Item {
       svc.refresh(); answer(svc, charge)
       verify(logout.running && !section.visible)
       compare(asked(logout), ["--json", "logout"])
+      logout.running = false; logout.exited(0, 0)
+      access.running = false; access.exited(0, 0)
+      verify(logout.running, "the parent may have finished signing in since")
+      logout.running = false; logout.exited(0, 0)
+      signIn.clicked(); access.running = false; access.exited(0, 0)
+      verify(!logout.running, "a later sign-in stays")
 
       // The shell starts while the new Hub is off, so nothing is known about the household.
       var fresh = create("Service.qml")

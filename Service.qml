@@ -77,6 +77,8 @@ Item {
 
   // Where this computer's Hub moved, also once this parent is signed in to the new one.
   property string hubMovedTo: ""
+  // A parent took charge again with the sign-in window open, and may still finish signing in there.
+  property bool signOutAgain: false
 
   signal statusUpdated(var nextState)
   signal requestSent(bool ok, string message)
@@ -138,6 +140,11 @@ Item {
     watchProc.running = false
   }
 
+  function signOut() {
+    logoutProc.command = ctlArgs(["logout"])
+    logoutProc.running = true
+  }
+
   // Returns whether the answer is about this account, rather than a reason to ask the Hub.
   function checkAccount(answer) {
     const wasLocal = root.childHere || !root.accountChecked
@@ -145,8 +152,8 @@ Item {
       root.childHere = answer.managed && !Model.isParentView(answer)
       // A parent took charge again here, so this account no longer belongs with the other Hub.
       if (root.hubMovedTo !== "" && answer.managed) {
-        logoutProc.command = ctlArgs(["logout"])
-        logoutProc.running = true
+        root.signOut()
+        root.signOutAgain = signInProc.running
       }
       root.hubMovedTo = answer.movedTo
     }
@@ -833,7 +840,15 @@ Item {
     }
   }
 
-  Process { id: signInProc; objectName: "signInProc"; onExited: root.refresh() }
+  Process {
+    id: signInProc
+    objectName: "signInProc"
+    onExited: {
+      if (root.signOutAgain && root.hubMovedTo === "") root.signOut()
+      root.signOutAgain = false
+      root.refresh()
+    }
+  }
   Process { id: logoutProc; objectName: "logoutProc"; onExited: root.refresh() } // The terminal above may still be open.
 
   // runningChanged, unlike exited, also fires when notify-send can't start.
