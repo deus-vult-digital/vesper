@@ -4,12 +4,29 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.18] — 2026-12-28
+
+Update the Hub and the children's computers to get these changes. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**You can stop a child signing in at bedtime with one switch.** It is in **Rules → 02 · Daily Schedule & Bedtime**, off by default, and works on Omarchy, Arch, Debian 13, Ubuntu 24.04 and Fedora 45. Parents and administrators can always sign in.
+
+**If you moved your Hub, the Omarchy bar on the old computer now says where it went.** Restart the Omarchy shell or the computer once after updating, or the bar keeps saying "All good".
+
+**After a move, the old Hub's own computer keeps refusing a child at bedtime if the switch was on there.** It stops when you connect that computer to the new Hub, or erase the old Hub.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop, and **Open the Old Hub** in Chromium. The rest was tested in virtual machines and on test computers.
+
 ### Added
 - **Stop sign-ins at bedtime (`vesperd`, `web/app.js`)**: a switch for each child, next to **Log out at bedtime**, refuses their sign-in on Linux computers at bedtime. It replaces the command typed on each computer, and is off by default.
   - It is offered on Omarchy, Arch, Debian 13, Ubuntu 24.04 and Fedora 45. On other systems it stays off, and the console says so.
   - Parents, administrators and `root` can always sign in. If Vesper stops, crashes or is removed, everyone can. If it hangs, the computer now restarts it within about a minute.
   - If a computer signs the child in automatically, as Omarchy does when it starts, Vesper locks the screen instead. On GNOME, a child can still unlock a screen that was already locked. Vesper soon locks it again.
   - If you turned the login gate on with `sudo vesperctl setup pam --enable`, updating replaces it with the new one. It still refuses every locked child, until you turn a child's switch on. From then on only the switches count. Refused sign-ins no longer appear in the Audit Trail.
+
+### Changed
+- **Names that computers report (`vesperd`)**: the Hub leaves out invisible characters, and refuses a sign-in or move request from a computer whose name has any.
 
 ### Fixed
 - **Hub names from the network (`vesperd`, `vesperctl`)**: `vesperctl login` and `vesperctl setup pair-code` printed names and addresses from other devices on the home network as they came. A device could use that to change what the terminal shows. Vesper now removes control characters from names, and ignores addresses that contain them.
