@@ -6,6 +6,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Browser limits after removing Vesper (`packaging/`)**: removing Vesper while a child had a limit left the blocked websites and turned-off private windows in Brave, Chromium, Chrome, Vivaldi and Firefox. Removing it now takes Vesper's own settings out. Browser policies of your own stay.
+### Fixed
+- **A child removed from Vesper (`Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away by itself.
+- **Slow laptops (`Overlay.qml`)**: one desktop call that hangs no longer makes the lock screen check start over.
 
 ## [0.18.22] — 2026-12-28
 
