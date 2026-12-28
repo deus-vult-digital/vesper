@@ -224,7 +224,8 @@ Item {
     enforced = payload.enforced
     graceRemaining = payload.graceSecs
     logsOut = payload.logsOut
-    showPinForm = (payload.mode === "pin")
+    // The lock screen asks for a phone's approval first, or for the PIN when no phone can answer.
+    showPinForm = payload.mode === "pin" || (payload.mode === "lock" && !famState.phoneCanApprove)
     selectedMinutes = 30
     feedbackText = ""
     feedbackOk = false
@@ -701,6 +702,14 @@ Item {
               enabled: root.canSend
               onClicked: root.submitRequest()
             }
+
+            Txt {
+              visible: root.famState.phoneCanApprove
+              width: parent.width
+              text: strings.t("request.phoneHint")
+              wrapMode: Text.WordWrap
+              opacity: 0.72
+            }
           }
 
           // Parent PIN section (submitted via stdin, never argv)
@@ -747,7 +756,7 @@ Item {
 
             OverlayBtn {
               width: (!root.enforced || root.famState.allowed) ? (parent.width - Style.space(8)) / 2 : parent.width
-              text: root.showPinForm ? strings.t("request.section") : strings.t("pin.open")
+              text: root.showPinForm ? strings.t("request.section") : strings.t(root.famState.phoneCanApprove ? "pin.openInstead" : "pin.open")
               onClicked: {
                 root.showPinForm = !root.showPinForm
                 root.feedbackText = ""

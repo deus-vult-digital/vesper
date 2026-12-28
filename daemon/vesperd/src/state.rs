@@ -271,6 +271,8 @@ pub struct DaemonState {
     pub idle_lock_places: Places,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
+    /// Whether the last sync with the Hub worked. A laptop that has just started expects it to.
+    pub hub_answers: AtomicBool,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
     pub linger_dir: PathBuf,
     /// The account name for a user number on this computer.
@@ -410,6 +412,7 @@ impl DaemonState {
             idle_locks: Mutex::default(),
             idle_lock_places: Places::default(),
             trays_running: Mutex::default(),
+            hub_answers: AtomicBool::new(true),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
             linger_retry: Mutex::new(HashMap::new()),
@@ -2530,15 +2533,20 @@ impl DaemonState {
 
     fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
         let moved_to = self.moved().map(|m| m.computer);
+        let phone_can_approve = match self.effective_sync_role() {
+            SyncRole::Hub => self.stopped().is_none(),
+            SyncRole::Spoke => self.hub_answers.load(Ordering::Relaxed),
+            SyncRole::Standalone => false,
+        };
         let store = self.lock_store();
         let now_local = Local::now();
         let ver = Some(env!("CARGO_PKG_VERSION").to_string());
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, moved_to: None, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, moved_to: None, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, moved_to: None, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, moved_to: None, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve }),
                 Err(e) => db_err(e),
             };
         }
@@ -2574,7 +2582,7 @@ impl DaemonState {
         let local_ai_wanted = !caller_is_child
             && self.effective_sync_role_with_store(&store) != SyncRole::Spoke
             && targets.iter().any(|c| store.get_child_local_ai(c.uid).is_ok_and(|p| p.enabled));
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, moved_to: moved_to.filter(|_| !caller_is_child), children: statuses, pending_requests, release, local_ai_published, local_ai_wanted })
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, moved_to: moved_to.filter(|_| !caller_is_child), children: statuses, pending_requests, release, local_ai_published, local_ai_wanted, phone_can_approve })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {

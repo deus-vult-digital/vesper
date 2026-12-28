@@ -1149,18 +1149,22 @@ test('the laptop keeps enforcing with the Hub off, and everything survives a res
   const { entries: [lastAudit] } = hub.json('pat', ['audit', '--limit', '1']);
   hub.ctl('pat', ['lock', 'leo', '--minutes', '60']);
   await until('lock on laptop', () => !kidStatus('leo').access.allowed);
+  const phoneCanApprove = () => kid.json('leo', ['--local', 'status']).phone_can_approve;
+  if (!process.env.VESPER_KID_BIN) assert.equal(phoneCanApprove(), true);
   await hub.stop();
   await kid.stop();
   if (process.env.VESPER_UPGRADE_BIN) for (const m of [hub, kid]) m.install(process.env.VESPER_UPGRADE_BIN);
   await kid.start();
   assert.equal(kidStatus('leo').access.allowed, false, 'still locked while the Hub is off');
   assert.equal(kid.login('leo').code, 1);
+  if (!process.env.VESPER_KID_BIN) await until('the laptop to notice that no phone can approve', () => phoneCanApprove() === false);
   kid.ctl('leo', ['pin', 'unlock', '--minutes', '15'], { input: `${PIN}\n` });
   await hub.start();
   await signIn();
   assert.deepEqual(await facts(), before);
   assert.ok(hub.json('pat', ['audit', '--limit', '500']).entries.some((e) => e.id === lastAudit.id && e.action === lastAudit.action), 'the audit log is kept');
   await until('offline PIN unlock reaches the Hub', async () => (await overviewKid('leo')).status.access.allowed);
+  if (!process.env.VESPER_KID_BIN) await until('the laptop to notice the Hub is back', phoneCanApprove);
   // A laptop paired by code gets its own key; one paired on an older Hub moves to its own after the upgrade.
   if (!process.env.VESPER_HUB_BIN || process.env.VESPER_UPGRADE_BIN) {
     await until('the laptop syncs with its own key', () => hub.json('pat', ['sync', 'status']).devices.every((d) => d.own_key));

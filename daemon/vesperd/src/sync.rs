@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::auth::uid_for_username;
@@ -998,7 +999,9 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
             let payload = build_spoke_heartbeat(&state);
             let trusted = state.trusted_hub(&hub_url);
-            match sync_with_hub(&state, &hub_url, trusted.as_ref(), &payload).await {
+            let synced = sync_with_hub(&state, &hub_url, trusted.as_ref(), &payload).await;
+            state.hub_answers.store(synced.is_ok(), Ordering::Relaxed);
+            match synced {
                 Ok(mut resp) => {
                     if let Some(key) = resp.device_sync_key.take().filter(|k| k.starts_with("vsk_"))
                         && (trusted.is_some() || hub_url.starts_with("https://"))

@@ -3,6 +3,8 @@
 All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
+### Changed
+- **Asking comes first on the lock screen (`Overlay.qml`)**: it now says that a parent can approve from their phone, with **Use the PIN here instead** below. When the computer can't reach your Hub, the PIN comes first.
 
 ## [0.18.21] — 2026-12-28
 

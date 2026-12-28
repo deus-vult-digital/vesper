@@ -3226,6 +3226,7 @@ mod tests {
             })),
             local_ai_published: false,
             local_ai_wanted: false,
+            phone_can_approve: false,
         });
 
         enrich_status_response(&transport, &mut status_resp).await;

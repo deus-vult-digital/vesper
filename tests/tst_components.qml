@@ -1318,7 +1318,7 @@ Item {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
-      var child = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached" })
+      var child = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached", phoneCanApprove: true })
       svc.familyState = child
       var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
       var field = placeholder => itemsWhere(overlay, item => item.visible && item.placeholderText === placeholder)[0]
@@ -1378,8 +1378,9 @@ Item {
       overlay.submitRequest()
       compare(actionProc.command, [])
 
-      // A parent can still unlock here, with their PIN and their choice of minutes.
-      shown("pin.open").clicked()
+      // A phone's approval comes first. A parent can still unlock here, with their PIN and their choice of minutes.
+      verify(shown("request.phoneHint"))
+      shown("pin.openInstead").clicked()
       compare(shown("request.send"), undefined)
       compare(shown("+15m").enabled, true)
       field("pin.placeholder").text = "12"
@@ -1394,6 +1395,15 @@ Item {
       compare(shown("Incorrect parent PIN").color, Color.urgent)
       svc.pinUnlockFinished(true, "Session unlocked")
       compare(overlay.opened, false)
+
+      // When no phone can answer, the PIN comes first and no phone is promised.
+      svc.familyState = Object.assign({}, child, { phoneCanApprove: false })
+      lock()
+      verify(shown("pin.submit"))
+      shown("request.section").clicked()
+      verify(shown("request.send") && shown("pin.open"))
+      compare(shown("request.phoneHint"), undefined)
+      svc.familyState = child
 
       // Without the service nothing can be sent, and it says so.
       lock()
