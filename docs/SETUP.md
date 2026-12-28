@@ -226,7 +226,7 @@ Phones allow this only from a secure address, which Tailscale provides. If you u
 
 ## 7. Multi-Machine Family Sync (1-Click Claim & Auto-Enrollment)
 
-Pool daily screen time and per-app/category limits, sync schedules, app rules, Website Rules, Scheduled Focus, Earned Time Bank, Holiday overrides, your Parent PIN hash (and local Spoke PIN unlocks), request resolutions and cooldowns, Gliff keys, browsing activity, installed-app catalogs, and remote updates across all household Linux machines with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**:
+Pool daily screen time and per-app/category limits, sync schedules, app rules, Website Rules, Scheduled Focus, Earned Time Bank, Holiday overrides, your Parent PIN hash (and local Spoke PIN unlocks), request resolutions and cooldowns, Gliff keys, browsing activity, installed-app catalogs, and remote updates across all household Linux machines with **no tokens to copy-paste and zero inbound firewall ports on kids' PCs**, apart from port 822 on Linux while [Screen Assist](#9-remote-parent-screen-view--assist-omarchy--gliff) is on:
 
 1. On the **kid's computer**, run the standard 1-liner with **no flags**:
    ```bash
@@ -240,7 +240,7 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    - Finish pairing either by clicking **Accept & Connect** directly on the kid's PC or by entering the 6-digit code on your Hub.
    - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
 3. **Automatic Child Creation**: On approval, Vesper creates the child account on **both** the Hub (remote-only child accounts do not need to exist in the Hub's `/etc/passwd`) and the kid's Spoke, and begins syncing policies immediately. Any additional unenrolled users on a paired Spoke appear with a 1-click **+ Enroll** button.
-4. *(Home Wi-Fi)*: Click **Turn On Home Wi-Fi** above the list of computers. It needs a Parent PIN. If the Hub's `ufw` firewall is on, Vesper lets your home network through it. See [Firewall](#firewall). Kids' computers need no firewall rules.
+4. *(Home Wi-Fi)*: Click **Turn On Home Wi-Fi** above the list of computers. It needs a Parent PIN. If the Hub's `ufw` firewall is on, Vesper lets your home network through it. See [Firewall](#firewall). Kids' computers need no firewall rules for syncing.
 5. *(Home Wi-Fi)*: The laptop's sync with the Hub is encrypted. The Hub makes its own key, the laptop receives it during pairing, and it connects only to a Hub that has it. Moving the Hub with `vesperctl hub export` moves the key too.
 6. *(Fallback for segmented subnets)*: Run `vesperctl setup join <hub-url>` on the kid's PC, or expand **Manual 1-Line Command (Advanced)** in Setup (`vesperctl setup pair-spoke`).
 7. Manage or unpair machines anytime:
