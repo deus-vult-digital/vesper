@@ -164,7 +164,8 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
 
     // Text sits on the page, cards and tiles, and pills and key hints tint those a little toward `fg`.
     let under_text = [&bg, &surface, &panel].map(|c| mix_hex(c, &fg, 0.05));
-    let readable = |color: String, min_contrast: f64| ensure_readable_color(color, &under_text, &fg, min_contrast);
+    // Tiles turn `panel2` under the mouse. Their labels are grey and their numbers can be in the accent.
+    let under_tile_text = [&under_text[..], std::slice::from_ref(&panel2)].concat();
 
     let quieter = |keys: &[&str], missing: f64, same_as_text: f64, min_contrast: f64| {
         let seed = match get_opt(keys) {
@@ -172,24 +173,25 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
             Some(color) if color == fg => mix_hex(&fg, &surface, same_as_text),
             Some(color) => color,
         };
-        ensure_readable_tone(&seed, &under_text, &fg, min_contrast)
+        ensure_readable_tone(&seed, &under_tile_text, &fg, min_contrast)
     };
     let mute = quieter(&["light_foreground", "light_fg", "muted", "color8"], 0.30, 0.28, 4.5);
     let dim = quieter(&["muted", "color8", "dark_foreground", "dark_fg"], 0.45, 0.42, 3.0);
 
     let accent = get_any(&["accent", "color4"], "#ff5a1f");
     let (o1, o2, o3) = derive_gradient_stops(&accent, is_light);
-    let (o1, o2) = (readable(o1, 3.0), readable(o2, 3.0));
+    let (o1, o2) = (ensure_readable_color(o1, &under_tile_text, &fg, 3.0), ensure_readable_color(o2, &under_tile_text, &fg, 3.0));
     let on_accent = if contrast_ratio(&o2, "#141013") >= contrast_ratio(&o2, "#fbf8f5") {
         "#141013".to_string()
     } else {
         "#fbf8f5".to_string()
     };
 
-    let ok = readable(get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" }), 4.5);
-    let warn = readable(get_any(&["yellow", "color3"], if is_light { "#c87d14" } else { "#ffb020" }), 4.5);
-    let danger = readable(get_any(&["red", "color1"], if is_light { "#d20f39" } else { "#ff4b5c" }), 4.5);
-    let plan = readable(get_any(&["magenta", "color5"], "#8a7dff"), 4.5);
+    let readable = |color: String| ensure_readable_color(color, &under_text, &fg, 4.5);
+    let ok = readable(get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" }));
+    let warn = readable(get_any(&["yellow", "color3"], if is_light { "#c87d14" } else { "#ffb020" }));
+    let danger = readable(get_any(&["red", "color1"], if is_light { "#d20f39" } else { "#ff4b5c" }));
+    let plan = readable(get_any(&["magenta", "color5"], "#8a7dff"));
 
     OmarchyTheme {
         name: name.to_string(),
@@ -637,6 +639,9 @@ light_foreground = "#403E3C"
                 ("ok", &t.ok, 4.5), ("warn", &t.warn, 4.5), ("danger", &t.danger, 4.5), ("plan", &t.plan, 4.5),
             ] {
                 assert!(faintest(&t, color) >= least, "{name}: {what} {color} is too faint, {:.2}", faintest(&t, color));
+            }
+            for color in [&t.dim, &t.o1, &t.o2] {
+                assert!(contrast_ratio(color, &t.panel2) >= 3.0, "{name}: {color} is too faint on a tile under the mouse");
             }
             assert!(
                 contrast_ratio(&t.o2, &t.on_accent) >= 4.5,
