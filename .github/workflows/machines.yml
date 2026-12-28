@@ -34,13 +34,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release list --exclude-pre-releases --exclude-drafts -L 2 --json tagName --jq '"VERSION=\(.[0].tagName)", "OLDER=\(.[1].tagName)"' | tee -a "$GITHUB_ENV"
-      - name: Wait for the signed Arch package
-        if: matrix.os == 'omarchy'
+      - name: Wait until the release is signed
         run: |
           for _ in $(seq 60); do
-            curl -fsSI "https://pkg.deusvult.dev/x86_64/vesper-${VERSION#v}-1-x86_64.pkg.tar.zst.sig" >/dev/null && exit
+            curl -fsSL https://pkg.deusvult.dev/x86_64/deusvult.db.tar.gz | tar -tz | grep "^vesper-${VERSION#v}-" && exit
             sleep 60
           done
-          echo "The Arch package of $VERSION did not appear within an hour" >&2; exit 1
+          echo "The signed $VERSION did not appear within an hour" >&2; exit 1
       - name: Install, update and remove Vesper
         run: tests/machines.sh "${{ matrix.os }}" "$VERSION" "$OLDER"
