@@ -4,11 +4,37 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.23] — 2026-12-28
+
+Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**View a child's screen with one click.** On a computer with Vesper and Gliff, click **View Screen** in **Overview** or **Setup → 05**, then **View** in the notification. You no longer turn on SSH on the laptop, open its firewall, paste a key or copy a command. The Hub, the laptop and your computer all need this version.
+
+**Removing Vesper also removes its browser limits.** Before, blocked websites and turned-off private windows stayed behind in Brave, Chromium, Chrome, Vivaldi and Firefox.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested in virtual machines.
+
+### Added
+- **One click to view a child's screen (`vesperd`, `vesperctl`, `web/app.js`, `packaging/`)**
+  - Vesper runs its own SSH service on the laptop, on port 822, only while assist is on for a child there and a parent has a key. The laptop's own SSH stays as it is.
+  - Your computer connects only to a laptop whose key the Hub knows, so another computer can't pose as it. A laptop on an older version still uses its own SSH and your computer's SSH settings.
+  - The notification names the child and the computer before anything opens, because any web page could open the same link.
+  - Signing a parent's computer out also removes its key and closes its view.
+  - If a child's password is locked or was never set, or their account has expired, OpenSSH refuses the view. **Setup → 05** says so in place of **View Screen**, with the command that fixes it. Vesper doesn't change the account.
+  - A child can't make up a "parent is viewing" notice while no parent is connected. The exception is a computer whose own SSH is turned on, where Vesper can't tell the two apart. Omarchy leaves it off.
+
+### Changed
+- **Your clipboard stays private when you view a child's screen (`vesperctl`)**: before, it was shared with the child's computer. To share it for one view, choose **View and Share Clipboard** in the notification. `vesperctl remote view` keeps it private too, also with `--host`: add `--clipboard` to share it.
+
 ### Fixed
-- **Browser limits after removing Vesper (`packaging/`)**: removing Vesper while a child had a limit left the blocked websites and turned-off private windows in Brave, Chromium, Chrome, Vivaldi and Firefox. Removing it now takes Vesper's own settings out. Browser policies of your own stay.
-### Fixed
-- **A child removed from Vesper (`Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away by itself.
+- **Browser limits after removing Vesper (`packaging/`)**: removing it takes out Vesper's own settings only. Browser policies of your own stay. Turn Screen Assist and Home Wi-Fi off before you remove Vesper, so that its firewall rules go too.
+- **A child removed from Vesper (`Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away by itself. For a child's account with administrator rights it still stays.
 - **Slow laptops (`Overlay.qml`)**: one desktop call that hangs no longer makes the lock screen check start over.
+
+### Known limit
+- **A very slow Omarchy laptop could still log a child out during a view.** Opening a view while a child is out of time or past bedtime makes the laptop check its lock screen again, and Vesper logs the child out if it can't confirm the lock screen for two minutes. On a test computer far slower than a normal laptop, the longest wait was 88 seconds, and the child stayed signed in through two 10-minute views. We haven't measured a real laptop yet.
 
 ## [0.18.22] — 2026-12-28
 
