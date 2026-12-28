@@ -1998,7 +1998,7 @@ impl DaemonState {
         if peer.is_admin
             && peer.uid != 0
             && self.effective_sync_role() == SyncRole::Spoke
-            && self.lock_store().get_child_by_uid(peer.uid).ok().flatten().is_some()
+            && !matches!(self.lock_store().get_child_by_uid(peer.uid), Ok(None))
         {
             PeerIdentity { is_admin: false, ..peer.clone() }
         } else {
@@ -2726,7 +2726,11 @@ impl DaemonState {
                 Err(e) => db_err(e),
             };
         }
-        let caller_is_child = store.get_child_by_uid(peer.uid).ok().flatten().is_some();
+        // A failed lookup must not look like a child whom a parent removed, because the tray then takes the lock screen down.
+        let caller_is_child = match store.get_child_by_uid(peer.uid) {
+            Ok(child) => child.is_some(),
+            Err(e) => return db_err(e),
+        };
         let targets = match username {
             Some(ref u) => match require_child(&store, u) {
                 Ok(c) => vec![c],
