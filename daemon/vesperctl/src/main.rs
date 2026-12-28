@@ -2151,7 +2151,10 @@ fn print_human(data: &ResponseData) {
             println!("Devices ({}):", m.devices.len());
             for d in &m.devices {
                 let role = if d.is_local { "local" } else if d.online { "spoke/online" } else { "spoke/offline" };
-                let active = d.active_job_id.as_deref().map(|id| format!(" | running {id}")).unwrap_or_default();
+                let active = d.active_job_id.as_deref().map(|id| {
+                    let waits = m.jobs.iter().any(|j| j.id == id && j.waits_for.is_some());
+                    format!(" | {} {id}", if waits { "waiting" } else { "running" })
+                }).unwrap_or_default();
                 println!("  {} ({}) | {role} | {} ({}) | updates: {} sys, {} flatpak{}{active}", d.device_name, d.device_id, if d.is_omarchy { "Omarchy" } else { d.distro.as_str() }, d.pkg_manager, d.pending_system_updates, d.pending_flatpak_updates, if d.reboot_required { " | REBOOT NEEDED" } else { "" });
             }
             if !m.jobs.is_empty() {
