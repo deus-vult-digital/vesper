@@ -512,6 +512,7 @@ class CdpClient {
     this.id = 0;
     this.pending = new Map();
     this.errors = [];
+    this.links = [];
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id && this.pending.has(msg.id)) {
@@ -523,6 +524,8 @@ class CdpClient {
         this.errors.push(msg.params?.exceptionDetails?.text || 'Uncaught exception');
       } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
         this.errors.push(msg.params.entry.text);
+      } else if (msg.method === 'Page.frameRequestedNavigation') {
+        this.links.push(msg.params.url);
       }
     });
   }
@@ -1528,6 +1531,24 @@ async function main() {
       return Array.from(card().querySelectorAll('button')).find((b) => /View Screen|Screen Assist/.test(b.textContent))?.textContent || null;
     })()`);
     assert.deepEqual([await assistOn('Alex'), await assistOn('Maya'), await assistOn('Leo')], ['View Screen', 'Set Up Screen Assist', null]);
+    // Any page could open the link, so it names only the child. The browser refuses it here, without a real click.
+    const viewLink = async (scope) => {
+      cdp.links.length = 0;
+      await click(scope, 'View Screen');
+      for (let i = 0; i < 100 && cdp.links.length === 0; i++) await new Promise((r) => setTimeout(r, 30));
+      return [...cdp.links];
+    };
+    await assistOn('Alex');
+    assert.deepEqual(await viewLink('#tab-overview'), ['vesper://view/alex']);
+    await cdp.eval(`window.location.hash = '#settings/gliff'`);
+    await cdp.waitFor(() => document.getElementById('sec-settings-gliff')?.textContent.includes('Alex'));
+    assert.deepEqual(await viewLink('#sec-settings-gliff'), ['vesper://view/alex']);
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.getElementById('sec-settings-gliff')?.textContent.includes("Phones and tablets can't view"));
+    assert.ok(!await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-gliff button')).some((b) => b.textContent.startsWith('View'))`), 'a phone has no Gliff to view with');
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    cdp.errors = cdp.errors.filter((e) => !e.includes("launch 'vesper:"));
 
     // Sign Out closes the live stream, and signing in opens one again.
     await cdp.eval(`window.location.hash = '#settings/access'`);
