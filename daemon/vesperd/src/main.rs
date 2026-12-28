@@ -550,20 +550,24 @@ mod tests {
     #[test]
     fn a_hub_promises_a_phone_only_where_phones_can_open_it() {
         let (admin, alex) = (PeerIdentity::synthetic(1000, "guardian", true), PeerIdentity::synthetic(1001, "alex", false));
-        let mut state = make_state(15);
-        state.sync.role = SyncRole::Hub;
-        enroll(&state, &admin, "alex", 1001, "Alex");
-        let phone = || match state.handle_request(&alex, Request::GetStatus { username: None }) {
-            Response::Ok { data: ResponseData::Status { phone_can_approve, .. } } => phone_can_approve,
-            other => panic!("unexpected: {other:?}"),
-        };
-        assert!(!phone(), "only this computer can open the console");
-        state.on_tailscale.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(phone(), "over Tailscale");
-        state.on_tailscale.store(false, std::sync::atomic::Ordering::Relaxed);
-        state.handle_request(&admin, Request::SetParentPin { pin: "482910".into(), current_pin: None });
-        assert!(matches!(state.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }), Response::Ok { .. }));
-        assert!(phone(), "over home Wi-Fi");
+        // A Hub that has never had a device paired still counts as Standalone.
+        for role in [SyncRole::Hub, SyncRole::Standalone] {
+            let mut state = make_state(15);
+            state.sync.role = role;
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            let phone = || match state.handle_request(&alex, Request::GetStatus { username: None }) {
+                Response::Ok { data: ResponseData::Status { phone_can_approve, .. } } => phone_can_approve,
+                other => panic!("unexpected: {other:?}"),
+            };
+            assert!(!phone(), "{role:?}: only this computer can open the console");
+            state.on_tailscale.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(phone(), "{role:?}: over Tailscale");
+            state.on_tailscale.store(false, std::sync::atomic::Ordering::Relaxed);
+            state.handle_request(&admin, Request::SetParentPin { pin: "482910".into(), current_pin: None });
+            assert!(matches!(state.handle_request(&admin, Request::SetLanWeb { enabled: true, port: Some(8480) }), Response::Ok { .. }));
+            assert_eq!(state.effective_sync_role(), role);
+            assert!(phone(), "{role:?}: over home Wi-Fi");
+        }
     }
 
     #[test]

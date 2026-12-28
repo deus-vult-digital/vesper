@@ -2538,9 +2538,8 @@ impl DaemonState {
     fn handle_get_status(&self, peer: &PeerIdentity, username: Option<String>) -> Response {
         let moved_to = self.moved().map(|m| m.computer);
         let phone_can_approve = match self.effective_sync_role() {
-            SyncRole::Hub => self.stopped().is_none() && (self.tcp_web_binding().0 || self.on_tailscale.load(Ordering::Relaxed)),
+            SyncRole::Hub | SyncRole::Standalone => self.stopped().is_none() && (self.tcp_web_binding().0 || self.on_tailscale.load(Ordering::Relaxed)),
             SyncRole::Spoke => self.hub_answers.load(Ordering::Relaxed),
-            SyncRole::Standalone => false,
         };
         let store = self.lock_store();
         let now_local = Local::now();
