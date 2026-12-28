@@ -6,6 +6,8 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Updates wrongly shown as failed (`vesperd`)**: updating Vesper on a laptop restarts it, and the Hub could show that update as failed although it had worked. The Hub now waits for the real result. An update that really stops halfway still shows as failed.
+- **Installing on another computer (`packaging/`, `vesperctl`)**: after you answered what the computer is, an older install line went on to ask about a second Hub, or added an entry to your Hub's Activity. Your first answer is now enough. The install lines in the README and on the release page are shorter: they only install, and Vesper itself offers to make the computer your Hub.
+  - With `sudo` in the install line, **A parent's computer** signs in the person who ran `sudo`. Before, it stopped with an error.
 
 ## [0.18.20] — 2026-12-28
 

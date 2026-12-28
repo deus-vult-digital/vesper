@@ -1069,6 +1069,7 @@ impl DaemonState {
         let found = Some(!hubs.is_empty());
         let before = self.local_pair.lock().expect("local pair lock").discovered_hubs.replace(hubs);
         // The tray and the console ask what this computer is for as soon as a Hub is found.
+        // No device changed. This event makes both load the setup status again, which has the Hubs.
         if before.map(|h| !h.is_empty()) != found {
             self.emit(Event::UnclaimedDevicesChanged { count: 0 });
         }

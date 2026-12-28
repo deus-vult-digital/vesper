@@ -28,13 +28,13 @@ The Hub asks for a Parent PIN, then prints the address to open on your phone: ov
 
 ```bash
 # Omarchy / Arch Linux (pacman auto-updates + Omarchy bar plugin)
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash && vesperctl setup claim-owner
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 
 # Fedora, Ubuntu, Debian, Bazzite, or any systemd Linux
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash && vesperctl setup claim-owner
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 ```
 
-Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN, and enroll any local non-admin child account.
+Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN and click **Claim Ownership**, then enroll any local non-admin child account.
 
 ### 2. Add kids' devices (Spokes)
 

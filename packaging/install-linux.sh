@@ -146,7 +146,12 @@ else
     if { : </dev/tty; } 2>/dev/null; then TERMINAL=/dev/tty; fi
     code=0; vesperctl setup start <"$TERMINAL" || code=$?
     (( code == 0 || code == 3 )) || log "Vesper is installed. To choose again, run: vesperctl setup start"
-    (( code == 3 )) || exit 0
+    # Older install lines go on with `&& vesperctl setup claim-owner`, which must not ask someone who just answered.
+    if (( code != 3 )); then
+      [[ "$TERMINAL" != /dev/null ]] || exit 0
+      (( code != 0 )) || log "The installer stops here on purpose."
+      exit 1
+    fi
   fi
   PAIR_ELIGIBLE="0"
   if command -v vesperctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then

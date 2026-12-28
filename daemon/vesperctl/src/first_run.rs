@@ -5,6 +5,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
+use vesper_common::auth::uid_for_username;
 use vesper_common::protocol::{Request, Response, ResponseData};
 
 const SOMETHING_ELSE: &str = "To move your Hub to this computer, run: sudo vesperctl setup hub\nTo restore it from a backup, run: sudo vesperctl hub import <file>\nTo set up a second Hub, which a family doesn't need, run: vesperctl setup claim-owner";
@@ -36,21 +37,30 @@ pub async fn start(socket: &Path) -> Result<bool, String> {
 /// Signs this computer in to the family's Hub, where a parent has to allow it.
 pub async fn parent(socket: &Path, hub_url: Option<&str>) -> Result<(), String> {
     if is_root() {
-        return Err("run this from your own account, without sudo: vesperctl setup parent".to_string());
+        login_as_sudo_user(hub_url)?;
+    } else {
+        run_login(hub_url, false, None, None, false).await?;
     }
-    run_login(hub_url, false, None, None, false).await?;
     if !is_unused(socket).await {
         return Ok(());
     }
     // Left on, Vesper's service would keep offering this computer to the Hub as a child's.
     println!("\nTurning off the part of Vesper that only a child's computer needs. This may ask for your password.");
-    let run_as_root = if std::io::stdin().is_terminal() { "sudo" } else { "pkexec" };
+    let run_as_root = if is_root() || std::io::stdin().is_terminal() { "sudo" } else { "pkexec" };
     let off = Command::new(run_as_root).args(["systemctl", "disable", "--now", "vesperd.service"]).status();
     if !off.is_ok_and(|s| s.success()) {
         return Err("this computer is signed in, but your Hub still lists it as a child's. To stop that, run: sudo systemctl disable --now vesperd".to_string());
     }
     println!("This computer is signed in to your Hub.");
     Ok(())
+}
+
+/// With `curl ... | sudo bash`, the sign-in belongs to the person who ran `sudo`, not to root.
+fn login_as_sudo_user(hub_url: Option<&str>) -> Result<(), String> {
+    let by_hand = "run this from your own account, without sudo: vesperctl setup parent";
+    let user = std::env::var("SUDO_USER").ok().filter(|u| uid_for_username(u).is_some_and(|uid| uid != 0)).ok_or(by_hand)?;
+    let login = Command::new("sudo").args(["-H", "-u", &user, "--", "vesperctl", "login", "--"]).args(hub_url).status();
+    if login.is_ok_and(|s| s.success()) { Ok(()) } else { Err(format!("this computer isn't signed in. To try again, {by_hand}")) }
 }
 
 /// Whether to go on making this computer a Hub. Asks only a person, and only when the family has one already.

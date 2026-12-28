@@ -939,7 +939,11 @@ test('a new computer in a home with a Hub asks what it is, and makes a second Hu
   await answers('setup start', '9\n2\n', /isn't a number from 1 to 3[\s\S]*Click Claim/);
   await answers('setup start', '3\n', /sudo vesperctl setup hub[\s\S]*hub import/);
   await answers('setup claim-owner', '\n', /already has a Vesper Hub: hub\.[\s\S]*Nothing was changed/);
-  pc.refused('root', ['setup', 'parent', HUB_URL], /without sudo/);
+  pc.refused('root', ['setup', 'parent', HUB_URL], /without sudo/, { env: { SUDO_USER: 'root' } });
+  const log = path.join('/proc', String(pc.pid), 'root/tmp/sudo.log');
+  fs.rmSync(log, { force: true });
+  pc.ctl('root', ['setup', 'parent', HUB_URL], { env: { SUDO_USER: 'sam' } });
+  assert.equal(fs.readFileSync(log, 'utf8'), `-H -u sam -- vesperctl login -- ${HUB_URL}\nsystemctl disable --now vesperd.service\n`);
   assert.equal(setup().owner, null);
   assert.equal(setup().pair_code.eligible, true);
 
@@ -953,7 +957,6 @@ test('a new computer in a home with a Hub asks what it is, and makes a second Hu
     run.code = await run.exited;
     return run;
   };
-  const log = path.join('/proc', String(pc.pid), 'root/tmp/sudo.log');
   fs.rmSync(log, { force: true });
   const allowed = await parent(true);
   assert.equal(allowed.code, 0, allowed.out);

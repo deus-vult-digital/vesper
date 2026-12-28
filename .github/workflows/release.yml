@@ -300,14 +300,12 @@ jobs:
 
               ```bash
               curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-              vesperctl setup claim-owner
               ```
 
               ### Any systemd Linux Distro (Fedora, Ubuntu, Debian, Bazzite)
 
               ```bash
               curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/{tag}/packaging/install-linux.sh | bash
-              vesperctl setup claim-owner
               ```
 
               Or download the tarball matching your architecture (`x86_64` or `aarch64`), verify `SHA256SUMS`, and run `sudo ./packaging/install.sh`."""
