@@ -2132,13 +2132,20 @@ mod tests {
     async fn turning_home_wifi_on_and_off_never_drops_a_request_on_this_computer() {
         let state = Arc::new(DaemonState::new(vesper_common::db::Store::open_in_memory().unwrap(), 15, 30));
         let admin = PeerIdentity::synthetic(0, "parent", true);
-        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        state.handle_request(&admin, Request::SetParentPin { pin: "482915".into(), current_pin: None });
+        let set = |enabled, port| state.handle_request(&admin, Request::SetLanWeb { enabled, port: Some(port) });
+        // Another test can take a free port before this one does.
+        let mut port = 0;
+        for _ in 0..20 {
+            port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            if matches!(set(false, port), Response::Ok { .. }) {
+                break;
+            }
+        }
         let lan = |enabled| {
-            let resp = state.handle_request(&admin, Request::SetLanWeb { enabled, port: Some(port) });
+            let resp = set(enabled, port);
             assert!(matches!(resp, Response::Ok { .. }), "{resp:?}");
         };
-        state.handle_request(&admin, Request::SetParentPin { pin: "482915".into(), current_pin: None });
-        lan(false);
         let config = WebConfig { allowed_parents: vec![], allow_dev_unauth: false };
         let server = tokio::spawn(serve_tcp_web(Arc::clone(&state), Arc::new(config)));
         let get = || async move {
