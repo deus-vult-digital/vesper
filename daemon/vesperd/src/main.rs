@@ -746,6 +746,11 @@ mod tests {
         (0..7).for_each(|_| view(false, "Dad"));
         assert_eq!(viewer().as_deref(), Some("Dad"));
 
+        // A child can't fill Activity by reporting views without end.
+        (0..60).for_each(|_| { view(true, "Dad"); view(false, "Dad"); });
+        let listed = state.lock_store().recent_audit(500).unwrap().iter().filter(|e| e.action.starts_with("remote_session_")).count();
+        assert_eq!(listed, 40);
+
         // A view that was open when a parent turned access off still takes its notice down.
         turn(false);
         view(false, "Dad");
@@ -5583,6 +5588,10 @@ mod tests {
         sync("laptop", serde_json::json!({ "active_users": ["alex"] }));
         assert_eq!(access().active_session, None);
         assert_eq!(changes(), [("Dad".to_string(), false), ("Guardian".to_string(), true), ("Guardian".to_string(), false)]);
+
+        sync("laptop", view("Dad"));
+        assert!(matches!(hub.handle_request(&admin, Request::RemoveSyncDevice { device_id: "laptop".into() }), Response::Ok { .. }));
+        assert_eq!(changes(), [("Dad".to_string(), true), ("Dad".to_string(), false)], "removing the laptop ends what it reported");
 
         for host in ["laptop; touch /tmp/x", "$(id)", "-oProxyCommand=id", "a b", "a\nb", ""] {
             sync("laptop", serde_json::json!({ "active_users": ["alex"], "ssh_host": host, "gliff_ready": true }));

@@ -290,6 +290,8 @@ pub struct DaemonState {
     remote_sessions: Mutex<HashMap<u32, Vec<ActiveRemoteSession>>>,
     /// Hub: views open on paired laptops, by device id.
     device_views: Mutex<HashMap<String, Vec<ActiveRemoteSession>>>,
+    /// Views written to Activity for each child since the hour began, because the child's account reports them.
+    views_logged: Mutex<HashMap<u32, (Instant, u32)>>,
     web_tickets: Mutex<HashMap<String, (String, Instant)>>,
     web_sessions: Mutex<HashMap<String, (String, Instant)>>,
     web_pin_lock: Mutex<()>,
@@ -427,6 +429,7 @@ impl DaemonState {
             lan_port_taken: AtomicBool::new(false),
             remote_sessions: Mutex::new(HashMap::new()),
             device_views: Mutex::new(HashMap::new()),
+            views_logged: Mutex::new(HashMap::new()),
             web_tickets: Mutex::new(HashMap::new()),
             web_sessions: Mutex::new(HashMap::new()),
             web_pin_lock: Mutex::new(()),
@@ -1803,6 +1806,20 @@ impl DaemonState {
             guardian_name: shown.guardian_name.clone(), peer: shown.peer.clone(),
         });
         Some(ended)
+    }
+
+    /// Writes that a view opened or closed to Activity, at most 40 times an hour for each child.
+    fn log_view(&self, store: &Store, uid: u32, guardian: &str, action: &str, detail: &str) {
+        let mut all = self.views_logged.lock().expect("views logged lock");
+        let (since, count) = all.entry(uid).or_insert((Instant::now(), 0));
+        if since.elapsed() >= Duration::from_secs(3600) {
+            (*since, *count) = (Instant::now(), 0);
+        }
+        *count = count.saturating_add(1);
+        if *count <= 40 {
+            let more = if *count == 40 { ". More views in the next hour aren't listed" } else { "" };
+            let _ = store.append_audit(AuditSeverity::Info, guardian, action, &format!("{detail}{more}"));
+        }
     }
 
     /// Who is viewing each child's screen on this computer.
@@ -3467,7 +3484,7 @@ impl DaemonState {
                 return Response::err(ErrorCode::Forbidden, "remote Gliff screen assist is not enabled for this account");
             }
             let peer_note = clean_peer.as_deref().map(|p| format!(" from {p}")).unwrap_or_default();
-            let _ = store.append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_started", &format!("{clean_guardian} started Gliff screen assist for {}{peer_note}", child.username));
+            self.log_view(&store, child.uid, &clean_guardian, "remote_session_started", &format!("{clean_guardian} started Gliff screen assist for {}{peer_note}", child.username));
             child
         };
         {
@@ -3490,7 +3507,7 @@ impl DaemonState {
         let clean_peer = sanitize_remote_peer(remote_peer);
         if let Some(prev) = self.forget_remote_session(peer.uid, Some((clean_guardian.as_str(), clean_peer.as_deref()))) {
             let secs = (Utc::now() - prev.started_at).num_seconds().max(0);
-            let _ = self.lock_store().append_audit(AuditSeverity::Info, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {} ({secs}s)", prev.username));
+            self.log_view(&self.lock_store(), peer.uid, &clean_guardian, "remote_session_ended", &format!("{clean_guardian} ended Gliff screen assist for {} ({secs}s)", prev.username));
         } else if !peer.is_admin && !matches!(self.lock_store().get_child_by_uid(peer.uid), Ok(Some(_))) {
             return Response::err(ErrorCode::Forbidden, "caller is not an enrolled child account");
         }
@@ -4698,6 +4715,8 @@ impl DaemonState {
                     return db_err(e);
                 }
                 let _ = store.append_audit(AuditSeverity::Info, &peer.username, "sync_device_removed", &format!("removed synced spoke device '{clean}'"));
+                drop(store);
+                self.record_device_views(clean, &[]);
                 Response::ok(ResponseData::SyncDeviceRemoved { device_id: clean.to_string() })
             }
             Ok(false) => Response::err(ErrorCode::NotFound, format!("synced device '{clean}' not found")),
