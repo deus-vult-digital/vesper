@@ -30,7 +30,7 @@ use vesper_common::protocol::{
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
-    TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, VesperReleaseInfo, WarningLevel, WebAccessStatus, LanProblem,
+    TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, UpdateWait, VesperReleaseInfo, WarningLevel, WebAccessStatus, LanProblem,
     WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
 };
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -49,7 +49,7 @@ use crate::local_ai::{
 use crate::maint::{
     DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
     is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
-    read_log_tail, validate_package_name,
+    read_log_tail, updates_vesper, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::openpages::{Look, Seen};
@@ -105,6 +105,8 @@ const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
 const LOCK_SCREEN_MISSING_SECS: u64 = 120;
 /// How long to wait before trying again to stop a child's programs running on after sign-out.
 const LINGER_RETRY_SECS: u64 = 300;
+/// How long an update may wait for a blocked child to sign out, from when it was queued.
+const MAX_UPDATE_WAIT_HOURS: i64 = 12;
 /// How long a lock screen that a desktop reports, but Vesper can't confirm, is left alone after
 /// Vesper locked it. Long enough to type a password there, short enough that a false report
 /// doesn't keep a child going.
@@ -1970,6 +1972,7 @@ impl DaemonState {
             Request::RunMaintJob { device_id, action, source, package_name } => {
                 self.handle_run_maint_job(peer, device_id, action, source, package_name)
             }
+            Request::SendMaintJobNow { job_id } => self.handle_send_maint_job_now(peer, &job_id),
             Request::GetMaintJobLog { job_id } => self.handle_get_maint_job_log(&job_id),
             Request::ReceiveHub { .. } => Response::err(ErrorCode::Forbidden, "run this on the computer that becomes the Hub"),
             Request::GetHubMove => crate::hub_receive::status(self),
@@ -3495,7 +3498,51 @@ impl DaemonState {
         let store = self.lock_store();
         let (devices, sync_devices) = self.collect_fleet_maint_devices(&store, true);
         let release = self.build_release_info_with_fleet(&store, &devices, &sync_devices);
-        MaintOverview { devices, jobs: store.list_maint_jobs(30).unwrap_or_default(), release: Some(release) }
+        let mut jobs = store.list_maint_jobs(30).unwrap_or_default();
+        for device in sync_devices.iter().filter(|d| d.online) {
+            self.mark_waiting_updates(&store, &device.device_id, &device.active_users, jobs.iter_mut().filter(|j| j.device_id == device.device_id));
+        }
+        MaintOverview { devices, jobs, release: Some(release) }
+    }
+
+    /// Updating Vesper behind its lock screen could log a child out on Omarchy and lose their work, so an update
+    /// waits while a blocked child is among those `signed_in`, unless a parent chose to send it anyway. It never waits
+    /// longer than `MAX_UPDATE_WAIT_HOURS`, so a blocked child can't keep a security fix away.
+    pub(crate) fn mark_waiting_updates<'a>(&self, store: &Store, device_id: &str, signed_in: &[String], jobs: impl Iterator<Item = &'a mut MaintJob>) {
+        let until = |j: &MaintJob| j.created_at + chrono::Duration::hours(MAX_UPDATE_WAIT_HOURS);
+        let mut waiting = jobs
+            .filter(|j| j.status == MaintJobStatus::Queued && updates_vesper(j) && Utc::now() < until(j) && !store.maint_job_sent_now(&j.id))
+            .peekable();
+        if waiting.peek().is_none() || !store.get_device_maint_status(device_id).ok().flatten().is_some_and(|d| d.is_omarchy) {
+            return;
+        }
+        let blocked = store.list_children().unwrap_or_default().into_iter().find(|c| {
+            signed_in.contains(&c.username) && self.build_child_status(store, c, Local::now()).is_ok_and(|s| !s.access.allowed)
+        });
+        if let Some(child) = blocked {
+            waiting.for_each(|j| j.waits_for = Some(UpdateWait { child: child.display_name.clone(), until: until(j) }));
+        }
+    }
+
+    fn handle_send_maint_job_now(&self, peer: &PeerIdentity, job_id: &str) -> Response {
+        let job = {
+            let store = self.lock_store();
+            let job = match store.get_maint_job(job_id) {
+                Ok(Some(job)) => job,
+                Ok(None) => return Response::err(ErrorCode::NotFound, format!("maintenance job '{job_id}' not found")),
+                Err(e) => return db_err(e),
+            };
+            if job.status != MaintJobStatus::Queued {
+                return Response::err(ErrorCode::BadRequest, "this job is no longer waiting");
+            }
+            if let Err(e) = store.send_maint_job_now(job_id) {
+                return db_err(e);
+            }
+            let _ = store.append_audit(AuditSeverity::Info, &peer.username, "maint_job_sent_now", &format!("{} on {}, without waiting for a blocked child to sign out", describe_job_action(&job), job.device_name));
+            job
+        };
+        self.emit(Event::MaintJobUpdated { job: Box::new(job.clone()) });
+        Response::ok(ResponseData::MaintJob(Box::new(job)))
     }
 
     fn build_release_info(&self, store: &Store) -> VesperReleaseInfo {
@@ -3857,6 +3904,7 @@ impl DaemonState {
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
+            waits_for: None,
         };
         {
             let store = self.lock_store();

@@ -308,6 +308,8 @@ enum MaintCliAction {
     Reboot { #[arg(long)] device: Option<String> },
     /// Run Vesper's read-only health check on one machine. Read the result with `maint log <job-id>`.
     HealthCheck { #[arg(long)] device: Option<String> },
+    /// Send an update now that waits because a blocked child is signed in. They may be logged out.
+    SendNow { job_id: String },
     Log { job_id: String },
 }
 
@@ -967,6 +969,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Remove { package, source, device } => Request::RunMaintJob { device_id: device, action: MaintAction::RemovePackage, source: Some(source.into()), package_name: Some(package) },
             MaintCliAction::Reboot { device } => Request::RunMaintJob { device_id: device, action: MaintAction::Reboot, source: None, package_name: None },
             MaintCliAction::HealthCheck { device } => Request::RunMaintJob { device_id: device, action: MaintAction::HealthCheck, source: None, package_name: None },
+            MaintCliAction::SendNow { job_id } => Request::SendMaintJobNow { job_id },
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
         Commands::LockScreen { action: LockScreenAction::Shown } => Request::LockScreenShown,
@@ -2156,6 +2159,10 @@ fn print_human(data: &ResponseData) {
                 for j in m.jobs.iter().take(10) {
                     let pkg = j.package_name.as_deref().map(|p| format!(" {p}")).unwrap_or_default();
                     println!("  {} | {:?}{pkg} on {} | {:?} | {}", j.id, j.action, j.device_name, j.status, j.summary.as_deref().unwrap_or(""));
+                    if let Some(w) = &j.waits_for {
+                        let until = w.until.with_timezone(&chrono::Local).format("%a %H:%M");
+                        println!("    waits until {} may use the computer or signs out ({until} at the latest); `vesperctl maint send-now {}` sends it anyway", w.child, j.id);
+                    }
                 }
             }
         }

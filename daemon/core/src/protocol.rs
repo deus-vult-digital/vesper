@@ -1204,6 +1204,16 @@ pub struct MaintJob {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Why a queued update waits. Worked out by the Hub when asked, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<UpdateWait>,
+}
+
+/// An update waits until this blocked child may use the computer or signs out, but never longer than `until`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWait {
+    pub child: String,
+    pub until: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1904,6 +1914,10 @@ pub enum Request {
         action: MaintAction,
         source: Option<PackageSource>,
         package_name: Option<String>,
+    },
+    /// Admin sends an update that waits for a blocked child to sign out, without waiting any longer.
+    SendMaintJobNow {
+        job_id: String,
     },
     /// Admin fetches full status and latest log tail for a maintenance job.
     GetMaintJobLog {

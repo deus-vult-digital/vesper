@@ -263,6 +263,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::SetChildRemote { .. }
         | Request::GetMaintStatus
         | Request::RunMaintJob { .. }
+        | Request::SendMaintJobNow { .. }
         | Request::GetMaintJobLog { .. }
         | Request::IssueWebTicket
         | Request::SetLanWeb { .. }

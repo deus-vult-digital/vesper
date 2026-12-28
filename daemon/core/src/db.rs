@@ -397,6 +397,7 @@ impl Store {
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("maint_jobs", "hub_synced", "INTEGER NOT NULL DEFAULT 0"),
+            ("maint_jobs", "send_now", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             self.ensure_column(tbl, col, def)?;
         }
@@ -2234,6 +2235,16 @@ impl Store {
         self.list_maint_jobs_by_status(device_id, MaintJobStatus::Queued)
     }
 
+    /// A parent chose not to let this job wait.
+    pub fn send_maint_job_now(&self, job_id: &str) -> DbResult<()> {
+        self.conn.execute("UPDATE maint_jobs SET send_now = 1 WHERE id = ?1", params![job_id])?;
+        Ok(())
+    }
+
+    pub fn maint_job_sent_now(&self, job_id: &str) -> bool {
+        self.query_opt("SELECT send_now FROM maint_jobs WHERE id = ?1", params![job_id], |r| r.get(0)).ok().flatten().unwrap_or(false)
+    }
+
     pub fn list_running_maint_jobs_for_device(&self, device_id: &str) -> DbResult<Vec<MaintJob>> {
         self.list_maint_jobs_by_status(device_id, MaintJobStatus::Running)
     }
@@ -2435,6 +2446,7 @@ fn row_to_maint_job(row: &Row<'_>) -> rusqlite::Result<MaintJob> {
         created_at: parse_dt(&row.get::<_, String>(11)?),
         started_at: row.get::<_, Option<String>>(12)?.as_deref().map(parse_dt),
         finished_at: row.get::<_, Option<String>>(13)?.as_deref().map(parse_dt),
+        waits_for: None,
     })
 }
 

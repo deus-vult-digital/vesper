@@ -1346,6 +1346,7 @@ async fn route_api(
             let v = json_body!();
             run(Request::UpdateAllDevices { only_outdated: def!(v, "only_outdated", true) })
         }
+        ("POST", ["api", "maint", "jobs", id, "now"]) => run(Request::SendMaintJobNow { job_id: (*id).to_string() }),
         ("GET", ["api", "maint", "jobs", id]) => run(Request::GetMaintJobLog { job_id: (*id).to_string() }),
         ("POST", ["api", "sync", "pairing"]) => {
             let v = json_body!();

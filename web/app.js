@@ -95,6 +95,7 @@
     co_guardian_removed: "Co-Guardian Removed",
     hub_sync_token_rotated: "Sync Token Rotated",
     maint_job_queued: "Maintenance Queued",
+    maint_job_sent_now: "Update Sent Without Waiting",
     maint_job_succeeded: "Maintenance Completed",
     maint_job_failed: "Maintenance Failed",
     auto_update_policy_updated: "Auto-Update Updated",
@@ -211,6 +212,7 @@
     confirmRemoveDevice: "",
     confirmRotateToken: false,
     confirmRebootDevice: "",
+    confirmSendNow: "",
     expandedMaintJob: "",
     focusPickerKid: "",
     focusPauseBudget: true,
@@ -1326,7 +1328,7 @@
         ready.length === 0 && localDev && isSelfManagedHost(localDev)
           ? `Hub (${localDev.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
           : `Running v${release.current_version} · Signed update via ${release.source || "pkg.deusvult.dev"}. Only Vesper is updated.`,
-        maintDevs.some((d) => d.active_job_id) ? btn("Updating…", "sm", () => navigate("settings/maint"))
+        maintDevs.some((d) => d.active_job_id) ? btn((state.overview.maint?.jobs || []).some((j) => j.waits_for) ? "Update Waiting…" : "Updating…", "sm", () => navigate("settings/maint"))
           : ready.length > 0 ? updateAll(ready.length > 1 ? `Update All (${ready.length} PCs)` : "Update Now", "hot sm", `Queued Vesper v${release.latest_version} update`)
             : btn("Details", "sm", () => navigate("settings/maint")));
     } else {
@@ -3696,6 +3698,7 @@
         const selfManaged = declarative || mobile;
         const outdated = isOutdated(d);
         const fullFirst = needsFullUpdateFirst(relInfo, d);
+        const waiting = maintJobs.find((j) => j.id === d.active_job_id && j.waits_for);
         const mobileLabel = d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : "Android";
         const osLabel = d.is_omarchy
           ? `Omarchy (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`
@@ -3715,7 +3718,8 @@
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
             el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`),
             oldTray ? el("div", { class: "kid-sub" }, `The tray still runs v${tray}. Restart this computer to finish the update to v${devVer}.`) : null,
-            fullFirst ? el("div", { class: "kid-sub" }, "Needs one full system update. After that, Update Now works.") : null
+            fullFirst ? el("div", { class: "kid-sub" }, "Needs one full system update. After that, Update Now works.") : null,
+            waiting ? el("div", { class: "kid-sub" }, `The update waits until ${waiting.waits_for.child} may use the computer or signs out (until ${fmtAuditTime(waiting.waits_for.until)} at the latest). Sending it now could log ${waiting.waits_for.child} out and lose unsaved work.`) : null
           ),
           el("div", { class: "btn-row gap-6" },
             selfManaged
@@ -3723,6 +3727,9 @@
               : btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
             selfManaged
               ? null
+              : waiting
+                ? confirmBtn("confirmSendNow", waiting.id, "Send Now", "sm", "Confirm Send",
+                    () => { state.confirmSendNow = ""; act("POST", `/api/maint/jobs/${enc(waiting.id)}/now`, {}, `Sending the update to ${d.device_name}`); })
               : d.active_job_id
                 ? btn("Running…", "sm", () => {}, { disabled: true })
                 : outdated && !fullFirst

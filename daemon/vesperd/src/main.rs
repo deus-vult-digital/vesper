@@ -767,6 +767,80 @@ mod tests {
         assert!(matches!(reboot("kids-laptop-2"), Response::Ok { data: ResponseData::MaintJob(j) } if j.device_id == "kids-laptop-2"));
     }
 
+    #[test]
+    fn a_vesper_update_waits_while_a_blocked_child_is_signed_in() {
+        let (hub_tmp, spoke_tmp) = (tempdir().unwrap(), tempdir().unwrap());
+        let (mut hub, mut spoke) = (make_state(15), make_state(15));
+        hub.maint_dir = hub_tmp.path().to_path_buf();
+        hub.sync.role = SyncRole::Hub;
+        spoke.maint_dir = spoke_tmp.path().to_path_buf();
+        spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kids-laptop".into(); spoke.sync.device_name = "Kids Laptop".into();
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        enroll(&hub, &admin, "alex", 1001, "Alex");
+        let omarchy = std::cell::Cell::new(true);
+        let sent = |signed_in: &[&str]| {
+            let mut hb = build_spoke_heartbeat(&spoke);
+            hb.active_users = signed_in.iter().map(|u| u.to_string()).collect();
+            hb.maint_status.as_mut().unwrap().is_omarchy = omarchy.get();
+            let jobs = handle_hub_heartbeat(&hub, hb, None).unwrap().pending_maint_jobs;
+            jobs.into_iter().map(|j| j.package_name.unwrap_or_else(|| format!("{:?}", j.action))).collect::<Vec<_>>()
+        };
+        sent(&[]);
+        for (action, source, package) in [
+            (MaintAction::InstallPackage, Some(PackageSource::System), Some("vesper")),
+            (MaintAction::SystemUpdate, None, None),
+            (MaintAction::InstallPackage, Some(PackageSource::System), Some("vlc")),
+        ] {
+            let run = Request::RunMaintJob { device_id: Some("kids-laptop".into()), action, source, package_name: package.map(Into::into) };
+            assert!(matches!(hub.handle_request(&admin, run), Response::Ok { .. }));
+        }
+        let all = ["vesper", "SystemUpdate", "vlc"];
+        assert_eq!(sent(&["alex"]), all, "a child who may use the computer holds nothing up");
+
+        let lock = |until| hub.lock_store().set_manual_lock(1001, until).unwrap();
+        lock(Some(Utc::now() + chrono::Duration::hours(1)));
+        assert_eq!(sent(&["alex"]), ["vlc"], "the lock screen has to stay confirmed");
+        assert_eq!(sent(&["guardian"]), all, "only a blocked child counts");
+        assert_eq!(sent(&[]), all, "nobody is signed in");
+        assert_eq!(sent(&["alex"]), ["vlc"], "a later sign-in holds them back again");
+        lock(None);
+        assert_eq!(sent(&["alex"]), all, "the updates are still waiting");
+
+        // A parent sees whom each update waits for, and can send one anyway.
+        lock(Some(Utc::now() + chrono::Duration::hours(1)));
+        sent(&["alex"]);
+        let waiting = || {
+            let jobs = hub.build_maint_overview().jobs;
+            jobs.into_iter().filter_map(|j| j.waits_for.map(|w| (j.action, w.child, j.id))).collect::<Vec<_>>()
+        };
+        let now = waiting();
+        assert_eq!(now.iter().map(|(a, child, _)| (*a, child.as_str())).collect::<Vec<_>>(), [(MaintAction::SystemUpdate, "Alex"), (MaintAction::InstallPackage, "Alex")]);
+        let vesper = Request::SendMaintJobNow { job_id: now[1].2.clone() };
+        assert!(matches!(hub.handle_request(&PeerIdentity::synthetic(1001, "alex", false), vesper.clone()), Response::Error { code: ErrorCode::Forbidden, .. }));
+        assert_eq!(waiting().len(), 2, "a child can't send it");
+        assert!(matches!(hub.handle_request(&admin, vesper), Response::Ok { .. }));
+        assert_eq!(waiting().len(), 1);
+        assert_eq!(sent(&["alex"]), ["vesper", "vlc"], "only the one the parent sent");
+
+        // Only Omarchy logs a child out when the lock screen is missing.
+        omarchy.set(false);
+        assert_eq!(sent(&["alex"]), all);
+        omarchy.set(true);
+        assert_eq!(sent(&["alex"]), ["vesper", "vlc"]);
+
+        // Being blocked for days doesn't keep an update away.
+        let queued_for = |mins: i64| {
+            let mut job = hub.lock_store().get_maint_job(&now[0].2).unwrap().unwrap();
+            job.id = format!("queued-{mins}");
+            job.created_at = Utc::now() - chrono::Duration::minutes(mins);
+            hub.lock_store().create_maint_job(&job).unwrap();
+        };
+        queued_for(12 * 60 - 5);
+        assert_eq!(sent(&["alex"]), ["vesper", "vlc"], "not yet 12 hours");
+        queued_for(12 * 60 + 5);
+        assert_eq!(sent(&["alex"]), ["SystemUpdate", "vesper", "vlc"], "after 12 hours it goes out");
+    }
+
     #[tokio::test]
     async fn local_tcp_auth_lan_toggle_and_hub_gliff_sync() {
         let (hub_tmp, spoke_tmp) = (tempdir().unwrap(), tempdir().unwrap());

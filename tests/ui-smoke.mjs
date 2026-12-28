@@ -451,7 +451,7 @@ async function startMockServer() {
           kid.app_rules = kid.app_rules.filter((r) => r.id !== segs[2]);
         }
       } else if (segs[0] === 'api' && segs[1] === 'maint' && segs[2] === 'jobs' && req.method === 'POST') {
-        recordedMaintJobs.push(body);
+        recordedMaintJobs.push(segs[4] ? segs.slice(3) : body);
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'grant' && req.method === 'POST') {
         recordedGrants.push({ username: segs[2], ...body });
       } else if (segs[0] === 'api' && segs[1] === 'kids' && segs[3] === 'web-rules' && req.method === 'POST') {
@@ -1062,6 +1062,32 @@ async function main() {
     await clickMaya('Full System Update');
     await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Queued full system update on maya-desktop'));
     assert.equal(recordedMaintJobs.at(-1).action, 'system_update');
+
+    // An update that waits for a blocked child says so, and goes out anyway only after a second click.
+    const mayaDevice = overview.maint.devices.find((d) => d.device_id === 'maya-desktop');
+    const mayaRowText = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('maya-desktop')).textContent`);
+    const showMaya = async (job) => {
+      mayaDevice.active_job_id = job ? job.id : null;
+      overview.maint.jobs = job ? [job] : [];
+      const reads = live.overviewReads;
+      for (const stream of live.streams) stream.write(`event: vesper\ndata: ${JSON.stringify({ event: 'status_changed', username: 'maya' })}\n\n`);
+      for (let i = 0; i < 100 && live.overviewReads === reads; i++) await new Promise((r) => setTimeout(r, 30));
+    };
+    const waitingJob = { id: 'job-w', device_id: 'maya-desktop', device_name: 'maya-desktop', action: 'install_package', source: 'system', package_name: 'vesper', requested_by: 'jordan', status: 'queued', log_tail: '', created_at: new Date().toISOString() };
+    await showMaya(waitingJob);
+    await cdp.waitFor(() => document.getElementById('sec-settings-maint').textContent.includes('Running…'));
+    assert.doesNotMatch(await mayaRowText(), /waits until|Send Now/, 'an update that is not held back only runs');
+    await showMaya({ ...waitingJob, waits_for: { child: 'Maya', until: new Date(Date.now() + 5 * 3600e3).toISOString() } });
+    await cdp.waitFor(() => document.getElementById('sec-settings-maint').textContent.includes('The update waits until Maya may use the computer or signs out (until '));
+    const sentBefore = recordedMaintJobs.length;
+    await clickMaya('Send Now');
+    await cdp.waitFor(() => document.getElementById('sec-settings-maint').textContent.includes('Confirm Send'));
+    assert.equal(recordedMaintJobs.length, sentBefore, 'one click only asks');
+    await clickMaya('Confirm Send');
+    await cdp.waitFor(() => document.getElementById('toast')?.textContent.includes('Sending the update to maya-desktop'));
+    assert.deepEqual(recordedMaintJobs.at(-1), ['job-w', 'now']);
+    await showMaya(null);
+    await cdp.waitFor(() => !document.getElementById('sec-settings-maint').textContent.includes('waits until Maya'));
     await cdp.eval(`(() => {
       const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
       mayaAiRow.querySelector('input[role=switch]').click();

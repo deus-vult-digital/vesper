@@ -318,6 +318,11 @@ fn parse_exit_file(dir: &Path, job_id: &str) -> Option<(i32, Option<String>)> {
 /// released before app-only updates already understand that action, so they update only Vesper too.
 pub const VESPER_PACKAGE: &str = "vesper";
 
+/// Whether this job replaces Vesper itself.
+pub fn updates_vesper(job: &MaintJob) -> bool {
+    job.action == MaintAction::SystemUpdate || job.package_name.as_deref() == Some(VESPER_PACKAGE)
+}
+
 pub fn describe_job_action(job: &MaintJob) -> String {
     match job.action {
         MaintAction::InstallPackage
@@ -795,6 +800,7 @@ mod tests {
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
+            waits_for: None,
         };
         write_job_spec(tmp.path(), &job).unwrap();
         let text = fs::read_to_string(tmp.path().join(format!("{}.spec", job.id))).unwrap();

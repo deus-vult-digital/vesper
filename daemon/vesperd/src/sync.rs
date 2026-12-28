@@ -643,9 +643,11 @@ pub fn handle_hub_heartbeat(
     }
 
     let parent_pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
-    let pending_maint_jobs = store
+    let mut pending_maint_jobs = store
         .list_queued_maint_jobs_for_device(req.device_id.trim())
         .unwrap_or_default();
+    state.mark_waiting_updates(&store, req.device_id.trim(), &req.active_users, pending_maint_jobs.iter_mut());
+    pending_maint_jobs.retain(|j| j.waits_for.is_none());
     let remote_keys = Some(store.list_remote_keys().unwrap_or_default());
     // Spokes report usage for every enrolled child, idle or not, so `usage_today` lists who
     // is enrolled on this device. (`local_users` omits admin accounts.)
@@ -1923,6 +1925,7 @@ mod tests {
                 created_at: now + chrono::Duration::seconds(i64::from(idx)),
                 started_at: None,
                 finished_at: None,
+                waits_for: None,
             };
             hub.lock_store().create_maint_job(&job).unwrap();
             spoke.lock_store().create_maint_job(&job).unwrap();
