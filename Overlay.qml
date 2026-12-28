@@ -101,9 +101,14 @@ Item {
 
   function prove() {
     proven = false
+    frames = ({})
+    tryAgain()
+  }
+
+  // The frames the lock has drawn since prove() still count. A slow computer may need a while for each.
+  function tryAgain() {
     hasKeyboard = false
     hasPointer = false
-    frames = ({})
     helperFrames = 0
     helping = true
     proveTimer.restart()
@@ -136,14 +141,15 @@ Item {
     if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
   }
 
-  // The helper never stays longer than this, and a lock that isn't proven yet tries again.
+  // The helper closes by itself once it is drawn, which takes a busy computer a while, but never stays longer than
+  // this. A lock that isn't proven yet tries again.
   Timer {
     id: proveTimer
     objectName: "proveTimer"
-    interval: root.helping ? 5000 : 10000
+    interval: root.helping ? 45000 : 10000
     repeat: true
     running: root.held && root.deskActive && !root.severalMonitors && !root.proven
-    onTriggered: { if (root.helping) root.helping = false; else root.prove() }
+    onTriggered: { if (root.helping) root.helping = false; else root.tryAgain() }
   }
 
   // Without an answer for this long, nothing is reported. A late answer that shows no change is enough to go on. The

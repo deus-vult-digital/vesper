@@ -1184,12 +1184,31 @@ Item {
       compare(overlay.helping, true, "the lock isn't on the other monitor yet")
 
       // It closes in any case, and a lock that isn't proven gets another try.
-      verify(timer.interval <= 5000)
+      verify(timer.interval <= 45000)
       timer.triggered()
       compare(overlay.helping, false)
+      overlay.keyboardChanged(true)
       compare(overlay.lockOnScreen, false)
       timer.triggered()
       compare(overlay.helping, true)
+
+      // What the lock has drawn still counts then, on a computer slow to draw the rest. The helper, the keyboard
+      // and the pointer don't.
+      overlay.lockDrawn("two")
+      overlay.helperDrawn("one")
+      overlay.lockDrawn("two")
+      compare(overlay.helping, true, "the helper isn't drawn yet")
+      overlay.helperDrawn("one")
+      compare([overlay.helping, overlay.lockOnScreen], [false, false])
+      overlay.pointerEntered()
+      compare(overlay.lockOnScreen, false, "the keyboard came before this try")
+      overlay.keyboardChanged(true)
+      compare(overlay.lockOnScreen, true)
+
+      // A change on the desktop still starts over.
+      overlay.deskSeen(desk({ monitors: ["one", "two"], inputs: ["m", "k", "m2"] }))
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      compare([overlay.helping, overlay.lockOnScreen], [true, false])
       overlay.destroy()
     }
 
