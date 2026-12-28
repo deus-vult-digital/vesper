@@ -1088,6 +1088,12 @@ Item {
         compare([overlay.lockOnScreen, overlay.helping], [true, false], "only slow")
       }
 
+      // The watch gives up on a call that hangs, before the wait looks like sleep. The rest of a turn takes a few seconds.
+      var limit = /\/timeout (\d+) \/usr\/bin\/hyprctl/.exec(findChild(overlay, "deskWatch").command[2])
+      read(Number(limit && limit[1]) + 5, none)
+      read(6, answer)
+      compare([limit !== null, overlay.lockOnScreen, overlay.helping], [true, true, false], "one hung call")
+
       // Something new after slow answers still counts.
       read(6, none)
       read(6, deskLine(["m2", "k2"]))

@@ -82,8 +82,8 @@ Item {
   property int readsWithoutInputs: 0
 
   // The watch writes a line on every turn, whether or not Hyprland answers in time, and stands still while the
-  // computer sleeps. So after a long gap between two lines the computer has just woken up. The time comes from the
-  // line, because a busy shell may read it late.
+  // computer sleeps. So after a long gap between two lines the computer has just woken up. The watch gives up on
+  // Hyprland well before that. The time comes from the line, because a busy shell may read it late.
   function watchRan(at) {
     if (!(at - watchRanAt < 25)) woke = true
     watchRanAt = at
@@ -183,7 +183,7 @@ Item {
     objectName: "deskWatch"
     // The connectors come after Hyprland's answer: a monitor is connected before Hyprland lists it. The uptime also
     // counts sleep.
-    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/timeout 15 /usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
     stdout: SplitParser {
       onRead: function(line) {
         var time = line.indexOf(" ")
