@@ -73,7 +73,10 @@ data class SpokeEnforcementStateDto(
     @SerialName("web_policy") val webPolicy: WebFilterPolicyDto = WebFilterPolicyDto(),
     @SerialName("effective_blocked_domains") val effectiveBlockedDomains: List<String> = emptyList(),
     @SerialName("effective_allowed_domains") val effectiveAllowedDomains: List<String> = emptyList(),
-)
+) {
+    /** The Hub has children but none is chosen for this tablet, which stays locked until a parent does. */
+    val needsChild: Boolean get() = paired && boundUsername == null && availableChildren.isNotEmpty()
+}
 
 @Serializable
 data class SyncedRequestResolutionDto(

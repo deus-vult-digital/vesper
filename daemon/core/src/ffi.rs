@@ -135,6 +135,10 @@ impl VesperSpokeCore {
         self.inner.set_bound_child(&username).map_err(Into::into)
     }
 
+    pub fn set_sees_apps(&self, sees_apps: bool) {
+        self.inner.set_sees_apps(sees_apps);
+    }
+
     pub fn trust_hub_pin(&self, hub_url: String, pin: String) -> Result<(), FfiError> {
         self.inner.trust_hub_pin(&hub_url, &pin).map_err(Into::into)
     }

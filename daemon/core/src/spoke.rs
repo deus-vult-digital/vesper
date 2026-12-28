@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -147,6 +148,8 @@ struct PairSessionState {
 pub struct SpokeEngine {
     store: Mutex<Store>,
     pair_state: Mutex<PairSessionState>,
+    /// Whether the tablet lets Vesper see which app is on screen. Without it no app's time can be counted.
+    sees_apps: AtomicBool,
 }
 
 impl SpokeEngine {
@@ -224,7 +227,12 @@ impl SpokeEngine {
                 code_digits: None,
                 challenge_hub_name: None,
             }),
+            sees_apps: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_sees_apps(&self, sees_apps: bool) {
+        self.sees_apps.store(sees_apps, Ordering::Relaxed);
     }
 
     pub fn configure_manual_pairing(
@@ -925,6 +933,7 @@ impl SpokeEngine {
             .collect();
 
         let Some(child) = resolve_bound_child(&store) else {
+            let nobody_chosen = paired && !available_children.is_empty();
             return SpokeEnforcementState {
                 paired,
                 device_id,
@@ -939,7 +948,8 @@ impl SpokeEngine {
                 available_children,
                 has_parent_pin,
                 access: AccessDecision {
-                    allowed: true,
+                    // The Hub has children but none is chosen here, so no limit can apply: locked until a parent chooses.
+                    allowed: !nobody_chosen,
                     active_secs_today: 0,
                     daily_limit_secs: None,
                     bonus_secs_today: 0,
@@ -1018,6 +1028,21 @@ impl SpokeEngine {
         // This tablet's own usage plus what the Hub reports for the child's other devices.
         let used_secs = |rule: Option<&AppRule>, app_key: &str| store.app_rule_used_secs(&child, today, rule, app_key, "");
 
+        let sees_apps = self.sees_apps.load(Ordering::Relaxed);
+        let decide = |rule: &AppRule, app_key: &str, used: u64| {
+            let at = |used| evaluate_app_rule_at(rule, app_key, used, &grants, now_local.clone(), holiday_today, fun_time);
+            let known = at(used);
+            if sees_apps || !known.allowed {
+                return known;
+            }
+            // Nothing counts this app's time, so its limit counts as used up. A parent's unlock still opens it.
+            let mut blind = at(u64::MAX);
+            if !blind.allowed {
+                blind.reason = Some("Vesper can't count app time until a parent turns on Usage access.".to_string());
+            }
+            blind
+        };
+
         let mut app_decisions = Vec::with_capacity(installed_apps.len());
         let mut blocked_packages = Vec::new();
         for app in installed_apps {
@@ -1057,15 +1082,7 @@ impl SpokeEngine {
                         app_key.clone(),
                     )
                 } else if let Some(rule) = matched {
-                    let dec = evaluate_app_rule_at(
-                        rule,
-                        &app_key,
-                        used_secs_today,
-                        &grants,
-                        now_local.clone(),
-                        holiday_today,
-                        fun_time,
-                    );
+                    let dec = decide(rule, &app_key, used_secs_today);
                     let req_target = if rule.in_fun_time() {
                         FUN_TIME_KEY.to_string()
                     } else if rule.match_type == AppMatchType::Category {
@@ -1111,16 +1128,7 @@ impl SpokeEngine {
                     && r.match_value.eq_ignore_ascii_case("browsers")
             })
             .is_some_and(|rule| {
-                !evaluate_app_rule_at(
-                    rule,
-                    "category:browsers",
-                    used_secs(Some(rule), "category:browsers"),
-                    &grants,
-                    now_local.clone(),
-                    holiday_today,
-                    fun_time,
-                )
-                .allowed
+                !decide(rule, "category:browsers", used_secs(Some(rule), "category:browsers")).allowed
             });
 
         let web_policy = store.get_web_policy(child.uid).unwrap_or_default();
@@ -1131,7 +1139,7 @@ impl SpokeEngine {
             .map(|d| d.to_ascii_lowercase())
             .collect();
         let fun = fun_time_rule();
-        let fun_time_left = evaluate_app_rule_at(&fun, FUN_TIME_KEY, used_secs(Some(&fun), FUN_TIME_KEY), &grants, now_local.clone(), holiday_today, fun_time).allowed;
+        let fun_time_left = decide(&fun, FUN_TIME_KEY, used_secs(Some(&fun), FUN_TIME_KEY)).allowed;
         for wr in &web_rules {
             let blocked_now = match wr.action {
                 WebRuleAction::Block => true,
@@ -2036,11 +2044,16 @@ mod tests {
         };
         let state = sync(vec![child("alex"), child("leo")]);
         assert_eq!((state.bound_username, state.available_children.len()), (None, 2));
+        assert!(!state.access.allowed, "locked until a parent chooses a child, because no limit applies before that");
 
         engine.set_bound_child("alex").unwrap();
-        assert_eq!(engine.evaluate_state(&[]).access.remaining_secs, Some(45 * 60));
+        let chosen = engine.evaluate_state(&[]).access;
+        assert_eq!((chosen.allowed, chosen.remaining_secs), (true, Some(45 * 60)));
         // The Hub removes or renames that child later.
-        assert_eq!(sync(vec![child("leo"), child("mia")]).bound_username, None);
+        let gone = sync(vec![child("leo"), child("mia")]);
+        assert_eq!((gone.bound_username, gone.access.allowed), (None, false));
+        // A Hub without children has nobody to choose, and nothing to limit.
+        assert!(sync(vec![]).access.allowed);
     }
 
     #[test]
@@ -2129,7 +2142,7 @@ mod tests {
             action, daily_limit_mins, allowed_day_mask: None, allowed_window: None,
         };
         // Evaluates a tablet with 10 minutes of Minecraft already played on a laptop and 40 on the tablet.
-        let check = |app_rules: Vec<AppRule>, focus: bool, unlock: Option<&str>| {
+        let see = |sees_apps: bool, app_rules: Vec<AppRule>, focus: bool, unlock: Option<&str>| {
             let engine = SpokeEngine::open_in_memory("tablet-4", "Kids Tablet 4", DevicePlatform::Android, "0.18.1").unwrap();
             engine.configure_manual_pairing("http://192.168.1.10:8480", "super-secret-sync-token-1234", None, Some("sam")).unwrap();
             let now = Utc::now();
@@ -2151,6 +2164,7 @@ mod tests {
                 }],
             });
             let apps = sample_apps();
+            engine.set_sees_apps(sees_apps);
             engine.apply_heartbeat_response_json(&resp.to_string(), &apps).unwrap();
             {
                 let store = engine.store.lock().unwrap();
@@ -2159,6 +2173,7 @@ mod tests {
             }
             engine.evaluate_state(&apps).app_decisions.into_iter().find(|d| d.label == "Minecraft").unwrap()
         };
+        let check = |app_rules, focus, unlock| see(true, app_rules, focus, unlock);
 
         // Time on this tablet counts once, plus time on other devices: 60 - (40 + 10) = 10 minutes left.
         let limited = check(vec![games(AppAction::Limit, Some(60))], false, None);
@@ -2172,6 +2187,15 @@ mod tests {
         assert!(check(vec![], true, Some("android:com.mojang.minecraftpe")).allowed);
         assert!(check(vec![games(AppAction::Limit, Some(60))], true, Some("category:games")).allowed);
         assert!(!check(vec![], true, Some("android:com.example.other")).allowed);
+
+        // When Vesper can't see which app is on screen, an app with a time limit stays closed, and the reason says why.
+        let blind = see(false, vec![games(AppAction::Limit, Some(60))], false, None);
+        assert!(!blind.allowed && blind.reason.unwrap().contains("Usage access"));
+        assert!(see(false, vec![games(AppAction::Limit, Some(60))], false, Some("category:games")).allowed, "a parent unlocked it");
+        assert!(see(false, vec![games(AppAction::Allow, None)], false, None).allowed);
+        assert!(see(false, vec![], false, None).allowed);
+        let used_up = see(false, vec![games(AppAction::Limit, Some(50))], false, None);
+        assert_eq!(used_up.reason.as_deref(), Some("Daily limit reached for All Games."));
     }
 
     #[test]

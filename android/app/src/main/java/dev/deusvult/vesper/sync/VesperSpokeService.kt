@@ -267,7 +267,7 @@ class VesperSpokeService : Service() {
 
         notifications.notify(NOTIF_SERVICE_ID, buildServiceNotification(buildNotificationSummary(state)))
 
-        if (state.paired && state.boundUsername != null) {
+        if (state.paired) {
             val warn = state.access.warningLevel
             // One warning, as on laptops. The Vesper notification always shows the time left.
             if (state.access.allowed && warn == "five_min" && warn != lastWarningLevel) {
@@ -294,6 +294,7 @@ class VesperSpokeService : Service() {
 
     private fun buildNotificationSummary(state: SpokeEnforcementStateDto): String {
         if (!state.paired) return "Not paired — open Vesper to link with Hub"
+        if (state.needsChild) return "Locked until a parent chooses the child for this tablet"
         val child = state.displayName ?: state.boundUsername ?: "Unbound"
         if (!state.access.allowed) return "$child · Locked (${state.access.lockReason ?: "limit reached"})"
         val rem = state.access.remainingSecs

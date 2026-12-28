@@ -64,6 +64,7 @@ class VesperApp : Application() {
             appVersion = BuildConfig.VERSION_NAME,
         )
 
+        core.setSeesApps(catalog.hasUsageStatsPermission())
         refreshStatusSnapshot()
     }
 
@@ -74,10 +75,15 @@ class VesperApp : Application() {
     }
 
     fun showState(state: SpokeEnforcementStateDto) {
+        val seesApps = catalog.hasUsageStatsPermission()
+        core.setSeesApps(seesApps)
+        if (state.paired && !seesApps && _status.value.hasUsageStatsAccess) {
+            core.recordAuditEvent("warn", "usage_access_off", "Usage access was turned off on the tablet, so apps with a time limit stay closed")
+        }
         _status.update {
             it.copy(
                 isDeviceOwner = deviceOwner.isDeviceOwner(),
-                hasUsageStatsAccess = catalog.hasUsageStatsPermission(),
+                hasUsageStatsAccess = seesApps,
                 tailscaleInstalled = catalog.isTailscaleInstalled(),
                 tailscalePinned = deviceOwner.isTailscaleAlwaysOnPinned(),
                 state = state,

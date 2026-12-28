@@ -7,7 +7,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -38,6 +39,7 @@ import dev.deusvult.vesper.VesperApp
  */
 class LockScreenActivity : ComponentActivity() {
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -75,6 +77,11 @@ class LockScreenActivity : ComponentActivity() {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
+                    if (st.needsChild) {
+                        ChildPicker(app, st) { notice = it }
+                        notice?.let { Text(it, color = VesperColors.Warn, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                        return@Column
+                    }
                     Text(
                         text = "TIME'S UP",
                         color = VesperColors.Accent,
@@ -98,7 +105,7 @@ class LockScreenActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(24.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)) {
                         Button(
                             enabled = st.requestEligibility.allowed,
                             onClick = { showReqDialog = true },

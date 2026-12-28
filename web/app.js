@@ -3482,7 +3482,7 @@
               act("POST", "/api/sync/pairing", { device_name: state.tabletName, kids }, "Tablet pairing text ready", { onSuccess: (res) => { state.tabletPairing = res.data?.payload || null; } });
             },
           },
-            el("div", { class: "kid-sub" }, "Android tablet: paste the pairing text into Paste Pairing JSON in the Vesper app, and run the ADB command once to make Vesper the Device Owner. Each text pairs one tablet and must be used within 24 hours."),
+            el("div", { class: "kid-sub" }, "Android tablet: paste the pairing text into Paste Pairing JSON in the Vesper app, and run the ADB command once. It makes Vesper the Device Owner and lets it count app time. Each text pairs one tablet and must be used within 24 hours."),
             el("div", { class: "form-grid two mt-10" }, field("Tablet name", tabletName), field("Child Linux username", tabletKid)),
             el("div", { class: "btn-row mt-10" }, submitBtn(state.tabletPairing ? "Make New Tablet Pairing Text" : "Make Tablet Pairing Text", "sm"))
           ),
@@ -3494,7 +3494,7 @@
               device_name: state.tabletName || "kids-tablet",
               child_username: state.tabletKid || undefined,
             }), "Tablet pairing text copied", "Copy Tablet Pairing Text"),
-            codeLine("adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver", "ADB Device Owner command copied", "Copy ADB Command")
+            codeLine("adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver && adb shell appops set dev.deusvult.vesper GET_USAGE_STATS allow", "ADB command copied", "Copy ADB Command")
           ) : null
         ) : null
       ) : null

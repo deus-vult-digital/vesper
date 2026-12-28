@@ -65,6 +65,7 @@ import dev.deusvult.vesper.BuildConfig
 import dev.deusvult.vesper.VesperApp
 import dev.deusvult.vesper.model.LiveAppStatus
 import dev.deusvult.vesper.model.PendingPair
+import dev.deusvult.vesper.model.SpokeEnforcementStateDto
 import dev.deusvult.vesper.sync.LanDiscovery
 import dev.deusvult.vesper.sync.SelfUpdater
 import dev.deusvult.vesper.sync.VesperSpokeService
@@ -340,6 +341,7 @@ private fun LineField(label: String, value: String, secret: Boolean = false, onC
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SetupPairingSection(
     app: VesperApp,
@@ -365,13 +367,14 @@ private fun SetupPairingSection(
         }.onFailure { onNotify(it.message ?: failure) }
     }
 
-    val adbCmd = "adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver"
+    val adbCmd = "adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver\n" +
+        "adb shell appops set dev.deusvult.vesper GET_USAGE_STATS allow"
 
     if (!live.isDeviceOwner) {
         PanelCard(spacing = 8.dp) {
             Text("Step 1 · Activate Device Owner (DPC)", fontWeight = FontWeight.SemiBold, color = VesperColors.Warn)
             Text(
-                "For tamper-proof browser blocking, Lock Task bedtime screens, managed browser policies, and silent updates, run this ADB command once (with Google accounts temporarily removed) or scan a factory-reset QR:",
+                "For tamper-proof browser blocking, Lock Task bedtime screens, managed browser policies, and silent updates, run these ADB commands once (with Google accounts temporarily removed) or scan a factory-reset QR:",
                 color = VesperColors.Mute,
                 fontSize = 13.sp,
             )
@@ -385,12 +388,12 @@ private fun SetupPairingSection(
                     .background(VesperColors.Bg, RoundedCornerShape(8.dp))
                     .padding(10.dp),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = {
-                    copyToClipboard(context, "Vesper ADB Command", adbCmd)
-                    onNotify("Copied ADB command")
+                    copyToClipboard(context, "Vesper ADB commands", adbCmd)
+                    onNotify("Copied ADB commands")
                 }) {
-                    Text("Copy ADB Command")
+                    Text("Copy ADB Commands")
                 }
                 if (!live.hasUsageStatsAccess) {
                     OutlinedButton(onClick = {
@@ -593,6 +596,44 @@ private fun SetupPairingSection(
     }
 }
 
+/** Asks which child uses this tablet. The child holding it must not decide that, so it takes the Parent PIN once the Hub has one. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ChildPicker(app: VesperApp, st: SpokeEnforcementStateDto, onError: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var chosen by remember { mutableStateOf<String?>(null) }
+
+    fun choose(username: String, pin: String?) = scope.runAndSync(
+        app = app,
+        enforce = true,
+        onError = { onError(it ?: "Could not choose the child") },
+        call = {
+            if (pin != null && !app.core.verifyParentPinOnly(pin)) error("Incorrect Parent PIN.")
+            app.core.setBoundChild(username)
+        },
+    ) { chosen = null }
+
+    PanelCard {
+        Text("Who uses this tablet?", fontWeight = FontWeight.SemiBold, color = VesperColors.Accent)
+        Text("The tablet stays locked until a parent chooses.", color = VesperColors.Mute, fontSize = 13.sp)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (uname in st.availableChildren) {
+                Button(onClick = { if (st.hasParentPin) chosen = uname else choose(uname, null) }) { Text(uname) }
+            }
+        }
+    }
+
+    chosen?.let { username ->
+        PinEntryDialog(
+            title = "Parent PIN Required",
+            subtitle = "Enter the household Parent PIN to set this tablet up for $username.",
+            confirmLabel = "Choose $username",
+            onDismiss = { chosen = null },
+            onSubmit = { choose(username, it) },
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun KidDashboardSection(
@@ -605,25 +646,24 @@ private fun KidDashboardSection(
     val scope = rememberCoroutineScope()
     val st = live.state
 
-    if (st.boundUsername == null && st.availableChildren.isNotEmpty()) {
+    if (st.needsChild) {
+        ChildPicker(app, st) { onNotify(it) }
+        return
+    }
+
+    if (!live.hasUsageStatsAccess) {
+        val context = LocalContext.current
         PanelCard {
-            Text("Select Child for This Tablet", fontWeight = FontWeight.SemiBold, color = VesperColors.Accent)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (uname in st.availableChildren) {
-                    Button(onClick = {
-                        scope.runAndSync(
-                            app = app,
-                            enforce = true,
-                            onError = { onNotify(it ?: "Could not bind child") },
-                            call = { app.core.setBoundChild(uname) },
-                        ) {}
-                    }) {
-                        Text(uname)
-                    }
-                }
+            Text("App time can't be counted", fontWeight = FontWeight.SemiBold, color = VesperColors.Warn)
+            Text(
+                "Apps with a time limit stay closed until a parent turns on Usage access for Vesper.",
+                color = VesperColors.Mute,
+                fontSize = 13.sp,
+            )
+            OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) {
+                Text("Open Usage access")
             }
         }
-        return
     }
 
     PanelCard(padding = 18.dp) {
@@ -669,7 +709,7 @@ private fun KidDashboardSection(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
                 enabled = st.requestEligibility.allowed,
                 onClick = { onRequestTime(null) },
@@ -693,7 +733,7 @@ private fun KidDashboardSection(
     if (st.timeBankMins > 0) {
         PanelCard {
             Text("Earned Time Bank · ${st.timeBankMins}m available", fontWeight = FontWeight.SemiBold, color = VesperColors.Ok)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (chunk in listOf(15, 30).filter { it <= st.timeBankMins }) {
                     Button(
                         colors = ButtonDefaults.buttonColors(containerColor = VesperColors.Ok, contentColor = VesperColors.Bg),
@@ -751,6 +791,7 @@ private fun KidDashboardSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ParentSettingsCard(
     app: VesperApp,
@@ -796,7 +837,7 @@ private fun ParentSettingsCard(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
                 VesperSpokeService.requestImmediateSync(context)
                 onNotify("Syncing with Hub…")
@@ -826,7 +867,7 @@ private fun ParentSettingsCard(
 
         HorizontalDivider(color = VesperColors.Panel2)
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (live.state.paired) {
                 OutlinedButton(onClick = {
                     runCatching { app.core.unpair() }
@@ -913,9 +954,10 @@ private fun PinField(pin: String, onChange: (String) -> Unit) {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MinutesPicker(selected: Int, onSelect: (Int) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for (m in listOf(15, 30, 60)) {
             OutlinedButton(
                 onClick = { onSelect(m) },

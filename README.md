@@ -51,6 +51,7 @@ The laptop auto-discovers your Hub over Tailscale or Home Wi-Fi. Click **Claim**
 ```bash
 adb install -r vesper-android-vX.Y.Z.apk
 adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver
+adb shell appops set dev.deusvult.vesper GET_USAGE_STATS allow
 ```
 
 Open **Vesper** and tap **Scan Home Wi-Fi for Hub** (or paste **Tablet Pairing Text** from **Setup → 01 · Kid's Computers**). In **Rules**, search for **Web Browsers** and click **Block** to suspend all browsers at the OS level while keeping approved apps like Mattermost online, and set a **Private DNS** hostname in **Rules → 04** for Tailscale-safe DNS filtering. Tablets share pooled screen time, Lock Task Mode bedtime locks with offline Parent PIN unlock, and silent self-updates ([ADB, factory-reset QR & setup guide](docs/ANDROID_SPOKE.md)).

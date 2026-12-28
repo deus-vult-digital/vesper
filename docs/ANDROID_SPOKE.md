@@ -33,9 +33,12 @@ Download `vesper-android-vX.Y.Z.apk` from GitHub Releases (or build locally), th
 ```bash
 adb install -r vesper-android-vX.Y.Z.apk
 adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver
+adb shell appops set dev.deusvult.vesper GET_USAGE_STATS allow
 ```
 
 Verify it succeeded—Android prints `Success: Device owner set to package dev.deusvult.vesper`.
+
+The last command turns on **Usage access**, which Vesper needs to count the time in each app. While it is off, apps with a time limit stay closed and the tablet says why. You can also turn it on in Android's settings, under **Usage access**.
 
 ### 3. Pair with your Vesper Hub
 
@@ -47,7 +50,7 @@ Open **Vesper** on the tablet and choose one of three pairing flows:
 
 ### 4. Bind the tablet to a child
 
-Once paired, pick the child account that owns this tablet (e.g. `leo`). The tablet immediately syncs their pooled household screen time, bedtime schedule, app rules, web filter policy, Time Bank, and offline Parent PIN hash.
+Once paired, pick the child account that owns this tablet (e.g. `leo`) and enter the Parent PIN. Until then the tablet stays locked, unless your Hub has only one child, which is picked for you. The tablet immediately syncs their pooled household screen time, bedtime schedule, app rules, web filter policy, Time Bank, and offline Parent PIN hash.
 
 ---
 
