@@ -61,7 +61,8 @@ Item {
   // the pointer. The helper drops whatever it receives, and none of that proves anything.
   property var desk: null          // Model.parseDesk's last answer
   property bool deskKnown: false   // and whether it is recent
-  property double deskSeenAt: 0    // and when it came, by the wall clock
+  property double watchRanAt: 0    // when the watch last wrote a line, in seconds since the computer started
+  property bool woke: false        // the computer has slept since the last answer
   property bool proven: false
   property bool helping: false     // the helper windows are open
   property int helperFrames: 0
@@ -80,22 +81,29 @@ Item {
   // away, the computer has none.
   property int readsWithoutInputs: 0
 
+  // The watch writes a line on every turn, whether or not Hyprland answers in time, and stands still while the
+  // computer sleeps. So after a long gap between two lines the computer has just woken up. The time comes from the
+  // line, because a busy shell may read it late.
+  function watchRan(at) {
+    if (!(at - watchRanAt < 25)) woke = true
+    watchRanAt = at
+  }
+
   function deskSeen(now) {
     deskTimer.restart()
     silence = 0
     deskKnown = true
     readsWithoutInputs = now.active && now.inputs.length === 0 ? readsWithoutInputs + 1 : 0
     if (readsWithoutInputs > 0 && readsWithoutInputs < 5) now.active = false
-    // The watch stands still while the computer sleeps, so a long gap means it has just woken up.
-    var woke = Date.now() - deskSeenAt > 25000
-    deskSeenAt = Date.now()
+    var slept = woke
+    woke = false
     // Another lock, such as Omarchy's own, holds the keyboard and the pointer, so the desktop isn't in use. An older
     // vesperd doesn't look for that lock itself and still needs the reports.
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
     if (!now.active || severalMonitors) { proven = false; helping = false }
-    else if (woke || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    else if (slept || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
   }
 
@@ -172,11 +180,14 @@ Item {
   Process {
     id: deskWatch
     objectName: "deskWatch"
-    // The connectors come last: a monitor is connected before Hyprland lists it.
-    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; printf '%s\\t\\t\\t%s\\t\\t\\t%s' "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    // The connectors come after Hyprland's answer: a monitor is connected before Hyprland lists it. The uptime also
+    // counts sleep.
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
     stdout: SplitParser {
       onRead: function(line) {
-        var now = Model.parseDesk(line)
+        var time = line.indexOf(" ")
+        root.watchRan(Number(line.slice(0, time)))
+        var now = Model.parseDesk(line.slice(time + 1))
         if (now && root.held) root.deskSeen(now)
       }
     }

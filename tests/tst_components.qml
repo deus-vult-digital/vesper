@@ -969,12 +969,17 @@ Item {
       return Object.assign({ active: true, layout: ["one"], monitors: ["one"], real: 1, inputs: ["m", "k"], mice: true, keyboards: true }, changes)
     }
 
+    // The same as the watch writes it, on a computer with one monitor.
+    function deskLine(inputs) {
+      return ["yes", "one", JSON.stringify([{ name: "one", dpmsStatus: true }]), JSON.stringify({ mice: [{ address: inputs[0] }], keyboards: [{ address: inputs[1] }] })].join("\t\t\t")
+    }
+
     function draw(overlay, monitors) { monitors.forEach(function(name) { overlay.lockDrawn(name); overlay.lockDrawn(name) }) }
 
     // What Hyprland does after a return: draws the helper and the lock, and hands over the keyboard, then the pointer.
     function prove(overlay, monitors) {
       findChild(overlay, "overlayWindow").screen = { name: monitors[0] }
-      if (!overlay.desk) overlay.deskSeen(desk({ monitors: monitors }))
+      if (!overlay.desk) { overlay.watchRan(1000); overlay.deskSeen(desk({ monitors: monitors })) }
       overlay.helperDrawn(monitors[0]); overlay.helperDrawn(monitors[0])
       overlay.keyboardChanged(false)
       draw(overlay, monitors)
@@ -1065,17 +1070,40 @@ Item {
       overlay.destroy()
     }
 
-    function test_the_lock_screen_is_checked_again_after_sleep() {
+    // Hyprland can go without answering for minutes on a busy computer, and the shell can stall and then read many
+    // lines at once, as here. The watch goes on meanwhile, but stands still while the computer sleeps.
+    function test_the_lock_screen_is_checked_again_after_sleep_but_not_after_slow_answers() {
       var overlay = lockedOverlay(["one"])
-      overlay.deskSeenAt -= 15000
-      overlay.deskSeen(desk())
-      compare(overlay.lockOnScreen, true, "only a slow answer")
-      overlay.deskSeenAt -= 30000
-      overlay.deskSeen(desk())
-      compare(overlay.lockOnScreen, false)
-      compare(overlay.helping, true)
+      var watch = findChild(overlay, "deskWatch").stdout, timer = findChild(overlay, "deskTimer")
+      var uptime = overlay.watchRanAt
+      var read = function(seconds, rest) { uptime += seconds; watch.read(uptime.toFixed(2) + " " + rest) }
+      var answer = deskLine(["m", "k"]), none = "yes\t\t\tone\t\t\t"
+      read(2, answer)
+      compare(overlay.lockOnScreen, true)
+      for (const turns of [14, 5]) {
+        for (var i = 0; i < turns; i++) read(6, none)
+        timer.triggered()
+        compare(overlay.lockOnScreen, false, "no answer for a while")
+        read(6, answer)
+        compare([overlay.lockOnScreen, overlay.helping], [true, false], "only slow")
+      }
+
+      // Something new after slow answers still counts.
+      read(6, none)
+      read(6, deskLine(["m2", "k2"]))
+      compare([overlay.lockOnScreen, overlay.helping], [false, true], "away and back meanwhile")
       prove(overlay, ["one"])
       compare(overlay.lockOnScreen, true)
+
+      // After sleep, also when Hyprland doesn't answer at first.
+      read(30, none)
+      read(6, none)
+      compare(overlay.helping, false)
+      read(6, deskLine(["m2", "k2"]))
+      compare([overlay.lockOnScreen, overlay.helping], [false, true], "asleep")
+      prove(overlay, ["one"])
+      read(2, deskLine(["m2", "k2"]))
+      compare(overlay.lockOnScreen, true, "once is enough")
       overlay.destroy()
     }
 
@@ -1117,7 +1145,7 @@ Item {
       var overlay = lockedOverlay(["one"])
       var watch = findChild(overlay, "deskWatch"), timer = findChild(overlay, "deskTimer")
       compare([watch.running, timer.running], [true, true])
-      watch.stdout.read("hyprctl: no answer")
+      watch.stdout.read("1002.5 yes\t\t\tone\t\t\thyprctl: no answer")
       compare(overlay.lockOnScreen, true, "one failed call")
       timer.triggered()
       compare(overlay.lockOnScreen, false)
