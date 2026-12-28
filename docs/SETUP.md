@@ -13,7 +13,7 @@ vesperctl ping
 
 ### Option B: Universal Linux One-Liner (Fedora, Ubuntu, Debian, Bazzite, any systemd Linux)
 
-Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, verifies `SHA256SUMS`, installs `vesperd`, `vesperctl`, `vesper-pam-check`, `vesper-console`, `vesper-remote-gliff`, and `vesper-maint-runner`, and starts `vesperd.service` (no Rust toolchain needed):
+Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, installs it only if the Deus Vult key (`3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`) signed its checksum, and sets up `vesperd`, `vesperctl`, `vesper-pam-check`, `vesper-console`, `vesper-remote-gliff`, and `vesper-maint-runner`, and starts `vesperd.service` (no Rust toolchain needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
@@ -32,9 +32,13 @@ It asks for a Parent PIN and prints the address to open. See [Section 8](#8-dedi
 
 ### Option C: Manual Pre-built Tarball or Build from Source
 
-Download a tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest), or build from source (`cargo build --release --locked --manifest-path daemon/Cargo.toml`):
+Download a tarball from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) and check that the Deus Vult key signed it, or build from source (`cargo build --release --locked --manifest-path daemon/Cargo.toml`). Debian 13 has `sqv --keyring deusvult.gpg --signature-file SHA256SUMS.sig SHA256SUMS` instead of the `gpgv` line. Either one has to show `3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`:
 
 ```bash
+curl -fsSL https://pkg.deusvult.dev/deusvult.asc | sed '/^[-=]/d' | base64 -d > deusvult.gpg
+curl -fsSLO https://pkg.deusvult.dev/releases/vX.Y.Z/SHA256SUMS
+curl -fsSLO https://pkg.deusvult.dev/releases/vX.Y.Z/SHA256SUMS.sig
+gpgv --keyring ./deusvult.gpg SHA256SUMS.sig SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
 cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu

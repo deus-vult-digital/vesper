@@ -13,13 +13,16 @@ set -euo pipefail
 # As root (vesper-maint-runner on Hub-managed PCs) it updates directly.
 #
 # The last line of output says what happened. Exit codes: 0 updated or already current,
-# 126 password prompt cancelled, anything else failed with the old version still in place.
+# 126 password prompt cancelled, 75 could not download it, anything else failed. Unless it
+# is 0, the old version is still in place. After 75, a Hub tries an automatic update again.
 
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin
 export LC_ALL=C
 
 readonly PKG_URL="https://pkg.deusvult.dev"
 readonly KEY_FPR="3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F"
+# The same key, for PCs without pacman's keyring. Also in install-linux.sh.
+readonly KEY_B64="mDMEau1iTxYJKwYBBAHaRw8BAQdAlv8Ty7kDoTo1DLy0I5eq+67rrq1w6QL8Xn2ticn5gce0KkRldXMgVnVsdCBQYWNrYWdlcyA8cGFja2FnZXNAZGV1c3Z1bHQuZGV2PoiQBBMWCgA4FiEEPMmub275JZg9jr2S5u9ts+KxRA8FAmrtYk8CGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQ5u9ts+KxRA9xKQD/QwXyTUFFH+Xnv1F8K5wNW35uyEpR7EF0ywlO+emVy38BAPERv8ronXkAdcrkT97imLQ7T7T5bfLTl3BNKjw7HqQF"
 readonly GITHUB_REPO="deus-vult-digital/vesper"
 readonly SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 readonly LOCK_FILE="/run/vesper-self-update.lock"
@@ -30,6 +33,11 @@ trap '[[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
 fail() {
   echo "$*" >&2
   exit 1
+}
+
+fail_download() {
+  echo "$*" >&2
+  exit 75
 }
 
 fetch() {
@@ -67,16 +75,12 @@ check_programs_start() {
   done
 }
 
-# --- Arch and Omarchy: the signed package from pkg.deusvult.dev ---
-
-arch_find_latest() {
+# Reads our own package list into a temporary file. The system's lists stay as they are. It names
+# a version only once that version is signed, for every distro.
+read_package_list() {
   local arch entry
   arch="$(uname -m)"
-  CURRENT="$(pacman -Q vesper 2>/dev/null | awk '{ print $2 }')" || true
-  [[ -n "$CURRENT" ]] || fail "Vesper was not installed with pacman on this PC, so it can't be updated here."
-
-  # Read our own package list into a temporary file. The system's lists stay as they are.
-  fetch "$PKG_URL/$arch/deusvult.db.tar.gz" "$WORK/db" || fail "Could not reach $PKG_URL. Check the internet connection and try again."
+  fetch "$PKG_URL/$arch/deusvult.db.tar.gz" "$WORK/db" || fail_download "Could not reach $PKG_URL. Check the internet connection and try again."
   entry="$(tar -xzOf "$WORK/db" --wildcards 'vesper-[0-9]*/desc' 2>/dev/null)" || fail "Could not read the Vesper package list."
   PKG_FILE="$(awk '/^%FILENAME%$/ { getline; print; exit }' <<<"$entry")"
   LATEST="$(awk '/^%VERSION%$/ { getline; print; exit }' <<<"$entry")"
@@ -84,12 +88,20 @@ arch_find_latest() {
     || fail "The Vesper package list has an unexpected entry."
 }
 
+# --- Arch and Omarchy: the signed package from pkg.deusvult.dev ---
+
+arch_find_latest() {
+  CURRENT="$(pacman -Q vesper 2>/dev/null | awk '{ print $2 }')" || true
+  [[ -n "$CURRENT" ]] || fail "Vesper was not installed with pacman on this PC, so it can't be updated here."
+  read_package_list
+}
+
 arch_install() {
   local arch pkg="$WORK/$PKG_FILE" log="$WORK/pacman.log" info sig missing scope=()
   local -a deps
   arch="$(uname -m)"
   fetch "$PKG_URL/$arch/$PKG_FILE" "$pkg" && fetch "$PKG_URL/$arch/$PKG_FILE.sig" "$pkg.sig" \
-    || fail "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
+    || fail_download "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
 
   # Require our own key, not just any key pacman trusts.
   sig="$(gpg --homedir /etc/pacman.d/gnupg --no-permission-warning --batch --status-fd 1 --verify "$pkg.sig" "$pkg" 2>/dev/null || true)"
@@ -122,7 +134,7 @@ arch_install() {
   fi
 }
 
-# --- Other distros: the release tarball from GitHub ---
+# --- Other distros: the release tarball from GitHub, if our key signed its checksum ---
 
 tarball_find_latest() {
   local bin
@@ -130,20 +142,33 @@ tarball_find_latest() {
   PREFIX_DIR="$(dirname "$(dirname "$bin")")"
   CURRENT="$("$bin" --version 2>/dev/null | awk '{ print $2 }')" || true
   [[ -n "$CURRENT" ]] || fail "Could not read the installed Vesper version."
-  # The page redirects to the latest tag. GitHub's API would do too, but it limits requests per address.
-  LATEST="$(curl -fsS --proto '=https' --connect-timeout 10 --max-time 30 -o /dev/null -w '%{redirect_url}' "https://github.com/$GITHUB_REPO/releases/latest")" \
-    || fail "Could not reach GitHub. Check the internet connection and try again."
-  LATEST="${LATEST##*/tag/v}"
-  [[ "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Could not find the latest Vesper release."
+  read_package_list
+  LATEST="${LATEST%-*}"
+}
+
+# Debian has sqv, and most others have gpgv. Each accepts only a key in the keyring, which holds just ours.
+signed_by_us() {
+  base64 -d <<<"$KEY_B64" >"$WORK/key"
+  mkdir "$WORK/home"
+  if command -v gpgv >/dev/null 2>&1; then
+    gpgv --homedir "$WORK/home" --keyring "$WORK/key" "$1.sig" "$1" >/dev/null 2>&1
+  elif command -v sqv >/dev/null 2>&1; then
+    sqv --keyring "$WORK/key" --signature-file "$1.sig" "$1" >/dev/null 2>&1
+  else
+    fail "Vesper can't check downloads on this PC. Install the gpgv package (gnupg2 on Fedora), then try again. Vesper $CURRENT is still installed."
+  fi
 }
 
 tarball_install() {
-  local name url="https://github.com/$GITHUB_REPO/releases/download/v$LATEST" args=()
+  local name list="$PKG_URL/releases/v$LATEST/SHA256SUMS" args=()
   name="vesper-v$LATEST-$(uname -m)-unknown-linux-gnu"
-  fetch "$url/$name.tar.gz" "$WORK/$name.tar.gz" && fetch "$url/SHA256SUMS" "$WORK/SHA256SUMS" \
-    || fail "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
-  (cd "$WORK" && grep -F "  $name.tar.gz" SHA256SUMS | sha256sum -c --status -) \
-    || fail "The Vesper $LATEST download is damaged, so it was not installed. Vesper $CURRENT is still installed."
+  fetch "$list" "$WORK/SHA256SUMS" && fetch "$list.sig" "$WORK/SHA256SUMS.sig" \
+    && fetch "https://github.com/$GITHUB_REPO/releases/download/v$LATEST/$name.tar.gz" "$WORK/$name.tar.gz" \
+    || fail_download "Could not download Vesper $LATEST. Vesper $CURRENT is still installed."
+  signed_by_us "$WORK/SHA256SUMS" \
+    || fail "The Vesper $LATEST download is not signed with the Deus Vult key, so it was not installed. Vesper $CURRENT is still installed."
+  (cd "$WORK" && awk -v file="$name.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c --status -) \
+    || fail "The Vesper $LATEST download is not the one that was signed, so it was not installed. Vesper $CURRENT is still installed."
   tar -xzf "$WORK/$name.tar.gz" -C "$WORK"
   check_programs_start "$WORK/$name/bin" "$LATEST"
   [[ -e "$PREFIX_DIR/bin/vesper-console" ]] || args=(--headless)

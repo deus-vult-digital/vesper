@@ -7,6 +7,9 @@ All notable changes to **Vesper** are documented in this file.
 ### Added
 - **Run the Hub in Docker (`packaging/docker/`)**: on a Linux server at home that already has Docker, you can now start the Hub from one `compose.yaml` file. Your data stays when you restart or update it. Children's computers and tablets still need the normal install. This Hub works at home only: to reach it from elsewhere through Tailscale, use the normal Hub install. **Update Now** and automatic updates can't update it, so **Setup → 04 · System Maintenance** shows the command to run on the server. They still update your children's laptops.
 
+### Security
+- **Debian, Ubuntu, Fedora and other Linux systems install only signed releases**: updates and the install command now refuse a Vesper that the Deus Vult key didn't sign, as Arch and Omarchy already did.
+
 ## [0.18.27] — 2026-12-29
 
 Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, so that it shows the new time warning. Older Hubs, laptops and tablets keep syncing in the meantime.

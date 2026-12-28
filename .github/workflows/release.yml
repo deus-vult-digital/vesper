@@ -319,7 +319,7 @@ jobs:
               curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/{tag}/packaging/install-linux.sh | bash
               ```
 
-              Or download the tarball matching your architecture (`x86_64` or `aarch64`), verify `SHA256SUMS`, and run `sudo ./packaging/install.sh`."""
+              Or download the tarball matching your architecture (`x86_64` or `aarch64`), [check its signature](https://github.com/deus-vult-digital/vesper/blob/{tag}/docs/SETUP.md#option-c-manual-pre-built-tarball-or-build-from-source), and run `sudo ./packaging/install.sh`."""
           )
           body_parts.append(install_notes)
           body_parts.append(
