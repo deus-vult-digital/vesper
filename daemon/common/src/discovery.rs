@@ -24,12 +24,12 @@ fn is_hub(answer: &Value) -> bool {
 // Anything on the network can answer, so neither its name nor its address may control the terminal it is shown in.
 fn hub_name(answer: &Value, fallback: &str) -> String {
     let name = answer.get("device_name").and_then(Value::as_str).unwrap_or_default();
-    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    let name: String = name.trim().chars().filter(|c| !crate::is_hidden(*c)).take(64).collect();
     if name.is_empty() { fallback.to_string() } else { name }
 }
 
 fn hub_url(answer: &Value) -> Option<&str> {
-    answer.get("hub_url").and_then(Value::as_str).filter(|url| !url.chars().any(|c| c.is_control() || c.is_whitespace()))
+    answer.get("hub_url").and_then(Value::as_str).filter(|url| !url.chars().any(|c| crate::is_hidden(c) || c.is_whitespace()))
 }
 
 async fn ask_hub(base: &str, timeout_secs: u64) -> Option<Value> {
@@ -252,7 +252,7 @@ mod tests {
             "127.0.0.2" => r#"{"vesper_hub":true,"device_name":"Den"}"#,
             "127.0.0.3" => r#"{"vesper_hub":true}"#,
             "127.0.0.4" => r#"{"vesper_hub":false,"device_name":"Kid's laptop"}"#,
-            "127.0.0.5" => r#"{"vesper_hub":true,"device_name":"\u001b[31mStudy\r\n\u0007"}"#,
+            "127.0.0.5" => r#"{"vesper_hub":true,"device_name":"\u001b[31m\u202eStudy\r\n\u0007"}"#,
             _ => "a printer",
         };
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -267,7 +267,9 @@ mod tests {
         let ips: Vec<Ipv4Addr> = (2..=6).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
         let hub = |ip: &str, name: &str| (format!("http://{ip}:{port}"), name.to_string());
         assert_eq!(probe_lan_tcp_candidates(&ips, port).await, [hub("127.0.0.2", "Den"), hub("127.0.0.3", "Vesper Hub"), hub("127.0.0.5", "[31mStudy")]);
-        assert_eq!(hub_url(&serde_json::json!({ "hub_url": "http://10.0.0.2:8480/\u{1b}[2J" })), None);
+        for hidden in ["\u{1b}[2J", "\u{202e}"] {
+            assert_eq!(hub_url(&serde_json::json!({ "hub_url": format!("http://10.0.0.2:8480/{hidden}") })), None);
+        }
     }
 
     #[test]

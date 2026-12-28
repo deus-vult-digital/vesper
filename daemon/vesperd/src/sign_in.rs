@@ -55,7 +55,7 @@ impl SignIns {
     pub fn start(&mut self, body: SignInStart, address: &str, hub_key: &str, now: Instant) -> Result<SignInStarted, Refusal> {
         self.prune(now);
         let computer = body.computer.trim();
-        if computer.is_empty() || computer.len() > 64 || computer.chars().any(crate::local_ai::is_hidden) {
+        if computer.is_empty() || computer.len() > 64 || computer.chars().any(vesper_common::is_hidden) {
             return Err((400, "the computer's name must be 1 to 64 printable characters"));
         }
         if body.commitment.len() != 64 {

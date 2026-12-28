@@ -52,5 +52,13 @@ pub fn is_old_login_gate(line: &str) -> bool {
     !line.trim().starts_with('#') && line.contains("pam_exec.so") && line.contains("vesper-pam-check")
 }
 
+/// Control characters, and invisible ones that break a line, reorder it or hide in it. The two joiners, U+200C and
+/// U+200D, stay: Persian and Indic names and some emoji need them, and they don't move other text.
+pub fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
 /// Maximum newline-delimited JSON frame accepted over the control socket (64 KiB).
 pub const MAX_WIRE_LINE_BYTES: usize = 64 * 1024;

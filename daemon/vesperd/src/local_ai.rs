@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use vesper_common::http_client::curl_request_raw;
+use vesper_common::is_hidden;
 use vesper_common::protocol::{
     ChildLocalAiPolicy, LocalAiCheck, LocalAiCheckResult, LocalAiGrant, LocalAiHostBundle, LocalAiHostPublic, LocalAiModelInfo,
     LocalAiSummary,
@@ -263,14 +264,6 @@ fn is_valid_dns_label(s: &str) -> bool {
         && !s.starts_with('-')
         && !s.ends_with('-')
         && s.bytes().all(|b| is_lower_alnum(b) || b == b'-')
-}
-
-/// Control characters, and invisible ones that break a line, reorder it or hide in it. The two joiners, U+200C and
-/// U+200D, stay: Persian and Indic names and some emoji need them, and they don't move other text.
-pub fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 pub fn sanitize_label(raw: &str, fallback: &str, max_len: usize) -> String {

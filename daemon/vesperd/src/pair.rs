@@ -18,8 +18,9 @@ pub use vesper_common::protocol::{
     PairAnnounceBody, PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, SealedGrant,
 };
 use vesper_common::protocol::{CandidateAccount, DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
+use vesper_common::is_hidden;
 
-use crate::local_ai::{is_hidden, sanitize_label};
+use crate::local_ai::sanitize_label;
 use crate::maint::probe_local_maint_status;
 use crate::setup::discover_spoke_accounts;
 use crate::state::{DEFAULT_LOCAL_WEB_PORT, DaemonState};
