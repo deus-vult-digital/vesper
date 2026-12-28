@@ -274,6 +274,7 @@ where
             uid,
             display_name,
             admin: false,
+            password_locked: false,
         });
     }
     out.sort_by(|a, b| a.username.cmp(&b.username));

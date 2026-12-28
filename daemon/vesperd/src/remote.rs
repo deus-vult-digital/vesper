@@ -181,6 +181,21 @@ pub fn remote_problem(name: &str, host: Option<&str>, needs: Option<&[RemoteNeed
     (!parts.is_empty()).then(|| format!("{name} can't share its screen yet: {}.", parts.join(", ")))
 }
 
+/// Why a parent can't see this child's screen on a computer that could share it, and what to do about it.
+pub fn locked_password_problem(computer: &str, name: &str, username: &str) -> String {
+    format!("{name}'s password on {computer} is locked or was never set, so you can't see the screen there. To set one, open a terminal on {computer} as an administrator and run: sudo passwd {username}")
+}
+
+/// Whether OpenSSH refuses this account because its password is locked or was never set.
+pub fn password_locked(username: &str) -> bool {
+    locked_in(&fs::read_to_string("/etc/shadow").unwrap_or_default(), username)
+}
+
+/// OpenSSH on Linux takes a leading `!` for a locked account. `*` and an empty password still let keys in.
+fn locked_in(shadow: &str, username: &str) -> bool {
+    shadow.lines().filter_map(|l| l.split_once(':')).any(|(user, rest)| user == username && rest.starts_with('!'))
+}
+
 /// Validates and normalizes a human-readable guardian name/label (e.g. "Dad", "Mom", "Jordan").
 /// Restricted to safe display characters so it can be embedded safely inside an OpenSSH
 /// forced-command line and displayed in the child's Omarchy bar without markup or shell injection.
@@ -457,6 +472,13 @@ mod tests {
             1: 0100007F:0336 0100007F:D2F0 01 00000000:00000000 00:00000000 00000000     0        0 4712 1 0\n\
             2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4713 1 0\n";
         assert_eq!(listening_sockets(table, 822), ["socket:[4711]"]);
+    }
+
+    #[test]
+    fn a_locked_password_is_what_openssh_refuses() {
+        let shadow = "alex:!$y$j9T$x:20000:0:99999:7:::\nalexa:$y$j9T$x:20000::::::\nmaya:!:20000::::::\nleo:*:20000::::::\nsam::20000::::::\n";
+        let locked: Vec<_> = ["alex", "alexa", "maya", "leo", "sam", "nobody"].into_iter().filter(|u| locked_in(shadow, u)).collect();
+        assert_eq!(locked, ["alex", "maya"]);
     }
 
     #[test]

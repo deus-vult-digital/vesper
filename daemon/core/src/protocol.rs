@@ -1569,6 +1569,9 @@ pub struct CandidateAccount {
     /// The only account on that computer, so also its administrator.
     #[serde(default)]
     pub admin: bool,
+    /// OpenSSH refuses the account, so no parent can see its screen. Only a paired laptop says so, to its Hub.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password_locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

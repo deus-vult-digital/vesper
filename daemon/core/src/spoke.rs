@@ -403,6 +403,7 @@ impl SpokeEngine {
                 uid: synthetic_mobile_uid(u),
                 display_name: disp,
                 admin: false,
+                password_locked: false,
             });
         }
         let body = PairAnnounceBody {
@@ -563,6 +564,7 @@ impl SpokeEngine {
                     uid: child.uid,
                     display_name: child.display_name.clone(),
                     admin: false,
+                    password_locked: false,
                 });
             }
             let recent_events = store

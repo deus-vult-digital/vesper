@@ -61,7 +61,7 @@ use crate::pair::{
     PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
 };
 use crate::remote::{
-    DEFAULT_REMOTE_KEYS_DIR, end_views, probe_remote_environment, remote_gliff_helper, remote_problem,
+    DEFAULT_REMOTE_KEYS_DIR, end_views, locked_password_problem, password_locked, probe_remote_environment, remote_gliff_helper, remote_problem,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
 use crate::sessions::{SessionInfo, SessionProvider, desktop_shell_session, started_by_desktop_shell};
@@ -1930,7 +1930,8 @@ impl DaemonState {
                 host: host.clone(),
                 online: true,
                 in_use: using_here.contains(&c.username),
-                problem: remote_problem(&name_here, host.as_deref(), Some(&needs_here)),
+                problem: remote_problem(&name_here, host.as_deref(), Some(&needs_here))
+                    .or_else(|| password_locked(&c.username).then(|| locked_password_problem(&name_here, &c.display_name, &c.username))),
                 getting_ready: enabled && host_key_here.is_none(),
                 host_key: host_key_here.clone(),
             });
@@ -1947,7 +1948,10 @@ impl DaemonState {
                     getting_ready: enabled && d.remote_needs.is_some() && behind,
                     host_key: d.remote_host_key.clone(),
                     device_name: d.device_name.clone(),
-                    problem: remote_problem(&d.device_name, host.as_deref(), needs.as_deref()),
+                    problem: remote_problem(&d.device_name, host.as_deref(), needs.as_deref()).or_else(|| {
+                        let locked = d.local_users.iter().any(|u| u.username == c.username && u.password_locked);
+                        locked.then(|| locked_password_problem(&d.device_name, &c.display_name, &c.username))
+                    }),
                     host,
                     online: d.online,
                     in_use: d.online && d.active_users.contains(&c.username),

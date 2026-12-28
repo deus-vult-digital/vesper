@@ -1161,7 +1161,7 @@ mod tests {
         let announce_idle = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false }],
             nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_idle)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1180,7 +1180,7 @@ mod tests {
         let announce_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false }],
             nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1218,7 +1218,7 @@ mod tests {
         let ann2 = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false }],
             nonce: nonce2.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1235,7 +1235,7 @@ mod tests {
         let ann2_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false }],
             nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1390,6 +1390,7 @@ mod tests {
                 uid: 1000,
                 display_name: "Kid Remote".into(),
                 admin: false,
+                password_locked: false,
             }],
             nonce: nonce.clone(),
             commitment: String::new(),
@@ -1422,6 +1423,7 @@ mod tests {
                 uid: 1000,
                 display_name: "Kid Remote".into(),
                 admin: false,
+                password_locked: false,
             }],
             nonce: nonce.clone(),
             commitment: compute_commitment(&nonce, code),
@@ -1463,8 +1465,8 @@ mod tests {
             lan_ip: Some("192.168.1.77".into()),
             active_users: vec!["kid_remote_test".into()],
             local_users: vec![
-                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false },
-                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false },
+                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false, password_locked: false },
+                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false, password_locked: false },
             ],
             gliff_ready: false, remote_needs: None, remote_host_key: None,
             installed_apps: vec![],
@@ -5581,6 +5583,15 @@ mod tests {
         assert!(ready("laptop").0, "it hasn't fetched the new key");
         sync("laptop", service(DUMMY_SSH_KEY));
         assert!(!ready("laptop").0);
+
+        // OpenSSH refuses an account with a locked password, so the parent hears why instead.
+        let account = |name: &str, locked: bool| serde_json::json!({ "uid": 1001, "username": name, "display_name": name, "password_locked": locked });
+        let users = |alex: bool, sam: bool| { let mut b = service(DUMMY_SSH_KEY); b["local_users"] = serde_json::json!([account("alex", alex), account("sam", sam)]); b };
+        sync("laptop", users(true, false));
+        let why = access().viewable().unwrap_err();
+        assert!(why.starts_with("Alex's password on laptop is locked") && why.ends_with("run: sudo passwd alex"), "{why}");
+        sync("laptop", users(false, true));
+        assert!(access().viewable().is_ok(), "only the child's own account counts");
 
         // The laptop says who is viewing. The child's own status here leaves it out: this isn't the screen being viewed.
         let view = |who: &str| serde_json::json!({ "active_users": ["alex"], "remote_views": [

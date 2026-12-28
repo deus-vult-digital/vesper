@@ -1111,7 +1111,8 @@ async fn prepare_view(transport: &Transport, child: &str, device: &str, dir: &Pa
 /// accepts only the key the Hub vouches for. The parent's own SSH settings stay out of it.
 fn write_view_ssh(dir: &Path, child: &str, host: &str, host_key: &str) -> Result<(PathBuf, String), String> {
     let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    if !plain(child) || !plain(host) || dir.display().to_string().contains(['"', '\n']) {
+    let one_key = host_key.split(' ').count() == 2 && !host_key.contains(char::is_control);
+    if !plain(child) || !plain(host) || !one_key || dir.display().to_string().contains(['"', '\n']) {
         return Err(format!("can't connect to {child} at {host}"));
     }
     let (view, name) = (dir.join("views").join(child), format!("vesper-{child}"));
