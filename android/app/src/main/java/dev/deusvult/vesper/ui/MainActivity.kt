@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -268,11 +269,7 @@ private fun HeaderBar(
     onOpenParent: () -> Unit,
     parentOpen: Boolean,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    SpreadRow {
         Column {
             Text(
                 text = "VESPER",
@@ -322,6 +319,15 @@ private fun PanelCard(padding: Dp = 16.dp, spacing: Dp = 10.dp, content: @Compos
     }
 }
 
+/** Puts its first item at the left edge and its last at the right. */
+@Composable
+private fun SpreadRow(content: @Composable RowScope.() -> Unit) = Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+    content = content,
+)
+
 @Composable
 private fun LineField(label: String, value: String, secret: Boolean = false, onChange: (String) -> Unit) {
     OutlinedTextField(
@@ -349,6 +355,15 @@ private fun SetupPairingSection(
     var childInput by remember { mutableStateOf("") }
     var deviceNameInput by remember { mutableStateOf(live.state.deviceName) }
     var scanningLan by remember { mutableStateOf(false) }
+
+    fun pairManually(success: String, failure: String, configure: () -> Unit) {
+        runCatching(configure).onSuccess {
+            app.deviceOwner.applyAntiTamperBaseline(app.prefsPinTailscale)
+            app.refreshStatusSnapshot()
+            VesperSpokeService.requestImmediateSync(context)
+            onNotify(success)
+        }.onFailure { onNotify(it.message ?: failure) }
+    }
 
     val adbCmd = "adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver"
 
@@ -544,7 +559,7 @@ private fun SetupPairingSection(
         )
         Button(
             onClick = {
-                runCatching {
+                pairManually("Paired with Hub! Syncing rules now…", "Invalid pairing JSON") {
                     val parsed = app.core.parsePairingQrJson(qrJsonInput)
                     app.core.configureManualPairing(
                         parsed.hubUrl,
@@ -552,12 +567,7 @@ private fun SetupPairingSection(
                         parsed.deviceName,
                         parsed.childUsername ?: childInput.trim().takeIf { it.isNotEmpty() },
                     )
-                }.onSuccess {
-                    app.deviceOwner.applyAntiTamperBaseline(app.prefsPinTailscale)
-                    app.refreshStatusSnapshot()
-                    VesperSpokeService.requestImmediateSync(context)
-                    onNotify("Paired with Hub! Syncing rules now…")
-                }.onFailure { onNotify(it.message ?: "Invalid pairing JSON") }
+                }
             },
         ) {
             Text("Pair from JSON")
@@ -569,19 +579,14 @@ private fun SetupPairingSection(
         LineField("Sync Token", tokenInput, secret = true) { tokenInput = it }
         LineField("Tablet Name", deviceNameInput) { deviceNameInput = it }
         OutlinedButton(onClick = {
-            runCatching {
+            pairManually("Paired! Syncing with Hub…", "Pairing failed") {
                 app.core.configureManualPairing(
                     hubUrlInput,
                     tokenInput,
                     deviceNameInput.trim().takeIf { it.isNotEmpty() },
                     childInput.trim().takeIf { it.isNotEmpty() },
                 )
-            }.onSuccess {
-                app.deviceOwner.applyAntiTamperBaseline(app.prefsPinTailscale)
-                app.refreshStatusSnapshot()
-                VesperSpokeService.requestImmediateSync(context)
-                onNotify("Paired! Syncing with Hub…")
-            }.onFailure { onNotify(it.message ?: "Pairing failed") }
+            }
         }) {
             Text("Connect Manually")
         }
@@ -622,11 +627,7 @@ private fun KidDashboardSection(
     }
 
     PanelCard(padding = 18.dp) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        SpreadRow {
             Column {
                 Text(
                     text = st.displayName ?: st.boundUsername ?: "Syncing child…",
@@ -717,11 +718,7 @@ private fun KidDashboardSection(
         PanelCard {
             Text("App & Browser Rules (${restrictedApps.size})", fontWeight = FontWeight.SemiBold, color = VesperColors.Fg)
             for (appDec in restrictedApps.take(15)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                SpreadRow {
                     Column(Modifier.weight(1f)) {
                         Text(appDec.label, color = VesperColors.Fg, fontWeight = FontWeight.Medium)
                         Text(
@@ -774,11 +771,7 @@ private fun ParentSettingsCard(
             fontFamily = FontFamily.Monospace,
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        SpreadRow {
             Column(Modifier.weight(1f)) {
                 Text("Pin Tailscale Always-On VPN", color = VesperColors.Fg)
                 Text(
@@ -815,7 +808,7 @@ private fun ParentSettingsCard(
                     val res = withContext(Dispatchers.IO) {
                         runCatching { SelfUpdater.checkAndInstallIfNewer(context, live.isDeviceOwner) }
                     }
-                    res.onSuccess { onNotify(it.message) }
+                    res.onSuccess { onNotify(it) }
                         .onFailure { onNotify("Update check failed: ${it.message}") }
                 }
             }) {

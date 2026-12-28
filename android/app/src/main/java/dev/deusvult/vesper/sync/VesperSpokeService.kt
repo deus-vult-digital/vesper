@@ -89,14 +89,13 @@ class VesperSpokeService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var tickJob: Job? = null
-    private var syncJob: Job? = null
     private var updateJob: Job? = null
     private val tickClock = TickClock(SystemClock.elapsedRealtime())
     private var lastWarningLevel: String = "none"
     private var lastUpdateCheckElapsedMs: Long = 0L
 
     private val vesperApp: VesperApp get() = application as VesperApp
+    private val notifications get() = getSystemService(NotificationManager::class.java)
 
     /** Registered here because Android does not deliver this broadcast to receivers in the manifest. */
     private val packageAddedReceiver = object : BroadcastReceiver() {
@@ -137,24 +136,18 @@ class VesperSpokeService : Service() {
     }
 
     private fun startLoops() {
-        if (tickJob?.isActive != true) {
-            tickJob = scope.launch {
-                while (isActive) {
-                    runCatching { runEnforcementTick() }
-                        .onFailure { Log.w(TAG, "Tick error: ${it.message}") }
-                    delay(5_000L)
-                }
+        scope.launch {
+            while (isActive) {
+                runCatching { runEnforcementTick() }
+                    .onFailure { Log.w(TAG, "Tick error: ${it.message}") }
+                delay(5_000L)
             }
         }
-        if (syncJob?.isActive != true) {
-            syncJob = scope.launch {
-                while (isActive) {
-                    runCatching { runHeartbeatOnce() }
-                        .onFailure { Log.w(TAG, "Sync error: ${it.message}") }
-                    withTimeoutOrNull(30_000L) {
-                        syncWakeup.receive()
-                    }
-                }
+        scope.launch {
+            while (isActive) {
+                runCatching { runHeartbeatOnce() }
+                    .onFailure { Log.w(TAG, "Sync error: ${it.message}") }
+                withTimeoutOrNull(30_000L) { syncWakeup.receive() }
             }
         }
     }
@@ -269,19 +262,10 @@ class VesperSpokeService : Service() {
     }
 
     private fun applyEnforcement(state: SpokeEnforcementStateDto) {
-        vesperApp.updateStatus {
-            it.copy(
-                isDeviceOwner = vesperApp.deviceOwner.isDeviceOwner(),
-                hasUsageStatsAccess = vesperApp.catalog.hasUsageStatsPermission(),
-                tailscaleInstalled = vesperApp.catalog.isTailscaleInstalled(),
-                tailscalePinned = vesperApp.deviceOwner.isTailscaleAlwaysOnPinned(),
-                state = state,
-            )
-        }
+        vesperApp.showState(state)
         vesperApp.deviceOwner.enforceState(state)
 
-        val summary = buildNotificationSummary(state)
-        updateForegroundNotification(summary)
+        notifications.notify(NOTIF_SERVICE_ID, buildServiceNotification(buildNotificationSummary(state)))
 
         if (state.paired && state.boundUsername != null) {
             val warn = state.access.warningLevel
@@ -324,30 +308,32 @@ class VesperSpokeService : Service() {
     }
 
     private fun createNotificationChannels() {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
+        notifications.createNotificationChannel(
             NotificationChannel(CHANNEL_SERVICE, "Vesper Protection", NotificationManager.IMPORTANCE_LOW)
         )
-        nm.createNotificationChannel(
+        notifications.createNotificationChannel(
             NotificationChannel(CHANNEL_ALERTS, "Screen Time Alerts", NotificationManager.IMPORTANCE_HIGH)
         )
     }
 
-    private fun buildServiceNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_SERVICE)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("Vesper Family Guard")
+    private fun notification(channel: String, requestCode: Int, icon: Int, title: String, text: String) =
+        NotificationCompat.Builder(this, channel)
+            .setSmallIcon(icon)
+            .setContentTitle(title)
             .setContentText(text)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    requestCode,
+                    Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            )
+
+    private fun buildServiceNotification(text: String): Notification =
+        notification(CHANNEL_SERVICE, 0, android.R.drawable.ic_lock_lock, "Vesper Family Guard", text)
             .setOngoing(true)
-            .setContentIntent(openIntent)
             .build()
-    }
 
     private fun startAsForeground(text: String) {
         val notif = buildServiceNotification(text)
@@ -358,27 +344,11 @@ class VesperSpokeService : Service() {
         }
     }
 
-    private fun updateForegroundNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(text))
-    }
-
     private fun postAlertNotification(id: Int, title: String, body: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        val openIntent = PendingIntent.getActivity(
-            this,
-            id,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title)
-            .setContentText(body)
+        val notif = notification(CHANNEL_ALERTS, id, android.R.drawable.ic_dialog_info, title, body)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setContentIntent(openIntent)
             .build()
-        nm.notify(id, notif)
+        notifications.notify(id, notif)
     }
 }

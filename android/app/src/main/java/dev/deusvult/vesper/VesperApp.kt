@@ -70,17 +70,19 @@ class VesperApp : Application() {
     fun refreshStatusSnapshot(): SpokeEnforcementStateDto {
         val apps = catalog.discoverInstalledApps()
         val json = core.evaluateStateJson(apps)
-        val parsed = VesperJson.decodeFromString(SpokeEnforcementStateDto.serializer(), json)
+        return VesperJson.decodeFromString(SpokeEnforcementStateDto.serializer(), json).also(::showState)
+    }
+
+    fun showState(state: SpokeEnforcementStateDto) {
         _status.update {
             it.copy(
                 isDeviceOwner = deviceOwner.isDeviceOwner(),
                 hasUsageStatsAccess = catalog.hasUsageStatsPermission(),
                 tailscaleInstalled = catalog.isTailscaleInstalled(),
                 tailscalePinned = deviceOwner.isTailscaleAlwaysOnPinned(),
-                state = parsed,
+                state = state,
             )
         }
-        return parsed
     }
 
     /** False while Android's first-time setup screens are still open. */

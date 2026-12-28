@@ -111,14 +111,18 @@ class AndroidAppCatalog(private val context: Context) {
 
     private val pm: PackageManager get() = context.packageManager
 
-    fun isTailscaleInstalled(): Boolean {
-        return try {
-            pm.getApplicationInfo(TAILSCALE_PACKAGE, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+    /** Null when the app is not installed. */
+    private fun appInfo(packageName: String): ApplicationInfo? = try {
+        pm.getApplicationInfo(packageName, 0)
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
     }
+
+    private fun labelOf(info: ApplicationInfo): String =
+        pm.getApplicationLabel(info)?.toString()?.trim().orEmpty()
+            .ifEmpty { info.packageName.substringAfterLast('.') }
+
+    fun isTailscaleInstalled(): Boolean = appInfo(TAILSCALE_PACKAGE) != null
 
     fun hasUsageStatsPermission(): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
@@ -147,12 +151,7 @@ class AndroidAppCatalog(private val context: Context) {
                 out.add(pkg)
             }
         }
-        for (pkg in KNOWN_BROWSER_PACKAGES) {
-            if (isPackageInstalled(pkg)) {
-                out.add(pkg)
-            }
-        }
-        return out
+        return KNOWN_BROWSER_PACKAGES.filterTo(out) { appInfo(it) != null }
     }
 
     fun isBrowserPackage(packageName: String): Boolean {
@@ -196,28 +195,18 @@ class AndroidAppCatalog(private val context: Context) {
             .toMutableSet()
 
         launchablePkgs.addAll(browsers)
-        if (isPackageInstalled(PLAY_STORE_PACKAGE)) {
-            launchablePkgs.add(PLAY_STORE_PACKAGE)
-        }
+        launchablePkgs.add(PLAY_STORE_PACKAGE)
 
         val apps = mutableListOf<FfiInstalledApp>()
-        val seen = HashSet<String>()
         for (pkg in launchablePkgs) {
-            if (!seen.add(pkg) || isProtectedPackage(pkg)) continue
-            val info = try {
-                pm.getApplicationInfo(pkg, 0)
-            } catch (_: PackageManager.NameNotFoundException) {
-                continue
-            }
-            val label = pm.getApplicationLabel(info)?.toString()?.trim().orEmpty()
-                .ifEmpty { pkg.substringAfterLast('.') }
+            if (isProtectedPackage(pkg)) continue
+            val info = appInfo(pkg) ?: continue
             val isBrowser = pkg in browsers
-            val category = inferCategory(pkg, info.category, isBrowser)
             apps.add(
                 FfiInstalledApp(
                     packageId = pkg,
-                    label = label,
-                    category = category,
+                    label = labelOf(info),
+                    category = inferCategory(pkg, info.category, isBrowser),
                     isBrowser = isBrowser,
                 )
             )
@@ -248,24 +237,7 @@ class AndroidAppCatalog(private val context: Context) {
         if (!hasUsageStatsPermission()) return null
         val pkg = foreground.packageAt(System.currentTimeMillis()) ?: return null
         if (isProtectedPackage(pkg)) return null
-        val info = try {
-            pm.getApplicationInfo(pkg, 0)
-        } catch (_: PackageManager.NameNotFoundException) {
-            return ForegroundAppSample(pkg, pkg.substringAfterLast('.'), null)
-        }
-        val label = pm.getApplicationLabel(info)?.toString()?.trim().orEmpty()
-            .ifEmpty { pkg.substringAfterLast('.') }
-        val isBrowser = isBrowserPackage(pkg)
-        val cat = inferCategory(pkg, info.category, isBrowser)
-        return ForegroundAppSample(pkg, label, cat)
-    }
-
-    private fun isPackageInstalled(packageName: String): Boolean {
-        return try {
-            pm.getApplicationInfo(packageName, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+        val info = appInfo(pkg) ?: return ForegroundAppSample(pkg, pkg.substringAfterLast('.'), null)
+        return ForegroundAppSample(pkg, labelOf(info), inferCategory(pkg, info.category, isBrowserPackage(pkg)))
     }
 }

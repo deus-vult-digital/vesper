@@ -14,17 +14,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-
-data class UpdateCheckResult(
-    val currentVersion: String,
-    val latestVersion: String?,
-    val updateAvailable: Boolean,
-    val installedOrQueued: Boolean,
-    val message: String,
-)
 
 /**
  * Direct GitHub Releases APK self-updater outside Google Play.
@@ -54,9 +47,12 @@ object SelfUpdater {
         return a3 > b3
     }
 
-    /** One at a time, because the service and the "Check APK Update" button download to the same file. */
+    /**
+     * Returns what happened, for the parent to read. One at a time, because the service and the
+     * "Check APK Update" button download to the same file.
+     */
     @Synchronized
-    fun checkAndInstallIfNewer(context: Context, isDeviceOwner: Boolean): UpdateCheckResult {
+    fun checkAndInstallIfNewer(context: Context, isDeviceOwner: Boolean): String {
         val current = BuildConfig.VERSION_NAME
         // An update restarts Vesper, which can leave the previous download behind.
         context.cacheDir.listFiles { f -> f.name.startsWith("vesper-android-") }?.forEach { it.delete() }
@@ -67,7 +63,7 @@ object SelfUpdater {
             .build()
         val body = client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                return UpdateCheckResult(current, null, false, false, "Release check HTTP ${resp.code}")
+                return "Release check HTTP ${resp.code}"
             }
             resp.body?.string().orEmpty()
         }
@@ -75,12 +71,10 @@ object SelfUpdater {
         val tag = root["tag_name"]?.jsonPrimitive?.content?.trim().orEmpty()
         val latest = tag.removePrefix("v")
         if (latest.isBlank() || !isNewerSemver(latest, current)) {
-            return UpdateCheckResult(current, latest.ifBlank { null }, false, false, "Up to date (v$current)")
+            return "Up to date (v$current)"
         }
 
-        val assets = root["assets"]?.jsonArray ?: return UpdateCheckResult(
-            current, latest, true, false, "v$latest published (no Android APK asset attached)"
-        )
+        val assets = root["assets"]?.jsonArray ?: return "v$latest published (no Android APK asset attached)"
         var apkUrl: String? = null
         var shaUrl: String? = null
         for (item in assets) {
@@ -96,44 +90,30 @@ object SelfUpdater {
         if (apkUrl.isNullOrBlank() || shaUrl.isNullOrBlank() ||
             !apkUrl.startsWith("https://") || !shaUrl.startsWith("https://")
         ) {
-            return UpdateCheckResult(current, latest, true, false, "v$latest found, waiting for signed APK + SHA256")
+            return "v$latest found, waiting for signed APK + SHA256"
         }
 
-        val expectedSha = downloadText(shaUrl).trim().split(Regex("\\s+")).firstOrNull()?.lowercase()
-            ?: return UpdateCheckResult(current, latest, true, false, "Invalid .sha256 file")
+        val expectedSha = download(shaUrl) { it.string() }.trim().split(Regex("\\s+")).first()
 
         val apkFile = File(context.cacheDir, "vesper-android-$latest.apk")
         try {
-            downloadToFile(apkUrl, apkFile)
-            val actualSha = sha256Hex(apkFile)
-            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                return UpdateCheckResult(current, latest, true, false, "SHA-256 mismatch; aborted update")
+            download(apkUrl) { body -> apkFile.outputStream().use { body.byteStream().copyTo(it) } }
+            if (!sha256Hex(apkFile).equals(expectedSha, ignoreCase = true)) {
+                return "SHA-256 mismatch; aborted update"
             }
             installApkViaSession(context, apkFile)
         } finally {
             // Android's install session has its own copy by now.
             apkFile.delete()
         }
-        val mode = if (isDeviceOwner) "Installing v$latest silently (Device Owner)" else "Downloaded v$latest (tap to confirm)"
-        return UpdateCheckResult(current, latest, true, true, mode)
+        return if (isDeviceOwner) "Installing v$latest silently (Device Owner)" else "Downloaded v$latest (tap to confirm)"
     }
 
-    private fun downloadText(url: String): String {
-        val req = Request.Builder().url(url).build()
-        return client.newCall(req).execute().use { resp ->
+    private fun <T> download(url: String, read: (ResponseBody) -> T): T =
+        client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) error("Download failed HTTP ${resp.code}")
-            resp.body?.string().orEmpty()
+            read(resp.body ?: error("Empty download"))
         }
-    }
-
-    private fun downloadToFile(url: String, dest: File) {
-        val req = Request.Builder().url(url).build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("APK download failed HTTP ${resp.code}")
-            val stream = resp.body?.byteStream() ?: error("Empty APK body")
-            dest.outputStream().use { out -> stream.copyTo(out) }
-        }
-    }
 
     fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
