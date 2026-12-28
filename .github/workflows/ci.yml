@@ -24,6 +24,20 @@ jobs:
       - name: Test
         run: cargo test --manifest-path daemon/Cargo.toml
 
+  family:
+    name: Family test (a real Hub and a child's laptop)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon
+          key: ci-family
+      - name: Build Vesper
+        run: cargo build --locked --manifest-path daemon/Cargo.toml --bins
+      - name: Run every feature between the two
+        run: node tests/e2e.mjs
+
   android:
     name: Android DPC Spoke (Rust JNI + Gradle)
     runs-on: ubuntu-24.04

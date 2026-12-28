@@ -29,6 +29,7 @@ const OWNER = 'pat@example.com';
 
 if (!process.env.VESPER_E2E_INNER) {
   const keep = ['VESPER_HUB_BIN', 'VESPER_KID_BIN', 'VESPER_UPGRADE_BIN'].filter((k) => process.env[k]).map((k) => `${k}=${path.resolve(process.env[k])}`);
+  if (process.env.CI) keep.push('CI=1');
   const net = `ip link set lo up && ip link add home0 type dummy && ip addr add ${LAN_IP}/24 dev home0 && ip link set home0 up && exec "$@"`;
   const r = spawnSync('sudo', ['-n', 'env', 'VESPER_E2E_INNER=1', ...keep, 'unshare', '--net', 'bash', '-c', net, 'e2e', process.execPath, '--test-reporter=spec', self], { stdio: 'inherit' });
   process.exit(r.status ?? 1);
