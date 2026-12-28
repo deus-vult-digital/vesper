@@ -1217,6 +1217,7 @@ Item {
       verify(timer.interval <= 45000)
       timer.triggered()
       compare(overlay.helping, false)
+      verify(timer.interval >= 30000, "a slow computer took 15 seconds to hand over the keyboard")
       overlay.keyboardChanged(true)
       compare(overlay.lockOnScreen, false)
       timer.triggered()

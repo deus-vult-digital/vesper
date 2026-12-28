@@ -150,12 +150,12 @@ Item {
     if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
   }
 
-  // The helper closes by itself once it is drawn, which takes a busy computer a while, but never stays longer than
-  // this. A lock that isn't proven yet tries again.
+  // The helper closes by itself once it is drawn, but never stays longer than this. A lock that isn't proven yet tries
+  // again. A busy computer needs a while for both, and a new try throws away the keyboard and the pointer.
   Timer {
     id: proveTimer
     objectName: "proveTimer"
-    interval: root.helping ? 45000 : 10000
+    interval: root.helping ? 45000 : 30000
     repeat: true
     running: root.held && root.deskActive && !root.severalMonitors && !root.proven
     onTriggered: { if (root.helping) root.helping = false; else root.tryAgain() }
