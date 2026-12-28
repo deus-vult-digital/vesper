@@ -105,6 +105,10 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
     };
 
+    if let Request::EnterPin { grant_mins, target } = req {
+        return crate::pin_entry::serve(state, peer, grant_mins, target, reader, write_half).await;
+    }
+
     let is_subscribe = matches!(req, Request::SubscribeEvents);
     let resp = match req {
         Request::ReceiveHub { hub_url, hub_key, proof } => crate::hub_receive::start(&state, &peer, &hub_url, hub_key, proof),
@@ -196,7 +200,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-async fn write_json_line<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
+pub(crate) async fn write_json_line<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
 ) -> std::io::Result<()> {

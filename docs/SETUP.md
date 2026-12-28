@@ -145,6 +145,18 @@ vesperctl grant alex 30 --kind app-unlock --target steam:413150
 - Approving a specific Steam game (`steam:<appid>`) allows Steam to run only long enough to host that game while keeping other games blocked.
 - **Request rate limits** allow at most one pending request per child at a time. After a request is approved, the child cannot submit another request until 10 minutes before the approved grant expires. Direct parent grants, Parent PIN unlocks, and Time Bank redemptions are always exempt.
 
+### The Parent PIN on a Child's Omarchy Screen
+
+While the PIN box is open, Vesper reads the PIN from the keyboard itself. It needs every keyboard for that, and it gives them back when the box closes, on Escape, after 30 seconds without a key and after two minutes at most. Ctrl+Alt+F1 to F12 still switch consoles. A PIN of 6 or more digits works on every lock screen. If yours has letters, type a letter and the box takes the whole PIN from the start.
+
+If another program has a keyboard, the box goes away and comes back by itself once Vesper can read the PIN. Key remappers such as `keyd` always have it, so there is no PIN box on those computers. You can still let your child in:
+
+- **From your phone or another computer**, in Vesper. This needs the child's computer to reach your Hub.
+- **Over SSH from another computer**, if you set that up. Sign in to your own administrator account on the child's computer and run `vesperctl --local pin unlock --user alex`. This works without the Hub.
+- **On the computer itself, only if you know a key remapper is the reason.** Press Ctrl+Alt+F3, sign in to your own account and run the same command. Ctrl+Alt+F1 goes back.
+
+If the Hub can't be reached and you don't know why the box is gone, use another computer or restart this one.
+
 ## 4. Web Filtering, Website Rules & Browser Activity
 
 Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (or via `vesperctl web`):

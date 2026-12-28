@@ -10,6 +10,7 @@ mod notify;
 mod openpages;
 mod pair;
 mod phone_alerts;
+mod pin_entry;
 mod remote;
 mod root_access;
 mod server;

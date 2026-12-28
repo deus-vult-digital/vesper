@@ -216,6 +216,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         | Request::RemoteSessionEnd { .. }
         | Request::GetMyLocalAiGrant
         | Request::LockScreenShown
+        | Request::EnterPin { .. }
         | Request::TrayRunning { .. } => Ok(()),
         Request::VerifyPinUnlock { username: None, .. }
         | Request::RedeemTimeBank { username: None, .. } => Ok(()),

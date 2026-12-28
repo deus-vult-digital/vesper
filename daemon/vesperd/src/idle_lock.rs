@@ -116,6 +116,11 @@ impl Look {
     }
 }
 
+/// Whether the child's Hyprland says that another lock covers it now.
+pub fn locked(uid: u32, places: &Places) -> bool {
+    ask(uid, places) == Answer::Locked
+}
+
 /// Asks the child's Hyprland whether its session is locked.
 fn ask(uid: u32, places: &Places) -> Answer {
     let Ok(desktops) = fs::read_dir(places.run_user.join(uid.to_string()).join("hypr")) else { return Answer::NotLocked };
@@ -293,7 +298,19 @@ pub mod fake {
         }
 
         pub fn press(&self, name: &str) {
-            self.devices.lock().unwrap().get_mut(name).unwrap().write_all(b"k").unwrap();
+            self.send(name, b"k");
+        }
+
+        pub fn send(&self, name: &str, bytes: &[u8]) {
+            self.devices.lock().unwrap().get_mut(name).unwrap().write_all(bytes).unwrap();
+        }
+
+        pub fn send_later(&self, name: &str, bytes: Vec<u8>, wait: Duration) {
+            let mut device = self.devices.lock().unwrap()[name].try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                device.write_all(&bytes).unwrap();
+            });
         }
 
         /// A new handle of a real device starts empty, which this has to arrange.

@@ -482,6 +482,49 @@ Item {
     return true
   }
 
+  // While a PIN box is open on a child's desktop, vesperd reads the PIN and says how many digits there are.
+  property string pinBox: ""       // "starting", "reading", or how it ended
+  property int pinBoxDigits: 0
+
+  function openPinBox(grantMins, targetApp) {
+    if (pinBoxProc.running) return
+    pinBox = "starting"
+    pinBoxDigits = 0
+    var args = ["pin", "enter", "--minutes", String(Model.clampMinutes(grantMins))]
+    var app = Model.sanitizePlainText(targetApp || "", 96)
+    pinBoxProc.command = ctlArgs(app ? args.concat("--target=" + app) : args, false, true)
+    pinBoxProc.running = true
+  }
+
+  function tellPinBox(wish) { if (pinBoxProc.running) pinBoxProc.write(wish + "\n") }
+  function closePinBox() { pinBoxProc.running = false }
+
+  function readPinBox(line) {
+    var answer = Model.parsePinBox(line)
+    if (answer.done) {
+      reportPin(true, "Session unlocked")
+      hideOverlay()
+      refresh()
+    } else if (answer.error !== "") {
+      reportPin(false, answer.error)
+      if (!answer.again) pinBox = "waited"
+    } else {
+      pinBoxDigits = answer.digits
+      pinBox = answer.state
+    }
+  }
+
+  Process {
+    id: pinBoxProc
+    objectName: "pinBoxProc"
+    stdinEnabled: true
+    stdout: SplitParser { onRead: function(line) { root.readPinBox(line) } }
+    onExited: {
+      root.pinBoxDigits = 0
+      if (root.pinBox === "starting" || root.pinBox === "reading") root.pinBox = "unavailable"
+    }
+  }
+
   // Tells a parent about a request once, whether its event or a status poll brings it first. Events sent while the
   // watch is starting or reconnecting are lost, so the poll makes up for them.
   property var notifiedRequests: ({})
@@ -578,7 +621,7 @@ Item {
 
   Component.onCompleted: { refresh(); startWatch(); probeLocalAiHarnesses() }
   Component.onDestruction: {
-    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc, aiApplyProc, aiPublishProc, aiHostProc, aiHarnessProc, aiLaunchProc]) {
+    for (const p of [watchProc, statusProc, setupProc, actionProc, pinProc, pinBoxProc, aiApplyProc, aiPublishProc, aiHostProc, aiHarnessProc, aiLaunchProc]) {
       if (p.running) p.running = false
     }
   }

@@ -1497,6 +1497,21 @@ pub struct MaintOverview {
     pub release: Option<VesperReleaseInfo>,
 }
 
+/// Where the Parent PIN box on a child's screen stands. All but the first are the end of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinEntryState {
+    /// vesperd reads the PIN, and this many digits are in.
+    Reading,
+    /// A letter was typed, so the box has to read this PIN itself.
+    Letter,
+    Escape,
+    /// Nobody typed for a while.
+    Waited,
+    /// vesperd can't read the PIN now, or no longer. Asking again later may work.
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildStatus {
     pub child: ChildRecord,
@@ -1824,6 +1839,11 @@ pub enum Request {
         pin: String,
         grant_mins: u32,
         username: Option<String>,
+        target: Option<String>,
+    },
+    /// The PIN box in a child's tray opened. vesperd reads the PIN itself and answers until the box closes.
+    EnterPin {
+        grant_mins: u32,
         target: Option<String>,
     },
 
@@ -2278,6 +2298,10 @@ pub enum ResponseData {
         requests: Vec<TimeRequest>,
     },
     PinUpdated,
+    PinEntry {
+        state: PinEntryState,
+        digits: u32,
+    },
     PinUnlocked {
         grant: Grant,
     },

@@ -175,7 +175,7 @@ Item {
   property bool asking: false      // the claim is dropped
   property int askFrames: 2        // drawn since the last step; the first may have been begun before
   // The rest of the PIN went elsewhere, so it starts over. Before the first answer only the shell knows the monitors.
-  onTypedHereChanged: if (!typedHere && held && (desk ? !severalMonitors : Quickshell.screens.length < 2)) pinInput.text = ""
+  onTypedHereChanged: if (!typedHere && held && !pinFromVesperd && (desk ? !severalMonitors : Quickshell.screens.length < 2)) pinInput.text = ""
   onAskingChanged: { wanted = false; askFrames = 0; overlayRoot.Window.window?.update() }
   // After a console switch, or while the screen is off, nothing may be drawn for a long time. A claim that is dropped
   // then stays dropped, and a new window could take the keyboard. So it's dropped only while frames are drawn.
@@ -249,6 +249,46 @@ Item {
   property bool logsOut: false
   property int selectedMinutes: 30
   property bool showPinForm: false
+
+  // On a child's desktop vesperd reads the PIN from the keyboard while the form is open, unless it has letters.
+  property bool pinHasLetters: false
+  property bool pinWaits: false    // until someone clicks
+  property int pinRefusals: 0
+  readonly property bool pinFromVesperd: famState.callerIsChild && !pinHasLetters
+  readonly property bool pinWanted: opened && showPinForm && mode !== "pair_request" && pinFromVesperd && !pinWaits && famService !== null
+  readonly property string pinBox: (famService && famService.pinBox) || ""
+  readonly property bool pinUnavailable: pinFromVesperd && !pinWaits && pinRefusals >= 2
+  onPinWantedChanged: {
+    pinRefusals = 0
+    if (pinWanted) famService.openPinBox(selectedMinutes, appKey)
+    else if (famService) famService.closePinBox()
+  }
+  onSelectedMinutesChanged: if (pinWanted) famService.tellPinBox(selectedMinutes)
+  onPinBoxChanged: {
+    if (!pinWanted) return
+    if (pinBox === "reading") pinRefusals = 0
+    else if (pinBox === "unavailable") pinRefusals += 1
+    else if (pinBox === "waited") pinWaits = true
+    else if (pinBox === "escape") {
+      if (enforced) showPinForm = false
+      else dismiss()
+    } else if (pinBox === "letter") {
+      pinHasLetters = true
+      feedbackOk = true
+      feedbackText = strings.t("pin.fromTheStart")
+      Qt.callLater(function() { pinInput.forceActiveFocus() })
+    }
+  }
+
+  // Something else may have the keyboard for a moment, as after a console switch.
+  Timer {
+    objectName: "pinRetry"
+    interval: 4000
+    repeat: true
+    running: root.pinWanted && root.pinBox === "unavailable"
+    onTriggered: root.famService.openPinBox(root.selectedMinutes, root.appKey)
+    Component.onDestruction: if (root.pinWanted) root.famService.closePinBox()
+  }
   property string feedbackText: ""
   property bool feedbackOk: false
   property bool waitingApproval: false
@@ -285,6 +325,8 @@ Item {
     waitingApproval = false
     pinInput.text = ""
     noteInput.text = ""
+    pinHasLetters = false
+    pinWaits = false
     opened = true
 
     Qt.callLater(function() {
@@ -333,6 +375,8 @@ Item {
   }
 
   function submitPin() {
+    if (pinWaits) { feedbackText = ""; pinWaits = false; return }
+    if (pinFromVesperd) return famService ? famService.tellPinBox("enter") : fail(strings.t("status.offline"))
     var candidate = pinInput.text
     pinInput.text = ""
     if (!Model.validatePinInput(candidate)) return fail(strings.t("pin.invalid"))
@@ -775,9 +819,12 @@ Item {
 
             Ui.TextField {
               id: pinInput
+              // Without a box, nobody types a PIN that vesperd isn't there to read.
+              visible: !root.pinFromVesperd || root.pinBox === "reading"
               width: parent.width
               password: true
               maximumLength: 32
+              readOnly: root.pinFromVesperd
               placeholderText: strings.t("pin.placeholder")
               foreground: root.surfaceForeground
               accent: root.surfaceAccent
@@ -785,18 +832,35 @@ Item {
               onAccepted: root.submitPin()
             }
 
+            // Shows as many dots as vesperd has digits.
+            Binding {
+              when: root.pinFromVesperd
+              target: pinInput
+              property: "text"
+              value: "0".repeat(root.famService ? root.famService.pinBoxDigits : 0)
+              restoreMode: Binding.RestoreNone
+            }
+
             Txt {
               objectName: "keyboardBusy"
-              visible: root.held && root.desk !== null && !root.severalMonitors && root.desk.keyboards && !root.typedHere
+              visible: root.held && root.desk !== null && !root.severalMonitors && root.desk.keyboards && !root.typedHere && !root.pinFromVesperd
               width: parent.width
               text: strings.t("pin.keyboardBusy")
               wrapMode: Text.WordWrap
               color: root.surfaceUrgent
             }
 
-            OverlayBtn {
+            Txt {
+              visible: !pinInput.visible && !root.pinWaits
               width: parent.width
-              text: strings.t("pin.submit")
+              text: strings.t(!root.pinUnavailable ? "pin.starting" : root.famState.phoneCanApprove ? "pin.usePhone" : "pin.offline")
+              wrapMode: Text.WordWrap
+            }
+
+            OverlayBtn {
+              visible: pinInput.visible || root.pinWaits
+              width: parent.width
+              text: strings.t(root.pinWaits ? "pin.again" : "pin.submit")
               active: true
               enabled: !root.actionBusy
               onClicked: root.submitPin()

@@ -523,6 +523,14 @@ enum RequestAction {
 #[derive(Debug, Subcommand)]
 enum PinAction {
     Set,
+    /// Lets vesperd read the PIN while the tray's PIN box is open.
+    #[command(hide = true)]
+    Enter {
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        #[arg(long)]
+        target: Option<String>,
+    },
     Unlock {
         #[arg(long, default_value_t = 30)]
         minutes: u32,
@@ -556,6 +564,8 @@ fn is_strictly_local_command(cmd: &Commands) -> bool {
                 | SetupCliAction::Join { .. }
                 | SetupCliAction::SetHub { .. }
                 | SetupCliAction::Unpair { .. }
+        } | Commands::Pin {
+            action: PinAction::Enter { .. }
         } | Commands::Remote {
             action: RemoteCliAction::SessionStart { .. } | RemoteCliAction::SessionEnd { .. }
         } | Commands::Ai {
@@ -728,6 +738,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Doctor => return run_doctor(&transport, cli.json).await,
         Commands::Tailscale { action } => return run_tailscale(action, cli.json),
         Commands::Watch => return run_watch(&transport).await,
+        Commands::Pin { action: PinAction::Enter { minutes, target } } => return run_pin_box(&transport, minutes, target).await,
         Commands::Remote { action: RemoteCliAction::View { target, host, video, clipboard, ask } } => {
             return run_remote_view(&transport, &target, host.as_deref(), video.as_deref(), clipboard, ask).await;
         }
@@ -847,7 +858,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             RequestAction::Deny { request_id } => Request::ResolveRequest { request_id, approve: false, override_mins: None },
         },
         Commands::Pin { action } => match action {
-            PinAction::Set => Request::SetParentPin { pin: read_pin_from_stdin("Enter new Parent PIN: ")?, current_pin: None },
+            PinAction::Set => Request::SetParentPin { pin: read_pin_from_stdin("Enter new Parent PIN, 6 or more digits: ")?, current_pin: None },
+            PinAction::Enter { .. } => unreachable!(),
             PinAction::Unlock { minutes, user, target } => Request::VerifyPinUnlock { pin: read_pin_from_stdin("Enter Parent PIN: ")?, grant_mins: minutes, username: user, target },
         },
         Commands::Report { username, days } => Request::GetReport { username, days },
@@ -1472,6 +1484,22 @@ async fn enrich_legacy_release_info(
         local_is_hub,
     );
     rel.fleet_checked = true;
+}
+
+/// Passes lines between the tray's PIN box and vesperd until either closes.
+async fn run_pin_box(transport: &Transport, grant_mins: u32, target: Option<String>) -> Result<(), String> {
+    let Transport::Local(socket) = transport else { return Err("only on this computer".to_string()) };
+    let stream = connect_and_send(socket, &Request::EnterPin { grant_mins, target }).await?.into_inner().into_std();
+    let lost = |e| format!("lost vesperd: {e}");
+    let mut answers = stream.map_err(lost)?;
+    answers.set_nonblocking(false).map_err(lost)?;
+    let mut wishes = answers.try_clone().map_err(lost)?;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut wishes);
+        std::process::exit(0);
+    });
+    io::copy(&mut answers, &mut io::stdout()).map_err(lost)?;
+    Ok(())
 }
 
 async fn run_watch(transport: &Transport) -> Result<(), String> {
@@ -2235,7 +2263,7 @@ fn print_human(data: &ResponseData) {
             for e in entries { println!("[{}] {:?} {} {} — {}", e.timestamp.to_rfc3339(), e.severity, e.actor, e.action, e.details); }
         }
         ResponseData::Login(d) => println!("managed={} allowed={} message={}", d.managed, d.allowed, d.message.as_deref().unwrap_or("ok")),
-        ResponseData::Subscribed => println!("Subscribed."),
+        ResponseData::Subscribed | ResponseData::PinEntry { .. } => println!("Subscribed."),
         ResponseData::LockScreenNoted => println!("Noted."),
         ResponseData::AppRule(r) => println!("Rule {} | {} | {:?} {:?}:{}{}", r.id, r.label, r.action, r.match_type, r.match_value, r.daily_limit_mins.map(|m| format!(" ({m}m/day)")).unwrap_or_else(|| if r.in_fun_time() { " (Fun time)".into() } else { String::new() })),
         ResponseData::AppRules { username, rules } => {

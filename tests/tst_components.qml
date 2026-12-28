@@ -1385,6 +1385,24 @@ Item {
       overlay.destroy()
     }
 
+    // The form can lose the keyboard while vesperd reads the PIN. The digits are still there, and nothing asks to wait.
+    function test_the_pin_box_doesnt_need_the_keyboard_while_vesperd_reads() {
+      var overlay = lockedOverlay(["one"]), opened = 0
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
+        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true }),
+        pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function() {}
+      } }) })
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      overlay.showPinForm = true
+      compare([opened, pin.readOnly, pin.text.length], [1, true, 2])
+      overlay.typedHere = true
+      overlay.typedHere = false
+      compare([pin.text.length, findChild(overlay, "keyboardBusy").visible, findChild(overlay, "askTimer").running], [2, false, true])
+      keyClick("7")
+      compare(pin.text.length, 2)
+      overlay.destroy()
+    }
+
     function test_a_lock_that_is_announced_again_keeps_what_was_typed() {
       var overlay = lockedOverlay(["one"])
       var field = placeholder => itemsWhere(overlay, item => item.placeholderText === placeholder)[0]
@@ -1683,6 +1701,7 @@ Item {
       shown("pin.openInstead").clicked()
       compare(shown("request.send"), undefined)
       compare(shown("+15m").enabled, true)
+      overlay.pinHasLetters = true
       field("pin.placeholder").text = "12"
       shown("pin.submit").clicked()
       compare(shown("pin.invalid").color, Color.urgent)
@@ -1699,7 +1718,7 @@ Item {
       // When no phone can answer, the PIN comes first and no phone is promised.
       svc.familyState = Object.assign({}, child, { phoneCanApprove: false })
       lock()
-      verify(shown("pin.submit"))
+      verify(shown("pin.starting"))
       shown("request.section").clicked()
       verify(shown("request.send") && shown("pin.open"))
       compare(shown("request.phoneHint"), undefined)
@@ -1710,6 +1729,90 @@ Item {
       overlay.shell = null
       overlay.submitRequest()
       compare(shown("status.offline").color, Color.urgent)
+      overlay.destroy()
+      svc.destroy()
+    }
+
+    function test_vesperd_reads_the_pin_on_a_childs_desktop() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true })
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
+      var box = () => itemsWhere(overlay, item => item.visible && item.password === true)[0]
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var retry = Array.from(overlay.resources).find(item => item.objectName === "pinRetry")
+      var says = answer => proc.stdout.read(JSON.stringify(answer))
+      var entry = (state, digits) => says({ type: "ok", data: { kind: "pin_entry", payload: { state: state, digits: digits || 0 } } })
+      var ends = state => { entry(state); proc.running = false; proc.exited(0, 0) }
+      var open = () => { overlay.enforced = false; overlay.close(); overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true, appKey: "" })); shown("pin.openInstead").clicked() }
+
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      verify(!proc.running, "not before the PIN form is open")
+      shown("pin.openInstead").clicked()
+      verify(proc.running && proc.command.includes("--local") && proc.command.includes("enter") && proc.command.includes("30"))
+      compare(box(), undefined, "no box to type in before vesperd reads")
+      verify(shown("pin.starting"))
+      entry("reading", 0)
+      compare([box().readOnly, shown("pin.starting")], [true, undefined])
+      entry("reading", 3)
+      compare(box().text.length, 3)
+      says({ type: "error", code: "invalid_pin", message: "Incorrect parent PIN." })
+      entry("reading", 0)
+      verify(shown("Incorrect parent PIN."))
+      compare([box().text, proc.running], ["", true])
+
+      // It stops when the form closes, and after a while without a key it waits for a click.
+      shown("request.section").clicked()
+      verify(!proc.running)
+      open()
+      ends("waited")
+      compare([box(), shown("pin.submit"), proc.running, retry.running], [undefined, undefined, false, false])
+      shown("pin.again").clicked()
+      verify(proc.running)
+      ends("escape")
+      verify(shown("request.send"), "Escape goes back to asking")
+
+      // A letter opens the box that reads the keys itself, until the form opens again.
+      open()
+      entry("reading", 2)
+      ends("letter")
+      compare([box().readOnly, box().text, proc.running], [false, "", false])
+      verify(shown("pin.fromTheStart"))
+      open()
+      compare([box(), proc.running], [undefined, true])
+
+      // Without the keyboard it says what a parent can do instead, and keeps trying.
+      ends("unavailable")
+      compare([box(), retry.running], [undefined, true])
+      verify(shown("pin.starting"))
+      retry.triggered()
+      verify(proc.running)
+      proc.running = false
+      proc.exited(1, 0)
+      compare([box(), shown("pin.submit")], [undefined, undefined])
+      verify(shown("pin.usePhone"))
+      svc.familyState = Object.assign({}, svc.familyState, { phoneCanApprove: false })
+      verify(shown("pin.offline"))
+      retry.triggered()
+      entry("reading", 0)
+      compare([box().readOnly, retry.running], [true, false])
+
+      // After too many wrong PINs the box stays, and without a PIN to check it waits for a click.
+      says({ type: "error", code: "rate_limited", message: "Too many failed PIN attempts. Try again in 60s." })
+      verify(proc.running && box() && shown("Too many failed PIN attempts. Try again in 60s."))
+      says({ type: "error", code: "pin_not_configured", message: "Parent PIN has not been configured yet." })
+      compare([proc.running, retry.running], [false, false])
+      verify(shown("pin.again") && shown("Parent PIN has not been configured yet."))
+      shown("pin.again").clicked()
+      says({ type: "ok", data: { kind: "pin_unlocked", payload: { grant: {} } } })
+      compare(overlay.opened, false)
+      verify(!proc.running)
+
+      // A parent's own desktop reads it as before.
+      svc.familyState = Object.assign({}, svc.familyState, { callerIsChild: false, isAdmin: true })
+      overlay.open(JSON.stringify({ mode: "pin", targetUser: "alex" }))
+      compare([box().readOnly, proc.running], [false, false])
       overlay.destroy()
       svc.destroy()
     }

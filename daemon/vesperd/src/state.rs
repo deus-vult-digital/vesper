@@ -28,7 +28,7 @@ use vesper_common::protocol::{
     DeviceMaintStatus, DevicePlatform, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
     InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
-    RemoteChildAccess, RemoteComputer, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
+    RemoteChildAccess, RemoteComputer, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame, PinEntryState,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
     TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, UpdateWait, VesperReleaseInfo, WarningLevel, WebAccessStatus, LanProblem,
     WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
@@ -54,7 +54,8 @@ use crate::maint::{
 use crate::notify::{NotificationConfig, validate_notification_config};
 use crate::openpages::{Look, Seen};
 use crate::hub_move::Stopped;
-use crate::idle_lock::{IdleLock, Places};
+use crate::idle_lock::{self, IdleLock, Places};
+use crate::pin_entry::{self, Desktop, Kernel, Keyboards, Turns, session_active};
 use crate::sign_in::{Polled, SignIns};
 use crate::pair::{
     ChallengeOptions, HubPairingRegistry, LocalPairDecision, LocalPairSession, PairAnnounceBody,
@@ -271,6 +272,10 @@ pub struct DaemonState {
     /// Blocked children on Omarchy, whose own lock may cover Vesper's.
     idle_locks: Mutex<HashMap<u32, IdleLock>>,
     pub idle_lock_places: Places,
+    pub keyboards: Arc<dyn Keyboards>,
+    pub pin_turns: Arc<Turns>,
+    /// Whether this user's session is the one on the screen.
+    pub session_active: fn(&str, u32) -> bool,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// Whether the last sync with the Hub worked. A laptop that has just started expects it to.
@@ -421,6 +426,9 @@ impl DaemonState {
             lock_screen_seen: Mutex::new(HashMap::new()),
             idle_locks: Mutex::default(),
             idle_lock_places: Places::default(),
+            keyboards: Arc::new(Kernel),
+            pin_turns: Arc::default(),
+            session_active,
             trays_running: Mutex::default(),
             hub_answers: AtomicBool::new(true),
             on_tailscale: AtomicBool::new(false),
@@ -2160,6 +2168,7 @@ impl DaemonState {
             }
             Request::SendMaintJobNow { job_id } => self.handle_send_maint_job_now(peer, &job_id),
             Request::GetMaintJobLog { job_id } => self.handle_get_maint_job_log(&job_id),
+            Request::EnterPin { .. } => Response::err(ErrorCode::Forbidden, "only Vesper's tray can ask for this"),
             Request::ReceiveHub { .. } => Response::err(ErrorCode::Forbidden, "run this on the computer that becomes the Hub"),
             Request::GetHubMove => crate::hub_receive::status(self),
             Request::IssueWebTicket => {
@@ -2910,6 +2919,29 @@ impl DaemonState {
         self.emit(Event::RequestCreated { request: req.clone() });
         self.wake_spoke_sync();
         Response::ok(ResponseData::Request(req))
+    }
+
+    /// The desktop whose tray opened the PIN box.
+    pub fn pin_box_desktop(&self, peer: &PeerIdentity) -> Result<Desktop, Box<Response>> {
+        let child = self.child_of_tray(peer)?;
+        let session = (self.tray_session)(peer.pid, peer.uid).ok_or_else(|| Box::new(pin_entry::entry(PinEntryState::Unavailable, 0)))?;
+        Ok(Desktop { session, uid: child.uid, blocked: self.is_blocked(child.uid) })
+    }
+
+    fn is_blocked(&self, uid: u32) -> bool {
+        let store = self.lock_store();
+        let status = store.get_child_by_uid(uid).ok().flatten().and_then(|c| self.build_child_status(&store, &c, Local::now()).ok());
+        status.is_some_and(|s| !s.access.allowed)
+    }
+
+    /// Whether the PIN box can still be in use: its desktop is on the screen, no other lock covers it, and nobody let
+    /// the child back in meanwhile.
+    pub fn pin_box_in_front(&self, desktop: &Desktop) -> bool {
+        (self.session_active)(&desktop.session, desktop.uid) && !idle_lock::locked(desktop.uid, &self.idle_lock_places) && (!desktop.blocked || self.is_blocked(desktop.uid))
+    }
+
+    pub fn try_pin(&self, peer: &PeerIdentity, pin: &str, grant_mins: u32, target: Option<&str>) -> Response {
+        self.handle_verify_pin_unlock(peer, pin, grant_mins, None, target)
     }
 
     fn handle_verify_pin_unlock(
