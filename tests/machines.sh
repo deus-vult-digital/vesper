@@ -110,6 +110,8 @@ family() {
   vesperctl kid add alex --display-name Alex >/dev/null
   vesperctl kid add maya --display-name Maya >/dev/null
   vesperctl schedule set alex --weekday 95 --weekend 95 >/dev/null
+  # Without a schedule of her own, Maya has a bedtime, and this has to pass at any hour.
+  vesperctl schedule set maya --weekday unlimited --weekend unlimited >/dev/null
   vesperctl web set alex --browser-policies --block example.com >/dev/null
   vesperctl setup lan --enable >/dev/null
   cp /root/key.pub /tmp/parent.pub; vesperctl remote key add Sam /tmp/parent.pub >/dev/null; vesperctl remote enable alex >/dev/null
