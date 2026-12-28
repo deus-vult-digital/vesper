@@ -4,6 +4,19 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.20] — 2026-12-28
+
+Update children's Omarchy laptops, then **restart each one once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**A locked laptop no longer logs a child out by mistake.** On v0.18.17 to v0.18.19, a child on Omarchy who was out of time or past bedtime could be logged out while the computer was locked. Unsaved work was lost. Other desktops and tablets aren't affected.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** this fix on a real laptop. It was tested on Omarchy in a virtual machine.
+
+### Fixed
+- **Wrong log-outs on Omarchy (`vesperd`, `Overlay.qml`)**: while Omarchy's own lock is up and nobody uses the computer, a blocked child stays signed in. Once the computer is in use, Vesper's lock screen has to show again, as before. To tell whether someone is there, Vesper only notices that a keyboard, mouse or other input device was used. It never reads what is typed.
+
 ## [0.18.19] — 2026-12-28
 
 Update the Hub and the computer you want to set up or move to. Older Hubs, laptops and tablets keep syncing in the meantime.
