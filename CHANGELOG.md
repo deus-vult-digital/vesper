@@ -4,10 +4,20 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.24] — 2026-12-28
+
+Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Removing Vesper now cleans up after itself.** Its web filter, firewall rules, browser limits and parents' screen keys all go, and your own rules and files stay.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested in virtual machines.
+
 ### Fixed
+- **What stays after removing Vesper (`vesperd`, `packaging/`)**: until the next restart, a child's web filter kept working. Vesper's `ufw` rules and parents' keys for viewing a screen stayed for good. Removing Vesper now takes all of it out, and nothing of your own. You no longer need to turn Screen Assist and Home Wi-Fi off first. Your family's data stays in `/var/lib/vesper`. If Vesper's service is broken, removal still finishes and the browser limits still go. The web filter then stops at the next restart, and the `ufw` rules and keys stay, unused.
 - **A child with administrator rights removed from Vesper (`vesperd`, `Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away for these accounts too, also while another child is blocked.
-- **A child with administrator rights on the Hub or an unpaired computer (`vesperd`)**: they now see their own time and lock screen. Before, with several children in Vesper, they could get a brother's or sister's instead. For such an account, `vesperctl status` now shows only that child; add `--user` for another.
-- **What stays after removing Vesper (`vesperd`, `packaging/`)**: until the next restart, a child's web filter kept working. Vesper's `ufw` rules and parents' keys for viewing a screen stayed for good. Removing Vesper now takes all of it out, and nothing of your own. Your family's data stays in `/var/lib/vesper`.
+- **A child with administrator rights on the Hub or an unpaired computer (`vesperd`)**: they now see their own time and lock screen. Before, with several children in Vesper, they could see a brother's or sister's instead, or be logged out because their own lock screen never appeared. For such an account, `vesperctl status` now shows only that child; add `--user` for another.
 
 ## [0.18.23] — 2026-12-28
 
