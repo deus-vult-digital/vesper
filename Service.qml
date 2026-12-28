@@ -149,13 +149,14 @@ Item {
   function checkAccount(answer) {
     const wasLocal = root.childHere || !root.accountChecked
     if (!answer.errorMessage) {
-      // This computer's vesperd looked this account up and no longer has it: a parent removed the child from Vesper. For
-      // an account with admin rights a failed lookup looks the same, so there the lock screen stays.
-      if (root.childHere && !answer.managed && !answer.isAdmin) {
-        root.familyState = answer
+      const isChild = answer.managed && !Model.isParentView(answer)
+      // This computer's vesperd looked this account up and no longer has it: a parent removed the child from Vesper. The
+      // answer can be about other children, and a blocked one would keep the lock screen up here.
+      if (root.childHere && !isChild) {
+        root.familyState = Model.defaultState()
         root.hideOverlay()
       }
-      root.childHere = answer.managed && !Model.isParentView(answer)
+      root.childHere = isChild
       // A parent took charge again here, so this account no longer belongs with the other Hub.
       if (root.hubMovedTo !== "" && answer.managed) {
         root.signOut()

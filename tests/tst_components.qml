@@ -1350,18 +1350,27 @@ Item {
       said(JSON.stringify({ type: "error", code: "internal", message: "database is locked" }), 1); stays("vesperd failed")
       said(JSON.stringify({ type: "ok", data: { kind: "pong" } }), 0); stays("an answer to something else")
 
-      // An account with admin rights, and then the Hub fails.
-      answer(svc, Object.assign({}, removed, { is_admin: true }))
-      compare([overlay.opened, overlay.held, statusProc.local], [true, true, false], "another account")
-      said("", 1)
-      svc.refresh()
-      answer(svc, blocked)
-      stays("still blocked")
+      // An account with admin rights sees the children who are left, whether they are blocked or not.
+      var admin = Object.assign({}, removed, { is_admin: true })
+      var others = { managed: true, children: [{ child: { username: "mia" }, access: { allowed: false, lock_reason: "manual_lock" } }] }
+      for (var c of [["alone", removed], ["with admin rights", admin], ["with admin rights, another child is blocked", Object.assign({}, admin, others)],
+                     ["with admin rights, the Hub moved", Object.assign({}, admin, others, { moved_to: "newhub" })]]) {
+        answer(svc, Object.assign({}, blocked, { is_admin: c[1].is_admin }))
+        stays(c[0])
+        said(JSON.stringify({ type: "error", code: "internal", message: "database is locked" }), 1); stays(c[0] + ", vesperd failed")
+        answer(svc, c[1])
+        compare([overlay.opened, svc.childHere], [false, false], c[0])
+        said("", 1)
+        compare([overlay.opened, overlay.held], [false, false], c[0] + ", also when the Hub can't be asked")
+        svc.refresh()
+      }
 
-      answer(svc, removed)
-      compare([overlay.opened, svc.childHere], [false, false], "removed from Vesper")
-      said("", 1)
-      compare([overlay.opened, overlay.held], [false, false], "also when the Hub can't be asked")
+      // A parent who was never a child keeps what they have open.
+      answer(svc, Object.assign({}, admin, others))
+      overlay.open(JSON.stringify({ mode: "pin", targetUser: "mia" }))
+      if (!statusProc.running) svc.refresh()
+      answerAll(svc, Object.assign({}, admin, others))
+      compare([overlay.opened, svc.childHere], [true, false], "a parent")
       overlay.destroy()
       svc.destroy()
     }
