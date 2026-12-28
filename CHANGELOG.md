@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Browser limits after removing Vesper (`packaging/`)**: removing Vesper while a child had a limit left the blocked websites and turned-off private windows in Brave, Chromium, Chrome, Vivaldi and Firefox. Removing it now takes Vesper's own settings out. Browser policies of your own stay.
+
 ## [0.18.22] — 2026-12-28
 
 Update your Hub first, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.

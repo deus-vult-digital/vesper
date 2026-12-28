@@ -60,9 +60,15 @@ if [[ "$ACTION" == "uninstall" ]]; then
     echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. No files were removed." >&2
     exit 1
   fi
-  # The parent's own Firefox policies, which waited while Vesper's limits were in their place.
+  # Vesper's browser limits. A parent's own Firefox policies waited while they were in place.
+  rm -f /etc/brave/policies/managed/vesper.json /etc/chromium/policies/managed/vesper.json \
+    /etc/opt/chrome/policies/managed/vesper.json /etc/vivaldi/policies/managed/vesper.json
   kept=/etc/firefox/policies/policies.json.before-vesper
-  if [[ -e "$kept" || -L "$kept" ]]; then mv -f "$kept" "${kept%.before-vesper}"; fi
+  if [[ -e "$kept" || -L "$kept" ]]; then
+    mv -f "$kept" "${kept%.before-vesper}"
+  elif grep -qs '^  "vesper": {' "${kept%.before-vesper}"; then
+    rm -f "${kept%.before-vesper}"
+  fi
   rm -f \
     "$BIN_DIR/vesperd" \
     "$BIN_DIR/vesperctl" \
