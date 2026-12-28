@@ -379,13 +379,14 @@ On another computer it also asks for the Parent PIN, and so does `hub import` wh
 Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff` / `gliff-server`) so a guardian can view or assist a child's desktop session over SSH (Tailscale or Home Wi-Fi) from **Setup → 05 · Remote Screen Assist** or the CLI:
 
 - **Tamper-proof keys**: `/etc/ssh/sshd_config.d/90-vesper-remote.conf` puts `/etc/vesper/authorized_keys/%u` ahead of `~/.ssh/authorized_keys`. Children cannot delete or edit guardian keys, and each key is locked with `restrict,command="/usr/bin/vesper-remote-gliff --label '<guardian>'"` (no interactive shell, no port forwarding).
-- **Hub → Spoke automatic sync**: Guardian keys and per-child enable flags sync automatically to every paired Spoke PC, and Spokes report active child logins and their SSH host so the Hub knows where to connect.
+- **Hub → Spoke automatic sync**: Guardian keys and per-child enable flags sync automatically to every paired Spoke PC, and Spokes report active child logins, their SSH host and what they still lack. **Setup → 05** shows this for each of a child's computers, and offers the command only for the one the child is using.
 - **Visible transparency**: Whenever a guardian connects, the child's desktop immediately shows who is viewing in the Omarchy bar pill, popout banner, and desktop notification, and `vesperd` audits session start, end, and duration.
 
 ```bash
 vesperctl remote key add "Guardian" ~/.ssh/id_ed25519.pub
 vesperctl remote enable alex
-vesperctl remote view alex          # auto-resolves the active Spoke or Hub host
+vesperctl remote status             # each child's computers, and what is missing on them
+vesperctl remote view alex          # opens the computer Alex is using now
 vesperctl remote disable alex
 ```
 

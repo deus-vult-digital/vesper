@@ -399,6 +399,19 @@
     catch (_) { showToast("Select and copy manually"); }
   }
 
+  // Remote Screen Assist: the computer a child is using now, if it isn't a tablet.
+  function remotePcInUse(username) {
+    const access = (state.overview.remote?.children || []).find((c) => c.username === username);
+    return (access?.computers || []).find((pc) => pc.in_use);
+  }
+
+  function canView(pc) { return !pc.problem && (state.overview.remote?.keys || []).length > 0; }
+
+  function copyViewBtn(label, cls, username, pc) {
+    const cmd = `gliff ${username}@${pc.host}`;
+    return btn(label, cls, () => copyText(cmd, `Copied: ${cmd}`), { title: `Copy ${cmd}` });
+  }
+
   async function api(method, path, body) {
     const opts = { method, headers: {} };
     if (method !== "GET" && method !== "HEAD") {
@@ -1513,7 +1526,7 @@
       const focusPauseBox = makeCheckbox(state.focusPauseBudget !== false, "Pause daily play-budget burn during Focus");
       focusPauseBox.input.addEventListener("change", () => { state.focusPauseBudget = focusPauseBox.input.checked; });
 
-      const remoteHost = st.active_ssh_host || state.overview.remote?.tailscale_host || window.location.hostname || "localhost";
+      const remotePc = remotePcInUse(child.username);
       const activeRemote = st.active_remote_session || null;
       const reqCooldown = requestCooldownInfo(child.username, st.request_eligibility);
 
@@ -1609,9 +1622,9 @@
                 btn(st.holiday_today ? "No School ✓" : "No School", st.holiday_today ? "ok sm" : "sm",
                   () => act("POST", `/api/kids/${uEnc}/holiday`, { enabled: !st.holiday_today }, !st.holiday_today ? `${child.display_name}: using weekend schedule today` : `${child.display_name}: regular weekday schedule`),
                   { title: "Use weekend schedule for today only" }),
-                st.remote_enabled ? btn(activeRemote ? "Viewing" : "Gliff Assist", activeRemote ? "hot sm" : "sm",
-                  () => copyText(`gliff ${child.username}@${remoteHost}`, `Copied: gliff ${child.username}@${remoteHost}`),
-                  { title: `Copy gliff ${child.username}@${remoteHost}` }) : null
+                st.remote_enabled && remotePc ? (canView(remotePc)
+                  ? copyViewBtn(activeRemote ? "Viewing" : "Gliff Assist", activeRemote ? "hot sm" : "sm", child.username, remotePc)
+                  : btn("Set Up Gliff Assist", "sm", () => navigate("settings/gliff"), { title: remotePc.problem || "Add your SSH key first" })) : null
               )
             )
           : null,
@@ -3770,37 +3783,34 @@
 
     // 5. Collapsible: Remote Screen Assist (Gliff)
     const remote = state.overview.remote || { keys: [], children: [] };
-    const remoteReady = Boolean(remote.gliff_server_installed && remote.sshd_active && remote.sshd_config_installed);
-    const remoteHost = remote.tailscale_host || window.location.hostname || "localhost";
+    const keyCount = (remote.keys || []).length;
     const keyLabel = el("input", { type: "text", maxlength: "48", placeholder: "Guardian name (e.g. Dad)", required: "true" });
     const keyPub = el("input", { type: "text", class: "mono", placeholder: "ssh-ed25519 AAAA... guardian@laptop", required: "true" });
     out.push(collapsibleCard("gliff", "05 · Remote Screen Assist", "Omarchy-First via Gliff", "Parent Screen View & Assist",
-      makePill(remoteReady ? "ok" : "warn", remoteReady ? `${(remote.keys || []).length} Key${(remote.keys || []).length === 1 ? "" : "s"}` : "Setup Needed"),
+      makePill(keyCount ? "ok" : "warn", keyCount ? `${keyCount} Key${keyCount === 1 ? "" : "s"}` : "Needs Your Key"),
       false,
-      remoteReady
-        ? el("div", { class: "btn-row mb-12 gap-6" }, makePill("ok", "Gliff Ready"))
-        : el("div", { class: "btn-row mb-12 gap-6" },
-            makePill(remote.gliff_server_installed ? "ok" : "danger", remote.gliff_server_installed ? "gliff-server" : "gliff-server missing"),
-            makePill(remote.sshd_active ? "ok" : "warn", remote.sshd_active ? "sshd active" : "sshd inactive"),
-            makePill(remote.sshd_config_installed ? "ok" : "warn", remote.sshd_config_installed ? "sshd drop-in" : "sshd drop-in missing")
-          ),
+      el("div", { class: "kid-sub mb-12" }, "See and control a child's screen from a computer that has Gliff, which Omarchy includes. Click Copy Command while the child is using their computer, and paste it into a terminal on yours. Their bar shows that you are viewing."
+        + (keyCount ? "" : " Add your SSH key below first.")),
       el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, "Child Remote Access"),
       ...((remote.children || []).length === 0 ? [el("div", { class: "empty" }, "Enroll a child account first to enable Gliff screen assist.")]
         : remote.children.map((rk) => {
-            const cmd = `gliff ${rk.username}@${remoteHost}`;
+            const pcs = rk.computers || [], pcNow = remotePcInUse(rk.username);
             return el("div", { class: "list-row" },
-              el("div", null, el("div", { class: "row-title" }, rk.display_name),
-                el("div", { class: "kid-sub mono" }, rk.active_session ? `@${rk.username} · ${rk.active_session.guardian_name} viewing now` : `@${rk.username}`)),
+              el("div", { style: "min-width:0;" }, el("div", { class: "row-title" }, rk.display_name),
+                rk.active_session ? el("div", { class: "kid-sub" }, `${rk.active_session.guardian_name} is viewing now`) : null,
+                pcs.length === 0 ? el("div", { class: "kid-sub" }, "No computer to view. Tablets can't share their screen.") : null,
+                ...pcs.map((pc) => el("div", { class: "kid-sub", style: pc.problem ? "color:var(--warn);" : "" },
+                  pc.problem || `${pc.device_name}: ${pc.in_use ? "in use now" : pc.online ? "ready, not in use" : "offline"}`))),
               el("div", { class: "btn-row gap-6" },
-                rk.enabled ? btn("Copy Command", "sm", () => copyText(cmd, `Copied: ${cmd}`), { title: `Copy ${cmd}` }) : null,
-                btn(rk.enabled ? "Disable" : "Enable", rk.enabled ? "danger sm" : "ok sm", () =>
+                rk.enabled && pcNow && canView(pcNow) ? copyViewBtn("Copy Command", "hot sm", rk.username, pcNow) : null,
+                pcs.length === 0 && !rk.enabled ? null : btn(rk.enabled ? "Disable" : "Enable", rk.enabled ? "danger sm" : "ok sm", () =>
                   act("POST", `/api/kids/${enc(rk.username)}/remote`, { enabled: !rk.enabled }, `${!rk.enabled ? "Enabled" : "Disabled"} Gliff screen assist for ${rk.display_name}`))
               )
             );
           })),
       el("div", { class: "divider" },
-        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Authorized Guardian SSH Keys (${(remote.keys || []).length})`),
-        ...((remote.keys || []).length === 0 ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet.")]
+        el("div", { class: "kid-sub mb-8", style: "font-weight:500;" }, `Authorized Guardian SSH Keys (${keyCount})`),
+        ...(keyCount === 0 ? [el("div", { class: "empty" }, "No guardian SSH keys registered yet.")]
           : remote.keys.map((k) => el("div", { class: "list-row" },
               el("div", null, el("div", { class: "row-title" }, k.label),
                 el("div", { class: "kid-sub mono" }, k.public_key.length > 56 ? `${k.public_key.slice(0, 32)}…${k.public_key.slice(-18)}` : k.public_key)),

@@ -14,7 +14,7 @@ use crate::protocol::{
     AuditEntry, AuditSeverity, BankRedemption, CandidateAccount, ChildLocalAiPolicy, ChildPolicyBundle, ChildRecord,
     DaySchedule, DeviceMaintStatus, DevicePlatform, DeviceRecord, FUN_TIME, FUN_TIME_KEY,
     DeviceKeyRecord, FocusModeState, FocusWindow, FunTime, Grant, GrantKind, GuardianTokenRecord, InstalledApp, LocalAiHarness, LocalAiHostBundle, LocalAiKeyHolder,
-    LocalAiModelInfo, LoginGate, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RequestKind,
+    LocalAiModelInfo, LoginGate, MaintAction, MaintJob, MaintJobStatus, PackageSource, RemoteKey, RemoteNeed, RequestKind,
     RequestStatus, SpokePinUnlock, SyncRole, SyncedAuditEvent, TimeRequest, TimeWindow, UsageDay,
     UsageReport, WebDomainUsageDay, WebFilterPolicy, WebRule, WebRuleAction, WebVisitRecord,
 };
@@ -375,6 +375,7 @@ impl Store {
             ("sync_devices", "active_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "local_users_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "gliff_ready", "INTEGER NOT NULL DEFAULT 0"),
+            ("sync_devices", "remote_needs_json", "TEXT"),
             ("sync_devices", "installed_apps_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "refused_at", "TEXT"),
             ("sync_devices", "refused_reason", "TEXT"),
@@ -1390,14 +1391,16 @@ impl Store {
         active_users: &[String],
         local_users: Option<&[CandidateAccount]>,
         gliff_ready: bool,
+        remote_needs: Option<&[RemoteNeed]>,
         installed_apps: Option<&[InstalledApp]>,
     ) -> DbResult<()> {
         let users_json = serde_json::to_string(active_users)?;
         let local_users_json = local_users.map(serde_json::to_string).transpose()?;
+        let needs_json = remote_needs.map(serde_json::to_string).transpose()?;
         let apps_json = installed_apps.map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, local_users_json = COALESCE(?5, local_users_json), gliff_ready = ?6, installed_apps_json = COALESCE(?7, installed_apps_json) WHERE device_id = ?1",
-            params![device_id, ssh_host, lan_ip, users_json, local_users_json, i64::from(gliff_ready), apps_json],
+            "UPDATE sync_devices SET ssh_host = ?2, lan_ip = ?3, active_users_json = ?4, local_users_json = COALESCE(?5, local_users_json), gliff_ready = ?6, installed_apps_json = COALESCE(?7, installed_apps_json), remote_needs_json = ?8 WHERE device_id = ?1",
+            params![device_id, ssh_host, lan_ip, users_json, local_users_json, i64::from(gliff_ready), apps_json, needs_json],
         )?;
         Ok(())
     }
@@ -1450,7 +1453,7 @@ impl Store {
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason, login_gate
+                    refused_at, refused_reason, login_gate, remote_needs_json
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1469,6 +1472,7 @@ impl Store {
                     active_users: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
                     local_users: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                     gliff_ready: r.get::<_, i64>(10)? != 0,
+                    remote_needs: r.get::<_, Option<String>>(14)?.and_then(|s| serde_json::from_str(&s).ok()),
                     // A refused computer retries every sync, so an older refusal means it stopped.
                     refused_at: r.get::<_, Option<String>>(11)?.map(|s| parse_dt(&s)).filter(|t| now - *t < chrono::Duration::days(1)),
                     refused_reason: r.get(12)?,

@@ -18,6 +18,7 @@ use vesper_common::auth::uid_for_username;
 use crate::local_ai::check_local_ai_if_due;
 use crate::login_gate;
 use crate::maint::{describe_job_action, probe_local_maint_status};
+use crate::remote::probe_remote_environment;
 use crate::setup::discover_spoke_accounts;
 use crate::state::{DaemonState, end_of_local_day_utc};
 
@@ -169,6 +170,7 @@ pub fn handle_hub_heartbeat(
         &req.active_users,
         local_users_opt,
         req.gliff_ready,
+        req.remote_needs.as_deref(),
         apps_opt,
     );
 
@@ -942,7 +944,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();
     let local_users = discover_spoke_accounts(&HashSet::new());
-    let gliff_ready = state.local_gliff_ready();
+    let remote_needs = probe_remote_environment().needs(ssh_host.as_deref(), lan_ip.as_deref());
     let installed_apps = state.cached_local_installed_apps();
 
     SyncHeartbeatRequest {
@@ -958,7 +960,8 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         lan_ip,
         active_users,
         local_users,
-        gliff_ready,
+        gliff_ready: remote_needs.is_empty(),
+        remote_needs: Some(remote_needs),
         installed_apps,
         bank_redemptions,
         app_usage_today,

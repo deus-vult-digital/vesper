@@ -657,6 +657,11 @@ test('screen assist keys reach only the chosen child on the laptop', async () =>
   const remote = await web('GET', '/api/remote');
   assert.equal(remote.children.find((c) => c.username === 'leo').enabled, false);
   assert.equal(remote.keys.length, 1);
+  if (!process.env.VESPER_HUB_BIN && !process.env.VESPER_KID_BIN) {
+    const [pc] = remote.children.find((c) => c.username === 'alex').computers;
+    assert.match(pc.problem, /^kid-pc can't share its screen yet: Gliff isn't installed/, 'the laptop says what it lacks');
+    hub.refused('pat', ['remote', 'view', 'alex'], /isn't using a computer|can't share its screen/);
+  }
   kid.ctl('alex', ['remote', 'session-start', '--guardian', 'Pat']);
   assert.equal(kidStatus().active_remote_session?.guardian_name, 'Pat');
   kid.ctl('alex', ['remote', 'session-end', '--guardian', 'Pat']);

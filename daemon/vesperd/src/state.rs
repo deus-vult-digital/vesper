@@ -25,10 +25,10 @@ use vesper_common::protocol::{
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
-    DeviceMaintStatus, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
+    DeviceMaintStatus, DevicePlatform, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
     InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
-    RemoteChildAccess, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
+    RemoteChildAccess, RemoteComputer, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
     TimeRequest, TimeWindow, TrustedHub, UnclaimedDevice, UpdateWait, VesperReleaseInfo, WarningLevel, WebAccessStatus, LanProblem,
     WebFilterPolicy, WebRule, WebRuleAction, build_outdated_devices, is_device_version_behind,
@@ -61,7 +61,7 @@ use crate::pair::{
     PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, format_pair_code,
 };
 use crate::remote::{
-    DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper,
+    DEFAULT_REMOTE_KEYS_DIR, probe_remote_environment, remote_gliff_helper, remote_problem,
     sync_authorized_keys_dir, validate_guardian_label, validate_ssh_public_key,
 };
 use crate::sessions::{SessionInfo, SessionProvider, desktop_shell_session, started_by_desktop_shell};
@@ -1583,11 +1583,6 @@ impl DaemonState {
         children.into_iter().filter(|c| sessions.get(&c.uid).is_some_and(|s| s.online && !s.locked)).map(|c| c.username).collect()
     }
 
-    pub fn local_gliff_ready(&self) -> bool {
-        let env = probe_remote_environment();
-        env.gliff_server_installed && env.sshd_active && env.sshd_config_installed
-    }
-
     pub fn cached_local_installed_catalog(&self) -> InstalledCatalog {
         let now = Instant::now();
         {
@@ -1782,8 +1777,10 @@ impl DaemonState {
 
     pub fn build_remote_status(&self) -> RemoteStatus {
         let env = probe_remote_environment();
-        let ts = probe_tailscale(&self.web_socket_path);
-        let (keys, rows) = {
+        let (host, lan_ip) = self.local_ssh_host_and_lan_ip();
+        let using_here = self.local_active_child_usernames();
+        let name_here = self.effective_device_name();
+        let (keys, rows, devices) = {
             let store = self.lock_store();
             let keys = store.list_remote_keys().unwrap_or_default();
             let rows: Vec<(ChildRecord, bool)> = store
@@ -1795,12 +1792,41 @@ impl DaemonState {
                     (c, en)
                 })
                 .collect();
-            (keys, rows)
+            (keys, rows, store.list_sync_devices(Utc::now()).unwrap_or_default())
+        };
+        let computers = |c: &ChildRecord| {
+            let here = (c.uid < REMOTE_UID_BASE).then(|| RemoteComputer {
+                device_name: name_here.clone(),
+                host: host.clone(),
+                online: true,
+                in_use: using_here.contains(&c.username),
+                problem: remote_problem(&name_here, host.as_deref(), Some(&env.needs(host.as_deref(), lan_ip.as_deref()))),
+            });
+            let has_child = |d: &&DeviceRecord| {
+                d.platform == DevicePlatform::Linux
+                    && !d.unconfirmed_children.contains(&c.username)
+                    && (d.active_users.contains(&c.username) || d.local_users.iter().any(|u| u.username == c.username))
+            };
+            let paired = devices.iter().filter(has_child).map(|d| {
+                let host = d.ssh_host.clone().or_else(|| d.lan_ip.clone());
+                let needs = d.remote_needs.clone().or_else(|| d.gliff_ready.then(Vec::new));
+                RemoteComputer {
+                    device_name: d.device_name.clone(),
+                    problem: remote_problem(&d.device_name, host.as_deref(), needs.as_deref()),
+                    host,
+                    online: d.online,
+                    in_use: d.online && d.active_users.contains(&c.username),
+                }
+            });
+            let mut all: Vec<_> = here.into_iter().chain(paired).collect();
+            all.sort_by_key(|p| (!p.in_use, !p.online));
+            all
         };
         let active_map = self.remote_sessions.lock().expect("remote sessions lock");
         let children = rows
             .into_iter()
             .map(|(c, enabled)| RemoteChildAccess {
+                computers: Some(computers(&c)),
                 username: c.username,
                 display_name: c.display_name,
                 enabled,
@@ -1812,7 +1838,7 @@ impl DaemonState {
             gliff_client_installed: env.gliff_client_installed,
             sshd_active: env.sshd_active,
             sshd_config_installed: env.sshd_config_installed,
-            tailscale_host: ts.dns_name,
+            tailscale_host: host.filter(|h| Some(h) != lan_ip.as_ref()),
             keys,
             children,
         }

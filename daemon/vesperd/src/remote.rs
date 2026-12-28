@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use vesper_common::protocol::RemoteKey;
+use vesper_common::protocol::{RemoteKey, RemoteNeed};
 
 pub const DEFAULT_REMOTE_KEYS_DIR: &str = "/etc/vesper/authorized_keys";
 pub const SSHD_REMOTE_CONF_PATH: &str = "/etc/ssh/sshd_config.d/90-vesper-remote.conf";
@@ -30,6 +30,43 @@ pub struct RemoteEnvProbe {
     pub gliff_client_installed: bool,
     pub sshd_active: bool,
     pub sshd_config_installed: bool,
+}
+
+impl RemoteEnvProbe {
+    /// What is missing here before a parent can connect to `host`. Tailscale lets its own traffic past the
+    /// firewall, so the firewall only matters when `host` is the home network address.
+    pub fn needs(&self, host: Option<&str>, lan_ip: Option<&str>) -> Vec<RemoteNeed> {
+        let at_home = host.is_none() || host == lan_ip;
+        [
+            (!self.gliff_server_installed, RemoteNeed::GliffServer),
+            (!self.sshd_active, RemoteNeed::Sshd),
+            (!self.sshd_config_installed, RemoteNeed::SshdConfig),
+            (at_home && crate::firewall::blocks_ssh(&lan_ip.map(ToOwned::to_owned).into_iter().collect::<Vec<_>>()), RemoteNeed::Firewall),
+        ]
+        .into_iter()
+        .filter_map(|(missing, need)| missing.then_some(need))
+        .collect()
+    }
+}
+
+/// Why a parent can't see a screen on this computer, for them to read. `needs` is `None` from versions that
+/// can't say.
+pub fn remote_problem(name: &str, host: Option<&str>, needs: Option<&[RemoteNeed]>) -> Option<String> {
+    let Some(needs) = needs else {
+        return Some(format!("{name} can't share its screen yet. Update Vesper there to see what's missing."));
+    };
+    let parts: Vec<_> = needs
+        .iter()
+        .map(|n| match n {
+            RemoteNeed::GliffServer => "Gliff isn't installed",
+            RemoteNeed::Sshd => "SSH is off",
+            RemoteNeed::SshdConfig => "Vesper's SSH settings are missing",
+            RemoteNeed::Firewall => "its firewall keeps SSH out",
+            RemoteNeed::Other => "it needs something this Hub is too old to name",
+        })
+        .chain(host.is_none().then_some("it has no network address"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("{name} can't share its screen yet: {}.", parts.join(", ")))
 }
 
 /// Validates and normalizes a human-readable guardian name/label (e.g. "Dad", "Mom", "Jordan").
@@ -184,7 +221,7 @@ fn binary_exists(name: &str) -> bool {
 }
 
 fn sshd_is_active() -> bool {
-    for unit in ["sshd.service", "ssh.service"] {
+    for unit in ["sshd.service", "ssh.service", "sshd.socket", "ssh.socket"] {
         if Command::new("systemctl")
             .args(["is-active", "--quiet", unit])
             .status()

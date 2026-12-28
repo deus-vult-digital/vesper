@@ -374,6 +374,8 @@ pub struct DeviceRecord {
     pub local_users: Vec<CandidateAccount>,
     #[serde(default)]
     pub gliff_ready: bool,
+    /// What Remote Screen Assist still needs there. `None` from versions that report only `gliff_ready`.
+    pub remote_needs: Option<Vec<RemoteNeed>>,
     /// The device syncs with its own key rather than the household's shared one.
     #[serde(default)]
     pub own_key: bool,
@@ -749,6 +751,7 @@ pub struct SyncHeartbeatRequest {
     pub local_users: Vec<CandidateAccount>,
     #[serde(default)]
     pub gliff_ready: bool,
+    pub remote_needs: Option<Vec<RemoteNeed>>,
     #[serde(default)]
     pub installed_apps: Vec<InstalledApp>,
     #[serde(default)]
@@ -978,6 +981,48 @@ pub struct RemoteChildAccess {
     pub display_name: String,
     pub enabled: bool,
     pub active_session: Option<ActiveRemoteSession>,
+    /// The child's computers, the one they are using first. Tablets can't share their screen, so they are
+    /// left out. `None` from Hubs that don't list them.
+    pub computers: Option<Vec<RemoteComputer>>,
+}
+
+impl RemoteChildAccess {
+    /// The computer a parent would see now, or why there is none.
+    pub fn viewable(&self) -> Result<&RemoteComputer, String> {
+        let name = &self.display_name;
+        let Some(pc) = self.computers.iter().flatten().next() else {
+            return Err(format!("{name} has no computer that can share its screen. Tablets can't."));
+        };
+        if !pc.in_use {
+            return Err(format!("{name} isn't using a computer now."));
+        }
+        pc.problem.clone().map_or(Ok(pc), Err)
+    }
+}
+
+/// Something a computer still needs before a parent can see a child's screen on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteNeed {
+    GliffServer,
+    Sshd,
+    SshdConfig,
+    /// The computer's firewall keeps SSH out, and it has no Tailscale to come in through.
+    Firewall,
+    /// Reported by a newer version.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteComputer {
+    pub device_name: String,
+    pub host: Option<String>,
+    pub online: bool,
+    /// The child is using it now, with the screen unlocked.
+    pub in_use: bool,
+    /// Why a parent can't see a screen there, for them to read. `None` if it is ready.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

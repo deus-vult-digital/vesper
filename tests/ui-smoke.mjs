@@ -122,7 +122,15 @@ function buildFixture() {
     },
     remote: {
       gliff_server_installed: true, sshd_active: true, sshd_config_installed: true, tailscale_host: 'hub.family.ts.net',
-      keys: [], children: [],
+      keys: [{ id: 'k1', label: 'Jordan', public_key: `ssh-ed25519 ${'A'.repeat(68)}`, created_at: iso(500) }],
+      children: [
+        { username: 'alex', display_name: 'Alex', enabled: true, active_session: null, computers: [
+          { device_name: 'alex-laptop', host: 'alex-laptop.family.ts.net', online: true, in_use: true, problem: null },
+          { device_name: 'den-desktop', host: '192.168.1.60', online: false, in_use: false, problem: null }] },
+        { username: 'maya', display_name: 'Maya', enabled: true, active_session: null, computers: [
+          { device_name: 'maya-desktop', host: 'maya-desktop.family.ts.net', online: true, in_use: true, problem: "maya-desktop can't share its screen yet: SSH is off." }] },
+        { username: 'leo', display_name: 'Leo', enabled: false, active_session: null, computers: [] },
+      ],
     },
     local_ai: {
       omarchy_local_ai_installed: true,
@@ -1502,6 +1510,24 @@ async function main() {
       await submit(scope, label);
       assert.deepEqual(await submit(scope, confirm), [request]);
     }
+
+    // Remote Screen Assist offers the command only for the computer a child is using, if it can share its screen.
+    await cdp.eval(`window.location.hash = '#settings/gliff'`);
+    await cdp.waitFor(() => document.getElementById('sec-settings-gliff')?.textContent.includes('Alex'));
+    const assist = await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-gliff .list-row')).slice(0, 3).map((r) => [r.textContent, r.querySelector('button[title^="Copy gliff"]')?.title])`);
+    assert.equal(assist[0][1], 'Copy gliff alex@alex-laptop.family.ts.net');
+    assert.ok(assist[1][0].includes('SSH is off') && !assist[1][1], 'a computer that lacks something says what, and offers no command');
+    assert.ok(assist[2][0].includes("Tablets can't share their screen") && !assist[2][0].includes('Enable'));
+    await cdp.eval(`window.location.hash = '#overview'`);
+    await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
+    const assistOn = async (kid) => cdp.eval(`(async () => {
+      const card = () => Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.querySelector('.kid-name')?.textContent === '${kid}');
+      const more = () => Array.from(card().querySelectorAll('button')).find((b) => b.textContent.startsWith('More'));
+      if (!Array.from(card().querySelectorAll('button')).some((b) => b.textContent.startsWith('No School'))) more().click();
+      await new Promise((r) => setTimeout(r, 50));
+      return Array.from(card().querySelectorAll('button')).find((b) => b.textContent.includes('Gliff Assist'))?.textContent || null;
+    })()`);
+    assert.deepEqual([await assistOn('Alex'), await assistOn('Maya'), await assistOn('Leo')], ['Gliff Assist', 'Set Up Gliff Assist', null]);
 
     // Sign Out closes the live stream, and signing in opens one again.
     await cdp.eval(`window.location.hash = '#settings/access'`);

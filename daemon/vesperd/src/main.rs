@@ -937,7 +937,7 @@ mod tests {
             platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: Some("alex-laptop.example.ts.net".into()), lan_ip: Some("192.168.1.55".into()),
-            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: true,
+            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: true, remote_needs: None,
             installed_apps: vec![InstalledApp { label: "Hades II".into(), match_type: AppMatchType::SteamAppId, match_value: "1145350".into(), source: "steam".into(), category: Some("games".into()), device_name: None }],
             bank_redemptions: vec![],
             app_usage_today: vec![],
@@ -1430,7 +1430,7 @@ mod tests {
                 CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false },
                 CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false },
             ],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: vec![],
             bank_redemptions: vec![],
             app_usage_today: vec![],
@@ -1481,7 +1481,7 @@ mod tests {
             platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
-            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false,
+            active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None,
             installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
         }, None).unwrap();
 
@@ -1523,7 +1523,7 @@ mod tests {
             platform: Default::default(),
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
-            active_users: vec![], local_users: vec![], gliff_ready: false,
+            active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None,
             installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, hub_term: None, login_gate: None,
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
@@ -3138,7 +3138,7 @@ mod tests {
             lan_ip: None,
             active_users: vec![],
             local_users: vec![],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: big_apps,
             bank_redemptions: vec![],
             app_usage_today: vec![],
@@ -3580,7 +3580,7 @@ mod tests {
             lan_ip: None,
             active_users: vec!["alex".into()],
             local_users: vec![],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: vec![],
             bank_redemptions: vec![],
             app_usage_today: vec![
@@ -5140,7 +5140,7 @@ mod tests {
             lan_ip: Some("192.168.1.88".into()),
             active_users: vec!["alex".into()],
             local_users: vec![],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: vec![
                 InstalledApp {
                     label: "Mattermost".into(),
@@ -5257,7 +5257,7 @@ mod tests {
             lan_ip: Some("192.168.1.60".into()),
             active_users: vec![],
             local_users: vec![],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: vec![],
             bank_redemptions: vec![],
             app_usage_today: vec![],
@@ -5283,7 +5283,7 @@ mod tests {
             lan_ip: Some("192.168.1.61".into()),
             active_users: vec![],
             local_users: vec![],
-            gliff_ready: false,
+            gliff_ready: false, remote_needs: None,
             installed_apps: vec![],
             bank_redemptions: vec![],
             app_usage_today: vec![],
@@ -5500,6 +5500,40 @@ mod tests {
             state.validate_web_session(&session).is_none(),
             "existing web sessions must be revoked when ClaimOwner sets a new PIN"
         );
+    }
+
+    #[test]
+    fn screen_assist_names_the_childs_computer_and_what_it_lacks() {
+        let hub = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "guardian", true);
+        enroll(&hub, &admin, "alex", crate::state::REMOTE_UID_BASE + 1, "Alex");
+        let access = || hub.build_remote_status().children.remove(0);
+        let sync = |id: &str, more: serde_json::Value| {
+            let mut body = serde_json::json!({ "device_id": id, "device_name": id, "version": "0.18.15", "usage_today": [],
+                "local_users": [{ "uid": 1001, "username": "alex", "display_name": "Alex" }] });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            handle_hub_heartbeat(&hub, serde_json::from_value(body).unwrap(), None).unwrap();
+        };
+        assert_eq!(access().computers, Some(vec![]), "a Hub without the child's account is never offered");
+
+        sync("tablet", serde_json::json!({ "platform": "android", "active_users": ["alex"], "lan_ip": "192.168.1.9" }));
+        assert!(access().viewable().unwrap_err().contains("Tablets can't"));
+
+        sync("old-laptop", serde_json::json!({}));
+        assert!(access().viewable().unwrap_err().contains("isn't using a computer"));
+        assert!(access().computers.unwrap()[0].problem.as_ref().unwrap().contains("Update Vesper there"));
+
+        sync("laptop", serde_json::json!({ "active_users": ["alex"], "lan_ip": "192.168.1.8", "remote_needs": ["sshd", "firewall", "from_the_future"] }));
+        let why = access().viewable().unwrap_err();
+        assert!(why.starts_with("laptop ") && why.contains("SSH is off, its firewall keeps SSH out"), "{why}");
+
+        sync("laptop", serde_json::json!({ "active_users": ["alex"], "lan_ip": "192.168.1.8", "gliff_ready": true }));
+        assert_eq!(access().viewable().unwrap().host.as_deref(), Some("192.168.1.8"));
+
+        for host in ["laptop; touch /tmp/x", "$(id)", "-oProxyCommand=id", "a b", "a\nb", ""] {
+            sync("laptop", serde_json::json!({ "active_users": ["alex"], "ssh_host": host, "gliff_ready": true }));
+            assert!(access().viewable().unwrap_err().contains("no network address"), "{host:?} is not an address");
+        }
     }
 
     #[test]

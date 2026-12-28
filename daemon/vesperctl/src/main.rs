@@ -1040,20 +1040,27 @@ async fn run_remote_view(transport: &Transport, target: &str, host: Option<&str>
         format!("{}@{}", target.trim(), h.trim())
     } else {
         let child = target.trim();
-        let mut resolved = None;
-        if let Ok(Response::Ok { data: ResponseData::Status { children, .. } }) =
-            send_request(transport, &Request::GetStatus { username: Some(child.to_string()) }).await
-        {
-            resolved = children.first().and_then(|s| s.active_ssh_host.clone());
+        let access = match send_request(transport, &Request::GetRemoteStatus).await? {
+            Response::Ok { data: ResponseData::RemoteStatus(r) } => r.children.into_iter().find(|c| c.username == child),
+            Response::Error { message, .. } => return Err(message),
+            _ => return Err("unexpected reply from vesperd".to_string()),
         }
-        if resolved.is_none()
-            && let Ok(Response::Ok { data: ResponseData::RemoteStatus(r) }) = send_request(transport, &Request::GetRemoteStatus).await
-        {
-            resolved = r.tailscale_host;
+        .ok_or_else(|| format!("{child} isn't a child in Vesper"))?;
+        if !access.enabled {
+            return Err(format!("Remote Screen Assist is off for {child}. Turn it on with `vesperctl remote enable {child}`."));
         }
-        match resolved {
+        let host = if access.computers.is_some() {
+            access.viewable()?.host.clone()
+        } else {
+            // A Hub from before it listed computers still says where the child is.
+            match send_request(transport, &Request::GetStatus { username: Some(child.to_string()) }).await? {
+                Response::Ok { data: ResponseData::Status { children, .. } } => children.first().and_then(|s| s.active_ssh_host.clone()),
+                _ => None,
+            }
+        };
+        match host {
             Some(h) => format!("{child}@{h}"),
-            None => return Err("could not auto-detect active host for child; provide '<child>@<host>' or pass '--host <hostname>'".to_string()),
+            None => return Err(format!("{child} isn't using a computer now. To name one yourself, pass `--host <hostname>`.")),
         }
     };
     let mut cmd = Command::new("gliff");
@@ -2130,17 +2137,17 @@ fn print_human(data: &ResponseData) {
             }
         }
         ResponseData::RemoteStatus(r) => {
-            println!("Gliff server:   {}", if r.gliff_server_installed { "installed" } else { "NOT FOUND (recommended: install gliff / Omarchy)" });
-            println!("SSH daemon:     {} | sshd drop-in: {}", if r.sshd_active { "active" } else { "inactive" }, if r.sshd_config_installed { "installed" } else { "missing (/etc/ssh/sshd_config.d/90-vesper-remote.conf)" });
-            if let Some(host) = &r.tailscale_host { println!("Tailscale host: {host}"); }
             println!("Guardian SSH keys ({}):", r.keys.len());
             if r.keys.is_empty() { println!("  (none — add one with `vesperctl remote key add \"Dad\" ~/.ssh/id_ed25519.pub`)"); }
             for k in &r.keys { println!("  {} | {} | {}...", k.id, k.label, k.public_key.chars().take(42).collect::<String>()); }
             println!("Children:");
             for c in &r.children {
                 let viewing = c.active_session.as_ref().map(|s| format!(" | VIEWING ({})", s.guardian_name)).unwrap_or_default();
-                let hint = if c.enabled { r.tailscale_host.as_deref().map(|h| format!(" -> gliff {}@{h}", c.username)).unwrap_or_default() } else { String::new() };
-                println!("  {} ({}) | {}{viewing}{hint}", c.display_name, c.username, if c.enabled { "enabled" } else { "disabled" });
+                println!("  {} ({}) | {}{viewing}", c.display_name, c.username, if c.enabled { "enabled" } else { "disabled" });
+                for pc in c.computers.iter().flatten() {
+                    let now = if pc.in_use { "in use now" } else if pc.online { "online" } else { "offline" };
+                    println!("    {} | {now} | {}", pc.device_name, pc.problem.as_deref().unwrap_or("ready"));
+                }
             }
         }
         ResponseData::RemoteKey(k) => println!("Added guardian SSH key {} ({}).", k.id, k.label),
@@ -3179,7 +3186,7 @@ mod tests {
                             lan_ip: None,
                             active_users: vec![],
                             local_users: vec![],
-                            gliff_ready: false,
+                            gliff_ready: false, remote_needs: None,
                             own_key: false,
                             unconfirmed_children: vec![],
                             refused_at: None,

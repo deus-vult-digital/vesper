@@ -28,6 +28,11 @@ pub fn blocks_home_wifi(port: u16, addresses: &[String]) -> bool {
     is_on() && !lets_in(&read(RULES), port, addresses)
 }
 
+/// Whether the firewall keeps other computers at home from reaching this one over SSH.
+pub fn blocks_ssh(addresses: &[String]) -> bool {
+    is_on() && !lets_in_each(&read(RULES), &[("tcp", 22)], addresses)
+}
+
 /// Adds the rules that are missing. Returns how many.
 pub fn open(port: u16, addresses: &[String]) -> Result<usize, String> {
     // Lower ports belong to other services, so opening those stays a decision for the administrator.
@@ -138,12 +143,17 @@ fn is_ours(rule: Vec<&str>) -> bool {
 /// Whether both the console and the search for a Hub get through from this computer's own home network, or from
 /// any if its address isn't known. The first rule that matches decides.
 fn lets_in(rules: &str, port: u16, addresses: &[String]) -> bool {
+    lets_in_each(rules, &[("tcp", port), ("udp", DISCOVERY_UDP_PORT)], addresses)
+}
+
+fn lets_in_each(rules: &str, wanted: &[(&str, u16)], addresses: &[String]) -> bool {
     let at_home = |n: &&str| addresses.is_empty() || addresses.iter().any(|a| a.starts_with(n));
     ["192.168.", "10.", "172."].iter().filter(|n| at_home(n)).any(|home| {
-        [("tcp", port), ("udp", DISCOVERY_UDP_PORT)].iter().all(|(proto, port)| {
+        wanted.iter().all(|(proto, port)| {
             saved(rules)
                 .find_map(|f| {
-                    let [action, p, to_port, _, _, from, "in", ..] = f[..] else { return None };
+                    // `ufw allow OpenSSH` saves the names of its services before the direction.
+                    let ([action, p, to_port, _, _, from, "in", ..] | [action, p, to_port, _, _, from, _, _, "in", ..]) = f[..] else { return None };
                     let matches = (from == "0.0.0.0/0" || from.starts_with(home)) && (p == *proto || p == "any") && (to_port == "any" || to_port.split(',').any(|x| x == port.to_string()));
                     matches.then(|| action.starts_with("allow") || action.starts_with("limit"))
                 })
@@ -171,6 +181,16 @@ mod tests {
         assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 100.64.0.0/10 in"), 8480, &[]), "Tailscale only");
         assert!(!lets_in(&rule("allow any any 0.0.0.0/0 any 192.168.0.0/16 out"), 8480, &[]));
         assert!(!lets_in("", 8480, &[]));
+    }
+
+    #[test]
+    fn knows_when_ssh_gets_through() {
+        let ssh = |r: &str| lets_in_each(&rule(r), &[("tcp", 22)], &["192.168.1.7".into()]);
+        assert!(!ssh("allow tcp 8480 0.0.0.0/0 any 192.168.0.0/16 in"));
+        assert!(ssh("limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in"), "typed as `ufw limit 22/tcp`");
+        assert!(ssh("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in"), "typed as `ufw allow OpenSSH`");
+        assert!(!ssh("deny tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in"));
+        assert!(!ssh("allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 in"), "another network");
     }
 
     #[test]
