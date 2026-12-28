@@ -853,6 +853,7 @@ mod tests {
         spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kids-laptop".into(); spoke.sync.device_name = "Kids Laptop".into();
         let admin = PeerIdentity::synthetic(1000, "guardian", true);
         enroll(&hub, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&hub, &admin, "alex", 1440);
         let omarchy = std::cell::Cell::new(true);
         let sent = |signed_in: &[&str]| {
             let mut hb = build_spoke_heartbeat(&spoke);
