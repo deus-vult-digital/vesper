@@ -3841,6 +3841,9 @@ impl DaemonState {
         let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
         let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
         let mut attempted: HashMap<String, String> = self.get_json_setting(SETTING_AUTO_UPDATE_ATTEMPTS).unwrap_or_default();
+        // A computer that couldn't download it hasn't tried it yet. 75 is that exit code of vesper-self-update.
+        let jobs = self.lock_store().list_maint_jobs(200).unwrap_or_default();
+        attempted.retain(|id, _| jobs.iter().find(|j| j.device_id == *id && j.requested_by == "auto-update").is_none_or(|j| j.exit_code != Some(75)));
 
         // A computer that is off now is picked up by a later check, once it is back.
         let mut targets: Vec<DeviceMaintStatus> = overview.devices.into_iter().filter(|dev| {
@@ -3861,7 +3864,7 @@ impl DaemonState {
             return Vec::new();
         }
 
-        // Persist the attempts BEFORE queueing jobs so a failed upgrade never retry-loops.
+        // Persist the attempts BEFORE queueing jobs so an upgrade that fails to install never retry-loops.
         attempted.retain(|_, v| v == latest);
         attempted.extend(targets.iter().map(|d| (d.device_id.clone(), latest.to_string())));
         {

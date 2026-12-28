@@ -1607,6 +1607,19 @@ mod tests {
         check_in("later-pc");
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["later-pc"]);
+
+        // One that could not download it tries again. One that refused or failed to install it doesn't.
+        let mut job = jobs[0].clone();
+        for (exit_code, tries_again) in [(75, true), (1, false)] {
+            (job.status, job.exit_code) = (vesper_common::protocol::MaintJobStatus::Failed, Some(exit_code));
+            handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+                device_id: "later-pc".into(), device_name: "later-pc".into(), version: "0.9.0".into(), maint_status: None,
+                maint_job_updates: vec![job.clone()], ..build_spoke_heartbeat(&make_state(15))
+            }, None).unwrap();
+            let jobs = hub.maybe_trigger_auto_update();
+            assert_eq!(!jobs.is_empty(), tries_again, "after exit code {exit_code}");
+            job = jobs.into_iter().next().unwrap_or(job);
+        }
     }
 
     #[test]

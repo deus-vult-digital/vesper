@@ -10,6 +10,9 @@ All notable changes to **Vesper** are documented in this file.
 ### Security
 - **Debian, Ubuntu, Fedora and other Linux systems install only signed releases**: updates and the install command now refuse a Vesper that the Deus Vult key didn't sign, as Arch and Omarchy already did.
 
+### Fixed
+- **Automatic updates try again after a failed download**: a computer that couldn't download a release used to skip that version for good. A Hub outside Arch also waits until a release is signed before it offers it.
+
 ## [0.18.27] — 2026-12-29
 
 Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, so that it shows the new time warning. Older Hubs, laptops and tablets keep syncing in the meantime.

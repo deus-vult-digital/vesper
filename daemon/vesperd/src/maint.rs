@@ -614,18 +614,12 @@ pub fn parse_deusvult_db_vesper_version(tar_listing: &str) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-/// Read-only upstream check for the latest published Vesper release.
-/// On Arch/Omarchy (`pacman`), queries `pkg.deusvult.dev/<arch>/deusvult.db.tar.gz` first
-/// (without touching `/var/lib/pacman/sync`) so updates are only advertised once the signed
-/// pacman package is actually live. Falls back to GitHub Releases on other distros.
+/// The latest published Vesper, its page and where that is from. Reads our package list without touching
+/// `/var/lib/pacman/sync`. It names a version only once that version is signed, for every distro.
 pub fn fetch_latest_vesper_release() -> Option<(String, String, String)> {
-    if command_exists("pacman")
-        && let Some(ver) = fetch_pacman_repo_vesper_version()
-    {
-        let url = format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}");
-        return Some((ver, url, "pkg.deusvult.dev".to_string()));
-    }
-    fetch_github_latest_release()
+    let ver = fetch_pacman_repo_vesper_version()?;
+    let url = format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}");
+    Some((ver, url, "pkg.deusvult.dev".to_string()))
 }
 
 fn fetch_pacman_repo_vesper_version() -> Option<String> {
@@ -667,35 +661,6 @@ fn fetch_pacman_repo_vesper_version() -> Option<String> {
     }
     let listing = String::from_utf8_lossy(&out.stdout);
     parse_deusvult_db_vesper_version(&listing)
-}
-
-fn fetch_github_latest_release() -> Option<(String, String, String)> {
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "-H",
-            "User-Agent: vesperd",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "https://api.github.com/repos/deus-vult-digital/vesper/releases/latest",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let tag = val.get("tag_name")?.as_str()?.trim();
-    let ver = tag.trim_start_matches('v').trim_start_matches('V');
-    parse_semver_triple(ver)?;
-    let url = val
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}"));
-    Some((ver.to_string(), url, "github".to_string()))
 }
 
 /// Spawns the periodic read-only release check & safe opt-in auto-update loop (every 30m).
