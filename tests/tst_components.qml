@@ -1153,8 +1153,10 @@ Item {
       overlay.deskSeen(desk())
       compare(overlay.lockOnScreen, true, "late, but nothing changed")
       timer.triggered()
+      var reports = 0
+      overlay.famService.setLockScreenShowing = function(on) { if (on) reports += 1 }
       overlay.deskSeen(desk({ inputs: ["m2", "k2"] }))
-      compare(overlay.lockOnScreen, false, "away and back meanwhile")
+      compare([overlay.lockOnScreen, reports], [false, 0], "away and back meanwhile")
       overlay.destroy()
     }
 

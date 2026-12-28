@@ -92,7 +92,6 @@ Item {
   function deskSeen(now) {
     deskTimer.restart()
     silence = 0
-    deskKnown = true
     readsWithoutInputs = now.active && now.inputs.length === 0 ? readsWithoutInputs + 1 : 0
     if (readsWithoutInputs > 0 && readsWithoutInputs < 5) now.active = false
     var slept = woke
@@ -105,6 +104,8 @@ Item {
     if (!now.active || severalMonitors) { proven = false; helping = false }
     else if (slept || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
+    // Last, so that nothing is reported on what was true before a silence.
+    deskKnown = true
   }
 
   function prove() {
