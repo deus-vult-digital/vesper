@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A child with administrator rights removed from Vesper (`vesperd`, `Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away for these accounts too, also while another child is blocked.
+
 ## [0.18.23] — 2026-12-28
 
 Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
