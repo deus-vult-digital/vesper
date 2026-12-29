@@ -1311,7 +1311,8 @@ fn read_pin_from_stdin(prompt: &str) -> Result<String, String> {
     read_secret_from_stdin(prompt, false).map_err(|_| "empty PIN provided on stdin".to_string())
 }
 
-fn read_passphrase(passphrase_file: Option<&Path>, prompt: &str) -> Result<String, String> {
+/// `again` asks a person twice, because nothing else shows a typo in a passphrase that is being chosen.
+fn read_passphrase(passphrase_file: Option<&Path>, prompt: &str, again: Option<&str>) -> Result<String, String> {
     if let Some(path) = passphrase_file {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read passphrase file {}: {e}", path.display()))?;
@@ -1326,7 +1327,13 @@ fn read_passphrase(passphrase_file: Option<&Path>, prompt: &str) -> Result<Strin
     {
         return Ok(env_pass.trim().to_string());
     }
-    read_secret_from_stdin(prompt, false)
+    let passphrase = read_secret_from_stdin(prompt, false)?;
+    if let Some(again) = again.filter(|_| std::io::IsTerminal::is_terminal(&io::stdin()))
+        && read_secret_from_stdin(again, true)? != passphrase
+    {
+        return Err("the two passphrases are different, so no backup was made. Run the command again".to_string());
+    }
+    Ok(passphrase)
 }
 
 async fn connect_and_send(socket: &Path, req: &Request) -> Result<BufReader<UnixStream>, String> {
@@ -1845,6 +1852,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
             let passphrase = read_passphrase(
                 passphrase_file.as_deref(),
                 "Enter passphrase to encrypt Hub migration archive (min 8 chars): ",
+                Some("Type the same passphrase again: "),
             )?;
             let http = resolve_snapshot_http(transport).await?;
             let proof = local_ticket_proof(transport).await?.unwrap_or_else(|| json!({}));
@@ -1885,6 +1893,7 @@ async fn run_hub_migration(transport: &Transport, action: HubCliAction, as_json:
             let passphrase = read_passphrase(
                 passphrase_file.as_deref(),
                 "Enter passphrase to decrypt Hub migration archive: ",
+                None,
             )?;
             let raw_db = open_hub_migration(&passphrase, &sealed)?;
             let http = resolve_snapshot_http(transport).await?;

@@ -6,6 +6,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Hours you haven't saved stay as you typed them** when you change something else under **Rules**, such as clicking **Fun time**. They used to go back to the saved ones.
+- **`vesperctl hub export` asks for a new passphrase twice.** If the two differ, it makes no backup. A typo used to leave a backup that nobody could open. Scripts that pass the passphrase in work as before.
 
 ## [0.18.31] — 2026-12-30
 

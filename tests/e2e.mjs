@@ -1040,6 +1040,22 @@ test('the whole Hub exports to an encrypted file that needs its passphrase', asy
   fs.writeFileSync(path.join(hub.dir, 'home/pat/wrong'), 'wrong passphrase here\n');
   hub.ctl('pat', ['hub', 'export', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass'], { env });
   assert.ok(!fs.readFileSync(path.join(hub.dir, 'home/pat/hub.vesper')).includes('SQLite format'), 'the archive is encrypted');
+  // Typed by a person, a new passphrase has to be the same twice. From a script it is read once. Older Hubs ask once.
+  if (!process.env.VESPER_HUB_BIN) {
+    const typed = (command, input) => hub.run('pat', ['script', '-qefc', `vesperctl hub ${command}`, '/dev/null'], { input });
+    const differs = typed('export /home/pat/typed.vesper', 'four blue kitez\nfour blue kites\n');
+    assert.notEqual(differs.code, 0);
+    assert.match(differs.out, /passphrases are different, so no backup was made/);
+    assert.ok(!fs.existsSync(path.join(hub.dir, 'home/pat/typed.vesper')));
+    const same = typed('export /home/pat/typed.vesper', 'four blue kites\nfour blue kites\n');
+    assert.equal(same.code, 0, same.out);
+    hub.ctl('pat', ['hub', 'export', '/home/pat/piped.vesper'], { input: 'four blue kites\n' });
+    for (const file of ['typed', 'piped']) {
+      const restored = typed(`import /home/pat/${file}.vesper`, 'four blue kites\n');
+      assert.equal(restored.code, 0, restored.out);
+    }
+    await signIn();
+  }
   hub.ctl('pat', ['pause', '--minutes', '5']);
   hub.refused('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/wrong'], /passphrase|decrypt|corrupt/i);
   hub.ctl('pat', ['hub', 'import', '/home/pat/hub.vesper', '--passphrase-file', '/home/pat/pass']);

@@ -39,7 +39,7 @@ Children, limits, pairings and the PIN stay. To stay on one exact image, replace
 
 ## Back it up and restore it
 
-Choose a passphrase when it asks. Without it, the backup can't be opened.
+Choose a passphrase when it asks, and type it again. Without it, the backup can't be opened.
 
 ```bash
 docker compose exec hub vesperctl hub export /var/lib/vesper/backup.vesper

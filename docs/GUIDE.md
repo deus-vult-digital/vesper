@@ -217,7 +217,7 @@ Run this on the Hub, and keep the file on another computer or a USB stick:
 vesperctl hub export vesper-hub.vesper
 ```
 
-It asks for a passphrase. Without the passphrase, the file can't be opened. See [restoring a Hub](SETUP.md#restoring-a-hub-from-a-backup), or [moving it to a new computer](SETUP.md#moving-your-hub-to-another-computer) while the old one still works.
+It asks for a new passphrase, and then for the same one again. Without the passphrase, the file can't be opened. See [restoring a Hub](SETUP.md#restoring-a-hub-from-a-backup), or [moving it to a new computer](SETUP.md#moving-your-hub-to-another-computer) while the old one still works.
 
 ## Remove
 
