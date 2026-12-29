@@ -255,6 +255,7 @@ Item {
   property bool pinHasLetters: false
   property bool pinWaits: false    // until someone clicks
   property int pinRefusals: 0
+  property int pinFailures: 0      // since the lock screen opened
   readonly property bool pinFromVesperd: famState.callerIsChild && famState.readsPin && !pinHasLetters
   readonly property bool pinWanted: opened && showPinForm && mode !== "pair_request" && pinFromVesperd && !pinWaits && famService !== null
   readonly property string pinBox: (famService && famService.pinBox) || ""
@@ -337,6 +338,7 @@ Item {
     noteInput.text = ""
     pinHasLetters = false
     pinWaits = false
+    pinFailures = 0
     opened = true
 
     Qt.callLater(function() {
@@ -414,7 +416,7 @@ Item {
       if (ok) {
         root.enforced = false
         root.close()
-      }
+      } else root.pinFailures += 1
     }
   }
 
@@ -873,6 +875,14 @@ Item {
               visible: !pinInput.visible && !root.pinWaits
               width: parent.width
               text: strings.t(!root.pinUnavailable ? "pin.starting" : root.famState.phoneCanApprove ? "pin.usePhone" : "pin.offline")
+              wrapMode: Text.WordWrap
+            }
+
+            // vesperd goes by a key's place, which is wrong for a layout that moves the digits.
+            Txt {
+              visible: root.pinFromVesperd && root.pinFailures >= 2 && !root.pinUnavailable
+              width: parent.width
+              text: strings.t(root.famState.phoneCanApprove ? "request.phoneHint" : "pin.getOnline")
               wrapMode: Text.WordWrap
             }
 

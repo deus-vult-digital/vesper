@@ -45,6 +45,7 @@
   "pin.fromTheStart": "Type the whole PIN again",
   "pin.usePhone": "The PIN can't be used on this screen right now. A parent can approve this in Vesper on their phone.",
   "pin.offline": "The PIN can't be used on this screen right now. Get this computer online, so that a parent can approve from their phone. Vesper's setup guide has other ways.",
+  "pin.getOnline": "If the PIN doesn't work here, get this computer online, so that a parent can approve from their phone. Vesper's setup guide has other ways.",
   "pin.placeholder": "Parent PIN",
   "pin.keyboardBusy": "Wait, the keyboard is busy. Type the PIN when this message is gone.",
   "pin.submit": "Unlock",

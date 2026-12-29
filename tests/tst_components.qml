@@ -1878,6 +1878,44 @@ Item {
       svc.destroy()
     }
 
+    // A keyboard layout can move the digits, and vesperd doesn't know. A parent who knows the PIN then needs another way.
+    function test_two_wrong_pins_point_to_the_phone() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true, readsPin: true })
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text).length
+      var box = itemsWhere(overlay, item => item.password === true)[0]
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var says = answer => proc.stdout.read(JSON.stringify(answer))
+      var wrong = () => {
+        says({ type: "error", code: "invalid_pin", message: "Incorrect parent PIN." })
+        says({ type: "ok", data: { kind: "pin_entry", payload: { state: "reading", digits: 0 } } })
+      }
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      itemsWhere(overlay, item => item.visible && item.text === "pin.openInstead")[0].clicked()
+      wrong()
+      compare([shown("request.phoneHint"), shown("Incorrect parent PIN.")], [0, 1])
+      wrong()
+      compare([shown("request.phoneHint"), shown("pin.usePhone"), box.visible, proc.running], [1, 0, true, true], "the box stays")
+      svc.familyState = Object.assign({}, svc.familyState, { phoneCanApprove: false })
+      compare([shown("request.phoneHint"), shown("pin.getOnline")], [0, 1])
+
+      // The hint for a box that is gone says the same, so there is only one of them.
+      overlay.pinRefusals = 2
+      proc.running = false
+      proc.exited(1, 0)
+      compare([shown("pin.getOnline"), shown("pin.offline")], [0, 1])
+
+      // The next lock starts afresh.
+      overlay.enforced = false
+      overlay.close()
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      compare([shown("pin.getOnline"), overlay.pinFailures], [0, 0])
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_ipc_opens_one_panel_on_the_focused_monitor() {
       var svc = create("Service.qml")
       svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, isAdmin: true })
