@@ -61,7 +61,11 @@ async function tap(what) {
   sh(`input tap ${n.x} ${n.y}`);
   await sleep(1000);
 }
-const type = (text) => sh(`input text '${text}'`);
+async function type(text) {
+  sh(`input text '${text}'`);
+  if (/mInputShown=true/.test(sh('dumpsys input_method'))) sh('input keyevent BACK'); // the keyboard on the screen covers the buttons
+  await sleep(1000);
+}
 const front = () => sh('dumpsys activity activities').match(/(?:topResumedActivity|mResumedActivity)[=:].*?\{\S+ \S+ ([^ }]+)/)?.[1] ?? '';
 const held = () => sh('dumpsys activity activities').match(/mLockTaskModeState=(\w+)/)?.[1] ?? '';
 const suspended = (pkg) => /suspended=true/.test(sh(`dumpsys package ${pkg}`));
@@ -69,7 +73,7 @@ const booted = async () => { adb('wait-for-device'); await until('Android to sta
 const open = () => sh(`am start -n ${APP}/.ui.MainActivity`);
 async function pin(button) {
   await tap('Parent PIN'); // the field in the dialog
-  type(PIN);
+  await type(PIN);
   await tap(button);
 }
 
@@ -128,7 +132,7 @@ test('the guide\'s commands give Vesper control of the tablet', async () => {
 test('paired without a child, the tablet stays locked until a parent chooses one', async () => {
   const { sync_token } = await web('POST', '/api/sync/pairing', { device_name: 'test-tablet', kids: ['alex', 'leo'] });
   await tap('Paste Pairing JSON');
-  type(JSON.stringify({ hub_url: HUB, sync_token }));
+  await type(JSON.stringify({ hub_url: HUB, sync_token }));
   await tap('Pair from JSON');
   await see('Who uses this tablet?');
   await until('the locked screen', () => /LockScreenActivity/.test(front()));
@@ -140,7 +144,7 @@ test('paired without a child, the tablet stays locked until a parent chooses one
 
   await tap('alex');
   await tap('Parent PIN');
-  type('000000');
+  await type('000000');
   await tap('Choose alex');
   await sleep(3000);
   await tap('Cancel');
