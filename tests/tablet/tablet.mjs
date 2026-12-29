@@ -63,7 +63,9 @@ async function tap(what) {
 }
 async function type(text) {
   sh(`input text '${text}'`);
-  await sleep(3000); // the last keys come late
+  // The keys come slowly, and closing the keyboard loses the ones that are still on their way.
+  const there = (n) => n.text === text || n.text === '•'.repeat(text.length);
+  for (let i = 0; i < 20 && !nodes().some(there); i++) await sleep(1000);
   if (/mInputShown=true/.test(sh('dumpsys input_method'))) sh('input keyevent BACK'); // the keyboard on the screen covers the buttons
   await sleep(1000);
 }
