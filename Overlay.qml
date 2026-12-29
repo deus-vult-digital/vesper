@@ -74,7 +74,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; deskWatch.running = held }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; asking = false; deskWatch.running = held; if (!held) dropRule() }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -101,8 +101,9 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
+    if (now.ruleIsNew) asking = true
     if (!now.active || severalMonitors) { proven = false; helping = false }
-    else if (slept || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    else if (slept || now.ruleIsNew || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
     // Last, so that nothing is reported on what was true before a silence.
     deskKnown = true
@@ -150,6 +151,32 @@ Item {
     if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
   }
 
+  // Omarchy's menus and notifications are on the lock's layer. A rule for Hyprland keeps Vesper's windows in front, and
+  // the watch sets it again after a reload of Hyprland's settings.
+  readonly property string frontRule: `if not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper.*" }, order = -1000 }) return "new" end`
+  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", "if vesper_front then vesper_front:set_enabled(false) end"]) }
+
+  // A window behind the lock still takes the keyboard when it opens. The form takes it back by dropping its claim and
+  // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the
+  // next frame, so a step lasts until a frame that was begun after it is drawn.
+  property bool typedHere: false   // the form has the keyboard
+  property bool asking: false      // the claim is dropped
+  property int askFrames: 2        // drawn since asking changed; the first may have been begun before
+  onAskingChanged: { askFrames = 0; overlayRoot.Window.window?.update() }
+  function askDrawn() {
+    if (askFrames >= 2) return
+    askFrames += 1
+    if (askFrames < 2) overlayRoot.Window.window?.update()
+    else asking = false
+  }
+  Timer {
+    objectName: "askTimer"
+    interval: root.asking ? 5000 : 200   // without frames, as while the screen is off, the claim isn't dropped for long
+    repeat: true
+    running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.askFrames >= 2 && root.desk.keyboards && !root.typedHere))
+    onTriggered: root.asking = !root.asking
+  }
+
   // The helper closes by itself once it is drawn, but never stays longer than this. A lock that isn't proven yet tries
   // again. A busy computer needs a while for both, and a new try throws away the keyboard and the pointer.
   Timer {
@@ -183,7 +210,7 @@ Item {
     objectName: "deskWatch"
     // The connectors come after Hyprland's answer: a monitor is connected before Hyprland lists it. The uptime also
     // counts sleep.
-    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/timeout 15 /usr/bin/hyprctl -j --batch 'monitors ; devices ; locked'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/timeout 15 /usr/bin/hyprctl -j --batch 'monitors ; devices ; locked ; repl ${root.frontRule}'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
     stdout: SplitParser {
       onRead: function(line) {
         var time = line.indexOf(" ")
@@ -393,7 +420,7 @@ Item {
     objectName: "overlayWindow"
     shown: root.opened
     shownLayer: WlrLayer.Overlay
-    shownKeyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    shownKeyboardFocus: !root.opened ? WlrKeyboardFocus.None : root.asking ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive
     // Assigned here because the QML test stubs can't declare attached properties. The first open comes later.
     Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper"
 
@@ -406,6 +433,7 @@ Item {
 
       readonly property bool active: Window.active
       onActiveChanged: {
+        root.typedHere = active
         root.keyboardChanged(active)
         // When the desktop leaves the screen, Qt takes the focus from the form and never gives it back. The keys still
         // arrive after the return, so the form keeps its focus.
@@ -414,7 +442,10 @@ Item {
       HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
       Connections {
         target: overlayRoot.Window.window
-        function onFrameSwapped() { if (overlayWindow.contentRevealed && root.lockDrawn(root.formScreen)) overlayRoot.Window.window.requestUpdate() }
+        function onFrameSwapped() {
+          root.askDrawn()
+          if (overlayWindow.contentRevealed && root.lockDrawn(root.formScreen)) overlayRoot.Window.window.requestUpdate()
+        }
       }
       Connections {
         target: root
@@ -728,6 +759,15 @@ Item {
               accent: root.surfaceAccent
               font.family: Style.font.menuFamily
               onAccepted: root.submitPin()
+            }
+
+            Txt {
+              objectName: "keyboardBusy"
+              visible: root.held && root.desk !== null && root.desk.keyboards && !root.typedHere && pinInput.text === ""
+              width: parent.width
+              text: strings.t("pin.keyboardBusy")
+              wrapMode: Text.WordWrap
+              color: root.surfaceUrgent
             }
 
             OverlayBtn {

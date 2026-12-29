@@ -1240,6 +1240,64 @@ Item {
       overlay.destroy()
     }
 
+    function test_the_lock_screen_takes_the_keyboard_back_data() { return [{ tag: "one", real: 1 }, { tag: "several", real: 2 }] }
+    function test_the_lock_screen_takes_the_keyboard_back(data) {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      var busy = findChild(overlay, "keyboardBusy")
+      var claim = () => screen.shownKeyboardFocus, now = desk({ real: data.real })
+      // Real frames would come in between. These stand for a frame begun before the step and one begun after it.
+      var draw = function(expected) { overlay.askFrames = 0; overlay.askDrawn(); compare(claim(), expected, "too early"); overlay.askDrawn() }
+      overlay.typedHere = true
+      overlay.deskSeen(now)
+      if (data.real === 1) prove(overlay, ["one"])
+      overlay.askFrames = 2
+      compare([timer.running, claim(), busy.visible], [false, WlrKeyboardFocus.Exclusive, false])
+
+      // Another window took it. Hyprland gives it to the form when that drops its claim and makes it anew.
+      overlay.typedHere = false
+      for (var i = 0; i < 2; i++) {
+        compare([timer.running, busy.visible], [true, true])
+        overlay.asking = true
+        compare(claim(), WlrKeyboardFocus.OnDemand)
+        draw(WlrKeyboardFocus.OnDemand)
+        compare(claim(), WlrKeyboardFocus.Exclusive, "until it is back")
+        overlay.askFrames = 0
+        compare(timer.running, false, "Hyprland hasn't heard of it yet")
+        overlay.askDrawn(); overlay.askDrawn()
+      }
+      overlay.typedHere = true
+      compare([timer.running, busy.visible], [false, false])
+
+      // The rule that keeps the lock in front is new, as after a reload: Hyprland must sort the windows again.
+      overlay.deskSeen(Object.assign({}, now, { ruleIsNew: true }))
+      if (data.real === 1) {
+        compare([overlay.helping, timer.running], [true, false], "the helper does it on every monitor")
+        prove(overlay, ["one"])
+      }
+      compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
+      timer.triggered()
+      compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
+      overlay.askFrames = 2
+      compare(timer.running, false)
+
+      // Omarchy's own lock and another console have the keyboard rightly.
+      overlay.typedHere = false
+      for (const away of [{ locked: true }, { active: false }]) {
+        overlay.deskSeen(Object.assign({}, now, away))
+        compare(timer.running, false)
+      }
+      overlay.destroy()
+    }
+
+    function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
+      var overlay = lockedOverlay(["one"])
+      Quickshell.detached = []
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      compare(Quickshell.detached.length, 1)
+      verify(/hyprctl eval .*vesper_front:set_enabled\(false\)/.test(Quickshell.detached[0]))
+      overlay.destroy()
+    }
+
     function test_the_helper_waits_for_the_lock_and_never_stays() {
       var overlay = lockedOverlay(["one", "two"])
       var timer = findChild(overlay, "proveTimer")

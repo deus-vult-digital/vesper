@@ -1035,10 +1035,12 @@ TestCase {
   function test_the_desktop_watch_reads_hyprland() {
     var line = ['yes', ' DP-1 DP-2 DP-3', '[{"name": "DP-1","dpmsStatus": true},{"name": "DP-2","dpmsStatus": false},{"name": "HEADLESS-1","dpmsStatus": true}]', '{"mice": [{"address": "0x1","name": "mouse"}],\t"keyboards": [{"address": "0x2","name": "kbd","main": true}],"tablets": [],"touch": [{"address": "0x3","name": "screen"}],"switches": []}\t'].join("\t\t\t")
     var desk = Model.parseDesk(line)
-    compare(desk, { active: true, locked: false, layout: ["DP-1", "DP-2", "HEADLESS-1"], monitors: ["DP-1", "HEADLESS-1"], real: 2, inputs: ["0x1", "0x2", "0x3"], mice: true, keyboards: true })
+    compare(desk, { active: true, locked: false, ruleIsNew: false, layout: ["DP-1", "DP-2", "HEADLESS-1"], monitors: ["DP-1", "HEADLESS-1"], real: 2, inputs: ["0x1", "0x2", "0x3"], mice: true, keyboards: true })
     compare(Model.parseDesk(line.replace('yes', 'no')).active, false)
     compare(Model.parseDesk(line + '\t\t\t\t{\t    "locked": true\t}\t').locked, true)
     compare(Model.parseDesk(line + '\t\t\t\t{\t    "locked": false\t}\t'), desk)
+    var locked = Model.parseDesk(line + '\t\t\t\t{\t    "locked": true\t}\t\t\tnew')
+    compare([locked.locked, locked.ruleIsNew], [true, true])
     // A Hyprland that can't tell changes nothing.
     compare(Model.parseDesk(line + '\t\t\tunknown request'), desk)
     // hyprctl sometimes answers nothing on a busy computer.

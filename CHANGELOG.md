@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **The lock screen stays in front (`Overlay.qml`)** of Omarchy's notifications, menus and panels, and what is typed goes to the lock screen.
+
 ### Changed
 - **PINs and passphrases typed in a terminal are hidden (`vesperctl`)**.
 
