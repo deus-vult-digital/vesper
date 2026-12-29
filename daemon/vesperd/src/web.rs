@@ -1728,10 +1728,12 @@ fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState
     if provided.starts_with("vsk_") {
         let hash = vesper_common::crypto::hash_sync_device_key(provided);
         let now = chrono::Utc::now();
-        return match state.lock_store().find_device_key(&hash) {
+        let found = state.lock_store().find_device_key(&hash);
+        return match found {
             Ok(Some(key)) if key.revoked_at.is_none() && (key.confirmed_at.is_some() || key.expires_at.is_none_or(|t| t > now)) => {
                 Ok(SyncCaller::DeviceKey(key))
             }
+            Ok(Some(key)) if was_removed(state, &key) => Err((410, json!({ "error": "a parent removed this device from the Hub" }))),
             Ok(_) => Err(invalid()),
             Err(e) => Err((500, json!({ "error": e.to_string() }))),
         };
@@ -1743,6 +1745,14 @@ fn authorize_sync_headers(headers: &HashMap<String, String>, state: &DaemonState
         return Err(invalid());
     }
     Ok(SyncCaller::SharedKey)
+}
+
+/// Whether a parent removed the device this key belongs to. A key that was only replaced belongs to a device that is
+/// still listed, and a Hub that isn't in charge can't say.
+fn was_removed(state: &DaemonState, key: &DeviceKeyRecord) -> bool {
+    key.revoked_at.is_some()
+        && key.device_id.as_deref().is_some_and(|id| matches!(state.lock_store().is_sync_device(id), Ok(false)))
+        && state.stopped().is_none()
 }
 
 /// Checks the key against the device that sent the heartbeat. A device key works only for the
@@ -1962,6 +1972,7 @@ fn status_reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
@@ -2058,7 +2069,14 @@ mod tests {
         assert_eq!(sync(&first, "laptop-a"), 403, "using the new key retires the old one");
 
         hub.lock_store().revoke_device_keys("laptop-a", "Laptop A", chrono::Utc::now()).unwrap();
-        assert_eq!(sync(&second, "laptop-a"), 403, "a removed device's key stops working");
+        assert_eq!(sync(&second, "laptop-a"), 403, "a revoked key stops working");
+        hub.lock_store().remove_sync_device("laptop-a").unwrap();
+        assert_eq!(sync(&second, "laptop-a"), 410, "a removed device is told so");
+        assert_eq!(sync("vsk_0000", "laptop-a"), 403, "but only with a key the Hub gave it");
+        let moved = json!({ "computer": "new-hub", "term": { "signed": "", "key": "", "sig": "" }, "lan_url": "", "tailscale_url": "", "request_id": "", "nonce_hash": "" });
+        hub.lock_store().set_setting(crate::hub_move::SETTING_MOVED, &moved.to_string()).unwrap();
+        assert_eq!(sync(&second, "laptop-a"), 403, "a Hub that moved away can't say who was removed");
+        hub.lock_store().delete_setting(crate::hub_move::SETTING_MOVED).unwrap();
         hub.lock_store().revoke_device_keys("laptop-b", "Laptop B", chrono::Utc::now()).unwrap();
         assert_eq!(sync(&shared, "laptop-b"), 403, "a removed device cannot come back on the shared key");
 
@@ -2132,7 +2150,7 @@ mod tests {
 
         // A removed laptop cannot come back with the household key under any id.
         assert!(matches!(hub.handle_request(&admin, Request::RemoveSyncDevice { device_id: "omarchy".into() }), Response::Ok { .. }));
-        assert_eq!(beat(&key, "192.168.1.43", "alex").0, 403);
+        assert_eq!(beat(&key, "192.168.1.43", "alex").0, 410);
         assert_eq!(beat(&shared, "192.168.1.43", "alex").0, 403);
     }
 

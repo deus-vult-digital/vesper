@@ -260,6 +260,6 @@ On a parent's computer, run `vesperctl logout` before you remove Vesper.
 
 ## If something doesn't work
 
-- **The child's computer doesn't appear.** Check that both computers are on the same Wi-Fi or Tailscale network, and that **Home Wi-Fi** is on. Then click **Scan** in **Setup → 01 · Kid's Computers**. If you removed that computer from Vesper before, first run `sudo vesperctl setup unpair` on it.
+- **The child's computer doesn't appear.** Check that both computers are on the same Wi-Fi or Tailscale network, and that **Home Wi-Fi** is on. Then click **Scan** in **Setup → 01 · Kid's Computers**. If you removed that computer from Vesper before, run the install command on it again. If that says the computer is still paired, run `sudo vesperctl setup unpair` on it.
 - **The phone can't open the page.** At home, use the address shown in **Setup → 03 · Access & Security**. If that page says the firewall keeps devices out, click **Let Home Wi-Fi In**. On Fedora, open port 8480 in the firewall yourself.
 - **Anything else.** Run `vesperctl doctor` on that computer. It says what is wrong. Then [open an issue](https://github.com/deus-vult-digital/vesper/issues). Leave out names, addresses and keys.

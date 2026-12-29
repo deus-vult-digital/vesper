@@ -1302,9 +1302,38 @@ test('removing a child or a laptop takes effect', async () => {
   assert.equal(kid.login('leo').code, 0, 'an unmanaged account is never blocked');
   const { devices } = hub.json('pat', ['sync', 'status']);
   hub.ctl('pat', ['sync', 'rotate-token']);
+
+  // The installers end with `setup start`. Only a laptop that its Hub says was removed is freed by it.
+  const newer = !process.env.VESPER_HUB_BIN && !process.env.VESPER_KID_BIN;
+  const installAgain = async (user = 'sam') => {
+    await kid.stop();
+    await kid.start();
+    return kid.run(user, ['vesperctl', 'setup', 'start']);
+  };
+  const paired = () => kid.json('sam', ['sync', 'status']).role === 'spoke' && kid.json('sam', ['kid', 'list']).children.length === 1;
+  if (newer) {
+    const works = await installAgain();
+    assert.equal(works.code, 3);
+    assert.equal(works.out, '', 'a working laptop is left alone');
+    await hub.stop();
+    assert.match((await installAgain()).out, /still paired, but your Hub didn't accept it[\s\S]*sudo vesperctl setup unpair/);
+    assert.ok(paired(), 'a Hub that is off removes nobody');
+    await hub.start();
+    await signIn();
+  }
   hub.ctl('pat', ['sync', 'remove', devices[0].device_id]);
   await sleep(2500);
   assert.equal(hub.json('pat', ['sync', 'status']).devices.length, 0, 'a laptop with the old token cannot come back');
+  if (newer) {
+    assert.ok(paired(), 'a removed laptop keeps its limits until someone installs Vesper again');
+    assert.equal((await installAgain('alex')).out, '');
+    assert.ok(paired(), "a child can't free it");
+    assert.match((await installAgain()).out, /old pairing and limits were cleared/);
+    assert.equal(kid.json('sam', ['sync', 'status']).role, 'standalone');
+    assert.equal(kid.json('sam', ['kid', 'list']).children.length, 0);
+    kid.ctl('sam', ['setup', 'join', HUB_URL]);
+    await until('it can be claimed again', waiting);
+  }
   hub.ctl('pat', ['setup', 'lan', '--disable']);
   assert.equal(hub.json('pat', ['setup', 'status']).web_access.lan_enabled, false);
 });
@@ -1652,7 +1681,7 @@ test('turning on Home Wi-Fi opens the firewall to home networks only, and turnin
 // --- Moving the Hub -----------------------------------------------------------------------------
 
 test('a Hub moves to a new computer with one approval, and its laptop follows without pairing', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions cannot move' }, async () => {
-  for (const m of [hub, fresh]) m?.daemon.kill('SIGKILL');
+  for (const m of [hub, kid, fresh]) m?.daemon.kill('SIGKILL');
   const machine = async (...args) => { const m = new Machine(...args); movers.push(m); await m.start(); return m; };
   const old = await machine('old-hub', [['pat', 3000, true], ['alex', 3001], ['leo', 3002]], defaultBin, ['--headless']);
   // Number 3001 is somebody else here, and Leo has another number.

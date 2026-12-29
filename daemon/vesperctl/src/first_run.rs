@@ -6,13 +6,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use vesper_common::auth::uid_for_username;
-use vesper_common::protocol::{Request, Response, ResponseData};
+use vesper_common::protocol::{HubAnswer, Request, Response, ResponseData, SetupStatus};
 
 const SOMETHING_ELSE: &str = "To move your Hub to this computer, run: sudo vesperctl setup hub\nTo restore it from a backup, run: sudo vesperctl hub import <file>\nTo set up a second Hub, which a family doesn't need, run: vesperctl setup claim-owner";
 const CHILD: &str = "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes.";
 
 /// Returns `false` when there is nothing to ask: no Hub was found, or this computer is already set up.
 pub async fn start(socket: &Path) -> Result<bool, String> {
+    leave_hub_that_removed_us(socket).await;
     if !is_unused(socket).await {
         return Ok(false);
     }
@@ -32,6 +33,28 @@ pub async fn start(socket: &Path) -> Result<bool, String> {
         None => println!("\nNothing was changed. To choose later, run: vesperctl setup start"),
     }
     Ok(true)
+}
+
+/// Installing Vesper again on a computer that a parent removed frees it, so that it can be claimed again. Unless the
+/// Hub itself says that it was removed, the pairing stays: the Hub may be off, moving or restored from a backup.
+async fn leave_hub_that_removed_us(socket: &Path) {
+    let mut answer = None;
+    // Vesper has just started, and a sync takes up to 10 seconds to fail.
+    for _ in 0..30 {
+        answer = setup_status(socket).await.and_then(|s| s.hub_answer);
+        if answer != Some(HubAnswer::Waiting) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    match answer {
+        None | Some(HubAnswer::Accepted) => {}
+        Some(HubAnswer::Removed) => match send_request_local(socket, &Request::UnpairSpoke { keep_children: false }).await {
+            Ok(Response::Ok { .. }) => println!("A parent removed this computer from your Hub, so its old pairing and limits were cleared here."),
+            _ => println!("A parent removed this computer from your Hub. To set it up again, run: sudo vesperctl setup unpair"),
+        },
+        Some(HubAnswer::Waiting | HubAnswer::Failed) => println!("This computer is still paired, but your Hub didn't accept it just now. Its limits stay.\nIf you removed it from the Hub and want to set it up again, run: sudo vesperctl setup unpair"),
+    }
 }
 
 /// Signs this computer in to the family's Hub, where a parent has to allow it.
@@ -113,5 +136,12 @@ pub fn is_root() -> bool {
 
 /// No owner, no children, and not paired with a Hub.
 async fn is_unused(socket: &Path) -> bool {
-    matches!(send_request_local(socket, &Request::GetSetupStatus).await, Ok(Response::Ok { data: ResponseData::SetupStatus(s) }) if s.pair_code.as_ref().is_some_and(|p| p.eligible))
+    setup_status(socket).await.is_some_and(|s| s.pair_code.is_some_and(|p| p.eligible))
+}
+
+async fn setup_status(socket: &Path) -> Option<Box<SetupStatus>> {
+    match send_request_local(socket, &Request::GetSetupStatus).await {
+        Ok(Response::Ok { data: ResponseData::SetupStatus(s) }) => Some(s),
+        _ => None,
+    }
 }

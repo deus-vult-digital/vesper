@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use vesper_common::protocol::{
     AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
-    ChildWebSyncVisit, DeviceMaintStatus, DevicePlatform, Event, Grant, GrantKind, HubMovedTo, MaintJobStatus, RequestStatus,
+    ChildWebSyncVisit, DeviceMaintStatus, DevicePlatform, Event, Grant, GrantKind, HubAnswer, HubMovedTo, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
     SyncedRequestResolution, is_newer_semver, plain_version,
 };
@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::auth::uid_for_username;
@@ -1019,10 +1018,11 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
             let payload = build_spoke_heartbeat(&state);
             let trusted = state.trusted_hub(&hub_url);
+            let key = state.get_spoke_device_key();
             let synced = sync_with_hub(&state, &hub_url, trusted.as_ref(), &payload).await;
-            state.hub_answers.store(synced.is_ok(), Ordering::Relaxed);
             match synced {
                 Ok(mut resp) => {
+                    note_hub_answer(&state, key.as_deref(), HubAnswer::Accepted);
                     if let Some(key) = resp.device_sync_key.take().filter(|k| k.starts_with("vsk_"))
                         && (trusted.is_some() || hub_url.starts_with("https://"))
                     {
@@ -1056,8 +1056,11 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                     warn!("hub sync heartbeat failed (continuing offline enforcement): {e}");
                     // Or a parent took charge again on the computer it moved from. Without a higher term from there,
                     // `try_cutover_spoke_hub` stays with this one.
-                    let moved = where_hub_moved(&state, &hub_url, trusted.as_ref()).await.or_else(|| state.previous_hub_url());
-                    if let Some(new_hub_url) = moved.filter(|u| *u != hub_url) {
+                    let moved = where_hub_moved(&state, &hub_url, trusted.as_ref()).await;
+                    // On an unencrypted connection, anyone on the Wi-Fi could answer for the Hub.
+                    let removed = e.contains("returned error: 410") && moved.is_none() && (trusted.is_some() || hub_url.starts_with("https://"));
+                    note_hub_answer(&state, key.as_deref(), if removed { HubAnswer::Removed } else { HubAnswer::Failed });
+                    if let Some(new_hub_url) = moved.or_else(|| state.previous_hub_url()).filter(|u| *u != hub_url) {
                         try_cutover_spoke_hub(&state, &hub_url, &new_hub_url).await;
                     }
                 }
@@ -1072,6 +1075,14 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
         }
     });
+}
+
+/// Ignored when this laptop was unpaired or paired again meanwhile, because the answer was about its old key.
+fn note_hub_answer(state: &DaemonState, key: Option<&str>, answer: HubAnswer) {
+    let mut last = state.hub_answer.lock().expect("hub answer lock");
+    if state.effective_sync_role() == SyncRole::Spoke && state.get_spoke_device_key().as_deref() == key {
+        *last = answer;
+    }
 }
 
 /// Safely verifies that a Hub-advertised `redirect_hub_url` accepts our existing sync token
@@ -1354,6 +1365,22 @@ mod tests {
         assert_eq!(seen(&hub), before, "a removed laptop still synced");
         assert!(own_key().is_some(), "the laptop dropped its key after a refusal");
         assert!(hub.lock_store().active_device_key(&device).unwrap().is_none());
+
+        // Only its own Hub, in charge and over an encrypted connection, can say that a parent removed the laptop.
+        let answer = || *spoke.hub_answer.lock().unwrap();
+        assert_eq!(answer(), HubAnswer::Failed, "a refused key alone doesn't mean removed");
+        hub.lock_store().remove_sync_device(&device).unwrap();
+        until("the laptop knows it was removed", &|| answer() == HubAnswer::Removed).await;
+        assert_eq!(spoke.effective_sync_hub_url().as_deref(), Some(url.as_str()), "it stays paired until someone installs Vesper again");
+        let trusted = spoke.trusted_hub(&url).unwrap();
+        spoke.lock_store().delete_setting("sync_spoke_trusted_hub").unwrap();
+        until("an unencrypted answer doesn't count", &|| answer() == HubAnswer::Failed).await;
+        spoke.trust_hub(&trusted).unwrap();
+        until("the encrypted one does", &|| answer() == HubAnswer::Removed).await;
+        // A Hub restored from a backup made before the laptop was paired doesn't know the key.
+        hub.lock_store().restore_sqlite_snapshot(&backup).unwrap();
+        hub.lock_store().remove_sync_device(&device).unwrap();
+        until("a restored Hub can't tell", &|| answer() == HubAnswer::Failed).await;
     }
 
     /// A laptop with its own key could not move to a new Hub made from a backup older than the key.

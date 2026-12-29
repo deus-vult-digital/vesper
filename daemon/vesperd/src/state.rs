@@ -21,7 +21,7 @@ use vesper_common::policy::{
     fun_time_rule, grant_target_matches_app, schedule_for_weekday, window_end_utc,
 };
 use vesper_common::protocol::{
-    HubMove, SignedHubTerm,
+    HubAnswer, HubMove, SignedHubTerm,
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
@@ -282,8 +282,8 @@ pub struct DaemonState {
     pub session_active: fn(&str, u32) -> bool,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
-    /// Whether the last sync with the Hub worked. A laptop that has just started expects it to.
-    pub hub_answers: AtomicBool,
+    /// How the last sync with the Hub went.
+    pub hub_answer: Mutex<HubAnswer>,
     /// Whether phones could open the console over Tailscale at the last look, once a minute.
     pub on_tailscale: AtomicBool,
     /// Where logind marks the accounts whose programs may run while they aren't signed in.
@@ -435,7 +435,7 @@ impl DaemonState {
             pin_turns: Arc::default(),
             session_active,
             trays_running: Mutex::default(),
-            hub_answers: AtomicBool::new(true),
+            hub_answer: Mutex::new(HubAnswer::Waiting),
             on_tailscale: AtomicBool::new(false),
             linger_dir: PathBuf::from("/var/lib/systemd/linger"),
             account_name: username_for_uid,
@@ -1714,6 +1714,7 @@ impl DaemonState {
             reward_presets: self.get_reward_presets(),
             pair_code: self.is_unclaimed_for_pairing().then(|| self.get_pair_code_info(false)),
             sessions_error: self.sessions_error(),
+            hub_answer: (self.effective_sync_role() == SyncRole::Spoke).then(|| *self.hub_answer.lock().expect("hub answer lock")),
         }
     }
 
@@ -2735,7 +2736,8 @@ impl DaemonState {
         let moved_to = self.moved().map(|m| m.computer);
         let phone_can_approve = match self.effective_sync_role() {
             SyncRole::Hub | SyncRole::Standalone => self.stopped().is_none() && (self.tcp_web_binding().0 || self.on_tailscale.load(Ordering::Relaxed)),
-            SyncRole::Spoke => self.hub_answers.load(Ordering::Relaxed),
+            // A laptop that has just started expects the Hub to answer.
+            SyncRole::Spoke => matches!(*self.hub_answer.lock().expect("hub answer lock"), HubAnswer::Waiting | HubAnswer::Accepted),
         };
         let store = self.lock_store();
         let now_local = Local::now();
@@ -4020,6 +4022,7 @@ impl DaemonState {
             );
             cleared
         };
+        *self.hub_answer.lock().expect("hub answer lock") = HubAnswer::Waiting;
         *self.local_pair.lock().expect("local pair lock") = LocalPairSession::fresh();
         self.sync_web_policies();
         self.sync_remote_authorized_keys();

@@ -1724,6 +1724,21 @@ pub struct SetupStatus {
     pub pair_code: Option<SpokePairCodeInfo>,
     /// Why this computer can't tell which of its children are signed in. Without that, time limits may not work here.
     pub sessions_error: Option<String>,
+    /// On a child's computer that is paired with a Hub.
+    pub hub_answer: Option<HubAnswer>,
+}
+
+/// What a child's computer last heard from its Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubAnswer {
+    /// Nothing yet, since Vesper started or was paired.
+    Waiting,
+    Accepted,
+    /// No answer, or a refusal that can have other reasons than a parent removing this computer.
+    Failed,
+    /// A parent removed this computer. Only the Hub it is paired with can say so.
+    Removed,
 }
 
 /// A computer that wants to sign in as a parent, asking `POST /api/sign-in/start`.
