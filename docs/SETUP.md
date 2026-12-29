@@ -1,4 +1,6 @@
-# Vesper Setup & Hardening Guide
+# Vesper reference
+
+Every setting and command, and how they work. To set up Vesper at home, start with the [parent guide](GUIDE.md).
 
 ## 1. Install Vesper
 
@@ -48,11 +50,7 @@ vesperctl ping
 
 *(Or build and install the Arch package locally with `cd packaging && makepkg -si`.)*
 
-To uninstall a tarball/source install later (preserves `/etc/vesper` and `/var/lib/vesper`):
-
-```bash
-sudo ./packaging/install.sh --uninstall
-```
+To uninstall a tarball or source install, run `sudo ./packaging/install.sh --uninstall`. It keeps `/etc/vesper` and `/var/lib/vesper`. The [parent guide](GUIDE.md#remove) has the steps for every system.
 
 ## 2. Guardian Console Access (Local-First, Home Wi-Fi LAN, or Tailscale)
 

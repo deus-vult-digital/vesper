@@ -1,95 +1,50 @@
 # Vesper
 
-Self-hosted, tamper-resistant **family screen-time and device management** for systemd Linux desktops (with native [Omarchy](https://omarchy.org) integration) and **Android tablets** (Device Owner DPC, no Google Play or root required).
+Screen time for families who use Linux. Vesper sets bedtimes and limits games, apps and websites on your children's computers, and you manage it all from your phone or your own computer. It runs on a computer in your home, without an account or a subscription.
 
-Run the Hub on a **dedicated headless Linux server** with remote parent desktops and phones, or directly on a **parent PC**, and pool screen time, schedules, app rules, and web filters across every kid's Linux laptop and Android tablet. Published by **Deus Vult Digital** (`dev.deusvult.vesper`).
+![The parent page, with made-up children and devices](preview.png)
 
-![Vesper Guardian Console preview](preview.png)
+## What it does
 
-*Preview uses fictional household accounts and devices.*
+- **Free during the day, closed at night.** Leave the computer open until bedtime, or set a daily amount of time.
+- **Fun time.** Put games, apps and websites in one shared daily limit, with a longer one at weekends.
+- **Limits that add up.** Time counts across all of a child's computers.
+- **Asking for more.** Your child asks from their own screen, and you approve it on your phone.
+- **Hard to get around.** Children can't turn it off from a normal account, and limits stay on without internet.
 
-## Quick Start
+## Quick start
 
-### 1. Set up your Hub
-
-**Option A · Headless Server Hub + Remote Parent Desktop** *(recommended for multi-device homes)*:
-
-```bash
-# On any systemd Linux server (Debian, Ubuntu, Fedora, Arch, or VM)
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash -s -- --hub
-
-# On each parent Omarchy/Arch desktop (remote bar widget, vesper-console & vesperctl)
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
-```
-
-The Hub asks for a Parent PIN, then prints the address to open on your phone: over Tailscale if the server is signed in to it, otherwise over home Wi-Fi. The parent desktop finds the Hub and shows a code; click **Allow** in Vesper on your phone when both codes match. Moving an existing Hub? Press Enter when it finds the old one, then click **Move** in Vesper on the old one ([how it works](docs/SETUP.md#moving-your-hub-to-another-computer)).
-
-**Option B · Desktop Hub** *(single PC or parent-hosted desktop)*:
+**1. Install Vesper on your own computer.** It becomes the family's Hub, which keeps the rules.
 
 ```bash
-# Omarchy / Arch Linux (pacman auto-updates + Omarchy bar plugin)
+# Omarchy or Arch
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 
-# Fedora, Ubuntu, Debian, Bazzite, or any systemd Linux
+# Debian, Ubuntu, Fedora and other Linux systems with systemd
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 ```
 
-Launch **Vesper** (`Super + Space` or `vesper-console`), set a Parent PIN and click **Claim Ownership**, then enroll any local non-admin child account.
+**2. Open Vesper** from the app menu, click **Claim Ownership** and choose a parent PIN.
 
-### 2. Add kids' devices (Spokes)
+**3. Install it on your child's computer** with the same command. Then click **Claim** in Vesper on your own computer and type the code from your child's screen. Your child's account [must not be an administrator](docs/GUIDE.md#2-prepare-your-childs-account), and on Omarchy the first account always is.
 
-**Linux & Omarchy laptops:** Install with no flags or tokens:
+**4. Choose the limits** under **Rules**.
 
-```bash
-curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash   # or install-linux.sh on non-Arch
-```
+The [parent guide](docs/GUIDE.md) has every step, including using it from your phone, updating and removing it.
 
-The laptop auto-discovers your Hub over Tailscale or Home Wi-Fi. Click **Claim** in **Setup → 01 · Kid's Computers** and approve on the kid's screen (or enter the 6-digit code) to pool screen time, rules, and updates.
+## Which systems it runs on
 
-**Android tablets (Device Owner DPC, Android 10+):** Download `vesper-android-vX.Y.Z.apk` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) (no Play Store or root), temporarily remove accounts on the tablet, enable USB debugging, and run:
+| | Parents | Children |
+| --- | --- | --- |
+| **Omarchy** | Everything | Everything |
+| **Other Linux with systemd** | The parent page and commands | Limits work. Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
+| **Phone** | The parent page in the browser | Not available |
 
-```bash
-adb install -r vesper-android-vX.Y.Z.apk
-adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver
-```
+## More
 
-Open **Vesper** and tap **Scan Home Wi-Fi for Hub** (or paste **Tablet Pairing Text** from **Setup → 01 · Kid's Computers**). In **Rules**, search for **Web Browsers** and click **Block** to suspend all browsers at the OS level while keeping approved apps like Mattermost online, and set a **Private DNS** hostname in **Rules → 04** for Tailscale-safe DNS filtering. Tablets share pooled screen time, Lock Task Mode bedtime locks with offline Parent PIN unlock, and silent self-updates ([ADB, factory-reset QR & setup guide](docs/ANDROID_SPOKE.md)).
+- [Parent guide](docs/GUIDE.md): set up, use, update, back up and remove
+- [Reference](docs/SETUP.md): every setting and command, home servers, and how it works
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md)
 
-### 3. Phone access (optional)
-
-Enable **Tailscale Serve** or **Home Wi-Fi (LAN)** in **Setup → 03 · Access & Security**, then add the Guardian Console PWA to your phone's home screen for 1-tap approvals.
-
-## What Vesper Does
-
-- **Schedules & everyday controls**: Daily budgets or **Open Daytime** (bedtime only), per-day overrides, PAM login gates, **Pause All**, **Focus Mode**, **Time Bank**, and **No School Today**.
-- **Fun time**: Put games, apps and websites in one shared daily limit, with a longer amount on weekends, and leave the rest of the computer free to use.
-- **Apps, Steam & Android rules**: Block, allow, or cap Steam, Wine/Proton, Lutris, Heroic, Flatpak, desktop, and Android (`android:<pkg>`) apps plus `category:games` and `category:browsers`, with per-game unlock requests and cooldowns.
-- **Web filtering & Activity**: Keep your router DNS or set per-child `nftables` (Linux) and Tailscale-safe **Private DNS** (Android), enforce Website Rules and browser policies, and inspect the **All Children** 7-day Activity view with CSV export.
-- **Headless Hub, assist & updates**: Run headless and sign parents' computers in by comparing a code, move a Hub to another computer with one approval, assist kids over tamper-proof **Gliff** SSH screen viewing, and run remote updates without giving kids `sudo`.
-- **Omarchy Local AI sharing (`pi` & `omp`)**: Share local models from a parent Omarchy GPU host to kids' Omarchy laptops over Tailscale without giving kids SSH access, with per-child model allowlists, automatic `pi`/`omp` provisioning, and a 1-click bar launcher.
-- **Native Omarchy integration**: Quickshell `service`, `bar-widget`, and `overlay` (`dev.deusvult.vesper`) with live dark/light theme syncing across desktop and PWA.
-
-## Architecture
-
-- **`daemon/`**: Rust workspace with `vesper-core` (shared engine + UniFFI), `vesperd` (root daemon, `--headless` mode, `SO_PEERCRED` IPC, `nftables` + `/proc` enforcement), `vesperctl` (local/remote CLI), and `vesper-pam-check`.
-- **`android/`**: Kotlin & Compose Android Device Owner (DPC) tablet Spoke embedding `libvesper_core.so`.
-- **`web/`**: Embedded Guardian Console PWA (`127.0.0.1:8480` default, opt-in LAN, `/run/vesper/web.sock` for Tailscale Serve).
-- **Omarchy Plugin** (`manifest.json`, `*.qml`, `lib/Model.js`): Bar widget and overlays for local or remote Hubs.
-- **`packaging/` & `docs/`**: Omarchy, universal Linux, and source installers, Arch `PKGBUILD`, systemd units, and guides.
-
-## Build from Source & Docs
-
-```bash
-cargo build --release --locked --manifest-path daemon/Cargo.toml
-sudo ./packaging/install.sh          # pass --headless for a server Hub (or: cd packaging && makepkg -si)
-./tests/check.sh && node tests/ui-smoke.mjs
-```
-
-- [Setup, Hardening & CLI Reference](docs/SETUP.md): Full installation, headless Hub & migration, remote parent desktops, Open Daytime, Website Rules, PAM gates, Gliff assist, remote maintenance, Omarchy Local AI sharing, and CLI reference.
-- [Android Tablet Spoke (Device Owner DPC)](docs/ANDROID_SPOKE.md): ADB and factory-reset QR provisioning, browser blocking, Private DNS, decommissioning, and building the APK from source.
-- [Changelog](CHANGELOG.md): Release history through `v0.18.28`.
-- [Contributing](CONTRIBUTING.md) and [Security Policy](SECURITY.md): Development workflow and private vulnerability reporting.
-
-## License
-
-[MIT](LICENSE) — Copyright (c) 2026 Deus Vult Digital
+[MIT licence](LICENSE), Copyright (c) 2026 Deus Vult Digital

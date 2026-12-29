@@ -13,7 +13,7 @@ Thanks for your interest in contributing to **Vesper**! Contributions — bug re
 - Root Omarchy 4 Quattro shell plugin (`manifest.json`, `Service.qml`, `Panel.qml`, `Overlay.qml`, `lib/Model.js`, `i18n/en.json`)
 - `packaging/` — Distro-agnostic `install.sh`, Arch `PKGBUILD`, hardened `vesperd.service`, `vesper-console`, `.desktop` entry, and PAM snippet
 - `tests/` — Verification runner (`tests/check.sh`) and QML unit tests (`tests/tst_model.qml`)
-- `docs/` — Setup (`docs/SETUP.md`) and release (`docs/RELEASE.md`) guides
+- `docs/` — Parent guide (`docs/GUIDE.md`), reference (`docs/SETUP.md`) and release guide (`docs/RELEASE.md`)
 
 ## Development Prerequisites
 
