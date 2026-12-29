@@ -4,10 +4,23 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.27] — 2026-12-29
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, so that it shows the new time warning. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Vesper now warns you when a child can still become an administrator**, which would let them turn Vesper off. Look in the health check, `vesperctl doctor` or, for the Hub, Vesper Console.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop.
+
 ### Added
 - **A warning when a child can still become an administrator (`vesperd`, `vesperctl doctor`)**: an account outside `wheel`, `sudo` and `vesper-admin` can also get there through a sudo rule of its own or a group such as `docker`. The health check and `vesperctl doctor` now say so on any computer, and Vesper Console says so for the Hub. If the check fails, Vesper says it couldn't check. It changes no accounts.
 
 ### Fixed
+- **Warning before time runs out (`Service.qml`)**: on Omarchy, a child in a fullscreen game never saw the 5-minute warning. It now shows over fullscreen windows, and also while Do Not Disturb is on.
 - **Removing Vesper takes it out of the Omarchy bar (`packaging/vesper.install`)**: its entry and its plugin link used to stay in each person's settings. Your other bar settings and your own copy of the plugin stay.
 - **Main buttons in Vesper Console (`vesperd`)**: in themes such as Anduril Bluechip, the end of labels like "Approve +20m" was hard to read. They are now readable to the last letter.
 - **Time fields in Vesper Console (`web/app.css`)**: the clock that opens the time picker was almost invisible in dark themes.
