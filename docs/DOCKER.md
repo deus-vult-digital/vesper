@@ -23,7 +23,9 @@ sudo ufw allow from 192.168.0.0/16 to any port 8480 proto tcp
 sudo ufw allow from 192.168.0.0/16 to any port 8481 proto udp
 ```
 
-If another program uses port 8480, choose another port: `docker compose exec hub vesperctl setup lan --enable --port 8490`. Open that port in `ufw` instead.
+If the address opens something else, another program uses port 8480. Choose another port with `docker compose exec hub vesperctl setup lan --enable --port 8490`, and use that number in the address and in `ufw`.
+
+**Forgot the PIN?** Run `docker compose exec hub vesperctl pin set` in `~/vesper`.
 
 ## Update it
 

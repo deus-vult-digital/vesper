@@ -17,7 +17,7 @@ Screen time for families who use Linux. Vesper sets bedtimes and limits games, a
 **1. Install Vesper on your own computer.** It becomes the family's Hub, which keeps the rules.
 
 ```bash
-# Omarchy or Arch
+# Omarchy, Arch or CachyOS
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 
 # Debian, Ubuntu, Fedora and other Linux systems with systemd
@@ -37,7 +37,7 @@ The [parent guide](docs/GUIDE.md) has every step, including using it from your p
 | | Parents | Children |
 | --- | --- | --- |
 | **Omarchy** | Everything | Everything |
-| **Other Linux with systemd** | The parent page and commands | The daily limit and Lock worked on Debian 13. **On Ubuntu 24.04 they don't work yet.** Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
+| **Other Linux with systemd** | The parent page and commands | The daily limit, bedtime and Lock, tested on Ubuntu 24.04, Debian 13 and Fedora 45 with GNOME, and on CachyOS with KDE Plasma. Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
 | **Android tablet** | The parent page in the browser | Current releases don't have the tablet app yet. Leave a tablet that already has it on its version |
 | **Phone** | The parent page in the browser | Not available |
 

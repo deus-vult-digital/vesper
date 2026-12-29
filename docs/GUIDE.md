@@ -18,9 +18,9 @@ How to set up Vesper, use it, keep it up to date and remove it. You need no othe
 
 One computer is the **Hub**. It keeps the rules and shows the parent page. Every child's computer connects to it. A family needs one Hub, and it should be on most of the day. If it is off, children's computers keep their last rules, but you can't change them or answer requests.
 
-Vesper runs on Linux with systemd: Omarchy, Arch, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. For now, approving from your phone is still the best choice there. On other systems you give extra time from the parent page.
+Vesper runs on Linux with systemd: Omarchy, Arch, CachyOS, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. For now, approving from your phone is still the best choice there. On other systems you give extra time from the parent page.
 
-**On Ubuntu 24.04, the daily limit and Lock don't work yet**, in versions up to 0.18.29. A fix is being prepared. In our test, both worked on Debian 13. On any other system than Omarchy, set a short limit first and check that the screen locks.
+The daily limit, bedtime and Lock were tested on Ubuntu 24.04, Debian 13 and Fedora 45 with GNOME, and on CachyOS with KDE Plasma. On a system or desktop not named here, set a short limit first and check that the screen locks.
 
 Run the install commands from an administrator's account, in a terminal. Never run them from your child's account.
 
@@ -28,7 +28,7 @@ Run the install commands from an administrator's account, in a terminal. Never r
 
 Choose the computer, and run one command on it.
 
-**Your own Omarchy or Arch computer:**
+**Your own Omarchy, Arch or CachyOS computer:**
 
 ```bash
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
@@ -54,7 +54,7 @@ Choose the PIN in the terminal. The installer then prints the address to open on
 
 ## 2. Prepare your child's account
 
-Your child needs their own account on their computer, and it **must not be an administrator**. An administrator can turn Vesper off, and Vesper won't offer to manage that account.
+Your child needs their own account on their computer, and it **must not be an administrator**. An administrator can turn Vesper off.
 
 **If the computer has no account for your child yet**, add one:
 
@@ -67,7 +67,14 @@ sudo passwd alex
 
 1. Sign in as your child, open a terminal and add your own account. Choose a password your child doesn't know:
    ```bash
-   sudo useradd -m -s /bin/bash -G wheel sam    # on Debian and Ubuntu: -G sudo
+   sudo useradd -m -s /bin/bash -G wheel sam
+   ```
+   On Debian and Ubuntu, use this command instead:
+   ```bash
+   sudo useradd -m -s /bin/bash -G sudo sam
+   ```
+   Then run:
+   ```bash
    sudo passwd sam
    echo 'sam ALL=(ALL:ALL) ALL' > /tmp/10_sam
    sudo visudo -cf /tmp/10_sam
@@ -81,10 +88,12 @@ sudo passwd alex
    ```bash
    sudo passwd root
    ```
-4. Take away your child's rights. It is fine if the second command says alex isn't a member or the group doesn't exist:
+4. Take your child out of these groups. It is fine if one of the `gpasswd` commands says that alex isn't a member or the group doesn't exist:
    ```bash
-   sudo gpasswd -d alex wheel    # on Debian and Ubuntu: sudo
+   sudo gpasswd -d alex wheel
+   sudo gpasswd -d alex sudo
    sudo gpasswd -d alex docker
+   sudo gpasswd -d alex input
    sudo grep -rl '^alex ' /etc/sudoers.d
    ```
    If the last command prints a file, such as `/etc/sudoers.d/10_alex`, move it away with `sudo mv /etc/sudoers.d/10_alex /root/`.
@@ -93,8 +102,26 @@ sudo passwd alex
    ```bash
    sudo -l -U alex
    ```
+   On Omarchy it may list these lines instead, which are fine: `(ALL) !/usr/bin/asdcontrol` only forbids a command, and a line whose only command starts with `/usr/bin/omarchy-theme-set-` only changes colours.
 
-If `sudo` ever stops working, sign in as yourself, run `su -` and type the root password from step 3.
+   On older Omarchy it may instead show `(ALL) NOPASSWD: /usr/bin/asdcontrol`, without the `!`. That only lets your child set an Apple monitor's brightness, but Vesper still reports it. Remove it and run the check again:
+   ```bash
+   sudo rm -f /etc/sudoers.d/asdcontrol /etc/sudoers.d/omarchy-asdcontrol
+   ```
+   If a comma or another path follows in one of these lines, or any other command is listed, your child still has administrator rights.
+
+   Then run this. `input` **must not be in the list**. If it is, repeat steps 4 and 5:
+   ```bash
+   id alex
+   ```
+7. When the check is clean, change both passwords once more. Restart with `sudo reboot`, press Ctrl+Alt+F3 straight away and sign in there as `sam`. Then choose new passwords for yourself and for `root` that your child doesn't know:
+   ```bash
+   passwd
+   sudo passwd root
+   ```
+   Keep the new `root` password somewhere safe. It replaces the one from step 3.
+
+If `sudo` ever stops working, sign in as yourself, run `su -` and type the root password from step 7.
 
 **On Omarchy, also delete the old snapshots.** Older snapshots still give your child administrator rights, and anyone can start one from the boot menu. When everything above works, list them and delete every one made before you restarted in step 5, also those from earlier the same day. **This can't be undone.** Replace `1-5` with the first and last of those numbers:
 
@@ -109,8 +136,10 @@ Then restart once more and check that the boot menu no longer offers the old one
 
 1. In Vesper, open **Setup → 01 · Kid's Computers**. If it shows **Turn On Home Wi-Fi**, click it. You don't need this if both computers use Tailscale.
 2. On your child's computer, run the same command as in step 1 for a parent's own computer, from your administrator account. If it asks what the computer is, choose **A child's computer**.
-3. The computer soon appears in Vesper. Click **Claim**, and check that your child's account is ticked.
-4. A 6-digit code appears on your child's screen. Type it in Vesper and click **Confirm & Pair**, or click **Accept & Connect** on your child's screen. If no code appears, run `sudo vesperctl setup pair-code` there.
+3. The computer soon appears in Vesper. Click **Claim**. Leave only your child's account ticked, never your own.
+4. A 6-digit code appears on your child's screen. Type it in Vesper and click **Confirm & Pair**, or click **Accept & Connect** on your child's screen. The code appears by itself only on Omarchy. On other systems, run `sudo vesperctl setup pair-code` there to see it.
+
+**Limits start right away:** 2 hours on weekdays until 8 pm, and 4 hours at weekends until 9 pm. Change them in step 4.
 
 If your child uses the Hub computer itself, skip this step. Open **Setup → 02 · Household Accounts** and click **+ 1-Click Enroll** next to their name.
 
@@ -122,16 +151,16 @@ If Vesper says that your child can still become an administrator, go back to [st
 
 Open **Rules** and choose your child.
 
-**Bedtime.** Under **02 · Daily Schedule & Bedtime**, click **Open Daytime (Bedtime Only)** to leave the computer free during the day and lock it at night. Change the hours if you like, then click **Save Schedule**. To limit the total time instead, type a number of minutes per day.
+**Bedtime.** Under **02 · Daily Schedule & Bedtime**, click **Open Daytime (Bedtime Only)** to leave the computer free during the day and lock it at night. Change the hours if you like, then click **Save Schedule**. To limit the total time instead, untick **Unlimited general daytime**, type the minutes per day and click **Save Schedule**.
 
-**Games, apps and websites.** Under **01 · Games, Apps & Websites**, type a name such as `Minecraft` or `youtube.com`, then click one of these:
+**Games, apps and websites.** Under **01 · Games, Apps & Websites**, type a name such as `Minecraft` or `youtube.com`, then click one of these. If a game you installed is missing, click **Look again**.
 
 | Button | What it does |
 | --- | --- |
 | **Fun time** | Everything you put in Fun time shares one daily limit, with separate amounts for weekdays and weekends |
 | **30m** or **1h** | A daily limit for this one thing |
 | **Block** | Never allowed, until you say otherwise |
-| **Allow** | Always allowed, even if its group is limited |
+| **Allow** | For games and apps: always allowed, even if its group is limited |
 
 Search for **All Games**, **Web Browsers** or **Video sites** to limit a whole group. Click **All kids** at the top to set a limit for everyone.
 
@@ -139,13 +168,13 @@ A website counts while it is the open page. Firefox applies a new website limit 
 
 ## 5. Use Vesper on your phone or another computer
 
-**At home:** open **Setup → 03 · Access & Security** and click **Enable LAN**. Open the address it shows on your phone and sign in with the PIN.
+**At home:** open **Setup → 03 · Access & Security**. If it shows **Enable LAN**, click it. **Disable LAN** means it is already on. Open the address it shows on your phone and sign in with the PIN.
 
 **Everywhere:** install [Tailscale](https://tailscale.com/download) on the Hub and on your phone, and sign both in with your own account. Then click **Enable Tailscale** in the same place. Tailscale also encrypts the connection, and you need it for alerts on your phone. Never sign a child's device in with your Tailscale account, because that account opens the parent page.
 
 To keep Vesper on your phone's home screen, open the address in the browser and choose **Add to Home Screen** from its menu. Over Tailscale, turn on alerts under **Setup → 06 · Alerts**.
 
-**On another parent's Omarchy or Arch computer:**
+**On another parent's Omarchy, Arch or CachyOS computer:**
 
 ```bash
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
@@ -166,7 +195,7 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 | Block games during homework | **Focus** on their card |
 | See what they used | **Activity** |
 
-A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends.
+A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends. With **Open Daytime**, extra time moves bedtime later. To allow one game or app now, use **App Time…**.
 
 On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now.
 
@@ -198,7 +227,7 @@ It asks for a passphrase. Without the passphrase, the file can't be opened. See 
 
 Removing Vesper takes away its limits, browser settings, firewall rules and sign-in checks. Restart open browsers afterwards.
 
-**On Omarchy and Arch:**
+**On Omarchy, Arch and CachyOS:**
 
 ```bash
 sudo pacman -R vesper
@@ -231,7 +260,6 @@ On a parent's computer, run `vesperctl logout` before you remove Vesper.
 
 ## If something doesn't work
 
-- **The child's computer doesn't appear.** Check that both computers are on the same Wi-Fi or Tailscale network, and that **Home Wi-Fi** is on. Then click **Scan** in **Setup → 01 · Kid's Computers**.
-- **Your child isn't listed when you click Claim.** Their account is an administrator. See [step 2](#2-prepare-your-childs-account).
+- **The child's computer doesn't appear.** Check that both computers are on the same Wi-Fi or Tailscale network, and that **Home Wi-Fi** is on. Then click **Scan** in **Setup → 01 · Kid's Computers**. If you removed that computer from Vesper before, first run `sudo vesperctl setup unpair` on it.
 - **The phone can't open the page.** At home, use the address shown in **Setup → 03 · Access & Security**. If that page says the firewall keeps devices out, click **Let Home Wi-Fi In**. On Fedora, open port 8480 in the firewall yourself.
 - **Anything else.** Run `vesperctl doctor` on that computer. It says what is wrong. Then [open an issue](https://github.com/deus-vult-digital/vesper/issues). Leave out names, addresses and keys.

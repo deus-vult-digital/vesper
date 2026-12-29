@@ -377,7 +377,7 @@ vesperctl hub export vesper-hub.vesper
 
 On another computer it also asks for the Parent PIN, and so does `hub import` when that Hub already has an owner. Without a PIN, both work only on the Hub itself, or for its owner over Tailscale.
 
-1. **Restore it** on the new computer. Install Vesper as above and press **Enter** at the PIN question. It finds no Hub and stops. Then run:
+1. **Restore it** on the new computer. Install Vesper as above. If it asks for a PIN, press **Enter**: it finds no Hub and stops. Then run this in the folder with the backup file:
    ```bash
    sudo vesperctl hub import vesper-hub.vesper
    ```
