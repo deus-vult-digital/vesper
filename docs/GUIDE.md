@@ -18,7 +18,9 @@ How to set up Vesper, use it, keep it up to date and remove it. You need no othe
 
 One computer is the **Hub**. It keeps the rules and shows the parent page. Every child's computer connects to it. A family needs one Hub, and it should be on most of the day. If it is off, children's computers keep their last rules, but you can't change them or answer requests.
 
-Vesper runs on Linux with systemd: Omarchy, Arch, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. For now, approving from your phone is still the best choice there. On other systems the limits work the same, but you give extra time from the parent page.
+Vesper runs on Linux with systemd: Omarchy, Arch, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. For now, approving from your phone is still the best choice there. On other systems you give extra time from the parent page.
+
+**On Ubuntu 24.04, the daily limit and Lock don't work yet**, in versions up to 0.18.29. A fix is being prepared. In our test, both worked on Debian 13. On any other system than Omarchy, set a short limit first and check that the screen locks.
 
 Run the install commands from an administrator's account, in a terminal. Never run them from your child's account.
 

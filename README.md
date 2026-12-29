@@ -37,7 +37,7 @@ The [parent guide](docs/GUIDE.md) has every step, including using it from your p
 | | Parents | Children |
 | --- | --- | --- |
 | **Omarchy** | Everything | Everything |
-| **Other Linux with systemd** | The parent page and commands | Limits work. Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
+| **Other Linux with systemd** | The parent page and commands | The daily limit and Lock worked on Debian 13. **On Ubuntu 24.04 they don't work yet.** Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
 | **Android tablet** | The parent page in the browser | Current releases don't have the tablet app yet. Leave a tablet that already has it on its version |
 | **Phone** | The parent page in the browser | Not available |
 
