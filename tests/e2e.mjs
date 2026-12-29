@@ -1266,64 +1266,6 @@ test('a headless install or update makes the folder for remote screen keys befor
   assert.equal(fs.readFileSync(path.join(kid.dir, 'lib/keys-at-start'), 'utf8'), 'root 755\n');
 });
 
-test('uninstalling Vesper removes the login gate, its firewall rules and keys, and stops at an old gate it cannot remove', () => {
-  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
-  const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
-  const original = fs.readFileSync(pam, 'utf8');
-  fs.writeFileSync(pam, original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check\naccount'));
-  const vesperctl = path.join(kid.dir, 'bin/vesperctl');
-  fs.renameSync(vesperctl, `${vesperctl}.off`);
-  assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
-  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
-  fs.renameSync(`${vesperctl}.off`, vesperctl);
-  const rule = (port, comment) => `### tuple ### allow tcp ${port} 0.0.0.0/0 any 10.0.0.0/8 in comment=${Buffer.from(comment).toString('hex')}`;
-  const rules = addFirewall(kid, [rule(9000, 'Mine'), rule(8480, 'Vesper Home Wi-Fi'), rule(822, 'Vesper Screen Assist')]);
-  const keys = path.join(kid.dir, 'etc/vesper/authorized_keys');
-  fs.mkdirSync(keys, { recursive: true });
-  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
-  const [installed, downloaded] = ['bin/vesperd', 'lib/src/bin/vesperd'].map((p) => path.join(kid.dir, p));
-  const cleansUp = (how) => {
-    const r = uninstall();
-    assert.equal(r.code, 0, r.err);
-    if (process.env.VESPER_KID_BIN) return;
-    assert.deepEqual(rules(), [rule(9000, 'Mine')], `only its own firewall rules go ${how}`);
-    assert.deepEqual(fs.readdirSync(keys), [], `and parents' keys ${how}`);
-  };
-  fs.renameSync(downloaded, `${downloaded}.off`);
-  cleansUp('with only the installed vesperd');
-  fs.renameSync(`${downloaded}.off`, downloaded);
-  fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
-  addFirewall(kid, [rule(9000, 'Mine'), rule(822, 'Vesper Screen Assist')]);
-  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
-  cleansUp('when the installed vesperd is too old to know how');
-  assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
-  assert.equal(fs.readFileSync(pam, 'utf8'), original);
-  for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
-
-  // Without a vesperd that works, both scripts still take out the browser limits, and only those.
-  fs.rmSync(downloaded);
-  const limits = ['brave', 'chromium', 'opt/chrome', 'vivaldi'].map((b) => path.join(kid.dir, 'etc', b, 'policies/managed/vesper.json'));
-  const firefox = path.join(kid.dir, 'etc/firefox/policies/policies.json');
-  const [ours, theirs] = [{ policies: {}, vesper: {} }, { policies: { DisablePocket: true } }].map((p) => JSON.stringify(p, null, 2));
-  for (const f of [...limits, firefox]) fs.mkdirSync(path.dirname(f), { recursive: true });
-  const removals = { 'install.sh': () => {
-    fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
-    return uninstall();
-  }, 'vesper.install': () => kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']) };
-  for (const [script, remove] of Object.entries(removals)) {
-    for (const [now, kept, after] of [[ours, theirs, theirs], [ours, null, null], [theirs, null, theirs]]) {
-      for (const f of limits) fs.writeFileSync(f, '{}');
-      fs.writeFileSync(firefox, now);
-      if (kept) fs.writeFileSync(`${firefox}.before-vesper`, kept);
-      const r = remove();
-      assert.equal(r.code, 0, r.err);
-      assert.deepEqual(limits.filter((f) => fs.existsSync(f)), [], script);
-      assert.equal(fs.existsSync(firefox) ? fs.readFileSync(firefox, 'utf8') : null, after, script);
-      assert.ok(!fs.existsSync(`${firefox}.before-vesper`), script);
-    }
-  }
-});
-
 // Types a secret and one key at a prompt on a real terminal. Prints whether the secret was visible, and whether typing is afterwards.
 const TYPE_SECRET = `
 import os, pty, signal, sys, termios, time
@@ -1387,6 +1329,64 @@ case "$*" in
   *) exit 1 ;;
 esac
 `;
+
+test('uninstalling Vesper removes the login gate, its firewall rules and keys, and stops at an old gate it cannot remove', () => {
+  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
+  const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
+  const original = fs.readFileSync(pam, 'utf8');
+  fs.writeFileSync(pam, original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check\naccount'));
+  const vesperctl = path.join(kid.dir, 'bin/vesperctl');
+  fs.renameSync(vesperctl, `${vesperctl}.off`);
+  assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
+  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
+  fs.renameSync(`${vesperctl}.off`, vesperctl);
+  const rule = (port, comment) => `### tuple ### allow tcp ${port} 0.0.0.0/0 any 10.0.0.0/8 in comment=${Buffer.from(comment).toString('hex')}`;
+  const rules = addFirewall(kid, [rule(9000, 'Mine'), rule(8480, 'Vesper Home Wi-Fi'), rule(822, 'Vesper Screen Assist')]);
+  const keys = path.join(kid.dir, 'etc/vesper/authorized_keys');
+  fs.mkdirSync(keys, { recursive: true });
+  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
+  const [installed, downloaded] = ['bin/vesperd', 'lib/src/bin/vesperd'].map((p) => path.join(kid.dir, p));
+  const cleansUp = (how) => {
+    const r = uninstall();
+    assert.equal(r.code, 0, r.err);
+    if (process.env.VESPER_KID_BIN) return;
+    assert.deepEqual(rules(), [rule(9000, 'Mine')], `only its own firewall rules go ${how}`);
+    assert.deepEqual(fs.readdirSync(keys), [], `and parents' keys ${how}`);
+  };
+  fs.renameSync(downloaded, `${downloaded}.off`);
+  cleansUp('with only the installed vesperd');
+  fs.renameSync(`${downloaded}.off`, downloaded);
+  fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+  addFirewall(kid, [rule(9000, 'Mine'), rule(822, 'Vesper Screen Assist')]);
+  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
+  cleansUp('when the installed vesperd is too old to know how');
+  assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
+  assert.equal(fs.readFileSync(pam, 'utf8'), original);
+  for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+
+  // Without a vesperd that works, both scripts still take out the browser limits, and only those.
+  fs.rmSync(downloaded);
+  const limits = ['brave', 'chromium', 'opt/chrome', 'vivaldi'].map((b) => path.join(kid.dir, 'etc', b, 'policies/managed/vesper.json'));
+  const firefox = path.join(kid.dir, 'etc/firefox/policies/policies.json');
+  const [ours, theirs] = [{ policies: {}, vesper: {} }, { policies: { DisablePocket: true } }].map((p) => JSON.stringify(p, null, 2));
+  for (const f of [...limits, firefox]) fs.mkdirSync(path.dirname(f), { recursive: true });
+  const removals = { 'install.sh': () => {
+    fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    return uninstall();
+  }, 'vesper.install': () => kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']) };
+  for (const [script, remove] of Object.entries(removals)) {
+    for (const [now, kept, after] of [[ours, theirs, theirs], [ours, null, null], [theirs, null, theirs]]) {
+      for (const f of limits) fs.writeFileSync(f, '{}');
+      fs.writeFileSync(firefox, now);
+      if (kept) fs.writeFileSync(`${firefox}.before-vesper`, kept);
+      const r = remove();
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(limits.filter((f) => fs.existsSync(f)), [], script);
+      assert.equal(fs.existsSync(firefox) ? fs.readFileSync(firefox, 'utf8') : null, after, script);
+      assert.ok(!fs.existsSync(`${firefox}.before-vesper`), script);
+    }
+  }
+});
 
 test('a new Hub asks only for a PIN, prints the address to open, and is set up once', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no setup command' }, async () => {
   hub.refused('root', ['setup', 'hub', '--owner', 'robin@example.com'], /already belongs to/);
