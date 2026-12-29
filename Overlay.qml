@@ -74,7 +74,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; asking = false; deskWatch.running = held; if (!held) dropRule() }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; asking = false; untold = false; deskWatch.running = held; if (!held) dropRule() }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -102,6 +102,7 @@ Item {
     var was = desk
     desk = now
     if (now.ruleIsNew) asking = true
+    if (severalMonitors && was && !was.active && now.active) untold = !typedHere
     if (!now.active || severalMonitors) { proven = false; helping = false }
     else if (slept || now.ruleIsNew || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
@@ -162,6 +163,9 @@ Item {
   property bool typedHere: false   // the form has the keyboard
   property bool asking: false      // the claim is dropped
   property int askFrames: 2        // drawn since asking changed; the first may have been begun before
+  // After a console switch the form has the keyboard, but on several monitors nothing tells it so. Asking goes on
+  // quietly, because the form wouldn't hear of another window taking the keyboard either.
+  property bool untold: false
   onAskingChanged: { askFrames = 0; overlayRoot.Window.window?.update() }
   function askDrawn() {
     if (askFrames >= 2) return
@@ -171,9 +175,10 @@ Item {
   }
   Timer {
     objectName: "askTimer"
-    interval: root.asking ? 5000 : 200   // without frames, as while the screen is off, the claim isn't dropped for long
+    // Without frames, as while the screen is off, the claim isn't dropped for long, and asking starts over.
+    interval: root.asking || root.askFrames < 2 ? 5000 : root.untold ? 1000 : 200
     repeat: true
-    running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.askFrames >= 2 && root.desk.keyboards && !root.typedHere))
+    running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
     onTriggered: root.asking = !root.asking
   }
 
@@ -434,6 +439,8 @@ Item {
       readonly property bool active: Window.active
       onActiveChanged: {
         root.typedHere = active
+        if (active) root.untold = false
+        else if (root.held) pinInput.text = ""   // the rest of the PIN went elsewhere, so it starts over
         root.keyboardChanged(active)
         // When the desktop leaves the screen, Qt takes the focus from the form and never gives it back. The keys still
         // arrive after the return, so the form keeps its focus.
@@ -763,7 +770,7 @@ Item {
 
             Txt {
               objectName: "keyboardBusy"
-              visible: root.held && root.desk !== null && root.desk.keyboards && !root.typedHere && pinInput.text === ""
+              visible: root.held && root.desk !== null && root.desk.keyboards && !root.typedHere && !root.untold
               width: parent.width
               text: strings.t("pin.keyboardBusy")
               wrapMode: Text.WordWrap

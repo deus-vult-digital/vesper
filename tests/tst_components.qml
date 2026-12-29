@@ -1262,7 +1262,7 @@ Item {
         draw(WlrKeyboardFocus.OnDemand)
         compare(claim(), WlrKeyboardFocus.Exclusive, "until it is back")
         overlay.askFrames = 0
-        compare(timer.running, false, "Hyprland hasn't heard of it yet")
+        compare(timer.interval, 5000, "Hyprland hasn't heard of it yet")
         overlay.askDrawn(); overlay.askDrawn()
       }
       overlay.typedHere = true
@@ -1286,6 +1286,21 @@ Item {
         overlay.deskSeen(Object.assign({}, now, away))
         compare(timer.running, false)
       }
+      overlay.destroy()
+    }
+
+    // After a console switch on several monitors the form has the keyboard, but Qt never says so.
+    function test_the_lock_screen_does_not_call_the_keyboard_busy_after_a_console_switch() {
+      var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "askTimer"), busy = findChild(overlay, "keyboardBusy")
+      var now = desk({ real: 2 })
+      overlay.typedHere = true
+      overlay.deskSeen(now)
+      overlay.typedHere = false
+      overlay.askFrames = 2
+      compare(busy.visible, true, "another window took it")
+      overlay.deskSeen(Object.assign({}, now, { active: false }))
+      overlay.deskSeen(now)
+      compare([busy.visible, timer.running], [false, true], "it still asks, in case another window has it")
       overlay.destroy()
     }
 
