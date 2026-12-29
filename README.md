@@ -43,7 +43,7 @@ The [parent guide](docs/GUIDE.md) has every step, including using it from your p
 ## More
 
 - [Parent guide](docs/GUIDE.md): set up, use, update, back up and remove
-- [The Hub in Docker](docs/DOCKER.md): for a home server that already runs Docker
+- [The Hub in Docker](docs/DOCKER.md): for a home server that already runs Docker. It works at home only
 - [Reference](docs/SETUP.md): every setting and command, home servers, and how it works
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md)
