@@ -4,6 +4,20 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.28] — 2026-12-29
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, unless it already ran v0.18.27. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**On Debian, Ubuntu, Fedora and other Linux systems, Vesper now installs only what our key signed**, as Arch and Omarchy already did.
+
+**You can now run the Hub in Docker** on a Linux server at home. The steps are at the top of [`compose.yaml`](https://github.com/deus-vult-digital/vesper/blob/v0.18.28/packaging/docker/compose.yaml). Children's computers still need the normal install.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the Hub in Docker on a real home server, and signed updates on ARM computers. Both were tested in containers or virtual machines, signed updates on x86_64 only.
+
 ### Added
 - **Run the Hub in Docker (`packaging/docker/`)**: on a Linux server at home that already has Docker, you can now start the Hub from one `compose.yaml` file. Your data stays when you restart or update it. Children's computers and tablets still need the normal install. This Hub works at home only: to reach it from elsewhere through Tailscale, use the normal Hub install. **Update Now** and automatic updates can't update it, so **Setup → 04 · System Maintenance** shows the command to run on the server. They still update your children's laptops.
 
