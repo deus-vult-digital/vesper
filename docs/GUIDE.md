@@ -48,6 +48,8 @@ curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packa
 
 Choose the PIN in the terminal. The installer then prints the address to open on your phone or computer.
 
+**A home server that already runs Docker:** see [the Hub in Docker](DOCKER.md). It works at home only.
+
 ## 2. Prepare your child's account
 
 Your child needs their own account on their computer, and it **must not be an administrator**. An administrator can turn Vesper off, and Vesper won't offer to manage that account.
