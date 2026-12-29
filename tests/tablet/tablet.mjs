@@ -31,6 +31,7 @@ async function until(what, fn, timeoutMs = 60000) {
     await sleep(1000);
   }
   shot(`failed-${what.replace(/\W+/g, '-')}`);
+  fs.writeFileSync(path.join(OUT, `${String(shots).padStart(2, '0')}-activities.txt`), sh('dumpsys activity activities'));
   assert.fail(`Timed out waiting for ${what}; last: ${last instanceof Error ? last.message : JSON.stringify(last)}; on screen: ${texts().join(' | ')}`);
 }
 
@@ -83,7 +84,12 @@ async function pin(button) {
 // --- The Hub ------------------------------------------------------------------------------------
 
 const bin = path.join(root, 'daemon/target/debug');
-let hub, cookie;
+let hub, cookie, log;
+/** Keeps Android's log from the start. A restart ends it, so it is started again after one. */
+function followLog() {
+  log?.kill();
+  log = spawn('adb', ['logcat', '-b', 'main,system,crash'], { stdio: ['ignore', fs.openSync(path.join(OUT, 'logcat.txt'), 'a'), 'ignore'] });
+}
 function ctl(...args) {
   const input = args.at(-1)?.input;
   if (input) args.pop();
@@ -114,13 +120,14 @@ before(async () => {
   await until('sign-in', () => web('POST', '/api/auth/login', { pin: PIN }));
 });
 after(() => {
-  try { fs.writeFileSync(path.join(OUT, 'logcat.txt'), adb('logcat', '-d')); } catch { /* the tablet is gone */ }
+  log?.kill();
   spawnSync('sudo', ['pkill', '-x', 'vesperd']);
 });
 
 // --- Setting it up by cable, as the guide says -----------------------------------------------------
 
 test('the guide\'s commands give Vesper control of the tablet', async () => {
+  followLog();
   adb('install', '-r', APK);
   assert.match(adb('shell', 'dpm', 'set-device-owner', `${APP}/.dpc.VesperAdminReceiver`), /Success/);
   adb('shell', 'appops', 'set', APP, 'GET_USAGE_STATS', 'allow');
@@ -177,6 +184,7 @@ test('a blocked app closes, and opens again', async () => {
   await sleep(3000);
   assert.doesNotMatch(front(), new RegExp(clock));
   shot('blocked-app');
+  sh('input keyevent BACK'); // closes Android's own notice
   await clearRules();
   await until('the app to be free', () => !suspended(clock));
 });
@@ -202,7 +210,7 @@ test('an app with a time limit is counted, and stays closed while Vesper can\'t 
 test('blocked browsers close, and a web link shows why', async () => {
   await web('POST', '/api/kids/alex/apps', { label: 'Web Browsers', match_type: 'category', match_value: 'browsers', action: 'block' });
   await until('a browser to be blocked', () => /suspended=true/.test(sh('for p in com.android.chrome org.chromium.webview_shell; do dumpsys package $p; done')));
-  sh('am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d https://example.com');
+  console.log(sh('am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d https://example.com 2>&1'));
   await until('the notice', () => front().includes('BrowserBlockedActivity'));
   shot('blocked-browser');
   await clearRules();
@@ -262,11 +270,13 @@ test('after a restart the lock comes back by itself, also without the Hub', asyn
     adb('reboot');
     await sleep(5000);
     await booted();
+    followLog();
     sh('input keyevent WAKEUP; wm dismiss-keyguard');
     await until('the locked screen', () => /LockScreenActivity/.test(front()) && held() === 'LOCKED', 120000);
     shot('locked-after-restart');
   } finally {
     spawnSync('sudo', ['pkill', '-CONT', '-x', 'vesperd']);
+    spawnSync('sudo', ['kill', '-CONT', String(hub.pid)]); // sudo stops together with its command
   }
   ctl('unlock', 'alex');
   await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
