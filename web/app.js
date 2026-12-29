@@ -3565,7 +3565,7 @@
     const tokenLabelInput = el("input", { type: "text", placeholder: "e.g. Parent Laptop", maxlength: "64" });
     const hubConnectUrl = (ts.serve_active && pwaUrl) ? pwaUrl : (webAccess.lan_urls?.[0] || "https://<hub-host>.ts.net:8443");
     const accessNeedsAttention = !owner || !setup.pin_configured || (!ts.serve_active && !webAccess.lan_enabled);
-    out.push(collapsibleCard("access", "03 · Access & Security", "Owner · PIN · Home Wi-Fi · Tailscale · Parents' Computers",
+    out.push(collapsibleCard("access", "03 · Access & Security", "PIN · Wi-Fi · Tailscale · Parents' Computers",
       owner ? `${owner.display_name} (@${owner.username})` : "Unclaimed Household",
       el("div", { class: "btn-row gap-6" },
         makePill(setup.pin_configured ? "ok" : "warn", setup.pin_configured ? "PIN Set" : "No PIN"),

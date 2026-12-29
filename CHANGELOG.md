@@ -9,6 +9,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Fixed
 - **Removing Vesper takes it out of the Omarchy bar (`packaging/vesper.install`)**: its entry and its plugin link used to stay in each person's settings. Your other bar settings and your own copy of the plugin stay.
+- **Main buttons in Vesper Console (`vesperd`)**: in themes such as Anduril Bluechip, the end of labels like "Approve +20m" was hard to read. They are now readable to the last letter.
+- **Time fields in Vesper Console (`web/app.css`)**: the clock that opens the time picker was almost invisible in dark themes.
+- **Setup headings in Vesper Console (`web/app.css`)**: the arrow of Access & Security sat in the middle of the card, and on a phone a label stuck out of System Maintenance.
 
 ## [0.18.26] — 2026-12-29
 
