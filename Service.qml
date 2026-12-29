@@ -507,7 +507,7 @@ Item {
       refresh()
     } else if (answer.error !== "") {
       reportPin(false, answer.error)
-      if (!answer.again) pinBox = "waited"
+      if (!answer.again) pinBox = "failed"
     } else {
       pinBoxDigits = answer.digits
       pinBox = answer.state

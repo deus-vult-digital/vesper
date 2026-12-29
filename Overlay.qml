@@ -280,7 +280,7 @@ Item {
     if (!pinWanted) return
     if (pinBox === "reading") pinRefusals = 0
     else if (pinBox === "unavailable") pinRefusals += 1
-    else if (pinBox === "waited") pinWaits = true
+    else if (pinBox === "failed" || (pinBox === "waited" && !held)) pinWaits = true
     else if (pinBox === "escape") {
       if (enforced) showPinForm = false
       else dismiss()
@@ -292,12 +292,13 @@ Item {
     }
   }
 
-  // Something else may have the keyboard for a moment, as after a console switch.
+  // Something else may have the keyboard for a moment, as after a console switch. vesperd gives it back after a while
+  // without a key, and on a lock screen it takes it again: a key could go to a menu instead of opening the box.
   Timer {
     objectName: "pinRetry"
     interval: 4000
     repeat: true
-    running: root.pinWanted && root.pinBox === "unavailable"
+    running: root.pinWanted && (root.pinBox === "unavailable" || root.pinBox === "waited")
     onTriggered: root.famService.openPinBox(root.selectedMinutes, root.appKey)
     Component.onDestruction: if (root.pinWanted) root.famService.closePinBox()
   }

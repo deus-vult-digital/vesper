@@ -1428,15 +1428,14 @@ Item {
       var note = itemsWhere(overlay, item => item.placeholderText === "request.notePlaceholder")[0]
       var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
       var told = entry => proc.stdout.read(JSON.stringify({ type: "ok", data: { kind: "pin_entry", payload: entry } }))
+      var ends = () => { proc.stdout.read(JSON.stringify({ type: "error", code: "pin_not_configured", message: "No PIN yet." })); proc.running = false; proc.exited(0, 0) }
       var lockWindow = createTemporaryQmlObject("import QtQuick; FocusScope {}", harness)
       overlay.parent = lockWindow
       overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
       shown("pin.openInstead").clicked()
       box.forceActiveFocus()
       wait(0)
-      told({ state: "waited", digits: 0 })
-      proc.running = false
-      proc.exited(0, 0)
+      ends()
       verify(shown("pin.again") && !box.visible)
       if (data.focus === "button") shown("pin.again").forceActiveFocus()
       if (data.focus === "nothing") lockWindow.focus = false
@@ -1449,9 +1448,7 @@ Item {
       compare([box.visible, box.text], [true, ""], "that key is no part of the PIN")
 
       // A button keeps its own keys, and a note for a parent is typed as usual.
-      told({ state: "waited", digits: 0 })
-      proc.running = false
-      proc.exited(0, 0)
+      ends()
       shown("request.section").forceActiveFocus()
       keyClick(Qt.Key_Return)
       compare([proc.running, overlay.pinWaits, overlay.showPinForm], [false, true, false])
@@ -1459,6 +1456,48 @@ Item {
       keyClick("4")
       keyClick(Qt.Key_Shift)
       compare([note.text, proc.running, overlay.pinWaits], ["4", false, true])
+      overlay.destroy()
+      svc.destroy()
+    }
+
+    // After a while without a key vesperd gives the keyboard back. A lock screen asks for it again by itself, because
+    // the next key could go to a menu. Another window can be closed, so it waits for a key.
+    function test_the_pin_box_comes_back_on_a_lock_screen_data() {
+      return [{ tag: "lock", held: true }, { tag: "blocked app", held: false }]
+    }
+    function test_the_pin_box_comes_back_on_a_lock_screen(data) {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: !data.held, username: "alex", phoneCanApprove: true, readsPin: true })
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
+      var box = itemsWhere(overlay, item => item.password === true)[0]
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var retry = Array.from(overlay.resources).find(item => item.objectName === "pinRetry")
+      var told = state => proc.stdout.read(JSON.stringify({ type: "ok", data: { kind: "pin_entry", payload: { state: state, digits: 0 } } }))
+      overlay.open(JSON.stringify(data.held ? { mode: "lock", reason: "daily_limit_reached", enforced: true } : { mode: "app_blocked", appKey: "steam:413150", appLabel: "Stardew Valley" }))
+      if (!overlay.showPinForm) shown("pin.openInstead").clicked()
+      compare(overlay.held, data.held)
+      for (var i = 0; i < 3; i++) {
+        told("reading")
+        compare([box.visible, retry.running], [true, false])
+        told("waited")
+        proc.running = false
+        proc.exited(0, 0)
+        compare([box.visible, retry.running, !!shown("pin.starting"), !!shown("pin.again"), !!shown("pin.usePhone")], [false, data.held, data.held, !data.held, false])
+        // vesperd leaves the keyboard to the desktop for three seconds.
+        if (data.held) { verify(retry.interval > 3000); retry.triggered() }
+        else if (i < 2) shown("pin.again").clicked()
+        compare(proc.running, data.held || i < 2)
+      }
+      box.forceActiveFocus()
+      wait(0)
+      keyClick(Qt.Key_Escape)
+      compare([overlay.opened, proc.running], [data.held, data.held], "Escape closes only what isn't a lock")
+      if (data.held) {
+        shown("request.section").clicked()
+        compare([proc.running, retry.running], [false, false], "not while the form is closed")
+      }
       overlay.destroy()
       svc.destroy()
     }
@@ -1822,11 +1861,13 @@ Item {
       verify(shown("Incorrect parent PIN."))
       compare([box().text, proc.running], ["", true])
 
-      // It stops when the form closes, and after a while without a key it waits for a click.
+      // It stops when the form closes, and without a PIN to check it waits for a click.
       shown("request.section").clicked()
       verify(!proc.running)
       open()
-      ends("waited")
+      says({ type: "error", code: "pin_not_configured", message: "Parent PIN has not been configured yet." })
+      proc.running = false
+      proc.exited(0, 0)
       compare([box(), shown("pin.submit"), proc.running, retry.running], [undefined, undefined, false, false])
       shown("pin.again").clicked()
       verify(proc.running)
