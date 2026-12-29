@@ -101,7 +101,8 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
-    if (now.ruleIsNew) ask()
+    // On one monitor the helper sorts the windows, and a claim made anew under it would hide that the keyboard came back.
+    if (now.ruleIsNew && severalMonitors) ask()
     if (severalMonitors && was && !was.active && now.active) untold = !typedHere
     if (!now.active || severalMonitors) { proven = false; helping = false }
     else if (slept || now.ruleIsNew || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
@@ -154,10 +155,11 @@ Item {
 
   // Omarchy's menus and notifications are on the lock's layer. A rule for Hyprland keeps Vesper's windows in front, and
   // the watch sets it again after a reload of Hyprland's settings. Its last answer may come after the lock has ended,
-  // so each lock has a number, and its rule doesn't come back once it is over.
+  // so each lock has a number, and its rule doesn't come back once it is over. The helper needs a place of its own in
+  // front of the lock: Hyprland lists a new window before it knows the window's rule, which leaves it behind its equals.
   property double lockNumber: 0
-  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper.*" }, order = -1000 }) return "new" end`
-  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} if vesper_front then vesper_front:set_enabled(false) end`]) }
+  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) return "new" end`
+  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end`]) }
 
   // A window behind the lock still takes the keyboard when it opens. The form takes it back by dropping its claim and
   // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the

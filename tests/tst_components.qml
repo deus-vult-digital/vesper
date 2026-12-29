@@ -1269,15 +1269,17 @@ Item {
 
       // The rule that keeps the lock in front is new, as after a reload: Hyprland must sort the windows again.
       overlay.deskSeen(Object.assign({}, now, { ruleIsNew: true }))
-      if (data.real === 1) {
-        compare([overlay.helping, timer.running], [true, false], "the helper does it on every monitor")
-        prove(overlay, ["one"])
-      }
       draw(WlrKeyboardFocus.Exclusive)
-      compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
-      timer.triggered()
-      compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
-      overlay.askFrames = 2
+      if (data.real === 1) {
+        // The helper does it. A claim made anew while it is open would give the form the keyboard before that counts.
+        compare([overlay.helping, timer.running, claim()], [true, false, WlrKeyboardFocus.Exclusive])
+        prove(overlay, ["one"])
+      } else {
+        compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
+        timer.triggered()
+        compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
+        overlay.askFrames = 2
+      }
       compare(timer.running, false)
 
       // Omarchy's own lock and another console have the keyboard rightly.
@@ -1322,10 +1324,47 @@ Item {
       var watch = findChild(overlay, "deskWatch").command[2]
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
       compare(Quickshell.detached.length, 1)
-      verify(/hyprctl eval .*vesper_front:set_enabled\(false\)/.test(Quickshell.detached[0]))
+      verify(/hyprctl eval .*vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(Quickshell.detached[0]))
       // The watch may still be asking Hyprland then, and must not set the rule again.
       var over = Quickshell.detached[0].match(/vesper_over = (\d+)/)
       verify(over && Number(over[1]) > 0 && watch.includes("if vesper_over ~= " + over[1] + " and "))
+      overlay.destroy()
+    }
+
+    // Behind the lock, the helper would leave the pointer there, and the lock would never hear that it got it.
+    function test_the_rule_puts_the_helper_in_front_of_the_lock() {
+      var overlay = lockedOverlay(["one"])
+      var rules = findChild(overlay, "deskWatch").command[2].match(/namespace = "[^"]*" }, order = -?\d+/g).map(rule => rule.match(/"(.*)".* (-?\d+)$/))
+      var order = function(name) {
+        var found = rules.filter(rule => new RegExp("^(" + rule[1] + ")$").test("dev-deusvult-vesper" + name))
+        compare(found.length, 1, name)
+        return Number(found[0][2])   // the lowest is in front
+      }
+      verify(order("-helper") < order(""))
+      verify(order("-helper") < order("-cover"))
+      verify(order("") < 0 && order("-cover") < 0, "in front of windows without a rule")
+      overlay.destroy()
+    }
+
+    function test_the_helper_closes_and_ends_with_the_lock_when_the_pointer_never_comes() {
+      var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "proveTimer")
+      Quickshell.detached = []
+      overlay.deskSeen(desk({ ruleIsNew: true }))
+      draw(overlay, ["one"])
+      for (var i = 0; i < 3; i++) {
+        compare(overlay.helping, true)
+        overlay.pointerEntered()   // while the helper is open, this proves nothing
+        if (i < 2) { overlay.helperDrawn("one"); overlay.helperDrawn("one") }
+        else { verify(timer.running && timer.interval <= 45000); timer.triggered() }   // it is never drawn
+        overlay.keyboardChanged(true)
+        compare([overlay.helping, overlay.lockOnScreen], [false, false])
+        verify(timer.running && timer.interval <= 30000)
+        timer.triggered()
+      }
+      compare(overlay.helping, true)
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      compare([overlay.helping, timer.running, Quickshell.detached.length], [false, false, 1])
+      verify(Quickshell.detached[0].includes("vesper_helper:set_enabled(false)"))
       overlay.destroy()
     }
 
