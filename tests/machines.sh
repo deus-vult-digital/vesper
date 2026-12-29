@@ -3,8 +3,9 @@
 #
 #   tests/machines.sh <omarchy|debian-13|ubuntu-24.04|fedora-45> <version> <older version>
 #
-# Once from the older version, with a family set up on it, and once from nothing. Removing Vesper has to leave
-# the computer as it was. Needs qemu-system-x86_64, cloud-localds and ssh. Without /dev/kvm it takes hours.
+# Once from the older version, with a family set up on it, and once from nothing. Limits have to work in <version>,
+# and removing Vesper has to leave the computer as it was. Needs qemu-system-x86_64, cloud-localds and ssh.
+# Without /dev/kvm it takes hours.
 # <version> has to be the latest release, because that is what the install and update commands fetch.
 set -euo pipefail
 
@@ -17,8 +18,9 @@ as() { su - "$1" -c "$2"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 check() { local what="$1"; shift; if "$@" >/tmp/check 2>&1; then echo "  ok: $what"; else cat /tmp/check >&2; fail "$what"; fi; }
 refused() { ! "$@"; }
-# A real sign-in, through the same account checks as any other.
-sign_in() { ssh -i /root/key -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 "$1@127.0.0.1" true; }
+# A real sign-in, through the same account checks as any other. Letting parents help on a child's screen gives the
+# child's key a command of its own, which fails here, so only whether the sign-in is accepted counts.
+sign_in() { grep "Authenticated to" <(ssh -v -i /root/key -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 "$1@127.0.0.1" true 2>&1); }
 soon() { local _; for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return; sleep 2; done; "$@"; }
 
 omarchy() {
@@ -133,6 +135,49 @@ family_works() {
   check "the parent can" sign_in sam
 }
 
+alex_session() { loginctl list-sessions --no-legend | awk '$3 == "alex" && $4 == "seat0" { print $1 }'; }
+on_screen() {
+  local id; id="$(alex_session)"
+  loginctl activate "$id" && [[ "$(loginctl show-session "$id" -p Active -p Type -p Seat | sort | xargs)" == "Active=yes Seat=seat0 Type=x11" ]]
+}
+status() { grep -qE "$1" <(vesperctl --json status --user alex); }
+# Alex can have more sessions than the one on the screen, and locking another one does nothing.
+told_to_lock() {
+  local path; path="$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s "$(alex_session)" | cut -d'"' -f2)"
+  grep -q -m1 Member=Lock <(timeout 90 busctl monitor --match "type='signal',interface='org.freedesktop.login1.Session',member='Lock',path='$path'" 2>&1)
+}
+
+limits() {
+  vesperctl unlock alex >/dev/null
+  check "Alex can sign in once unlocked" soon sign_in alex
+  # A desktop session on the computer's own screen, with the same sign-in checks as a login screen. No desktop runs in
+  # it, so what shows that Vesper locks it is the request to lock that desktops act on.
+  systemd-run --quiet --unit=alex-desktop --uid=alex -p PAMName=login -p TTYPath=/dev/tty7 -p StandardInput=tty \
+    -E XDG_SESSION_TYPE=x11 -E XDG_SESSION_CLASS=user -E XDG_SEAT=seat0 -E XDG_VTNR=7 sleep infinity
+  check "Alex signs in at the screen" soon on_screen
+  check "Vesper sees that Alex is signed in" soon status '"online": *true'
+  vesperctl schedule set alex --weekday 1 --weekend 1 >/dev/null
+  check "Alex's time counts" soon status '"active_secs_today": *[1-9]'
+  check "a daily limit of one minute runs out" soon status '"lock_reason": *"daily_limit_reached"'
+  check "the desktop is told to lock at the limit" told_to_lock
+
+  vesperctl schedule set alex --weekday unlimited --weekend unlimited >/dev/null
+  check "more time lets Alex back in" soon status '"allowed": *true'
+  sleep 10  # Vesper looks every 5 seconds. After that, no lock is left over from the limit.
+  vesperctl lock alex >/dev/null
+  check "the desktop is told to lock when a parent locks it" told_to_lock
+
+  vesperctl unlock alex >/dev/null
+  local site=(curl -fsS -b /tmp/parent -c /tmp/parent -H 'Content-Type: application/json' -H 'X-Vesper-Requested-With: fetch')
+  "${site[@]}" -d '{"pin":"482915"}' http://127.0.0.1:8480/api/auth/login >/dev/null
+  "${site[@]}" -X PUT -d '{"enabled":true}' http://127.0.0.1:8480/api/kids/alex/bedtime-logout >/dev/null
+  check "Alex is still signed in before bedtime" on_screen
+  local hours=13:00-14:00; (( 10#$(date +%H) < 12 )) || hours=01:00-02:00
+  vesperctl schedule set alex --weekday unlimited --weekend unlimited --window $hours >/dev/null
+  check "Alex is logged out at bedtime" soon refused systemctl is-active alex-desktop
+  check "because of bedtime" status '"lock_reason": *"outside_allowed_hours"'
+}
+
 update() {
   vesper-self-update | tail -1
   is_version "$1"
@@ -206,7 +251,7 @@ run() { machine "bash /root/machines.sh in-machine $*"; }
 
 run prepare "$os"
 echo "#### $os: a family on $older updates to $version, then removes it"
-run install "$older"; run family; run update "$version"; run remove "$version"
+run install "$older"; run family; run update "$version"; run limits; run remove "$version"
 echo "#### $os: a new install of $version, then removed"
 run install "$version"; run family; run remove "$version"
 echo "#### $os: all passed after $((SECONDS / 60)) minutes"
