@@ -319,8 +319,9 @@ test('after a restart the lock comes back by itself, also without the Hub', asyn
 
 test('an update keeps the pairing, the child, the limits and control of the tablet, also without the Hub', async () => {
   const version = () => Number(sh(`dumpsys package ${APP}`).match(/versionCode=(\d+)/)[1]);
-  const tablets = () => json('sync', 'status').devices.filter((d) => d.device_name === 'test-tablet');
+  const tablets = () => json('sync', 'status').devices.filter((d) => d.platform === 'android');
   const [paired] = tablets(), old = version();
+  assert.ok(paired);
   await rule('limit', 60);
   const mins = Math.floor(alex().active_app_limits[0].used_secs_today / 60) + 2; // one to two minutes more than were used
   await clearRules();
@@ -345,8 +346,8 @@ test('an update keeps the pairing, the child, the limits and control of the tabl
     await until('the app to open', () => front().includes(clock));
     await until('its time to run out', () => suspended(clock), 180000);
   });
-  await until('the Hub to hear from the same tablet', () => tablets().some((d) => d.device_id === paired.device_id && d.last_seen > paired.last_seen), 90000);
-  assert.equal(tablets().length, 1);
+  await until('the Hub to hear from the newer version', () => tablets().some((d) => d.version !== paired.version), 90000);
+  assert.deepEqual(tablets().map((d) => d.device_id), [paired.device_id]);
   await clearRules();
   await until('the app to be free', () => !suspended(clock));
   await rule('block');
