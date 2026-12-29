@@ -8,9 +8,9 @@ All notable changes to **Vesper** are documented in this file.
 
 **Please install this update soon if a child uses Omarchy.** Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
 
-**On an Omarchy laptop with one monitor, Vesper's lock screen now stays in front and keeps the keyboard.** With several monitors it works as in 0.18.25.
+**On Omarchy computers with one screen, Vesper's lock screen now stays in front and keeps the keyboard.**
 
-**Until a child's Omarchy laptop has this update, approve from your phone** instead of typing the Parent PIN there.
+On Omarchy laptops, approving from your phone is still the best choice for now.
 
 **Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
 
@@ -20,7 +20,7 @@ All notable changes to **Vesper** are documented in this file.
 - **PINs and passphrases typed in a terminal are hidden (`vesperctl`)**.
 
 ### Fixed
-- **The lock screen stays in front (`Overlay.qml`)** of Omarchy's notifications, menus and panels on a computer with one monitor, and takes the keyboard back within seconds. Until it has the keyboard, it says so next to the PIN box.
+- **The lock screen stays in front on computers with one screen (`Overlay.qml`)**: it stays in front of Omarchy's notifications, menus and panels, and takes the keyboard back within seconds. Until it has the keyboard, it says so next to the PIN box.
 - **The lock screen keeps what is typed in its first seconds (`Overlay.qml`)**. It could empty the PIN box and the note once, up to 5 seconds after it appeared.
 
 ## [0.18.25] — 2026-12-28
