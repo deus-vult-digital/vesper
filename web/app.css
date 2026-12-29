@@ -82,7 +82,9 @@ button, input, select { font: inherit; color: inherit; }
 .mb-12 { margin-bottom: 12px; }
 .gap-6 { gap: 6px; }
 .divider { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
-.collapse-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; user-select: none; }
+.collapse-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; user-select: none; }
+.collapse-head > :first-child { flex: 1 1 200px; }
+.collapse-head > .btn-row { margin-left: auto; justify-content: flex-end; }
 .collapse-head:hover .row-title { color: var(--o1); }
 .collapse-chevron { font: 600 12px var(--mono); color: var(--dim); padding-left: 6px; }
 .row-title { font-weight: 500; font-size: 13.5px; }
@@ -133,7 +135,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 
 .kbd {
-  display: none; font: 500 10px/1 var(--mono); color: var(--dim);
+  display: none; font: 500 10px/1 var(--mono); color: var(--mute);
   border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px;
   padding: 2px 5px; background: rgba(var(--fg-rgb), 0.04);
 }
@@ -308,7 +310,7 @@ input[type="text"], input[type="number"], input[type="password"], input[type="ur
 }
 input.pin-mask { -webkit-text-security: disc; font-family: var(--mono); letter-spacing: 0.08em; }
 select option { background: var(--panel); color: var(--fg); }
-:root:not([data-theme-mode="light"]) input[type="time"]::-webkit-calendar-picker-indicator { filter: invert(0.85); cursor: pointer; }
+input[type="time"]::-webkit-calendar-picker-indicator { cursor: pointer; }
 input:hover:not(:focus), select:hover:not(:focus) { border-color: rgba(var(--fg-rgb), 0.34); }
 input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 0 0 0 3px rgba(var(--o2-rgb), 0.22); }
 

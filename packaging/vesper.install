@@ -2,6 +2,26 @@ ensure_policy_dirs() {
   install -d -m755 /etc/brave/policies/managed /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/vivaldi/policies/managed /etc/firefox/policies >/dev/null 2>&1 || true
 }
 
+# Takes Vesper out of everyone's Omarchy bar, as that person: root must not follow a link that a child put in their own folder.
+# A plugin that isn't the installer's link to this package belongs to a developer, and stays.
+forget_plugin() {
+  local user uid home
+  while IFS=: read -r user _ uid _ _ home _; do
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 60000 ] || continue
+    timeout -k 2 10 runuser -u "$user" -- env -i PATH=/usr/bin:/bin HOME=/ bash -c '
+      cd "$0" || exit
+      link=plugins/dev.deusvult.vesper
+      [ "$(readlink "$link")" = /usr/share/vesper/omarchy-plugin ] || exit
+      file="$(readlink -e shell.json)" && new="$(mktemp "$file.XXXXXX")" || new=
+      if [ -n "$new" ]; then
+        cp -p "$file" "$new" && jq "((.bar.layout[] | arrays), (.plugins | arrays)) |= map(select((.id? // .) != \"dev.deusvult.vesper\"))" "$file" > "$new" &&
+          [ -s "$new" ] && mv -f "$new" "$file" || rm -f "$new"
+      fi
+      rm -f "$link"
+    ' "$home/.config/omarchy" </dev/null >/dev/null 2>&1 || true
+  done < /etc/passwd
+}
+
 post_install() {
   ensure_policy_dirs
   if command -v systemctl >/dev/null 2>&1; then
@@ -37,7 +57,10 @@ pre_remove() {
   for file in $(grep -lsE 'pam_exec\.so.*vesper-pam-check|# vesper-login-gate$' /etc/pam.d/*); do
     sed -i -E '/pam_exec\.so.*vesper-pam-check|# vesper-login-gate$/d' "$file"
   done
-  # Vesper's browser limits. A parent's own Firefox policies waited while they were in place.
+  # The limits, firewall rules and keys that Vesper put elsewhere on this computer.
+  timeout 120 /usr/bin/vesperd --clean-up >/dev/null || true
+  forget_plugin
+  # Without a vesperd that works, at least the browser limits go. A parent's own Firefox policies waited while they were in place.
   rm -f /etc/brave/policies/managed/vesper.json /etc/chromium/policies/managed/vesper.json \
     /etc/opt/chrome/policies/managed/vesper.json /etc/vivaldi/policies/managed/vesper.json
   local kept=/etc/firefox/policies/policies.json.before-vesper
@@ -51,5 +74,7 @@ pre_remove() {
 post_remove() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    # The computer's own SSH still reads Vesper's settings until it reloads.
+    ! sshd -t >/dev/null 2>&1 || systemctl try-reload-or-restart sshd.service >/dev/null 2>&1 || true
   fi
 }

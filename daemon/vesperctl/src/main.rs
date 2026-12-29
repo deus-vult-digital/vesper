@@ -9,6 +9,7 @@ use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use vesper_common::auth::username_is_admin;
@@ -17,9 +18,9 @@ use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
-    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility,
+    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility, RootAccess,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
-    WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
+    WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_docker_pkg_manager, is_newer_semver, DOCKER_UPDATE_COMMAND,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, LOGIN_GATE_MARKER, LOGIN_GATE_MODE_FILE, has_login_gate, is_old_login_gate, login_gate_files};
 
@@ -1244,10 +1245,52 @@ fn parse_day_mask(spec: &str) -> Result<u8, String> {
     }
 }
 
+/// The terminal's settings from before a secret prompt, for when a signal ends vesperctl there.
+static BEFORE_SECRET: OnceLock<libc::termios> = OnceLock::new();
+
+extern "C" fn show_typing_and_quit(signal: libc::c_int) {
+    // SAFETY: all of these may be called from a signal handler. The raised signal ends vesperctl once this returns.
+    unsafe {
+        if let Some(before) = BEFORE_SECRET.get() {
+            libc::tcsetattr(0, libc::TCSANOW, before);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
 fn read_secret_from_stdin(prompt: &str, allow_empty: bool) -> Result<String, String> {
-    if std::io::IsTerminal::is_terminal(&io::stdin()) { eprint!("{prompt}"); let _ = io::stderr().flush(); }
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).map_err(|e| format!("failed reading input from stdin: {e}"))?;
+    let read = if std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        // SAFETY: a termios is plain numbers. Both calls get a valid one, for a terminal that stays open.
+        let shown = unsafe {
+            let mut shown: libc::termios = std::mem::zeroed();
+            (libc::tcgetattr(0, &mut shown) == 0).then_some(shown)
+        };
+        let set = |to: &libc::termios| unsafe { libc::tcsetattr(0, libc::TCSANOW, to) };
+        if let Some(shown) = shown {
+            let _ = BEFORE_SECRET.set(shown);
+            for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: the handler only makes calls that are allowed there. An ignored signal stays ignored.
+                unsafe {
+                    if libc::signal(signal, show_typing_and_quit as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                        libc::signal(signal, libc::SIG_IGN);
+                    }
+                }
+            }
+            set(&libc::termios { c_lflag: shown.c_lflag & !libc::ECHO | libc::ECHONL, ..shown });
+        }
+        let read = io::stdin().lock().read_line(&mut line);
+        if let Some(shown) = shown {
+            set(&shown);
+        }
+        read
+    } else {
+        io::stdin().lock().read_line(&mut line)
+    };
+    read.map_err(|e| format!("failed reading input from stdin: {e}"))?;
     let trimmed = line.trim().to_string();
     if !allow_empty && trimmed.is_empty() { Err("empty input provided on stdin".to_string()) } else { Ok(trimmed) }
 }
@@ -1905,13 +1948,24 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
     };
     let mut local_children = 0usize;
     let mut remote_children = 0usize;
+    let root_access = match transport {
+        Transport::Local(_) => match send_request(transport, &Request::CheckRootAccess).await {
+            Ok(Response::Ok { data: ResponseData::RootAccess { children } }) => Some(children),
+            _ => None,
+        },
+        Transport::Remote { .. } => None,
+    };
     if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(transport, &Request::ListChildren).await {
         for c in children {
             // By name, because a child added from a laptop can also have an account here.
             let is_admin = matches!(transport, Transport::Local(_)) && username_is_admin(&c.username).unwrap_or(false);
+            let access = match &root_access {
+                Some(found) => found.get(&c.username).cloned(),
+                None => Some(RootAccess::Unknown { why: "vesperd did not answer".to_string() }),
+            };
             if c.uid >= 1_000_000 {
                 remote_children += 1;
-                if !is_admin {
+                if !is_admin && access.is_none() {
                     continue;
                 }
             } else {
@@ -1919,10 +1973,15 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
             }
             if matches!(transport, Transport::Local(_)) {
                 let can = if sync_role == Some(SyncRole::Spoke) { "they can turn Vesper off" } else { "Vesper takes them for a parent: they can change every rule and turn Vesper off" };
-                checks.push(json!({
-                    "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
-                    "detail": if is_admin { format!("WARNING: {} has an administrator account on this computer, so {can}. Take the account out of the groups wheel, sudo and vesper-admin", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
-                }));
+                let name = &c.username;
+                let (ok, detail) = match access {
+                    _ if is_admin => (false, format!("WARNING: {name} has an administrator account on this computer, so {can}. Take the account out of the groups wheel, sudo and vesper-admin")),
+                    Some(RootAccess::Found { ways }) => (false, format!("WARNING: {name} can still become an administrator on this computer and turn Vesper off, through {}. Take these away from the account", ways.join(" and "))),
+                    Some(RootAccess::Unknown { why }) => (false, format!("couldn't check whether {name} can become an administrator: {why}")),
+                    Some(RootAccess::None) => (true, format!("{name} is isolated (non-admin)")),
+                    None => (true, format!("{name} has no account on this computer")),
+                };
+                checks.push(json!({ "name": format!("child_isolation:{name}"), "ok": ok, "detail": detail }));
             }
         }
     }
@@ -2029,6 +2088,8 @@ fn format_status_update_lines(
                 .map(|d| {
                     let note = if d.updating {
                         ", updating"
+                    } else if is_docker_pkg_manager(&d.pkg_manager) {
+                        ", Docker"
                     } else if d.declarative {
                         ", NixOS"
                     } else if !d.platform.is_linux() {
@@ -2044,12 +2105,16 @@ fn format_status_update_lines(
                 })
                 .collect();
             let can_update = rel.outdated_devices.iter().any(|d| d.can_remote_update && !d.updating);
+            let in_docker = rel.outdated_devices.iter().any(|d| is_docker_pkg_manager(&d.pkg_manager));
+            let on_nixos = rel.outdated_devices.iter().any(|d| d.declarative && !is_docker_pkg_manager(&d.pkg_manager));
             let suffix = if can_update {
-                " — run 'vesperctl maint update-all'"
-            } else if rel.outdated_devices.iter().all(|d| d.declarative) {
-                " — update via NixOS config"
+                " — run 'vesperctl maint update-all'".to_string()
+            } else if !rel.outdated_devices.iter().all(|d| d.declarative) {
+                String::new()
             } else {
-                ""
+                let nixos = on_nixos.then(|| "update via NixOS config".to_string());
+                let docker = in_docker.then(|| format!("on the Hub's server, in the folder with compose.yaml, run '{DOCKER_UPDATE_COMMAND}'"));
+                format!(" — {}", nixos.into_iter().chain(docker).collect::<Vec<_>>().join("; "))
             };
             lines.push(format!("Vesper v{target_ver} behind: {}{suffix}", parts.join(", ")));
         }
@@ -2375,6 +2440,7 @@ fn print_human(data: &ResponseData) {
             println!("Spoke unpaired from Hub (cleared {children_cleared} synced child account(s)). This machine is now discoverable for fresh pairing.");
         }
         ResponseData::HubMove(stage) => println!("{stage:?}"),
+        ResponseData::RootAccess { children } => println!("{children:?}"),
         ResponseData::GuardianTokenCreated { token, record } => {
             println!(
                 "Created Guardian API token '{}' (id={}).\nSave this token now — it will not be shown again:\n\n  {token}\n\nConnect a parent desktop with:\n  printf '%s\\n' '{token}' | vesperctl login <hub-url>",
@@ -3191,6 +3257,13 @@ mod tests {
         assert!(lines[0].contains("NixOS config"));
         assert!(!lines[0].contains("maint update-all"), "must not suggest maint update-all for NixOS-only hub");
         assert!(!lines[0].contains("this PC"));
+        let docker_hub = OutdatedDeviceInfo { pkg_manager: "docker".into(), ..nix_hub.clone() };
+        let lines_docker = format_status_update_lines(Some(&base_rel(vec![docker_hub.clone()], "0.15.2", "0.16.0", true)), Some("0.15.2"), Some("0.16.0"), true);
+        assert!(lines_docker[0].contains("Home Hub (v0.15.2, Docker)") && lines_docker[0].contains("docker compose pull"));
+        assert!(!lines_docker[0].contains("NixOS") && !lines_docker[0].contains("maint update-all"), "{lines_docker:?}");
+        let nix_laptop = OutdatedDeviceInfo { device_id: "nix-1".into(), device_name: "Den Laptop".into(), is_hub: false, ..nix_hub.clone() };
+        let lines_both = format_status_update_lines(Some(&base_rel(vec![docker_hub, nix_laptop], "0.15.2", "0.16.0", true)), Some("0.15.2"), Some("0.16.0"), true);
+        assert!(lines_both[0].contains("Den Laptop (v0.15.2, NixOS)") && lines_both[0].contains("NixOS config") && lines_both[0].contains("docker compose pull"));
 
         // 2. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0
         let rel_hub_current = base_rel(vec![], "0.16.0", "0.16.0", false);

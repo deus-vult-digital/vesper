@@ -464,6 +464,7 @@ pub fn only_reads(req: &Request) -> bool {
             | Request::GetWebActivity { .. }
             | Request::ListFocusWindows { .. }
             | Request::SyncStatus
+            | Request::CheckRootAccess
             | Request::GetSetupStatus
             | Request::GetHubMove
             | Request::GetRemoteStatus

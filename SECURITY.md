@@ -61,4 +61,4 @@ Run `vesperctl doctor` after installation and review [docs/SETUP.md](docs/SETUP.
 - Keep child Linux accounts out of `wheel`, `sudo`, and `vesper-admin`.
 - Keep `/var/lib/vesper` (`0700 root:root`), `/run/vesper/web.sock` (`0600 root:root`), `/etc/vesper/vesperd.env` (`0600 root:root`), and any sync token file (`0600 root:root`).
 - Claim the Primary Guardian owner (`vesperctl setup claim-owner --enable-tailscale`) or explicitly configure `--allowed-parents`, and restrict Tailscale ACL access to port `8443` to guardian devices.
-- Verify pre-built release tarballs against the published `SHA256SUMS` file before installing.
+- Check the signature of a release tarball you install by hand, as [docs/SETUP.md](docs/SETUP.md) shows. The install command and updates check it themselves.

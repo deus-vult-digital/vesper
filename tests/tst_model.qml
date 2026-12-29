@@ -892,6 +892,13 @@ TestCase {
     verify(nixSum.summaryLine.indexOf("v0.15.2") !== -1)
     verify(nixSum.summaryLine.indexOf("NixOS") !== -1)
     compare(nixSum.detailLine, "This PC is up to date (v0.16.0).")
+    var dockerHub = Object.assign({}, nixHubOnly.releaseOutdatedDevices[0], { pkgManager: "docker" })
+    var dockerSum = Model.buildUpdateSummary(Object.assign({}, nixHubOnly, { releaseOutdatedDevices: [dockerHub] }), "0.16.0", "0.16.0")
+    compare(dockerSum.summaryLine, "Home Hub is on v0.15.2. Update it with Docker, on its server.")
+    verify(!dockerSum.canUpdateNow)
+    var nixLaptop = Object.assign({}, nixHubOnly.releaseOutdatedDevices[0], { deviceId: "nix-1", deviceName: "Den Laptop", isHub: false })
+    var twoSum = Model.buildUpdateSummary(Object.assign({}, nixHubOnly, { releaseOutdatedDevices: [dockerHub, nixLaptop] }), "0.16.0", "0.16.0")
+    verify(twoSum.detailLine.indexOf("NixOS hosts update via system config. Update the Hub with Docker, on its server.") !== -1)
 
     // 2. Remote parent PC itself behind (0.15.2) while remote Hub is already up to date (0.16.0):
     //    flags this PC as behind, offers Update Now (this PC updates itself, not through the Hub),
@@ -1018,13 +1025,29 @@ TestCase {
     verify(!Model.parentBarActive(allCurrent, "0.16.0", "0.16.0"))
   }
 
+  function test_a_theme_colour_changes_only_where_text_would_be_too_faint() {
+    var white = Qt.rgba(1, 1, 1, 1), black = Qt.rgba(0, 0, 0, 1), grey = v => Qt.rgba(v, v, v, 1)
+    // On white, grey 0x949494 has 3.03 to 1 and 0x959595 has 2.99.
+    verify(Qt.colorEqual(Model.readable(grey(0x94 / 255), 1, black, [white]), "#949494"))
+    var moved = Model.readable(grey(0xe0 / 255), 1, black, [white])
+    verify(moved.r <= 0x94 / 255 && moved.r > 0x80 / 255, "just enough: " + moved)
+    fuzzyCompare(Model.readable(black, 0.5, black, [white]).r, 0.5, 0.01, "fainter text stays fainter")
+    verify(Model.readable(grey(0x94 / 255), 1, black, [white, grey(0.8)]).r < 0x80 / 255, "the darker surface counts too")
+    var orange = Qt.rgba(0.92, 0.62, 0.2, 1), darker = Model.readable(orange, 1, black, [white]), lighter = Model.readable(Qt.rgba(0.4, 0.2, 0.1, 1), 1, white, [black])
+    verify(darker.r < orange.r && lighter.r > 0.4, "towards the text")
+    fuzzyCompare(darker.hslHue, orange.hslHue, 0.02, "a warning keeps its hue")
+    fuzzyCompare(darker.hslSaturation, orange.hslSaturation, 0.05, "and stays as strong")
+  }
+
   function test_the_desktop_watch_reads_hyprland() {
     var line = ['yes', ' DP-1 DP-2 DP-3', '[{"name": "DP-1","dpmsStatus": true},{"name": "DP-2","dpmsStatus": false},{"name": "HEADLESS-1","dpmsStatus": true}]', '{"mice": [{"address": "0x1","name": "mouse"}],\t"keyboards": [{"address": "0x2","name": "kbd","main": true}],"tablets": [],"touch": [{"address": "0x3","name": "screen"}],"switches": []}\t'].join("\t\t\t")
     var desk = Model.parseDesk(line)
-    compare(desk, { active: true, locked: false, layout: ["DP-1", "DP-2", "HEADLESS-1"], monitors: ["DP-1", "HEADLESS-1"], real: 2, inputs: ["0x1", "0x2", "0x3"], mice: true, keyboards: true })
+    compare(desk, { active: true, locked: false, ruleIsNew: false, layout: ["DP-1", "DP-2", "HEADLESS-1"], monitors: ["DP-1", "HEADLESS-1"], real: 2, inputs: ["0x1", "0x2", "0x3"], mice: true, keyboards: true })
     compare(Model.parseDesk(line.replace('yes', 'no')).active, false)
     compare(Model.parseDesk(line + '\t\t\t\t{\t    "locked": true\t}\t').locked, true)
     compare(Model.parseDesk(line + '\t\t\t\t{\t    "locked": false\t}\t'), desk)
+    var locked = Model.parseDesk(line + '\t\t\t\t{\t    "locked": true\t}\t\t\tnew')
+    compare([locked.locked, locked.ruleIsNew], [true, true])
     // A Hyprland that can't tell changes nothing.
     compare(Model.parseDesk(line + '\t\t\tunknown request'), desk)
     // hyprctl sometimes answers nothing on a busy computer.

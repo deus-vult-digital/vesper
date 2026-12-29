@@ -48,7 +48,7 @@ use crate::local_ai::{
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
-    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
+    DOCKER_UPDATE_COMMAND, is_declarative_pkg_manager, is_docker_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
     read_log_tail, updates_vesper, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
@@ -1998,7 +1998,7 @@ impl DaemonState {
         if peer.is_admin
             && peer.uid != 0
             && self.effective_sync_role() == SyncRole::Spoke
-            && self.lock_store().get_child_by_uid(peer.uid).ok().flatten().is_some()
+            && !matches!(self.lock_store().get_child_by_uid(peer.uid), Ok(None))
         {
             PeerIdentity { is_admin: false, ..peer.clone() }
         } else {
@@ -2037,6 +2037,11 @@ impl DaemonState {
             Request::AddChild { username, uid, display_name } => self.handle_add_child(peer, &username, uid, display_name),
             Request::RemoveChild { username } => self.handle_remove_child(peer, &username),
             Request::ListChildren => self.lock_store().list_children().map_or_else(db_err, |children| Response::ok(ResponseData::Children { children })),
+            Request::CheckRootAccess => {
+                let children = self.lock_store().list_children().unwrap_or_default();
+                let children = children.into_iter().filter_map(|c| Some((c.username.clone(), crate::root_access::check(&c.username)?))).collect();
+                Response::ok(ResponseData::RootAccess { children })
+            }
             Request::SetSchedule { username, schedules } => self.handle_set_schedule(peer, &username, &schedules),
             Request::GetSchedule { username } => self.with_child(&username, |store, c| {
                 store.get_schedules(c.uid).map(|schedules| ResponseData::Schedules { username: c.username, schedules })
@@ -2726,13 +2731,19 @@ impl DaemonState {
                 Err(e) => db_err(e),
             };
         }
-        let caller_is_child = store.get_child_by_uid(peer.uid).ok().flatten().is_some();
+        // A failed lookup must not look like a child whom a parent removed, because the tray then takes the lock screen down.
+        let own = match store.get_child_by_uid(peer.uid) {
+            Ok(child) => child,
+            Err(e) => return db_err(e),
+        };
+        let caller_is_child = own.is_some();
         let targets = match username {
             Some(ref u) => match require_child(&store, u) {
                 Ok(c) => vec![c],
                 Err(r) => return *r,
             },
-            None => match store.list_children() {
+            // The tray takes the first child for the one signed in, so a child with administrator rights gets only their own.
+            None => match own.map_or_else(|| store.list_children(), |c| Ok(vec![c])) {
                 Ok(l) => l,
                 Err(e) => return db_err(e),
             },
@@ -3830,6 +3841,9 @@ impl DaemonState {
         let sync_devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
         let ver_by_id: HashMap<String, String> = sync_devices.into_iter().map(|d| (d.device_id, d.version)).collect();
         let mut attempted: HashMap<String, String> = self.get_json_setting(SETTING_AUTO_UPDATE_ATTEMPTS).unwrap_or_default();
+        // A computer that couldn't download it hasn't tried it yet. 75 is that exit code of vesper-self-update.
+        let jobs = self.lock_store().list_maint_jobs(200).unwrap_or_default();
+        attempted.retain(|id, _| jobs.iter().find(|j| j.device_id == *id && j.requested_by == "auto-update").is_none_or(|j| j.exit_code != Some(75)));
 
         // A computer that is off now is picked up by a later check, once it is back.
         let mut targets: Vec<DeviceMaintStatus> = overview.devices.into_iter().filter(|dev| {
@@ -3850,7 +3864,7 @@ impl DaemonState {
             return Vec::new();
         }
 
-        // Persist the attempts BEFORE queueing jobs so a failed upgrade never retry-loops.
+        // Persist the attempts BEFORE queueing jobs so an upgrade that fails to install never retry-loops.
         attempted.retain(|_, v| v == latest);
         attempted.extend(targets.iter().map(|d| (d.device_id.clone(), latest.to_string())));
         {
@@ -4025,6 +4039,12 @@ impl DaemonState {
                     "'{target_name}' is a {} device and does not support Linux maintenance jobs (it updates via the app).",
                     effective_platform.display_name()
                 ),
+            );
+        }
+        if target_maint.as_ref().is_some_and(|st| is_docker_pkg_manager(&st.pkg_manager)) && action != MaintAction::HealthCheck {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("'{target_name}' runs in Docker, so Vesper can't update or restart it. On its server, in the folder with compose.yaml, run: {DOCKER_UPDATE_COMMAND}"),
             );
         }
         if let Some(ref st) = target_maint

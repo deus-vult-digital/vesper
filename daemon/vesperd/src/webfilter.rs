@@ -215,6 +215,7 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
             // Best-effort cleanup if the table exists.
             let _ = Command::new("nft")
                 .args(["delete", "table", "inet", "vesper"])
+                .stderr(Stdio::null())
                 .status();
         }
     }

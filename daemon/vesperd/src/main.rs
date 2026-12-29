@@ -11,6 +11,7 @@ mod openpages;
 mod pair;
 mod phone_alerts;
 mod remote;
+mod root_access;
 mod server;
 mod sessions;
 mod setup;
@@ -26,7 +27,7 @@ mod webhistory;
 
 use chrono::Local;
 use clap::{Parser, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal;
@@ -72,6 +73,16 @@ struct Args {
     #[arg(long)] sync_hub_url: Option<String>,
     #[arg(long)] sync_token_file: Option<PathBuf>,
     #[arg(long, default_value_t = 30)] sync_interval_secs: u64,
+    /// Take out the limits, firewall rules and keys that Vesper put elsewhere on this computer, and exit. For removing Vesper.
+    #[arg(long)] clean_up: bool,
+}
+
+/// Neither removal script needs to know what Vesper changed. Vesper's own data stays.
+fn clean_up() -> Result<(), String> {
+    webfilter::apply_web_policies(&[], false);
+    let keys = remote::sync_authorized_keys_dir(Path::new(remote::DEFAULT_REMOTE_KEYS_DIR), &[], &[], "").map(drop);
+    let screen = firewall::set_screen(false, &[]).map(drop);
+    firewall::close_others(None).map(drop).and(screen).and(keys)
 }
 
 #[tokio::main]
@@ -81,6 +92,13 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+    if args.clean_up {
+        if let Err(e) = clean_up() {
+            eprintln!("Vesper could not take out all of its settings: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let store = Store::open(&args.db).unwrap_or_else(|e| {
         error!(db = %args.db.display(), "failed to open state database: {e}");
         std::process::exit(1);
@@ -836,6 +854,7 @@ mod tests {
         spoke.sync.role = SyncRole::Spoke; spoke.sync.device_id = "kids-laptop".into(); spoke.sync.device_name = "Kids Laptop".into();
         let admin = PeerIdentity::synthetic(1000, "guardian", true);
         enroll(&hub, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&hub, &admin, "alex", 1440);
         let omarchy = std::cell::Cell::new(true);
         let sent = |signed_in: &[&str]| {
             let mut hb = build_spoke_heartbeat(&spoke);
@@ -1588,6 +1607,45 @@ mod tests {
         check_in("later-pc");
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["later-pc"]);
+
+        // One that could not download it tries again. One that refused or failed to install it doesn't.
+        let mut job = jobs[0].clone();
+        for (exit_code, tries_again) in [(75, true), (1, false)] {
+            (job.status, job.exit_code) = (vesper_common::protocol::MaintJobStatus::Failed, Some(exit_code));
+            handle_hub_heartbeat(&hub, SyncHeartbeatRequest {
+                device_id: "later-pc".into(), device_name: "later-pc".into(), version: "0.9.0".into(), maint_status: None,
+                maint_job_updates: vec![job.clone()], ..build_spoke_heartbeat(&make_state(15))
+            }, None).unwrap();
+            let jobs = hub.maybe_trigger_auto_update();
+            assert_eq!(!jobs.is_empty(), tries_again, "after exit code {exit_code}");
+            job = jobs.into_iter().next().unwrap_or(job);
+        }
+    }
+
+    #[test]
+    fn a_docker_hub_updates_laptops_but_never_itself() {
+        let mut hub = make_state(15);
+        hub.local_pkg_manager_override = Some("docker".into());
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        for id in ["kid-pc", "study-pc"] {
+            hub.lock_store().upsert_sync_device(id, id, SyncRole::Spoke, "0.18.4", chrono::Utc::now()).unwrap();
+        }
+        hub.record_release_check(Some("99.0.0".into()), None, None);
+        let ids = |jobs: &[vesper_common::protocol::MaintJob]| { let mut ids: Vec<String> = jobs.iter().map(|j| j.device_id.clone()).collect(); ids.sort(); ids };
+
+        hub.handle_request(&admin, Request::SetAutoUpdate { enabled: true, only_when_idle: false, include_spokes: true });
+        let queued = hub.lock_store().list_maint_jobs(10).unwrap();
+        assert_eq!(ids(&queued), ["kid-pc", "study-pc"]);
+        hub.lock_store().upsert_sync_device("late-pc", "late-pc", SyncRole::Spoke, "0.18.4", chrono::Utc::now()).unwrap();
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => assert_eq!(ids(&jobs), ["late-pc"]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let run = |action, package_name: Option<&str>| hub.handle_request(&admin, Request::RunMaintJob { device_id: None, action, source: None, package_name: package_name.map(str::to_string) });
+        for (action, package) in [(MaintAction::InstallPackage, Some("vesper")), (MaintAction::SystemUpdate, None), (MaintAction::Reboot, None)] {
+            assert!(matches!(run(action, package), Response::Error { code: ErrorCode::BadRequest, message, .. } if message.contains("docker compose pull")), "{action:?}");
+        }
     }
 
     #[tokio::test]
@@ -1723,6 +1781,25 @@ mod tests {
             }
             other => panic!("unexpected kid status: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn child_with_admin_rights_gets_their_own_status_first() {
+        let state = Arc::new(make_state(15));
+        let root = PeerIdentity::synthetic(0, "root", true);
+        enroll(&state, &root, "aaron", 1002, "Aaron");
+        enroll(&state, &root, "alex", 1001, "Alex");
+        let names = |peer: &PeerIdentity, username: Option<&str>| match state.handle_request(peer, Request::GetStatus { username: username.map(Into::into) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => children.into_iter().map(|c| c.child.username).collect::<Vec<_>>(),
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // The tray takes the first child in the answer for the one signed in.
+        let alex = PeerIdentity::synthetic(1001, "alex", true);
+        assert_eq!(names(&alex, None), ["alex"]);
+        assert_eq!(names(&alex, Some("aaron")), ["aaron"]);
+        assert_eq!(names(&PeerIdentity::synthetic(1000, "parent", true), None), ["aaron", "alex"]);
+        assert_eq!(names(&root, None), ["aaron", "alex"]);
     }
 
     #[tokio::test]

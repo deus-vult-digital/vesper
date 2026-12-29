@@ -999,6 +999,8 @@ struct OverviewChild {
     focus_windows: Vec<FocusWindow>,
     /// The child has an administrator account on this Hub, so Vesper takes them for a parent.
     hub_admin: bool,
+    /// Whether that account can become root in another way. `None` without an account here.
+    hub_root_access: Option<vesper_common::protocol::RootAccess>,
 }
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -1519,7 +1521,8 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
                 _ => Vec::new(),
             };
             let hub_admin = is_hub && vesper_common::auth::username_is_admin(u) == Some(true);
-            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows, hub_admin }
+            let hub_root_access = if is_hub && !hub_admin { crate::root_access::check(u) } else { None };
+            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows, hub_admin, hub_root_access }
         })
         .collect();
 

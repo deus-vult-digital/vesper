@@ -184,6 +184,12 @@ pub fn username_is_admin(username: &str) -> Option<bool> {
     Some(entry.uid == 0 || user_in_any_group(entry.uid, entry.gid, ADMIN_GROUPS))
 }
 
+/// The groups among `groups` that this account is in, or `None` when there is no such account.
+pub fn groups_among<'a>(username: &str, groups: &[&'a str]) -> Option<Vec<&'a str>> {
+    let entry = passwd_by_name(username)?;
+    Some(groups.iter().copied().filter(|g| user_in_any_group(entry.uid, entry.gid, &[g])).collect())
+}
+
 /// Operation-scoped authorization check.
 ///
 /// Fails closed: non-admin callers can only inspect their own status, subscribe to
@@ -231,6 +237,7 @@ pub fn authorize(peer: &PeerIdentity, req: &Request) -> Result<(), String> {
         Request::AddChild { .. }
         | Request::RemoveChild { .. }
         | Request::ListChildren
+        | Request::CheckRootAccess
         | Request::SetSchedule { .. }
         | Request::GetSchedule { .. }
         | Request::GrantTime { .. }

@@ -390,6 +390,8 @@ Item {
       verify(notifyProc.command.indexOf("-t") !== -1)
       verify(notifyProc.command.indexOf("6000") !== -1)
       verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-countdown") !== -1)
+      // Under a fullscreen game Omarchy shows only what has its own name.
+      compare(notifyProc.command[notifyProc.command.indexOf("-a") + 1], "omarchy-action")
 
       // Immediate duplicate within 30s is deduplicated
       notifyProc.running = false
@@ -411,6 +413,7 @@ Item {
       compare(notifyProc.running, true)
       verify(notifyProc.command.indexOf("normal") !== -1)
       verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-request") !== -1)
+      compare(notifyProc.command[notifyProc.command.indexOf("-a") + 1], "Vesper")
 
       notifyProc.running = false
       notifyProc.command = []
@@ -496,6 +499,38 @@ Item {
       poll(alex(true))
       compare(hidden, 1, "the lock screen must clear after a failed poll")
       svc.destroy()
+    }
+
+    function test_the_popouts_text_is_readable_in_every_theme() {
+      var svc = create("Service.qml", { manifest: { version: "1.2.3" } })
+      fakeBar.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      var panel = create("Panel.qml", { bar: fakeBar })
+      answerAll(svc, { managed: true, is_admin: false, caller_is_child: true, daemon_version: "1.2.3", children: [{ child: { username: "alex", display_name: "Alex" },
+        access: { allowed: true, remaining_secs: 240, daily_limit_secs: 7200, active_secs_today: 6960 },
+        active_app_limits: [{ label: "Games", action: "limit", allowed_now: true, remaining_secs: 240 }, { label: "Videos", action: "limit", allowed_now: false, remaining_secs: 0 }],
+        local_ai: { enabled: true, host: "dad-spark", models: [{ recipe: "qwen", unit: "inactive" }] } }] })
+      panel.open()
+      var light = function(c) { return [c.r, c.g, c.b].map(v => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0) }
+      var names = ["foreground", "accent", "urgent", "warning", "muted"]
+      var before = names.map(name => Color[name]), paper = Color.popups.background, ink = Color.popups.text
+      for (var theme of [["#faf4ed", "#575279", "#56949f", "#b4637a", "#ea9d34", "#dfdad9"], ["#222222", "#c2c2b0", "#78824b", "#685742", "#b36d43", "#333333"]]) {
+        Color.popups.background = theme[0]
+        Color.popups.text = theme[1]
+        names.forEach((name, i) => Color[name] = theme[i + 1])
+        var texts = itemsWhere(panel, item => item.tint !== undefined && typeof item.text === "string" && item.visible && item.text !== "")
+        for (var tint of theme.slice(1)) {
+          if (tint !== theme[2]) verify(texts.some(t => String(t.tint) === tint), tint + " in " + texts.map(t => t.text + " " + t.tint).join(", "))
+        }
+        for (var t of texts) {
+          var a = light(t.color), b = light(Color.popups.background)
+          verify(t.opacity === 1 && (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3, t.text + " in " + t.color + " on " + theme[0])
+        }
+      }
+      names.forEach((name, i) => Color[name] = before[i])
+      Color.popups.background = paper
+      Color.popups.text = ink
+      panel.destroy(); svc.destroy()
+      fakeBar.shell = null
     }
 
     function test_the_lock_screen_hides_what_is_behind_it() {
@@ -1208,6 +1243,210 @@ Item {
       overlay.destroy()
     }
 
+    function test_the_lock_screen_takes_the_keyboard_back() {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      var busy = findChild(overlay, "keyboardBusy")
+      var claim = () => screen.shownKeyboardFocus, now = desk()
+      // Real frames would come in between. These stand for a frame begun before the step and one begun after it.
+      var draw = function(expected) { overlay.askFrames = 0; overlay.askDrawn(); compare(claim(), expected, "too early"); overlay.askDrawn() }
+      overlay.typedHere = true
+      overlay.deskSeen(now)
+      prove(overlay, ["one"])
+      overlay.askFrames = 2
+      compare([timer.running, claim(), busy.visible], [false, WlrKeyboardFocus.Exclusive, false])
+
+      // Another window took it. Hyprland gives it to the form when that drops its claim and makes it anew.
+      overlay.typedHere = false
+      for (var i = 0; i < 2; i++) {
+        compare([timer.running, busy.visible], [true, true])
+        timer.triggered()
+        // Only while frames are drawn: otherwise Hyprland would hear of the dropped claim, and not of the new one.
+        draw(WlrKeyboardFocus.Exclusive)
+        compare(claim(), WlrKeyboardFocus.OnDemand)
+        draw(WlrKeyboardFocus.OnDemand)
+        compare(claim(), WlrKeyboardFocus.Exclusive, "until it is back")
+      }
+      overlay.typedHere = true
+      compare([timer.running, busy.visible], [false, false])
+
+      // The rule that keeps the lock in front is new, as after a reload: Hyprland must sort the windows again.
+      overlay.deskSeen(Object.assign({}, now, { ruleIsNew: true }))
+      draw(WlrKeyboardFocus.Exclusive)
+      compare([overlay.helping, timer.running, claim()], [false, true, WlrKeyboardFocus.OnDemand])
+      timer.triggered()
+      compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
+      overlay.askFrames = 2
+      compare(timer.running, false)
+
+      // Omarchy's own lock and another console have the keyboard rightly.
+      overlay.typedHere = false
+      for (const away of [{ locked: true }, { active: false }]) {
+        overlay.deskSeen(Object.assign({}, now, away))
+        compare(timer.running, false)
+      }
+      overlay.destroy()
+    }
+
+    function test_a_new_rule_for_the_lock_keeps_the_pin_that_is_being_typed() {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow")
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      var isNew = desk({ ruleIsNew: true })
+      overlay.typedHere = true
+      pin.text = "48"
+      overlay.deskSeen(isNew)
+      compare([overlay.helping, overlay.lockOnScreen, pin.text], [false, true, "48"])
+
+      // A lock that isn't proven yet needs the helper, which sorts the windows too. A claim made anew while it is open
+      // would give the form the keyboard before that counts.
+      overlay.askFrames = 2
+      overlay.wanted = false
+      overlay.prove()
+      overlay.deskSeen(isNew)
+      overlay.askDrawn(); overlay.askDrawn()
+      compare([overlay.helping, overlay.wanted, screen.shownKeyboardFocus], [true, false, WlrKeyboardFocus.Exclusive])
+      prove(overlay, ["one"])
+      compare(overlay.lockOnScreen, true)
+      overlay.destroy()
+    }
+
+    // On several monitors the lock works as it did before it had a rule and took the keyboard back: a dropped claim
+    // would give the keyboard to a window on a monitor without a cover.
+    function test_several_monitors_have_no_rule_and_the_claim_stays() {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0], busy = findChild(overlay, "keyboardBusy")
+      var several = changes => desk(Object.assign({ monitors: ["one", "two"], real: 2 }, changes))
+      var unchanged = function(why) {
+        overlay.askDrawn(); overlay.askDrawn()
+        compare([timer.running, overlay.asking, overlay.helping, screen.shownKeyboardFocus, busy.visible], [false, false, false, WlrKeyboardFocus.Exclusive, false], why)
+      }
+      overlay.showPinForm = true
+      overlay.typedHere = true
+      overlay.deskSeen(several())
+      pin.text = "48"
+      overlay.typedHere = false
+      unchanged("another window took the keyboard")
+      overlay.deskSeen(several({ ruleIsNew: true }))
+      unchanged("a late answer about the rule")
+      overlay.deskSeen(several({ active: false }))
+      unchanged("another console")
+      overlay.deskSeen(several())
+      unchanged("back")
+      compare([overlay.lockOnScreen, pin.text], [true, "48"])
+
+      // Hyprland itself decides about the rule, in the same answer: off with several real monitors, before anything sets it.
+      var rule = overlay.frontRule, off = rule.indexOf("if real > 1 then"), otherwise = rule.indexOf(" elseif ", off)
+      verify(off > 0 && otherwise > off && rule.indexOf("hl.layer_rule") > otherwise)
+      verify(/vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(rule.slice(off, otherwise)))
+      verify(findChild(overlay, "deskWatch").command[2].includes("repl " + rule + "'"))
+      overlay.destroy()
+    }
+
+    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs_data() {
+      return [{ tag: "claim about to be dropped", frames: 0 }, { tag: "claim dropped", frames: 2 }, { tag: "helper open", helper: true }]
+    }
+    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs(data) {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      if (data.helper) overlay.prove()
+      else {
+        overlay.typedHere = true
+        overlay.typedHere = false
+        timer.triggered()
+        overlay.askFrames = 0
+        for (var i = 0; i < data.frames; i++) overlay.askDrawn()
+      }
+      compare([overlay.helping, overlay.wanted, overlay.asking], [!!data.helper, !data.helper && !data.frames, !!data.frames])
+      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
+      compare([overlay.helping, overlay.wanted, overlay.asking, timer.running, screen.shownKeyboardFocus], [false, false, false, false, WlrKeyboardFocus.Exclusive])
+      overlay.askDrawn(); overlay.askDrawn()
+      compare([overlay.asking, overlay.lockOnScreen], [false, true])
+
+      // Unplugged: the rule is new again, and the helper sorts the windows and proves the lock.
+      overlay.deskSeen(desk({ ruleIsNew: true }))
+      compare([overlay.helping, overlay.wanted, overlay.lockOnScreen], [true, false, false])
+      prove(overlay, ["one"])
+      overlay.typedHere = false
+      compare([overlay.lockOnScreen, timer.running], [true, true])
+      overlay.destroy()
+    }
+
+    function test_the_pin_starts_over_only_on_one_monitor_data() {
+      return [{ tag: "one", screens: ["one"], real: 1, left: "" }, { tag: "one, not known yet", screens: ["one"], left: "" },
+        { tag: "several", screens: ["one", "two"], real: 2, left: "48" }, { tag: "several, not known yet", screens: ["one", "two"], left: "48" }]
+    }
+    function test_the_pin_starts_over_only_on_one_monitor(data) {
+      var overlay = lockedOverlay(["one"])
+      Quickshell.screens = data.screens.map(name => ({ name: name }))
+      overlay.desk = data.real ? desk({ real: data.real }) : null
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      overlay.typedHere = true
+      pin.text = "48"
+      overlay.typedHere = false
+      compare(pin.text, data.left)
+      overlay.destroy()
+    }
+
+    function test_a_lock_that_is_announced_again_keeps_what_was_typed() {
+      var overlay = lockedOverlay(["one"])
+      var field = placeholder => itemsWhere(overlay, item => item.placeholderText === placeholder)[0]
+      overlay.showPinForm = true
+      field("pin.placeholder").text = "48"
+      field("request.notePlaceholder").text = "Homework"
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", message: "Time is up", graceSecs: 15, enforced: true }))
+      compare([field("pin.placeholder").text, field("request.notePlaceholder").text, overlay.showPinForm], ["48", "Homework", true])
+      compare([overlay.message, overlay.graceRemaining], ["Time is up", 15])
+      overlay.destroy()
+    }
+
+    function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
+      var overlay = lockedOverlay(["one"])
+      Quickshell.detached = []
+      var watch = findChild(overlay, "deskWatch").command[2]
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      compare(Quickshell.detached.length, 1)
+      verify(/hyprctl eval .*vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(Quickshell.detached[0]))
+      // The watch may still be asking Hyprland then, and must not set the rule again.
+      var over = Quickshell.detached[0].match(/vesper_over = (\d+)/)
+      verify(over && Number(over[1]) > 0 && watch.includes("if vesper_over ~= " + over[1] + " and "))
+      overlay.destroy()
+    }
+
+    // Behind the lock, the helper would leave the pointer there, and the lock would never hear that it got it.
+    function test_the_rule_puts_the_helper_in_front_of_the_lock() {
+      var overlay = lockedOverlay(["one"])
+      var rules = findChild(overlay, "deskWatch").command[2].match(/namespace = "[^"]*" }, order = -?\d+/g).map(rule => rule.match(/"(.*)".* (-?\d+)$/))
+      var order = function(name) {
+        var found = rules.filter(rule => new RegExp("^(" + rule[1] + ")$").test("dev-deusvult-vesper" + name))
+        compare(found.length, 1, name)
+        return Number(found[0][2])   // the lowest is in front
+      }
+      verify(order("-helper") < order(""))
+      verify(order("-helper") < order("-cover"))
+      verify(order("") < 0 && order("-cover") < 0, "in front of windows without a rule")
+      overlay.destroy()
+    }
+
+    function test_the_helper_closes_and_ends_with_the_lock_when_the_pointer_never_comes() {
+      var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "proveTimer")
+      Quickshell.detached = []
+      overlay.prove()
+      draw(overlay, ["one"])
+      for (var i = 0; i < 3; i++) {
+        compare(overlay.helping, true)
+        overlay.pointerEntered()   // while the helper is open, this proves nothing
+        if (i < 2) { overlay.helperDrawn("one"); overlay.helperDrawn("one") }
+        else { verify(timer.running && timer.interval <= 45000); timer.triggered() }   // it is never drawn
+        overlay.keyboardChanged(true)
+        compare([overlay.helping, overlay.lockOnScreen], [false, false])
+        verify(timer.running && timer.interval <= 30000)
+        timer.triggered()
+      }
+      compare(overlay.helping, true)
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      compare([overlay.helping, timer.running, Quickshell.detached.length], [false, false, 1])
+      verify(Quickshell.detached[0].includes("vesper_helper:set_enabled(false)"))
+      overlay.destroy()
+    }
+
     function test_the_helper_waits_for_the_lock_and_never_stays() {
       var overlay = lockedOverlay(["one", "two"])
       var timer = findChild(overlay, "proveTimer")
@@ -1350,18 +1589,27 @@ Item {
       said(JSON.stringify({ type: "error", code: "internal", message: "database is locked" }), 1); stays("vesperd failed")
       said(JSON.stringify({ type: "ok", data: { kind: "pong" } }), 0); stays("an answer to something else")
 
-      // An account with admin rights, and then the Hub fails.
-      answer(svc, Object.assign({}, removed, { is_admin: true }))
-      compare([overlay.opened, overlay.held, statusProc.local], [true, true, false], "another account")
-      said("", 1)
-      svc.refresh()
-      answer(svc, blocked)
-      stays("still blocked")
+      // An account with admin rights sees the children who are left, whether they are blocked or not.
+      var admin = Object.assign({}, removed, { is_admin: true })
+      var others = { managed: true, children: [{ child: { username: "mia" }, access: { allowed: false, lock_reason: "manual_lock" } }] }
+      for (var c of [["alone", removed], ["with admin rights", admin], ["with admin rights, another child is blocked", Object.assign({}, admin, others)],
+                     ["with admin rights, the Hub moved", Object.assign({}, admin, others, { moved_to: "newhub" })]]) {
+        answer(svc, Object.assign({}, blocked, { is_admin: c[1].is_admin }))
+        stays(c[0])
+        said(JSON.stringify({ type: "error", code: "internal", message: "database is locked" }), 1); stays(c[0] + ", vesperd failed")
+        answer(svc, c[1])
+        compare([overlay.opened, svc.childHere], [false, false], c[0])
+        said("", 1)
+        compare([overlay.opened, overlay.held], [false, false], c[0] + ", also when the Hub can't be asked")
+        svc.refresh()
+      }
 
-      answer(svc, removed)
-      compare([overlay.opened, svc.childHere], [false, false], "removed from Vesper")
-      said("", 1)
-      compare([overlay.opened, overlay.held], [false, false], "also when the Hub can't be asked")
+      // A parent who was never a child keeps what they have open.
+      answer(svc, Object.assign({}, admin, others))
+      overlay.open(JSON.stringify({ mode: "pin", targetUser: "mia" }))
+      if (!statusProc.running) svc.refresh()
+      answerAll(svc, Object.assign({}, admin, others))
+      compare([overlay.opened, svc.childHere], [true, false], "a parent")
       overlay.destroy()
       svc.destroy()
     }

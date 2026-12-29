@@ -11,7 +11,7 @@ use vesper_common::auth::{home_dir_for_uid, username_is_admin};
 use vesper_common::db::{DbResult, Store};
 use vesper_common::protocol::{
     AuditSeverity, DeviceMaintStatus, DevicePlatform, Event, MaintAction, MaintJob, MaintJobStatus,
-    PackageSource, SyncRole,
+    PackageSource, RootAccess, SyncRole,
 };
 
 use crate::apps::read_bounded_utf8;
@@ -76,7 +76,10 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, supports_health_check};
+/// Only the Docker image has this file (`packaging/docker/Dockerfile`).
+const DOCKER_IMAGE_MARKER: &str = "/usr/share/vesper/docker-image";
+
+pub use vesper_common::protocol::{DOCKER_UPDATE_COMMAND, is_declarative_pkg_manager, is_docker_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, supports_health_check};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -91,7 +94,9 @@ pub fn probe_local_maint_status(
     } else {
         detect_os_release_id().unwrap_or_else(|| "linux".to_string())
     };
-    let pkg_manager = if distro == "nixos" || Path::new("/etc/NIXOS").exists() {
+    let pkg_manager = if Path::new(DOCKER_IMAGE_MARKER).exists() {
+        "docker"
+    } else if distro == "nixos" || Path::new("/etc/NIXOS").exists() {
         "nixos"
     } else if command_exists("pacman") {
         "pacman"
@@ -398,7 +403,12 @@ fn run_health_check(state: &DaemonState, home_of: impl Fn(u32) -> Option<String>
         if username_is_admin(name).unwrap_or(false) {
             checks.push((false, format!("{name}: has admin rights, so limits can be bypassed")));
         } else {
-            checks.push((true, format!("{name}: no admin rights")));
+            checks.push(match crate::root_access::check(name) {
+                Some(RootAccess::None) => (true, format!("{name}: no admin rights")),
+                None => (true, format!("{name}: no account on this computer")),
+                Some(RootAccess::Found { ways }) => (false, format!("{name}: can still become an administrator, through {}", ways.join(" and "))),
+                Some(RootAccess::Unknown { why }) => (false, format!("{name}: couldn't check for admin rights ({why})")),
+            });
         }
         let keys = match synced_ai_key_names(Path::new(&home)) {
             Ok(keys) => keys,
@@ -604,18 +614,12 @@ pub fn parse_deusvult_db_vesper_version(tar_listing: &str) -> Option<String> {
     best.map(|(_, v)| v)
 }
 
-/// Read-only upstream check for the latest published Vesper release.
-/// On Arch/Omarchy (`pacman`), queries `pkg.deusvult.dev/<arch>/deusvult.db.tar.gz` first
-/// (without touching `/var/lib/pacman/sync`) so updates are only advertised once the signed
-/// pacman package is actually live. Falls back to GitHub Releases on other distros.
+/// The latest published Vesper, its page and where that is from. Reads our package list without touching
+/// `/var/lib/pacman/sync`. It names a version only once that version is signed, for every distro.
 pub fn fetch_latest_vesper_release() -> Option<(String, String, String)> {
-    if command_exists("pacman")
-        && let Some(ver) = fetch_pacman_repo_vesper_version()
-    {
-        let url = format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}");
-        return Some((ver, url, "pkg.deusvult.dev".to_string()));
-    }
-    fetch_github_latest_release()
+    let ver = fetch_pacman_repo_vesper_version()?;
+    let url = format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}");
+    Some((ver, url, "pkg.deusvult.dev".to_string()))
 }
 
 fn fetch_pacman_repo_vesper_version() -> Option<String> {
@@ -657,35 +661,6 @@ fn fetch_pacman_repo_vesper_version() -> Option<String> {
     }
     let listing = String::from_utf8_lossy(&out.stdout);
     parse_deusvult_db_vesper_version(&listing)
-}
-
-fn fetch_github_latest_release() -> Option<(String, String, String)> {
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "-H",
-            "User-Agent: vesperd",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "https://api.github.com/repos/deus-vult-digital/vesper/releases/latest",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let tag = val.get("tag_name")?.as_str()?.trim();
-    let ver = tag.trim_start_matches('v').trim_start_matches('V');
-    parse_semver_triple(ver)?;
-    let url = val
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("https://github.com/deus-vult-digital/vesper/releases/tag/v{ver}"));
-    Some((ver.to_string(), url, "github".to_string()))
 }
 
 /// Spawns the periodic read-only release check & safe opt-in auto-update loop (every 30m).

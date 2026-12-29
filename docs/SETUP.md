@@ -1,4 +1,6 @@
-# Vesper Setup & Hardening Guide
+# Vesper reference
+
+Every setting and command, and how they work. To set up Vesper at home, start with the [parent guide](GUIDE.md).
 
 ## 1. Install Vesper
 
@@ -13,7 +15,7 @@ vesperctl ping
 
 ### Option B: Universal Linux One-Liner (Fedora, Ubuntu, Debian, Bazzite, any systemd Linux)
 
-Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, verifies `SHA256SUMS`, installs `vesperd`, `vesperctl`, `vesper-pam-check`, `vesper-console`, `vesper-remote-gliff`, and `vesper-maint-runner`, and starts `vesperd.service` (no Rust toolchain needed):
+Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, installs it only if the Deus Vult key (`3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`) signed its checksum, and sets up `vesperd`, `vesperctl`, `vesper-pam-check`, `vesper-console`, `vesper-remote-gliff`, and `vesper-maint-runner`, and starts `vesperd.service` (no Rust toolchain needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
@@ -32,9 +34,13 @@ It asks for a Parent PIN and prints the address to open. See [Section 8](#8-dedi
 
 ### Option C: Manual Pre-built Tarball or Build from Source
 
-Download a tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest), or build from source (`cargo build --release --locked --manifest-path daemon/Cargo.toml`):
+Download a tarball from [GitHub Releases](https://github.com/deus-vult-digital/vesper/releases/latest) and check that the Deus Vult key signed it, or build from source (`cargo build --release --locked --manifest-path daemon/Cargo.toml`). Debian 13 has `sqv --keyring deusvult.gpg --signature-file SHA256SUMS.sig SHA256SUMS` instead of the `gpgv` line. Either one has to show `3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`:
 
 ```bash
+curl -fsSL https://pkg.deusvult.dev/deusvult.asc | sed '/^[-=]/d' | base64 -d > deusvult.gpg
+curl -fsSLO https://pkg.deusvult.dev/releases/vX.Y.Z/SHA256SUMS
+curl -fsSLO https://pkg.deusvult.dev/releases/vX.Y.Z/SHA256SUMS.sig
+gpgv --keyring ./deusvult.gpg SHA256SUMS.sig SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf vesper-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
 cd vesper-vX.Y.Z-x86_64-unknown-linux-gnu
@@ -44,11 +50,7 @@ vesperctl ping
 
 *(Or build and install the Arch package locally with `cd packaging && makepkg -si`.)*
 
-To uninstall a tarball/source install later (preserves `/etc/vesper` and `/var/lib/vesper`):
-
-```bash
-sudo ./packaging/install.sh --uninstall
-```
+To uninstall a tarball or source install, run `sudo ./packaging/install.sh --uninstall`. It keeps `/etc/vesper` and `/var/lib/vesper`. The [parent guide](GUIDE.md#remove) has the steps for every system.
 
 ## 2. Guardian Console Access (Local-First, Home Wi-Fi LAN, or Tailscale)
 
@@ -204,7 +206,7 @@ While Home Wi-Fi is on, a Hub with `ufw` adds rules for its own port (8480/tcp) 
 
 If Vesper is stopped while it changes the rules, it finishes at its next start. A single Vesper rule that you delete therefore comes back. To keep one network out, block it instead, for example with `sudo ufw deny proto tcp from 10.0.0.0/8 to any port 8480`. Vesper leaves that rule alone.
 
-If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a Home Wi-Fi port below 1024. Before you uninstall Vesper, turn Home Wi-Fi off to remove the rules.
+If a rule of your own blocks the port, yours wins and **Setup** says that the firewall keeps home Wi-Fi out. Vesper doesn't change other firewalls, such as Fedora's `firewalld`, or a Home Wi-Fi port below 1024. Removing Vesper removes its rules too. If you install it again on a Hub that uses home Wi-Fi, turn Home Wi-Fi off and on once to bring them back.
 
 ### Phone alerts
 
@@ -382,7 +384,7 @@ Vesper integrates natively with [Gliff](https://github.com/omacom/gliff) (`gliff
 - **Nothing to set up by hand**: turn it on for a child in **Setup → 05**, then click **View Screen** while they use their computer. A notification names the child and the computer: click **View** there. Vesper asks because any web page could open the same link. Your computer needs Gliff and Vesper, [signed in to the Hub](#parent-access-on-a-separate-desktop-omarchy-bar-vesper-console-vesperctl). The first time, it makes its own key and gives it to the Hub, which can take about 30 seconds. Signing that computer out of Vesper removes its key.
 - **Vesper's own SSH service**: the child's computer needs OpenSSH installed, but its own SSH can stay off, and Vesper never changes it. Vesper runs a separate service on port 822, only while assist is on for a child there and a parent has a key. It accepts only parents' keys, only for those children, and only to show the screen: no shell, files or forwarding.
 - **The right computer**: the laptop tells the Hub its service's key when it syncs, and your computer connects only to a laptop that has that key.
-- **Firewall**: if `ufw` is on, Vesper lets private home networks reach port 822, with rules named `Vesper Screen Assist`, and removes them when the service stops. A rule of your own that blocks the port wins. Over Tailscale, any device that your access rules let through can reach the port, but still needs a parent's key. Before you uninstall Vesper, turn assist off for every child so that the rules go too.
+- **Firewall**: if `ufw` is on, Vesper lets private home networks reach port 822, with rules named `Vesper Screen Assist`, and removes them when the service stops. A rule of your own that blocks the port wins. Over Tailscale, any device that your access rules let through can reach the port, but still needs a parent's key. Removing Vesper removes its rules and keys too.
 - **Clipboard**: it stays private, because a child's computer could read passwords from it. To share it for one view, choose **View and Share Clipboard** in the notification.
 - **Limits**: a view is not a sign-in. It uses none of the child's time, works while they are paused or at bedtime, and unlocks nothing.
 - **Very slow computers**: on Omarchy, opening a view while the child is blocked makes the laptop check its lock screen again. If it can't confirm the lock screen for two minutes, Vesper logs the child out, and unsaved work is lost. On a test computer far slower than a normal laptop, this took up to 88 seconds.

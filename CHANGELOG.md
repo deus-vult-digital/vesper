@@ -4,6 +4,115 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.29] — 2026-12-29
+
+This release brings new guides. The programs work as in v0.18.28.
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, unless it already ran v0.18.27 or newer. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the Hub in Docker on a real home server, and the guide's `ufw` commands for it from start to finish.
+
+### Added
+- **A guide for parents (`docs/GUIDE.md`)**: how to set up Vesper, prepare a child's account, choose limits, update, back up and remove it, step by step. The README now starts with what to do.
+- **A guide for the Hub in Docker (`docs/DOCKER.md`)**: how to start, update, back up, restore and remove it, and who can reach it.
+
+## [0.18.28] — 2026-12-29
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, unless it already ran v0.18.27. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**On Debian, Ubuntu, Fedora and other Linux systems, Vesper now installs only what our key signed**, as Arch and Omarchy already did.
+
+**You can now run the Hub in Docker** on a Linux server at home. The steps are at the top of [`compose.yaml`](https://github.com/deus-vult-digital/vesper/blob/v0.18.28/packaging/docker/compose.yaml). Children's computers still need the normal install.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the Hub in Docker on a real home server, and signed updates on ARM computers. Both were tested in containers or virtual machines, signed updates on x86_64 only.
+
+### Added
+- **Run the Hub in Docker (`packaging/docker/`)**: on a Linux server at home that already has Docker, you can now start the Hub from one `compose.yaml` file. Your data stays when you restart or update it. Children's computers and tablets still need the normal install. This Hub works at home only: to reach it from elsewhere through Tailscale, use the normal Hub install. **Update Now** and automatic updates can't update it, so **Setup → 04 · System Maintenance** shows the command to run on the server. They still update your children's laptops.
+
+### Security
+- **Debian, Ubuntu, Fedora and other Linux systems install only signed releases**: updates and the install command now refuse a Vesper that the Deus Vult key didn't sign, as Arch and Omarchy already did.
+
+### Fixed
+- **Automatic updates try again after a failed download**: a computer that couldn't download a release used to skip that version for good. A Hub outside Arch also waits until a release is signed before it offers it.
+
+## [0.18.27] — 2026-12-29
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, so that it shows the new time warning. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Vesper now warns you when a child can still become an administrator**, which would let them turn Vesper off. Look in the health check, `vesperctl doctor` or, for the Hub, Vesper Console.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop.
+
+### Added
+- **A warning when a child can still become an administrator (`vesperd`, `vesperctl doctor`)**: an account outside `wheel`, `sudo` and `vesper-admin` can also get there through a sudo rule of its own or a group such as `docker`. The health check and `vesperctl doctor` now say so on any computer, and Vesper Console says so for the Hub. If the check fails, Vesper says it couldn't check. It changes no accounts.
+
+### Fixed
+- **Warning before time runs out (`Service.qml`)**: on Omarchy, a child in a fullscreen game never saw the 5-minute warning. It now shows over fullscreen windows, and also while Do Not Disturb is on.
+- **Removing Vesper takes it out of the Omarchy bar (`packaging/vesper.install`)**: its entry and its plugin link used to stay in each person's settings. Your other bar settings and your own copy of the plugin stay.
+- **Main buttons in Vesper Console (`vesperd`)**: in themes such as Anduril Bluechip, the end of labels like "Approve +20m" was hard to read. They are now readable to the last letter.
+- **Time fields in Vesper Console (`web/app.css`)**: the clock that opens the time picker was almost invisible in dark themes.
+- **Setup headings in Vesper Console (`web/app.css`)**: the arrow of Access & Security sat in the middle of the card, and on a phone a label stuck out of System Maintenance.
+
+## [0.18.26] — 2026-12-29
+
+**Please install this update soon if a child uses Omarchy.** Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**On Omarchy computers with one screen, Vesper's lock screen now stays in front and keeps the keyboard.**
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested in virtual machines.
+
+### Changed
+- **PINs and passphrases typed in a terminal are hidden (`vesperctl`)**.
+
+### Fixed
+- **The lock screen stays in front on computers with one screen (`Overlay.qml`)**: it stays in front of Omarchy's notifications, menus and panels, and takes the keyboard back within seconds. Until it has the keyboard, it says so next to the PIN box.
+- **The lock screen keeps what is typed in its first seconds (`Overlay.qml`)**. It could empty the PIN box and the note once, up to 5 seconds after it appeared.
+
+## [0.18.25] — 2026-12-28
+
+Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Vesper's text is now readable in every Omarchy theme.** Some themes made labels, warnings and small print too faint, in Vesper Console and in the popout.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop.
+
+### Fixed
+- **Faint text in Vesper Console (`vesperd`, `web/app.css`)**: in some Omarchy themes, labels such as "Pending", "Blocked" and the time left were too faint to read, and so were the key hints and the labels on a tile under the mouse. They are now readable in all 24 themes, and a colour that changes keeps its hue.
+- **Faint text in the popout (`Panel.qml`)**: in themes whose colours are too faint for text, such as Rose Pine and Miasma, warnings, used-up limits and small print are now readable. Other themes look almost the same.
+
+## [0.18.24] — 2026-12-28
+
+Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Removing Vesper now cleans up after itself.** Its web filter, firewall rules, browser limits and parents' screen keys all go, and your own rules and files stay.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** these changes on a real laptop. They were tested in virtual machines.
+
+### Fixed
+- **What stays after removing Vesper (`vesperd`, `packaging/`)**: until the next restart, a child's web filter kept working. Vesper's `ufw` rules and parents' keys for viewing a screen stayed for good. Removing Vesper now takes all of it out, and nothing of your own. You no longer need to turn Screen Assist and Home Wi-Fi off first. Your family's data stays in `/var/lib/vesper`. If Vesper's service is broken, removal still finishes and the browser limits still go. The web filter then stops at the next restart, and the `ufw` rules and keys stay, unused.
+- **A child with administrator rights removed from Vesper (`vesperd`, `Service.qml`)**: on Omarchy, a lock screen that was open when a parent removed the child now goes away for these accounts too, also while another child is blocked.
+- **A child with administrator rights on the Hub or an unpaired computer (`vesperd`)**: they now see their own time and lock screen. Before, with several children in Vesper, they could see a brother's or sister's instead, or be logged out because their own lock screen never appeared. For such an account, `vesperctl status` now shows only that child; add `--user` for another.
+
 ## [0.18.23] — 2026-12-28
 
 Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.

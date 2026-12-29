@@ -170,6 +170,12 @@ async function signIn() {
   cookie = r.headers['set-cookie'][0].split(';')[0];
 }
 const overviewKid = async (u) => (await web('GET', '/api/overview')).children.find((c) => c.status.child.username === u);
+const laptopId = () => hub.json('pat', ['sync', 'status']).devices[0].device_id;
+/** A parent checks the kid's laptop from the Hub; returns the finished job. */
+async function healthCheck() {
+  const { id } = hub.json('pat', ['maint', 'health-check', '--device', laptopId()]);
+  return until('health check result', () => { const j = hub.json('pat', ['maint', 'log', id]); return j.status === 'succeeded' && j; }, 60000);
+}
 const kidStatus = (u = 'alex') => kid.json(u, ['--local', 'status']).children[0];
 
 before(async () => {
@@ -701,11 +707,6 @@ test('Local AI access is granted per child and revoked on the laptop', async () 
 });
 
 test('a parent checks the laptop for leftover AI keys from the Hub', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no health check' }, async () => {
-  const device = hub.json('pat', ['sync', 'status']).devices[0].device_id;
-  const healthCheck = async () => {
-    const { id } = hub.json('pat', ['maint', 'health-check', '--device', device]);
-    return until('health check result', () => { const j = hub.json('pat', ['maint', 'log', id]); return j.status === 'succeeded' && j; }, 60000);
-  };
   const setAi = async (on) => {
     hub.ctl('pat', ['ai', on ? 'enable' : 'disable', 'alex']);
     await until(`AI access ${on ? 'on' : 'off'} on laptop`, () => kid.json('sam', ['status']).children.find((c) => c.child.username === 'alex').local_ai.enabled === on, 60000);
@@ -718,7 +719,7 @@ test('a parent checks the laptop for leftover AI keys from the Hub', { skip: pro
   const [major, minor, patch] = kid.json('sam', ['ping']).version.split('.').map(Number);
   if (major === 0 && (minor < 18 || (minor === 18 && patch <= 3))) {
     // These laptops can't read the job. The Hub must refuse it, and new rules must still arrive.
-    hub.refused('pat', ['maint', 'health-check', '--device', device], /newer Vesper/);
+    hub.refused('pat', ['maint', 'health-check', '--device', laptopId()], /newer Vesper/);
     await setAi(true);
     await setAi(false);
   } else {
@@ -1067,6 +1068,61 @@ test('the Hub warns about a child with an administrator account on it, and chang
   assert.deepEqual(await seen(), []);
 });
 
+test('a child who can become root without an administrator account is reported, and one with only the theme rules is not', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions have no such check' }, async () => {
+  const etc = (m, f) => path.join(m.dir, 'etc', f);
+  const hex = '[0-9a-f]'.repeat(6);
+  const browser = '/usr/bin/omarchy-theme-set-browser-policy';
+  const theme = `alex ALL=(root) NOPASSWD: ${browser} ${hex}\n`;
+  const doctor = (m, user) => JSON.parse(m.run(user, ['vesperctl', '--local', '--json', 'doctor']).out).checks.find((c) => c.name === 'child_isolation:alex');
+  const onHub = async () => (await overviewKid('alex')).hub_root_access;
+  const saved = ['passwd', 'group'].map((f) => fs.readFileSync(etc(hub, f), 'utf8'));
+  fs.appendFileSync(etc(hub, 'passwd'), 'alex:x:3001:3001::/home/alex:/bin/bash\n');
+  try {
+    for (const [m, parent] of [[kid, 'sam'], [hub, 'pat']]) {
+      const rules = etc(m, 'sudoers.d/99_test');
+      const groups = fs.readFileSync(etc(m, 'group'), 'utf8');
+      const setRules = (text) => fs.writeFileSync(rules, text, { mode: 0o440 });
+      const expect = async (ok, pattern, result) => {
+        const d = doctor(m, parent);
+        assert.equal(d.ok, ok, d.detail);
+        assert.match(d.detail, pattern);
+        if (m === hub) assert.equal((await onHub()).result, result);
+      };
+      await expect(true, /isolated/, 'none');
+
+      fs.writeFileSync(etc(m, 'group'), `${groups}docker:x:970:alex\n`);
+      await expect(false, /through the group docker/, 'found');
+      if (m === kid) assert.match((await healthCheck()).log_tail, /WARN\] alex: can still become an administrator, through the group docker/);
+      fs.writeFileSync(etc(m, 'group'), groups);
+
+      setRules('alex ALL=(ALL) NOPASSWD: ALL\n');
+      await expect(false, /through the sudo rule \(ALL\) NOPASSWD: ALL/, 'found');
+
+      // The rule that lets a child change Omarchy's theme is fine only while nobody but root can change its script.
+      const root = (cmd) => assert.equal(m.run('root', ['sh', '-ec', cmd]).code, 0, cmd);
+      root(`mkdir -m 755 /run/up /run/work; mount -t overlay -o lowerdir=/usr/bin,upperdir=/run/up,workdir=/run/work theme /usr/bin; printf '#!/bin/sh\\n' > ${browser}; chmod 755 ${browser}`);
+      try {
+        setRules(theme);
+        await expect(true, /isolated/, 'none');
+        root(`chown 3001 ${browser}`);
+        await expect(false, /through the sudo rule .*browser-policy/, 'found');
+      } finally {
+        root('umount -l /usr/bin');
+      }
+      fs.rmSync(rules);
+
+      const sudo = path.join(m.dir, 'bin/sudo');
+      fs.writeFileSync(sudo, '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+      await expect(false, /couldn't check whether alex/, 'unknown');
+      fs.rmSync(sudo);
+      await expect(true, /isolated/, 'none');
+    }
+  } finally {
+    ['passwd', 'group'].forEach((f, i) => fs.writeFileSync(etc(hub, f), saved[i]));
+  }
+  assert.equal(await onHub(), null, 'no account on the Hub, so nothing to say');
+});
+
 test('a child is refused at sign-in only while they should be, and removing the login gate or Vesper refuses nobody', async () => {
   const pam = path.join(kid.dir, 'etc/pam.d/common-account');
   const original = fs.readFileSync(pam, 'utf8');
@@ -1267,21 +1323,36 @@ test('a headless install or update makes the folder for remote screen keys befor
   assert.equal(fs.readFileSync(path.join(kid.dir, 'lib/keys-at-start'), 'utf8'), 'root 755\n');
 });
 
-test('uninstalling Vesper removes the login gate, and stops at an old one it cannot remove', () => {
-  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
-  const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
-  const original = fs.readFileSync(pam, 'utf8');
-  fs.writeFileSync(pam, original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check\naccount'));
-  const vesperctl = path.join(kid.dir, 'bin/vesperctl');
-  fs.renameSync(vesperctl, `${vesperctl}.off`);
-  assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
-  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
-  fs.renameSync(`${vesperctl}.off`, vesperctl);
-  const r = uninstall();
-  assert.equal(r.code, 0, r.err);
-  assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
-  assert.equal(fs.readFileSync(pam, 'utf8'), original);
-  for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+// Types a secret and one key at a prompt on a real terminal. Prints whether the secret was visible, and whether typing is afterwards.
+const TYPE_SECRET = `
+import os, pty, signal, sys, termios, time
+key, command = sys.argv[1], sys.argv[2:]
+screen, tty = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.login_tty(tty)
+    os.execvp(command[0], command)
+visible = lambda: bool(termios.tcgetattr(tty)[3] & termios.ECHO)
+text = b""
+while not text.endswith(b": "): text += os.read(screen, 4096)
+end = time.monotonic() + 3
+while visible() and time.monotonic() < end: time.sleep(0.02)
+os.write(screen, b"73915946" + key.encode())
+os.waitpid(pid, 0)
+os.set_blocking(screen, False)
+try:
+    while True: text += os.read(screen, 4096)
+except OSError: pass
+print("shown" if b"73915946" in text else "hidden", "then", "shown" if visible() else "hidden")
+`;
+
+test('a PIN or passphrase is hidden while it is typed, and typing shows again afterwards', { skip: process.env.VESPER_KID_BIN && 'older versions show it' }, () => {
+  const type = (key, ...args) => kid.run('sam', ['python3', '-c', TYPE_SECRET, key, 'vesperctl', ...args]);
+  for (const [key, ...args] of [['\x03', 'pin', 'set'], ['\x03', 'pin', 'unlock'], ['\x03', 'hub', 'export', '/tmp/x'], ['\n', 'hub', 'import', '/etc/hostname']]) {
+    const r = type(key, ...args);
+    assert.equal(r.out.trim(), 'hidden then shown', `${JSON.stringify(key)} ${args.join(' ')}: ${r.err}`);
+  }
 });
 
 /** Saves rules the way `ufw` does. `systemd-run` runs it here directly, as there is no systemd. */
@@ -1315,6 +1386,107 @@ case "$*" in
   *) exit 1 ;;
 esac
 `;
+
+test('uninstalling Vesper removes the login gate, its firewall rules and keys, and stops at an old gate it cannot remove', () => {
+  const pam = path.join(kid.dir, 'etc/pam.d/common-account');
+  const uninstall = () => kid.run('root', ['bash', '/var/lib/src/packaging/install.sh', '--uninstall']);
+  const original = fs.readFileSync(pam, 'utf8');
+  fs.writeFileSync(pam, original.replace(/^account/m, 'account required pam_exec.so quiet stdout /usr/local/bin/vesper-pam-check\naccount'));
+  const vesperctl = path.join(kid.dir, 'bin/vesperctl');
+  fs.renameSync(vesperctl, `${vesperctl}.off`);
+  assert.notEqual(uninstall().code, 0, 'stops when the old gate cannot be removed');
+  assert.ok(fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')), 'and removes no files');
+  fs.renameSync(`${vesperctl}.off`, vesperctl);
+  const rule = (port, comment) => `### tuple ### allow tcp ${port} 0.0.0.0/0 any 10.0.0.0/8 in comment=${Buffer.from(comment).toString('hex')}`;
+  const rules = addFirewall(kid, [rule(9000, 'Mine'), rule(8480, 'Vesper Home Wi-Fi'), rule(822, 'Vesper Screen Assist')]);
+  const keys = path.join(kid.dir, 'etc/vesper/authorized_keys');
+  fs.mkdirSync(keys, { recursive: true });
+  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
+  const [installed, downloaded] = ['bin/vesperd', 'lib/src/bin/vesperd'].map((p) => path.join(kid.dir, p));
+  const cleansUp = (how) => {
+    const r = uninstall();
+    assert.equal(r.code, 0, r.err);
+    if (process.env.VESPER_KID_BIN) return;
+    assert.deepEqual(rules(), [rule(9000, 'Mine')], `only its own firewall rules go ${how}`);
+    assert.deepEqual(fs.readdirSync(keys), [], `and parents' keys ${how}`);
+  };
+  fs.renameSync(downloaded, `${downloaded}.off`);
+  cleansUp('with only the installed vesperd');
+  fs.renameSync(`${downloaded}.off`, downloaded);
+  fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+  addFirewall(kid, [rule(9000, 'Mine'), rule(822, 'Vesper Screen Assist')]);
+  fs.writeFileSync(path.join(keys, 'alex'), 'ssh-ed25519 AAAA pat\n');
+  cleansUp('when the installed vesperd is too old to know how');
+  assert.ok(!fs.existsSync(path.join(kid.dir, 'bin/vesper-pam-check')));
+  assert.equal(fs.readFileSync(pam, 'utf8'), original);
+  for (const u of ['root', 'sam', 'alex']) assert.equal(kid.pamLogin(u), 0, `${u} can still log in`);
+
+  // Without a vesperd that works, both scripts still take out the browser limits, and only those.
+  fs.rmSync(downloaded);
+  const limits = ['brave', 'chromium', 'opt/chrome', 'vivaldi'].map((b) => path.join(kid.dir, 'etc', b, 'policies/managed/vesper.json'));
+  const firefox = path.join(kid.dir, 'etc/firefox/policies/policies.json');
+  const [ours, theirs] = [{ policies: {}, vesper: {} }, { policies: { DisablePocket: true } }].map((p) => JSON.stringify(p, null, 2));
+  for (const f of [...limits, firefox]) fs.mkdirSync(path.dirname(f), { recursive: true });
+  const removals = { 'install.sh': () => {
+    fs.writeFileSync(installed, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    return uninstall();
+  }, 'vesper.install': () => kid.run('root', ['bash', '-c', '. /var/lib/src/packaging/vesper.install && pre_remove']) };
+  for (const [script, remove] of Object.entries(removals)) {
+    for (const [now, kept, after] of [[ours, theirs, theirs], [ours, null, null], [theirs, null, theirs]]) {
+      for (const f of limits) fs.writeFileSync(f, '{}');
+      fs.writeFileSync(firefox, now);
+      if (kept) fs.writeFileSync(`${firefox}.before-vesper`, kept);
+      const r = remove();
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(limits.filter((f) => fs.existsSync(f)), [], script);
+      assert.equal(fs.existsSync(firefox) ? fs.readFileSync(firefox, 'utf8') : null, after, script);
+      assert.ok(!fs.existsSync(`${firefox}.before-vesper`), script);
+    }
+  }
+});
+
+test("removing the Arch package takes Vesper out of everyone's Omarchy bar, and an update doesn't", () => {
+  const id = 'dev.deusvult.vesper', packaged = '/usr/share/vesper/omarchy-plugin';
+  const json = (...right) => `${JSON.stringify({ version: 1, bar: { layout: { left: [{ id: 'omarchy.menu' }], right } }, plugins: [{ id: 'mine' }] }, null, 2)}\n`;
+  const [withVesper, without] = [json({ id: 'omarchy.tray' }, { id }, 'clock'), json({ id: 'omarchy.tray' }, 'clock')];
+  const cfg = (u) => path.join(kid.dir, 'home', u, '.config/omarchy');
+  const set = (u, text, target = packaged) => {
+    fs.rmSync(cfg(u), { recursive: true, force: true });
+    kid.run(u, ['mkdir', '-p', `/home/${u}/.config/omarchy/plugins`]);
+    kid.run(u, ['ln', '-s', target, `/home/${u}/.config/omarchy/plugins/${id}`]);
+    if (text != null) kid.run(u, ['tee', `/home/${u}/.config/omarchy/shell.json`], { input: text });
+  };
+  const now = (u) => [fs.readFileSync(path.join(cfg(u), 'shell.json'), 'utf8'), fs.existsSync(path.join(cfg(u), 'plugins')) && fs.readdirSync(path.join(cfg(u), 'plugins')).length, fs.readdirSync(cfg(u)).length];
+  const script = (step) => { const r = kid.run('root', ['bash', '-c', `. /var/lib/src/packaging/vesper.install && ${step}`]); assert.equal(r.code, 0, r.err); };
+
+  for (const u of ['sam', 'alex']) set(u, withVesper);
+  script('pre_upgrade && post_upgrade');
+  for (const u of ['sam', 'alex']) assert.deepEqual(now(u), [withVesper, 1, 2], `${u} keeps it after an update`);
+  script('pre_remove');
+  for (const u of ['sam', 'alex']) assert.deepEqual(now(u), [without, 0, 2], u);
+  assert.equal(fs.statSync(path.join(cfg('alex'), 'shell.json')).uid, fs.statSync(path.join(kid.dir, 'home/alex')).uid);
+
+  set('sam', withVesper, '/home/sam/src/vesper');
+  set('alex', `${withVesper}{ "bar": `);
+  script('pre_remove');
+  assert.deepEqual(now('sam'), [withVesper, 1, 2], "a developer's own link stays");
+  assert.deepEqual(now('alex'), [`${withVesper}{ "bar": `, 0, 2], 'a file that is not JSON is left alone');
+
+  // A child can't make root change a file for them, or keep the removal from finishing.
+  const secret = path.join(kid.dir, 'etc/parents.json');
+  fs.writeFileSync(secret, withVesper, { mode: 0o644 });
+  set('alex');
+  kid.run('alex', ['ln', '-s', '/etc/parents.json', '/home/alex/.config/omarchy/shell.json']);
+  script('pre_remove');
+  assert.equal(fs.readFileSync(secret, 'utf8'), withVesper);
+  fs.rmSync(secret);
+  set('alex');
+  kid.run('alex', ['mkfifo', '/home/alex/.config/omarchy/shell.json']);
+  set('sam', withVesper);
+  script('pre_remove');
+  assert.deepEqual(now('sam'), [without, 0, 2], 'the others are still done');
+  for (const u of ['sam', 'alex']) fs.rmSync(path.join(kid.dir, 'home', u, '.config/omarchy'), { recursive: true });
+});
 
 test('a new Hub asks only for a PIN, prints the address to open, and is set up once', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no setup command' }, async () => {
   hub.refused('root', ['setup', 'hub', '--owner', 'robin@example.com'], /already belongs to/);
@@ -1691,13 +1863,15 @@ esac
   await refusedErase(/Nothing was erased[\s\S]*start Tailscale/);
   tailscale('touch /run/ts-off');
   const files = () => ['state.db', 'state.db-wal'].map((f) => path.join(old.dir, 'lib/vesper', f)).filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'latin1')).join('');
-  assert.match(files(), /key_der/);
+  const [, key] = files().match(/key_der":"[0-9a-f]{80}([0-9a-f]{60})/);
   const oldFirewall = addFirewall(old, firewall());
   assert.equal(oldFirewall().length, 6);
   assert.equal((await api('/api/hub/erase', { pin: PIN }, parent)).status, 200);
   assert.ok(old.run('root', ['test', '-e', '/run/ts-off']).code === 0, 'the Tailscale address is closed');
   assert.deepEqual(oldFirewall(), [], 'and the firewall');
-  assert.doesNotMatch(files(), /key_der|parent_pin_hash|hub_moved_to|\balex\b/, "the family's data and the Hub's key are gone");
+  // A laptop that still asks here can make this computer create a new key, which is harmless.
+  assert.ok(!files().includes(key), "the Hub's key is gone");
+  assert.doesNotMatch(files(), /parent_pin_hash|hub_moved_to|\balex\b/, "and the family's data");
   assert.ok(!old.json('pat', ['setup', 'status']).owner);
   assert.equal(old.json('pat', ['sync', 'status']).role, 'standalone');
   old.ctl('pat', ['setup', 'join', 'http://192.168.77.3:8480']);

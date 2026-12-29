@@ -8,6 +8,9 @@ set -euo pipefail
 # Spoke:        ... | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
 
 REPO="deus-vult-digital/vesper"
+PKG_URL="https://pkg.deusvult.dev"
+# The key that signs Vesper: 3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F. Also in vesper-self-update.
+KEY_B64="mDMEau1iTxYJKwYBBAHaRw8BAQdAlv8Ty7kDoTo1DLy0I5eq+67rrq1w6QL8Xn2ticn5gce0KkRldXMgVnVsdCBQYWNrYWdlcyA8cGFja2FnZXNAZGV1c3Z1bHQuZGV2PoiQBBMWCgA4FiEEPMmub275JZg9jr2S5u9ts+KxRA8FAmrtYk8CGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQ5u9ts+KxRA9xKQD/QwXyTUFFH+Xnv1F8K5wNW35uyEpR7EF0ywlO+emVy38BAPERv8ronXkAdcrkT97imLQ7T7T5bfLTl3BNKjw7HqQF"
 VERSION=""; HUB_MODE=0; HEADLESS=0; SPOKE_MODE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; OWNER_LOGIN=""; ENABLE_TS=0; HTTPS_PORT=8443; KIDS=()
 log() { printf '==> %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -58,6 +61,7 @@ if (( SPOKE_MODE == 1 )); then
 fi
 
 for dep in curl tar sha256sum systemctl; do command -v "$dep" >/dev/null 2>&1 || fail "Missing required tool: $dep"; done
+command -v gpgv >/dev/null 2>&1 || command -v sqv >/dev/null 2>&1 || fail "Missing the tool that checks Vesper's signature. Install the gpgv package (gnupg2 on Fedora), then try again."
 case "$(uname -m)" in
   x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
   aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
@@ -67,9 +71,9 @@ esac
 SUDO=""; if [[ "$(id -u)" -ne 0 ]]; then command -v sudo >/dev/null 2>&1 || fail "sudo is required"; SUDO="sudo"; $SUDO true; fi
 
 if [[ -z "$VERSION" ]]; then
-  log "Resolving latest Vesper release from GitHub..."
-  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-  [[ -n "$VERSION" ]] || fail "Could not determine latest Vesper release tag"
+  log "Finding the latest signed Vesper release..."
+  VERSION="$(curl -fsSL "${PKG_URL}/${TARGET%%-*}/deusvult.db.tar.gz" | tar -tz | sed -n 's|^vesper-\([0-9.]*\)-[0-9]*/$|v\1|p')" || true
+  [[ -n "$VERSION" ]] || fail "Could not find the latest Vesper release. Check the internet connection and try again."
 fi
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || fail "Invalid release tag: $VERSION"
 
@@ -77,11 +81,22 @@ ARCHIVE="vesper-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP_DIR="$(mktemp -d)"; trap 'rm -rf "$TMP_DIR"' EXIT
 
-log "Downloading ${ARCHIVE} and SHA256SUMS..."
+log "Checking the signature of Vesper ${VERSION}..."
+SUMS="${TMP_DIR}/SHA256SUMS"
+for ext in "" .sig; do
+  curl -fsSL "${PKG_URL}/releases/${VERSION}/SHA256SUMS${ext}" -o "${SUMS}${ext}" || fail "Could not download the signature of Vesper ${VERSION}, so nothing was installed."
+done
+base64 -d <<<"$KEY_B64" >"${TMP_DIR}/key"; mkdir "${TMP_DIR}/home"
+# Each accepts only a key in the keyring, which holds just ours.
+if command -v gpgv >/dev/null 2>&1; then
+  gpgv --homedir "${TMP_DIR}/home" --keyring "${TMP_DIR}/key" "${SUMS}.sig" "$SUMS" >/dev/null 2>&1
+else
+  sqv --keyring "${TMP_DIR}/key" --signature-file "${SUMS}.sig" "$SUMS" >/dev/null 2>&1
+fi || fail "Vesper ${VERSION} is not signed with the Deus Vult key, so nothing was installed."
+
+log "Downloading ${ARCHIVE}..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
-log "Verifying SHA-256 checksum..."
-(cd "$TMP_DIR" && grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c -)
+(cd "$TMP_DIR" && awk -v file="$ARCHIVE" '$2 == file' SHA256SUMS | sha256sum -c -) || fail "This download of Vesper ${VERSION} is not the one that was signed, so nothing was installed."
 
 log "Extracting and installing Vesper ${VERSION}..."
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"

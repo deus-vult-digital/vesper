@@ -41,6 +41,7 @@
   "pin.open": "Parent unlock",
   "pin.openInstead": "Use the PIN here instead",
   "pin.placeholder": "Parent PIN",
+  "pin.keyboardBusy": "Wait, the keyboard is busy. Type the PIN when this message is gone.",
   "pin.submit": "Unlock",
   "pin.invalid": "PIN must be 4–32 characters",
   "action.close": "Close",

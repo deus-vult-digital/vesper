@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 /// Stable error codes returned over the Unix socket JSON protocol.
@@ -1351,10 +1352,17 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Returns true when the host uses a declarative OS (such as NixOS) where imperative
-/// `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
+/// How a parent updates a Hub that runs in Docker, in the folder with its `compose.yaml`. The container can't do it.
+pub const DOCKER_UPDATE_COMMAND: &str = "docker compose pull && docker compose up -d --wait";
+
+/// Returns true when a host is updated from outside (NixOS through its configuration, a Hub in Docker through
+/// a new image), so `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
 pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
-    pkg_manager.eq_ignore_ascii_case("nixos")
+    pkg_manager.eq_ignore_ascii_case("nixos") || is_docker_pkg_manager(pkg_manager)
+}
+
+pub fn is_docker_pkg_manager(pkg_manager: &str) -> bool {
+    pkg_manager.eq_ignore_ascii_case("docker")
 }
 
 /// True when a machine can't update only Vesper yet. Releases up to 0.17.1 look for a `vesper`
@@ -1663,6 +1671,16 @@ pub enum LanProblem {
     PortInUse,
 }
 
+/// Whether a child's account can become root without being in the groups that make it a parent for Vesper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RootAccess {
+    None,
+    Found { ways: Vec<String> },
+    /// The check failed, so nobody may call the account safe.
+    Unknown { why: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub owner: Option<OwnerRecord>,
@@ -1920,6 +1938,8 @@ pub enum Request {
         days: u32,
     },
     SyncStatus,
+    /// Checks now whether a child's account on this computer can become root.
+    CheckRootAccess,
     GetSetupStatus,
     ConfigureTailscale {
         https_port: u16,
@@ -2306,6 +2326,9 @@ pub enum ResponseData {
         devices: Vec<DeviceRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         redirect_hub_url: Option<String>,
+    },
+    RootAccess {
+        children: BTreeMap<String, RootAccess>,
     },
     SetupStatus(Box<SetupStatus>),
     RemoteStatus(Box<RemoteStatus>),

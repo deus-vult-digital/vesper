@@ -162,29 +162,36 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
         (canvas_bg, panel_color, surface_color, panel2_color)
     };
 
+    // Text sits on the page, cards and tiles, and pills and key hints tint those a little toward `fg`.
+    let under_text = [&bg, &surface, &panel].map(|c| mix_hex(c, &fg, 0.05));
+    // Tiles turn `panel2` under the mouse. Their labels are grey and their numbers can be in the accent.
+    let under_tile_text = [&under_text[..], std::slice::from_ref(&panel2)].concat();
+
     let quieter = |keys: &[&str], missing: f64, same_as_text: f64, min_contrast: f64| {
         let seed = match get_opt(keys) {
             None => mix_hex(&fg, &surface, missing),
             Some(color) if color == fg => mix_hex(&fg, &surface, same_as_text),
             Some(color) => color,
         };
-        ensure_readable_tone(&seed, &bg, &surface, &fg, min_contrast)
+        ensure_readable_tone(&seed, &under_tile_text, &fg, min_contrast)
     };
     let mute = quieter(&["light_foreground", "light_fg", "muted", "color8"], 0.30, 0.28, 4.5);
     let dim = quieter(&["muted", "color8", "dark_foreground", "dark_fg"], 0.45, 0.42, 3.0);
 
     let accent = get_any(&["accent", "color4"], "#ff5a1f");
     let (o1, o2, o3) = derive_gradient_stops(&accent, is_light);
-    let on_accent = if contrast_ratio(&o2, "#141013") >= contrast_ratio(&o2, "#fbf8f5") {
-        "#141013".to_string()
-    } else {
-        "#fbf8f5".to_string()
-    };
+    let [o1, o2, o3] = [o1, o2, o3].map(|stop| ensure_readable_color(stop, &under_tile_text, &fg, 3.0));
+    let (dark, light) = ("#141013", "#fbf8f5");
+    let (on_accent, opposite) = if contrast_ratio(&o2, dark) >= contrast_ratio(&o2, light) { (dark, light) } else { (light, dark) };
+    let on_accent = on_accent.to_string();
+    // Buttons run from `o1` to `o3`, and their labels reach the far end.
+    let o3 = ensure_readable_color(o3, std::slice::from_ref(&on_accent), opposite, 4.5);
 
-    let ok = get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" });
-    let warn = get_any(&["yellow", "color3"], if is_light { "#c87d14" } else { "#ffb020" });
-    let danger = get_any(&["red", "color1"], if is_light { "#d20f39" } else { "#ff4b5c" });
-    let plan = get_any(&["magenta", "color5"], "#8a7dff");
+    let readable = |color: String| ensure_readable_color(color, &under_text, &fg, 4.5);
+    let ok = readable(get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" }));
+    let warn = readable(get_any(&["yellow", "color3"], if is_light { "#c87d14" } else { "#ffb020" }));
+    let danger = readable(get_any(&["red", "color1"], if is_light { "#d20f39" } else { "#ff4b5c" }));
+    let plan = readable(get_any(&["magenta", "color5"], "#8a7dff"));
 
     OmarchyTheme {
         name: name.to_string(),
@@ -273,17 +280,17 @@ fn contrast_ratio(a: &str, b: &str) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn min_surface_contrast(color: &str, bg: &str, surface: &str) -> f64 {
-    contrast_ratio(color, bg).min(contrast_ratio(color, surface))
+fn min_contrast_on(color: &str, backgrounds: &[String]) -> f64 {
+    backgrounds.iter().map(|b| contrast_ratio(color, b)).fold(f64::INFINITY, f64::min)
 }
 
-/// Blends `candidate` toward `fg` only when needed so muted/dim text remains readable
-/// against both the canvas (`bg`) and elevated cards (`surface`) on any theme.
-fn ensure_readable_tone(candidate: &str, bg: &str, surface: &str, fg: &str, min_contrast: f64) -> String {
-    if min_surface_contrast(candidate, bg, surface) >= min_contrast {
+/// Blends `candidate` toward `fg` only when needed so that text in it stays readable
+/// against each of the `backgrounds` on any theme.
+fn ensure_readable_tone(candidate: &str, backgrounds: &[String], fg: &str, min_contrast: f64) -> String {
+    if min_contrast_on(candidate, backgrounds) >= min_contrast {
         return candidate.to_string();
     }
-    if min_surface_contrast(fg, bg, surface) < min_contrast {
+    if min_contrast_on(fg, backgrounds) < min_contrast {
         return fg.to_string();
     }
     let mut lo = 0.0_f64;
@@ -292,7 +299,7 @@ fn ensure_readable_tone(candidate: &str, bg: &str, surface: &str, fg: &str, min_
     for _ in 0..12 {
         let mid = (lo + hi) * 0.5;
         let probe = mix_hex(candidate, fg, mid);
-        if min_surface_contrast(&probe, bg, surface) >= min_contrast {
+        if min_contrast_on(&probe, backgrounds) >= min_contrast {
             best = probe;
             hi = mid;
         } else {
@@ -300,6 +307,18 @@ fn ensure_readable_tone(candidate: &str, bg: &str, surface: &str, fg: &str, min_
         }
     }
     best
+}
+
+/// As `ensure_readable_tone`, but changes only the lightness, so that a warning keeps its hue.
+fn ensure_readable_color(color: String, backgrounds: &[String], fg: &str, min_contrast: f64) -> String {
+    let (r, g, b) = parse_rgb(&color);
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let end = if relative_luminance(fg) < relative_luminance(&backgrounds[0]) { 0.0 } else { 1.0 };
+    let lighter_or_darker = (1..=40).map(|step| {
+        let (r, g, b) = hsl_to_rgb(h, s, l + (end - l) * f64::from(step) / 40.0);
+        format_hex(r, g, b)
+    });
+    std::iter::once(color).chain(lighter_or_darker).find(|c| min_contrast_on(c, backgrounds) >= min_contrast).unwrap_or_else(|| fg.to_string())
 }
 
 fn relative_luminance(hex: &str) -> f64 {
@@ -400,6 +419,26 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
 mod tests {
     use super::*;
 
+    /// The lowest contrast `color` has where the console puts text: on the page, a card or a tile, and on a pill there.
+    fn faintest(t: &OmarchyTheme, color: &str) -> f64 {
+        let places = [&t.bg, &t.surface, &t.panel];
+        places.iter().flat_map(|p| [(*p).clone(), mix_hex(p, &t.fg, 0.05)]).map(|p| contrast_ratio(color, &p)).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Not a test: tests/themes/run.sh gives the parent page the colors that vesperd makes of each theme.
+    #[test]
+    #[ignore = "needs VESPER_THEMES"]
+    fn writes_the_parent_pages_colors() {
+        let dir = PathBuf::from(std::env::var("VESPER_THEMES").unwrap());
+        let themes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+            serde_json::from_str(&fs::read_to_string(dir.join("themes.json")).unwrap()).unwrap();
+        let page: Vec<_> = themes.iter().map(|(name, colors)| {
+            let raw: String = colors.iter().map(|(key, value)| format!("{key} = \"{value}\"\n")).collect();
+            parse_omarchy_colors_toml(name, &raw)
+        }).collect();
+        fs::write(dir.join("page.json"), serde_json::to_string(&page).unwrap()).unwrap();
+    }
+
     #[test]
     fn a_named_pipe_as_theme_name_does_not_stall_vesperd() {
         let dir = tempfile::tempdir().unwrap();
@@ -465,8 +504,11 @@ magenta = "#ea76cb"
         assert_eq!(t.surface, "#ffffff");
         assert_eq!(t.o2, "#1e66f5");
         assert_eq!(t.on_accent, "#fbf8f5");
-        assert!(min_surface_contrast(&t.mute, &t.bg, &t.surface) >= 4.5);
-        assert!(min_surface_contrast(&t.dim, &t.bg, &t.surface) >= 3.0);
+        for (color, least) in [(&t.mute, 4.5), (&t.warn, 4.5), (&t.dim, 3.0)] {
+            assert!(faintest(&t, color) >= least, "{color}");
+        }
+        let hue = |color: &str| { let (r, g, b) = parse_rgb(color); rgb_to_hsl(r, g, b).0 };
+        assert!((hue(&t.warn) - hue("#df8e1d")).abs() < 3.0, "the warning stays yellow: {}", t.warn);
     }
 
     #[test]
@@ -488,6 +530,21 @@ red = "#e67e80"
 yellow = "#dbbc7f"
 green = "#a7c080"
 magenta = "#d699b6"
+"##,
+                "dark",
+                "#141013",
+            ),
+            (
+                "miasma",
+                r##"
+mode = "dark"
+accent = "#78824b"
+background = "#222222"
+foreground = "#c2c2b0"
+red = "#685742"
+yellow = "#b36d43"
+green = "#5f875f"
+magenta = "#bb7744"
 "##,
                 "dark",
                 "#141013",
@@ -591,33 +648,18 @@ light_foreground = "#403E3C"
             let t = parse_omarchy_colors_toml(name, raw);
             assert_eq!(t.mode, expected_mode, "{name} mode");
             assert_eq!(t.on_accent, expected_on_accent, "{name} on_accent");
-            assert!(
-                min_surface_contrast(&t.fg, &t.bg, &t.surface) >= 4.5,
-                "{name} fg contrast too low: fg={} bg={} surface={}",
-                t.fg,
-                t.bg,
-                t.surface
-            );
-            assert!(
-                min_surface_contrast(&t.mute, &t.bg, &t.surface) >= 4.5,
-                "{name} mute contrast too low: mute={} bg={} surface={}",
-                t.mute,
-                t.bg,
-                t.surface
-            );
-            assert!(
-                min_surface_contrast(&t.dim, &t.bg, &t.surface) >= 3.0,
-                "{name} dim contrast too low: dim={} bg={} surface={}",
-                t.dim,
-                t.bg,
-                t.surface
-            );
-            assert!(
-                contrast_ratio(&t.o2, &t.on_accent) >= 4.5,
-                "{name} on_accent contrast too low: o2={} on_accent={}",
-                t.o2,
-                t.on_accent
-            );
+            for (what, color, least) in [
+                ("fg", &t.fg, 4.5), ("mute", &t.mute, 4.5), ("dim", &t.dim, 3.0), ("o1", &t.o1, 3.0), ("o2", &t.o2, 3.0), ("o3", &t.o3, 3.0),
+                ("ok", &t.ok, 4.5), ("warn", &t.warn, 4.5), ("danger", &t.danger, 4.5), ("plan", &t.plan, 4.5),
+            ] {
+                assert!(faintest(&t, color) >= least, "{name}: {what} {color} is too faint, {:.2}", faintest(&t, color));
+            }
+            for color in [&t.dim, &t.o1, &t.o2, &t.o3] {
+                assert!(contrast_ratio(color, &t.panel2) >= 3.0, "{name}: {color} is too faint on a tile under the mouse");
+            }
+            for color in [&t.o2, &t.o3] {
+                assert!(contrast_ratio(color, &t.on_accent) >= 4.5, "{name}: {} is too faint on {color}", t.on_accent);
+            }
             if name == "white" {
                 assert_ne!(t.bg, t.surface, "white theme must separate canvas from cards");
                 assert_ne!(t.mute, t.fg, "white theme mute should step down from pure fg");
@@ -637,10 +679,10 @@ light_foreground = "#403E3C"
 bg = "#fffcf0" # warm paper
 fg = "#100f0f" # charcoal ink
 color4 = "#205ea6" # accent fallback
-color1 = "#d14d41" # danger
-color2 = "#879a39"
-color3 = "#d0a215"
-color5 = "#ce5d97"
+color1 = "#8f2f26" # danger
+color2 = "#4a5a10"
+color3 = "#6b5000"
+color5 = "#8a2f5f"
 color8 = "#878580"
 "##;
         let t = parse_omarchy_colors_toml_with_hint("legacy-light", raw, true);
@@ -648,9 +690,9 @@ color8 = "#878580"
         assert_eq!(t.bg, "#fffcf0");
         assert_eq!(t.fg, "#100f0f");
         assert_eq!(t.o2, "#205ea6");
-        assert_eq!(t.danger, "#d14d41");
-        assert_eq!(t.ok, "#879a39");
-        assert_eq!(t.warn, "#d0a215");
-        assert_eq!(t.plan, "#ce5d97");
+        assert_eq!(t.danger, "#8f2f26");
+        assert_eq!(t.ok, "#4a5a10");
+        assert_eq!(t.warn, "#6b5000");
+        assert_eq!(t.plan, "#8a2f5f");
     }
 }

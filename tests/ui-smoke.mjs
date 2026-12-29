@@ -343,7 +343,8 @@ async function startMockServer() {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/mock/theme') {
-      activeTheme = url.searchParams.get('mode') === 'light' ? LIGHT_THEME : DARK_THEME;
+      const mode = url.searchParams.get('mode');
+      activeTheme = mode ? (mode === 'light' ? LIGHT_THEME : DARK_THEME) : await readBody(req);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -599,6 +600,57 @@ async function launchChrome(chromeBin) {
   };
 }
 
+/** In the page: every visible text whose contrast with what is behind it is below 3 to 1. Of a gradient, behind the text or in it, the worst color counts. Disabled controls are left out. */
+function faintTexts() {
+  const color = (c) => { const v = c.match(/[\d.]+/g).map(Number); return [...v.slice(0, 3).map((x) => (c.startsWith('color(') ? x * 255 : x)), v[3] ?? 1]; };
+  const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3]));
+  const luminance = (c) => c.reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] * (v <= 10.02 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4), 0);
+  const faint = new Set();
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const text = texts.currentNode.data.trim(), el = texts.currentNode.parentElement;
+    if (!/[A-Za-z0-9]/.test(text) || el.closest(':disabled, script, style, option') || !el.getClientRects().length || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    let opacity = 1, inks = [], behind = [[255, 255, 255]];
+    const styles = [];
+    for (let e = el; e; e = e.parentElement) styles.unshift(getComputedStyle(e));
+    for (const s of styles) {
+      const fill = color(s.backgroundColor);
+      behind = behind.map((b) => over(fill, b));
+      const stops = s.backgroundImage.includes('gradient') ? s.backgroundImage.match(/(rgba?|color)\([^()]*\)/g).map(color) : [];
+      inks = s.backgroundClip === 'text' ? stops : [color(s.color)];
+      if (stops.length && s.backgroundClip !== 'text') behind = stops.flatMap((stop) => behind.map((b) => over(stop, b)));
+      opacity *= Number(s.opacity);
+    }
+    const contrast = Math.min(...inks.flatMap(([r, g, b, alpha]) => behind.map((back) => {
+      const [low, high] = [luminance(over([r, g, b, alpha * opacity], back)), luminance(back)].sort((x, y) => x - y);
+      return (high + 0.05) / (low + 0.05);
+    })));
+    if (contrast < 3) faint.add(`"${text.slice(0, 40)}" has a contrast of ${contrast.toFixed(1)}`);
+  }
+  return [...faint];
+}
+
+/** With VESPER_THEMES, only measures the page in the themes that tests/themes/run.sh prepared. */
+async function checkThemes(cdp, baseUrl, dir) {
+  const faint = [];
+  for (const theme of JSON.parse(fs.readFileSync(path.join(dir, 'page.json'), 'utf8'))) {
+    await fetch(`${baseUrl}/mock/theme`, { method: 'POST', body: JSON.stringify(theme) });
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await cdp.waitFor(`() => document.querySelectorAll('#tab-overview .grid .card').length === 5 && document.getElementById('themeTag').textContent === ${JSON.stringify(theme.name.replace(/-/g, ' '))}`);
+    for (const tab of ['overview', 'requests', 'rules', 'activity', 'settings']) {
+      await cdp.eval(`document.querySelector('[data-tab="${tab}"]').click()`);
+      await cdp.waitFor(`() => document.querySelector('[data-tab="${tab}"].active')`);
+      await cdp.eval('Promise.all(document.getAnimations().filter((a) => a.effect.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {})))');
+      const found = await cdp.eval(`(${faintTexts})()`);
+      faint.push(...found.map((f) => `${theme.name}, ${tab}: ${f}`));
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(dir, `${theme.name}--page-${tab}.png`), Buffer.from(data, 'base64'));
+    }
+  }
+  assert.equal(faint.length, 0, `Too faint to read on the parent page:\n${faint.join('\n')}`);
+  console.log('The parent page is readable in every theme.');
+}
+
 async function main() {
   const chromeBin = findChrome();
   const { server, port, recordedGrants, recordedMaintJobs, overview, reportsByKid, live, sent } = await startMockServer();
@@ -624,6 +676,7 @@ async function main() {
       await idle();
     };
     await cdp.setViewport(1280, 900);
+    if (process.env.VESPER_THEMES) return await checkThemes(cdp, baseUrl, process.env.VESPER_THEMES);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await cdp.waitFor(() => document.querySelectorAll('#tab-overview .grid .card').length === 5);
 
@@ -1099,6 +1152,17 @@ async function main() {
     assert.deepEqual(recordedMaintJobs.at(-1), ['job-w', 'now']);
     await showMaya(null);
     await cdp.waitFor(() => !document.getElementById('sec-settings-maint').textContent.includes('waits until Maya'));
+
+    // A Hub in Docker can't update itself, so the page shows the command, and no button that would fail.
+    const hubDevice = overview.maint.devices.find((d) => d.device_id === 'hub-server'), nixHub = { ...hubDevice };
+    Object.assign(hubDevice, { distro: 'debian', pkg_manager: 'docker' });
+    await showMaya(null);
+    await cdp.waitFor(() => document.getElementById('sec-settings-maint').textContent.includes('docker compose pull && docker compose up -d --wait'));
+    assert.deepEqual(await cdp.eval(`Array.from(Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('hub-server')).querySelectorAll('button')).map((b) => b.textContent)`), ['Copy']);
+    const topButtons = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-maint .sub-box .card-head button')).map((b) => b.textContent)`);
+    assert.ok((await topButtons()).includes('Update maya-desktop'), 'beside a Hub in Docker, the button names what it updates');
+    Object.assign(hubDevice, nixHub);
+    await showMaya(null);
     await cdp.eval(`(() => {
       const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
       mayaAiRow.querySelector('input[role=switch]').click();
@@ -1237,6 +1301,25 @@ async function main() {
     delete overview.sign_ins;
     await refresh();
     await cdp.waitFor(() => document.querySelector('.sign-in') === null);
+
+    // A child who can still become root on the Hub, or whose account couldn't be checked, gets a card. The others don't.
+    const [first, second, third] = overview.children;
+    first.hub_root_access = { result: 'found', ways: ['the group docker', 'the sudo rule (ALL) NOPASSWD: ALL'] };
+    second.hub_root_access = { result: 'unknown', why: 'could not run sudo' };
+    third.hub_root_access = { result: 'none' };
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelectorAll('.root-access').length === 2);
+    const warnings = await cdp.eval(`Array.from(document.querySelectorAll('.root-access')).map((c) => c.innerText)`);
+    assert.match(warnings[0], new RegExp(`${first.status.child.display_name} can still become an administrator[\\s\\S]*the group docker[\\s\\S]*the sudo rule \\(ALL\\) NOPASSWD: ALL`));
+    assert.match(warnings[1], new RegExp(`couldn't check whether ${second.status.child.display_name}[\\s\\S]*could not run sudo`));
+    if (process.env.VESPER_SHOT) {
+      await cdp.eval(`document.querySelector('.root-access').scrollIntoView({ block: 'start' })`);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT, Buffer.from(data, 'base64'));
+    }
+    for (const c of [first, second, third]) delete c.hub_root_access;
+    await refresh();
+    await cdp.waitFor(() => document.querySelector('.root-access') === null);
     await cdp.eval(`window.location.hash = '#settings'`);
     await cdp.waitFor(() => document.querySelector('#sec-settings-access') !== null);
 

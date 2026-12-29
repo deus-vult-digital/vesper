@@ -60,7 +60,12 @@ if [[ "$ACTION" == "uninstall" ]]; then
     echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. No files were removed." >&2
     exit 1
   fi
-  # Vesper's browser limits. A parent's own Firefox policies waited while they were in place.
+  # The limits, firewall rules and keys that Vesper put elsewhere on this computer.
+  # An older vesperd does not know --clean-up, so the one from the same download as this script goes first.
+  for vesperd in "$ROOT/bin/vesperd" "$BIN_DIR/vesperd"; do
+    if [[ -x "$vesperd" ]] && timeout 120 "$vesperd" --clean-up >/dev/null; then break; fi
+  done
+  # Without a vesperd that works, at least the browser limits go. A parent's own Firefox policies waited while they were in place.
   rm -f /etc/brave/policies/managed/vesper.json /etc/chromium/policies/managed/vesper.json \
     /etc/opt/chrome/policies/managed/vesper.json /etc/vivaldi/policies/managed/vesper.json
   kept=/etc/firefox/policies/policies.json.before-vesper
@@ -84,6 +89,10 @@ if [[ "$ACTION" == "uninstall" ]]; then
     /etc/ssh/sshd_config.d/90-vesper-remote.conf
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
+    # The computer's own SSH still reads Vesper's settings until it reloads. Debian calls it ssh.
+    if sshd -t >/dev/null 2>&1; then
+      for unit in ssh.service sshd.service; do systemctl try-reload-or-restart "$unit" >/dev/null 2>&1 || true; done
+    fi
   fi
   echo "Uninstalled Vesper binaries and service."
   echo "Preserved /etc/vesper and /var/lib/vesper (remove manually if desired)."
