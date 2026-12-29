@@ -1387,10 +1387,10 @@ Item {
 
     // The form can lose the keyboard while vesperd reads the PIN. The digits are still there, and nothing asks to wait.
     function test_the_pin_box_doesnt_need_the_keyboard_while_vesperd_reads() {
-      var overlay = lockedOverlay(["one"]), opened = 0
+      var overlay = lockedOverlay(["one"]), told = [], opened = 0
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
         familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true }),
-        pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function() {}
+        pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function(wish) { told.push(wish) }
       } }) })
       var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
       overlay.showPinForm = true
@@ -1400,6 +1400,16 @@ Item {
       compare([pin.text.length, findChild(overlay, "keyboardBusy").visible, findChild(overlay, "askTimer").running], [2, false, true])
       keyClick("7")
       compare(pin.text.length, 2)
+
+      // Once it stopped waiting, Enter opens the box again, even while Qt moves its focus and no item gets the keys.
+      overlay.pinWaits = true
+      var lockWindow = createTemporaryQmlObject("import QtQuick; FocusScope {}", harness)
+      overlay.parent = lockWindow
+      pin.forceActiveFocus()
+      lockWindow.focus = false
+      compare(harness.Window.activeFocusItem, harness.Window.contentItem)
+      keyClick(Qt.Key_Return)
+      compare([opened, overlay.pinWaits, told], [2, false, []])
       overlay.destroy()
     }
 

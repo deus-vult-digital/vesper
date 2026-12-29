@@ -498,6 +498,14 @@ Item {
       focus: root.opened
 
       Keys.onEscapePressed: root.dismiss()
+      // While Qt moves its focus from one lock window to the next, it drops the keys. A shortcut still gets them, but
+      // only from inside a window that is open.
+      Shortcut {
+        sequences: ["Return", "Enter"]
+        context: Qt.ApplicationShortcut
+        enabled: root.pinWaits && pinInput.focus && (root.held || overlayRoot.active)
+        onActivated: root.submitPin()
+      }
 
       readonly property bool active: Window.active
       onActiveChanged: {
