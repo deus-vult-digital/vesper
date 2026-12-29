@@ -245,6 +245,8 @@ pub struct DaemonState {
     /// Only what parents' phones are told about, kept apart from the many other events.
     alerts: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<u32, SessionSnapshot>>,
+    /// Why the last check couldn't tell which children are signed in here.
+    sessions_error: Mutex<Option<String>>,
     grace_deadlines: Mutex<HashMap<u32, GraceState>>,
     /// Children already logged out this bedtime. Signing in again only locks the screen.
     logged_out: Mutex<HashSet<u32>>,
@@ -403,6 +405,7 @@ impl DaemonState {
             events,
             alerts,
             sessions: Mutex::new(HashMap::new()),
+            sessions_error: Mutex::new(None),
             grace_deadlines: Mutex::new(HashMap::new()),
             logged_out: Mutex::new(HashSet::new()),
             last_warnings: Mutex::new(HashMap::new()),
@@ -1663,6 +1666,8 @@ impl DaemonState {
         crate::notify::format_request_target(raw)
     }
 
+    pub fn sessions_error(&self) -> Option<String> { self.sessions_error.lock().expect("sessions error lock").clone() }
+
     pub fn build_setup_status(&self) -> SetupStatus { self.build_setup_status_for(None) }
 
     pub fn build_setup_status_for(&self, current_user: Option<&str>) -> SetupStatus {
@@ -1708,6 +1713,7 @@ impl DaemonState {
             pam: probe_pam_status(),
             reward_presets: self.get_reward_presets(),
             pair_code: self.is_unclaimed_for_pairing().then(|| self.get_pair_code_info(false)),
+            sessions_error: self.sessions_error(),
         }
     }
 
@@ -5432,7 +5438,8 @@ impl DaemonState {
         let delta_secs = clamp_tick_delta(elapsed, self.max_tick_secs);
         let mut by_uid: HashMap<u32, SessionInfo> = HashMap::new();
         let mut ids_by_uid: HashMap<u32, Vec<String>> = HashMap::new();
-        for s in provider.list_sessions() {
+        let (sessions, sessions_error) = provider.list_sessions();
+        for s in sessions {
             ids_by_uid.entry(s.uid).or_default().push(s.id.clone());
             // One in use comes first. Between those, one on the screen beats a terminal without a seat, such as
             // SSH, whatever order they are listed in.
@@ -5456,6 +5463,12 @@ impl DaemonState {
                 return;
             }
         };
+        // A Hub without children of its own, such as one in Docker, has no sign-ins to miss.
+        let sessions_error = sessions_error.filter(|_| children.iter().any(|c| c.uid < REMOTE_UID_BASE));
+        let before = std::mem::replace(&mut *self.sessions_error.lock().expect("sessions error lock"), sessions_error.clone());
+        if let Some(e) = sessions_error.filter(|_| before.is_none()) {
+            warn!("can't tell who is signed in, so time limits, bedtime and locks may not work: {e}");
+        }
         let (today, now_utc, now_mono) = (now_local.date_naive(), now_local.to_utc(), Instant::now());
         let today_s = today.format("%Y-%m-%d").to_string();
         self.stop_children_lingering(provider, &children, now_mono, today);

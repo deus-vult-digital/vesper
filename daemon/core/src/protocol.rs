@@ -393,6 +393,9 @@ pub struct DeviceRecord {
     pub refused_reason: Option<String>,
     /// `None` on laptops from before this setting.
     pub login_gate: Option<LoginGate>,
+    /// It can't tell who is signed in, so time limits, bedtime and locks may not work there.
+    #[serde(default)]
+    pub sessions_unreadable: bool,
 }
 
 /// Whether this computer refuses a child's sign-in at bedtime.
@@ -782,6 +785,8 @@ pub struct SyncHeartbeatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_term: Option<SignedHubTerm>,
     pub login_gate: Option<LoginGate>,
+    #[serde(default)]
+    pub sessions_unreadable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1717,6 +1722,8 @@ pub struct SetupStatus {
     #[serde(default)]
     pub reward_presets: Vec<RewardPreset>,
     pub pair_code: Option<SpokePairCodeInfo>,
+    /// Why this computer can't tell which of its children are signed in. Without that, time limits may not work here.
+    pub sessions_error: Option<String>,
 }
 
 /// A computer that wants to sign in as a parent, asking `POST /api/sign-in/start`.

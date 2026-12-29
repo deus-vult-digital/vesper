@@ -1,10 +1,9 @@
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use tracing::{debug, warn};
+use tracing::warn;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -24,7 +23,8 @@ pub struct SessionInfo {
 }
 
 pub trait SessionProvider: Send + Sync {
-    fn list_sessions(&self) -> Vec<SessionInfo>;
+    /// The sessions it could read, and why it couldn't read all of them. An unread one is not the same as nobody signed in.
+    fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>);
     fn lock_session(&self, session_id: &str) -> Result<(), String>;
     /// Ends every session of this user, and only theirs.
     fn log_out(&self, uid: u32) -> Result<(), String>;
@@ -35,53 +35,39 @@ pub trait SessionProvider: Send + Sync {
 /// Real systemd-logind provider using `loginctl` with argv-only invocations.
 pub struct LogindProvider {
     pub dry_run: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct LoginctlListEntry {
-    session: String,
-    uid: u32,
-    user: String,
+    pub loginctl: PathBuf,
 }
 
 impl SessionProvider for LogindProvider {
-    fn list_sessions(&self) -> Vec<SessionInfo> {
-        let output = match Command::new("loginctl")
-            .args(["list-sessions", "--json=short"])
-            .output()
-        {
-            Ok(o) if o.status.success() => o.stdout,
-            Ok(o) => {
-                debug!(
-                    "loginctl list-sessions failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                return Vec::new();
-            }
-            Err(e) => {
-                debug!("loginctl unavailable: {e}");
-                return Vec::new();
-            }
+    fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>) {
+        // systemd before 256 has no `--json` here. In plain output the session's id comes first in every version.
+        let ids = || -> Result<Vec<String>, String> {
+            let list = self.read(&["list-sessions", "--no-legend", "--no-pager"])?;
+            Ok(list.lines().filter_map(|l| l.split_whitespace().next()).map(ToOwned::to_owned).collect())
         };
-
-        let entries: Vec<LoginctlListEntry> = match serde_json::from_slice(&output) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("failed to parse loginctl list-sessions JSON: {e}");
-                return Vec::new();
-            }
+        let listed = match ids() {
+            Ok(listed) => listed,
+            Err(e) => return (Vec::new(), Some(e)),
         };
-
         let proc_root = Path::new("/proc");
-        entries
-            .into_iter()
-            .filter_map(|entry| {
-                let props = show_session_props(&entry.session)?;
-                let mut session = session_from_props(entry, &props, |uid| lock_screen_running(proc_root, uid, 0))?;
-                session.reports_lock = !session.locked && shell_reports_lock(&props, session.uid, proc_root, 0);
-                Some(session)
-            })
-            .collect()
+        let (mut sessions, mut error) = (Vec::new(), None);
+        for id in &listed {
+            let shown = match self.read(&["show-session", id, "-p", "User", "-p", "Name", "-p", "Active", "-p", "State", "-p", "LockedHint", "-p", "IdleHint", "-p", "Type", "-p", "Seat", "-p", "Class"]) {
+                Ok(shown) => shown,
+                Err(e) => {
+                    // Not an error if it ended since it was listed.
+                    if ids().is_ok_and(|now| now.contains(id)) {
+                        error = Some(e);
+                    }
+                    continue;
+                }
+            };
+            let props: HashMap<String, String> = shown.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+            let Some(mut session) = session_from_props(id, &props, |uid| lock_screen_running(proc_root, uid, 0)) else { continue };
+            session.reports_lock = !session.locked && shell_reports_lock(&props, session.uid, proc_root, 0);
+            sessions.push(session);
+        }
+        (sessions, error)
     }
 
     fn lock_session(&self, session_id: &str) -> Result<(), String> {
@@ -98,12 +84,20 @@ impl SessionProvider for LogindProvider {
 }
 
 impl LogindProvider {
+    fn read(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(&self.loginctl).args(args).output().map_err(|e| format!("could not run loginctl: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("loginctl {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     fn loginctl(&self, action: &str, target: &str) -> Result<(), String> {
         if self.dry_run {
             warn!("dry-run: would run loginctl {action} {target}");
             return Ok(());
         }
-        let status = Command::new("loginctl")
+        let status = Command::new(&self.loginctl)
             .args([action, target])
             .status()
             .map_err(|e| format!("failed to run loginctl {action}: {e}"))?;
@@ -113,41 +107,6 @@ impl LogindProvider {
             Err(format!("loginctl {action} {target} exited with {status}"))
         }
     }
-}
-
-fn show_session_props(session_id: &str) -> Option<HashMap<String, String>> {
-    let output = Command::new("loginctl")
-        .args([
-            "show-session",
-            session_id,
-            "-p",
-            "Active",
-            "-p",
-            "State",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleHint",
-            "-p",
-            "Type",
-            "-p",
-            "Seat",
-            "-p",
-            "Class",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            map.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    Some(map)
 }
 
 /// Lock screens that run as their own program only while the screen is locked.
@@ -173,11 +132,12 @@ const SHELL_LOCKERS: &[&str] = &["gnome-shell", "cinnamon", "xfce4-screensaver",
 /// while the screen is locked, running as that user (`locker_running`). Idle is taken from logind only for text consoles, where logind
 /// derives it from terminal input.
 fn session_from_props(
-    entry: LoginctlListEntry,
+    id: &str,
     props: &HashMap<String, String>,
     locker_running: impl Fn(u32) -> bool,
 ) -> Option<SessionInfo> {
     let prop = |key: &str| props.get(key).map(String::as_str).unwrap_or("");
+    let uid = prop("User").parse().ok()?;
     let session_type = prop("Type");
     // Track graphical and tty sessions, plus any user session on a physical seat whatever its
     // type. Background user managers have no seat.
@@ -190,14 +150,14 @@ fn session_from_props(
     let text_console = session_type == "tty" && on_seat;
     Some(SessionInfo {
         active: prop("Active") == "yes" || prop("State") == "active",
-        locked: prop("LockedHint") == "yes" && locker_running(entry.uid),
+        locked: prop("LockedHint") == "yes" && locker_running(uid),
         idle: prop("IdleHint") == "yes" && session_type == "tty",
         text_console,
         on_screen: on_seat || matches!(session_type, "wayland" | "x11"),
         reports_lock: false,
-        id: entry.session,
-        uid: entry.uid,
-        username: entry.user,
+        id: id.to_string(),
+        uid,
+        username: prop("Name").to_string(),
     })
 }
 
@@ -296,12 +256,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    fn entry(uid: u32) -> LoginctlListEntry {
-        LoginctlListEntry { session: "3".into(), uid, user: "alex".into() }
-    }
-
     fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+        [("User", "1001"), ("Name", "alex")].iter().chain(pairs).map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
     }
 
     /// Adds `<root>/<pid>` with a status file for `uid` and an exe link to `bin` (mode `mode`).
@@ -319,19 +275,79 @@ mod tests {
         symlink(bin, dir.join("exe")).unwrap();
     }
 
+    /// A stand-in for `loginctl`. The test starts it again if another thread's new process still holds the file open.
+    fn loginctl(dir: &Path, script: &str) -> LogindProvider {
+        let path = dir.join("loginctl");
+        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        while Command::new(&path).output().is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            std::thread::yield_now();
+        }
+        LogindProvider { dry_run: false, loginctl: path }
+    }
+
+    /// Ubuntu 24.04 and Debian 12 have such a `loginctl`. Vesper took its refusal for nobody signed in, so no
+    /// limit ever applied there.
+    #[test]
+    fn a_child_is_seen_where_loginctl_has_no_json_option() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = loginctl(tmp.path(), r#"
+for a; do case $a in --json*) echo "loginctl: unrecognized option '$a'" >&2; exit 1;; esac; done
+case "$1 $2" in
+  list-sessions*) echo "     c1  120 gdm  seat0 tty1"; echo "      2 1001 alex seat0 tty2" ;;
+  "show-session c1") printf 'User=120\nName=gdm\nSeat=seat0\nType=wayland\nClass=greeter\nActive=no\nState=online\n' ;;
+  "show-session 2") printf 'User=1001\nName=alex\nSeat=seat0\nType=wayland\nClass=user\nActive=yes\nState=active\nLockedHint=no\nIdleHint=no\n' ;;
+esac"#);
+        let (sessions, error) = provider.list_sessions();
+        assert_eq!(error, None);
+        let alex = sessions.iter().find(|s| s.uid == 1001).expect("alex is signed in");
+        assert_eq!((alex.id.as_str(), alex.username.as_str(), alex.active, alex.on_screen), ("2", "alex", true, true));
+    }
+
+    #[test]
+    fn a_loginctl_that_fails_is_not_nobody_signed_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = loginctl(tmp.path(), "echo 'Failed to list sessions: no answer' >&2; exit 1").list_sessions().1.unwrap();
+        assert!(err.contains("Failed to list sessions: no answer"), "{err}");
+        assert_eq!(loginctl(tmp.path(), "exit 0").list_sessions(), (vec![], None), "nobody is signed in");
+        let missing = LogindProvider { dry_run: false, loginctl: tmp.path().join("none") };
+        assert!(missing.list_sessions().1.is_some());
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_does_not_hide_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alex = r#"
+  "show-session 2") printf 'User=1001\nName=alex\nSeat=seat0\nType=wayland\nClass=user\nActive=yes\nState=active\n' ;;
+  show-session*) echo 'Failed to get properties: no answer' >&2; exit 1 ;;
+esac"#;
+        let read = |list: &str| {
+            let (sessions, error) = loginctl(tmp.path(), &format!("case \"$1 $2\" in\n  list-sessions*) {list} ;;{alex}")).list_sessions();
+            (sessions.into_iter().map(|s| s.username).collect::<Vec<_>>(), error)
+        };
+        for list in ["echo 1; echo 2", "echo 2; echo 3"] {
+            let (names, error) = read(list);
+            assert_eq!(names, ["alex"], "{list}");
+            assert!(error.is_some_and(|e| e.contains("no answer")), "{list}");
+        }
+        // Session 1 is gone when Vesper looks again.
+        let gone = format!("echo 2; [ -e '{0}' ] || echo 1; touch '{0}'", tmp.path().join("listed").display());
+        assert_eq!(read(&gone), (vec!["alex".to_string()], None));
+    }
+
     #[test]
     fn lock_and_idle_flags_count_only_when_confirmed() {
         let desktop = props(&[("Active", "yes"), ("Type", "wayland"), ("LockedHint", "yes"), ("IdleHint", "yes")]);
-        let s = session_from_props(entry(1001), &desktop, |_| false).unwrap();
+        let s = session_from_props("3", &desktop, |_| false).unwrap();
         assert!(s.active);
         assert!(!s.locked, "logind's lock flag alone is not a lock");
         assert!(!s.idle, "a graphical session's idle flag alone is not idle");
 
-        let with_locker = session_from_props(entry(1001), &desktop, |uid| uid == 1001).unwrap();
+        let with_locker = session_from_props("3", &desktop, |uid| uid == 1001).unwrap();
         assert!(with_locker.locked, "a running lock screen confirms the lock flag");
 
         let console = props(&[("Active", "yes"), ("Type", "tty"), ("Seat", "seat0"), ("IdleHint", "yes")]);
-        let s = session_from_props(entry(1001), &console, |_| false).unwrap();
+        let s = session_from_props("3", &console, |_| false).unwrap();
         assert!(s.idle, "logind works out tty idleness itself");
         assert!(s.text_console && s.on_screen);
     }
@@ -341,21 +357,21 @@ mod tests {
         // SSH, also from this computer, where logind says it isn't remote.
         for remote in ["yes", "no"] {
             let ssh = props(&[("Active", "yes"), ("Type", "tty"), ("Remote", remote)]);
-            let s = session_from_props(entry(1001), &ssh, |_| false).unwrap();
+            let s = session_from_props("3", &ssh, |_| false).unwrap();
             assert!(!s.text_console && !s.on_screen, "Remote={remote}");
         }
         let desktop = props(&[("Active", "yes"), ("Type", "wayland")]);
-        assert!(session_from_props(entry(1001), &desktop, |_| false).unwrap().on_screen);
+        assert!(session_from_props("3", &desktop, |_| false).unwrap().on_screen);
     }
 
     #[test]
     fn a_user_session_on_a_seat_is_tracked_whatever_its_type() {
         let retyped = props(&[("Active", "yes"), ("Type", "unspecified"), ("Seat", "seat0"), ("Class", "user")]);
-        assert!(session_from_props(entry(1001), &retyped, |_| false).is_some());
+        assert!(session_from_props("3", &retyped, |_| false).is_some());
         let background = props(&[("Active", "yes"), ("Type", "unspecified"), ("Class", "background")]);
-        assert!(session_from_props(entry(1001), &background, |_| false).is_none());
+        assert!(session_from_props("3", &background, |_| false).is_none());
         let greeter = props(&[("Active", "yes"), ("Type", "unspecified"), ("Seat", "seat0"), ("Class", "greeter")]);
-        assert!(session_from_props(entry(1001), &greeter, |_| false).is_none());
+        assert!(session_from_props("3", &greeter, |_| false).is_none());
     }
 
     #[test]
@@ -389,7 +405,7 @@ mod tests {
         for (pid, shell) in [(30, "gnome-shell"), (31, "cinnamon"), (32, "xfce4-screensaver"), (33, "light-locker"), (34, "mate-screensaver")] {
             let proc_root = tmp.path().join(format!("proc-{shell}"));
             stand_in_process(&proc_root, pid, 1001, &tmp.path().join("usr/bin").join(shell), 0o755);
-            let s = session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
+            let s = session_from_props("3", &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
             assert!(s.active && !s.locked, "{shell}: time counts while it reports a lock");
             assert!(shell_reports_lock(&desktop, 1001, &proc_root, me), "{shell}: reports a lock");
             let unlocked = props(&[("LockedHint", "no")]);
@@ -400,7 +416,7 @@ mod tests {
         for (pid, locker) in [(40, "kscreenlocker_greet"), (41, "hyprlock")] {
             let proc_root = tmp.path().join(format!("proc-{locker}"));
             stand_in_process(&proc_root, pid, 1001, &tmp.path().join("usr/bin").join(locker), 0o755);
-            let s = session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
+            let s = session_from_props("3", &desktop, |uid| lock_screen_running(&proc_root, uid, me)).unwrap();
             assert!(s.locked, "{locker}: a real lock still stops the clock");
             assert!(!shell_reports_lock(&desktop, 1001, &proc_root, me), "{locker}: a confirmed lock, not a report");
         }
@@ -408,7 +424,7 @@ mod tests {
         // A lock flag with no lock screen program at all, as on Omarchy: counted and locked, as before.
         let none = tmp.path().join("proc-none");
         fs::create_dir_all(&none).unwrap();
-        assert!(!session_from_props(entry(1001), &desktop, |uid| lock_screen_running(&none, uid, me)).unwrap().locked);
+        assert!(!session_from_props("3", &desktop, |uid| lock_screen_running(&none, uid, me)).unwrap().locked);
         assert!(!shell_reports_lock(&desktop, 1001, &none, me));
     }
 

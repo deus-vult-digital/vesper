@@ -154,6 +154,7 @@ pub fn handle_hub_heartbeat(
         .map_err(|e| e.to_string())?;
     let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
     let _ = store.set_sync_device_login_gate(req.device_id.trim(), req.login_gate);
+    let _ = store.set_sync_device_sessions_unreadable(req.device_id.trim(), req.sessions_unreadable);
     let apps_opt = if req.installed_apps.is_empty() {
         None
     } else {
@@ -987,6 +988,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         local_ai_check: state.local_ai_check.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone()),
         hub_term,
         login_gate: Some(login_gate::status()),
+        sessions_unreadable: state.sessions_error().is_some(),
     }
 }
 

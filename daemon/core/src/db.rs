@@ -396,6 +396,7 @@ impl Store {
             ("children", "tray_confirms_lock", "INTEGER NOT NULL DEFAULT 0"),
             ("children", "bedtime_no_login", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "login_gate", "TEXT"),
+            ("sync_devices", "sessions_unreadable", "INTEGER NOT NULL DEFAULT 0"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1453,10 +1454,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_sync_device_sessions_unreadable(&self, device_id: &str, unreadable: bool) -> DbResult<()> {
+        self.conn.execute("UPDATE sync_devices SET sessions_unreadable = ?2 WHERE device_id = ?1", params![device_id, unreadable])?;
+        Ok(())
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key
+                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key, sessions_unreadable
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1483,6 +1489,7 @@ impl Store {
                     own_key: false,
                     unconfirmed_children: Vec::new(),
                     login_gate: r.get::<_, Option<String>>(13)?.and_then(|g| serde_json::from_str(&g).ok()),
+                    sessions_unreadable: r.get(16)?,
                 })
             },
         )?;

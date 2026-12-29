@@ -1302,6 +1302,24 @@ async function main() {
     await refresh();
     await cdp.waitFor(() => document.querySelector('.sign-in') === null);
 
+    // A computer that can't tell who is signed in gets a card, because time limits may not work there.
+    const den = overview.sync.devices[0];
+    den.sessions_unreadable = true;
+    overview.setup.sessions_error = 'could not run loginctl';
+    await refresh();
+    await cdp.waitFor(() => document.querySelectorAll('.sign-ins-unread').length === 2);
+    const unread = await cdp.eval(`Array.from(document.querySelectorAll('.sign-ins-unread')).map((c) => c.innerText)`);
+    assert.match(unread[0], /can't tell who is signed in on the Hub computer/);
+    assert.ok(unread[1].includes(`can't tell who is signed in on ${den.device_name}`));
+    if (process.env.VESPER_SHOT_SIGN_INS) {
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT_SIGN_INS, Buffer.from(data, 'base64'));
+    }
+    delete den.sessions_unreadable;
+    delete overview.setup.sessions_error;
+    await refresh();
+    await cdp.waitFor(() => document.querySelector('.sign-ins-unread') === null);
+
     // A child who can still become root on the Hub, or whose account couldn't be checked, gets a card. The others don't.
     const [first, second, third] = overview.children;
     first.hub_root_access = { result: 'found', ways: ['the group docker', 'the sudo rule (ALL) NOPASSWD: ALL'] };

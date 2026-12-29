@@ -142,7 +142,7 @@ async fn main() {
     });
 
     let tracker_state = Arc::clone(&state);
-    let provider = LogindProvider { dry_run: args.dry_run };
+    let provider = LogindProvider { dry_run: args.dry_run, loginctl: "loginctl".into() };
     let proc_provider = ProcfsProvider { dry_run: args.dry_run };
     let tick_interval = Duration::from_secs(args.tick_secs.max(1));
     tokio::spawn(async move {
@@ -316,12 +316,16 @@ mod tests {
         unlingered: Mutex<Vec<String>>,
         linger_dir: Option<PathBuf>,
         linger_fails: std::sync::atomic::AtomicBool,
+        list_fails: std::sync::atomic::AtomicBool,
     }
     impl FakeProvider {
         fn new(sessions: Vec<SessionInfo>) -> Self { Self { sessions: Mutex::new(sessions), ..Default::default() } }
     }
     impl SessionProvider for FakeProvider {
-        fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
+        fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>) {
+            let fails = self.list_fails.load(std::sync::atomic::Ordering::SeqCst);
+            (self.sessions.lock().unwrap().clone(), fails.then(|| "loginctl show-session failed: no answer".into()))
+        }
         fn lock_session(&self, session_id: &str) -> Result<(), String> {
             self.locked_ids.lock().unwrap().push(session_id.to_string());
             if let Some(s) = self.sessions.lock().unwrap().iter_mut().find(|s| s.id == session_id) { s.locked = true; }
@@ -1002,7 +1006,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1499,7 +1503,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1542,7 +1546,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1584,7 +1588,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -2447,7 +2451,7 @@ mod tests {
     fn a_parent_can_grant_time_while_a_child_is_logged_out() {
         struct SlowLogout { sessions: FakeProvider, state: Arc<DaemonState>, works: bool }
         impl SessionProvider for SlowLogout {
-            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.list_sessions() }
+            fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>) { self.sessions.list_sessions() }
             fn lock_session(&self, id: &str) -> Result<(), String> { self.sessions.lock_session(id) }
             fn stop_lingering(&self, name: &str) -> Result<(), String> { self.sessions.stop_lingering(name) }
             fn log_out(&self, _uid: u32) -> Result<(), String> {
@@ -3305,7 +3309,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -3781,7 +3785,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
@@ -4025,7 +4029,7 @@ mod tests {
             lock_calls: Mutex<usize>,
         }
         impl SessionProvider for NoopLockProvider {
-            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
+            fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>) { (self.sessions.lock().unwrap().clone(), None) }
             fn lock_session(&self, _session_id: &str) -> Result<(), String> {
                 *self.lock_calls.lock().unwrap() += 1;
                 // Mimic Wayland/Hyprland where `loginctl lock-session` exits 0 without flipping LockedHint.
@@ -4070,6 +4074,37 @@ mod tests {
             if matches!(evt, Event::LockOverlay { .. }) { re_emitted += 1; }
         }
         assert_eq!(re_emitted, 1, "unlocking while still blocked should emit one fresh LockOverlay");
+    }
+
+    /// Not knowing who is signed in looks like nobody being signed in, so the parent has to be told.
+    #[test]
+    fn a_computer_that_cannot_read_sign_ins_says_so_here_and_on_the_hub() {
+        let admin = PeerIdentity::synthetic(1000, "sam", true);
+        let (hub, laptop) = (make_state(0), make_state(0));
+        let sess = FakeProvider::new(vec![active_session("d", 1001, "alex")]);
+        let fails = |on| sess.list_fails.store(on, std::sync::atomic::Ordering::SeqCst);
+        let check = |state: &DaemonState| state.tick(&sess, &FakeProcessProvider::new(vec![]), Duration::from_secs(5), Local::now());
+        let on_the_hub = || {
+            handle_hub_heartbeat(&hub, crate::sync::build_spoke_heartbeat(&laptop), None).unwrap();
+            hub.lock_store().list_sync_devices(Utc::now()).unwrap()[0].sessions_unreadable
+        };
+
+        fails(true);
+        check(&laptop);
+        assert_eq!(laptop.build_setup_status().sessions_error, None, "without children there are no sign-ins to miss");
+        enroll(&laptop, &admin, "alex", 1001, "Alex");
+        check(&laptop);
+        assert_eq!(laptop.build_setup_status().sessions_error.as_deref(), Some("loginctl show-session failed: no answer"));
+        assert!(on_the_hub());
+        match laptop.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
+            Response::Ok { data: ResponseData::Status { children, .. } } => assert!(children[0].online, "a session that could be read still counts"),
+            other => panic!("{other:?}"),
+        }
+
+        fails(false);
+        check(&laptop);
+        assert_eq!(laptop.build_setup_status().sessions_error, None);
+        assert!(!on_the_hub(), "it goes away once sign-ins can be read again");
     }
 
     #[test]
@@ -4659,7 +4694,7 @@ mod tests {
     fn a_reported_lock_never_keeps_a_child_going_past_the_limit() {
         struct Desktop { sessions: Mutex<Vec<SessionInfo>>, locks: Mutex<usize> }
         impl SessionProvider for Desktop {
-            fn list_sessions(&self) -> Vec<SessionInfo> { self.sessions.lock().unwrap().clone() }
+            fn list_sessions(&self) -> (Vec<SessionInfo>, Option<String>) { (self.sessions.lock().unwrap().clone(), None) }
             fn lock_session(&self, _id: &str) -> Result<(), String> {
                 *self.locks.lock().unwrap() += 1;
                 self.sessions.lock().unwrap()[0].reports_lock = true;
@@ -5324,7 +5359,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -5424,7 +5459,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -5450,7 +5485,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None,
+            hub_term: None, login_gate: None, sessions_unreadable: false,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

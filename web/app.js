@@ -1311,6 +1311,17 @@
       ));
     }
 
+    const unreadable = (state.overview.sync?.devices || []).filter((d) => d.sessions_unreadable).map((d) => d.device_name);
+    if (setup.sessions_error) unreadable.unshift("the Hub computer");
+    for (const name of unreadable) {
+      out.push(el("div", { class: "card hotp sign-ins-unread" },
+        makeEyebrow("Limits Not Working", "Needs fixing"),
+        el("div", { class: "row-title" }, `Vesper can't tell who is signed in on ${name}`),
+        el("div", { class: "kid-sub" }, "Time limits, bedtime and Lock may not work there until this is fixed, whatever the cards below say."),
+        el("div", { class: "kid-sub mt-8" }, "Restart that computer. If this message stays, run ", el("code", { class: "mono" }, "sudo vesperctl doctor"), " there to see why.")
+      ));
+    }
+
     for (const { username, display_name } of kids.filter((k) => k.hub_admin).map((k) => k.status.child)) {
       out.push(el("div", { class: "card hotp hub-admin" },
         makeEyebrow("Administrator Account", "Needs fixing"),

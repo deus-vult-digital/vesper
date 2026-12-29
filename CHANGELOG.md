@@ -4,6 +4,10 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **The daily limit, bedtime and Lock now work on Ubuntu 24.04.** Vesper asked who is signed in with an option that systemd before 256 doesn't have, and took the refusal for nobody.
+- **Vesper says so when it can't tell who is signed in.** Limits may not work then, so **Overview** shows a **Limits Not Working** card for that computer, and `vesperctl doctor` gives the reason.
+
 ## [0.18.30] — 2026-12-29
 
 **On a child's Omarchy laptop, Vesper itself now reads the Parent PIN** while the PIN box is open, instead of the desktop.

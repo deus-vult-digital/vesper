@@ -687,7 +687,7 @@ impl SpokeEngine {
             pin_unlocks,
             local_ai_check: None, remote_views: vec![],
             hub_term: None,
-            login_gate: None,
+            login_gate: None, sessions_unreadable: false,
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();

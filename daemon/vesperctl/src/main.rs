@@ -1970,9 +1970,9 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
         }
     }
 
-    let sync_role = match send_request(transport, &Request::SyncStatus).await {
-        Ok(Response::Ok { data: ResponseData::SyncStatus { role, .. } }) => Some(role),
-        _ => None,
+    let (sync_role, devices) = match send_request(transport, &Request::SyncStatus).await {
+        Ok(Response::Ok { data: ResponseData::SyncStatus { role, devices, .. } }) => (Some(role), devices),
+        _ => (None, Vec::new()),
     };
     let mut local_children = 0usize;
     let mut remote_children = 0usize;
@@ -2012,6 +2012,21 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
                 checks.push(json!({ "name": format!("child_isolation:{name}"), "ok": ok, "detail": detail }));
             }
         }
+    }
+
+    if local_children > 0
+        && let Ok(Response::Ok { data: ResponseData::SetupStatus(setup) }) = send_request(transport, &Request::GetSetupStatus).await
+    {
+        checks.push(json!({
+            "name": "sign_ins", "ok": setup.sessions_error.is_none(),
+            "detail": setup.sessions_error.map_or("Vesper can tell who is signed in".to_string(), |why| format!("WARNING: Vesper can't tell who is signed in, so time limits, bedtime and Lock may not work here: {why}"))
+        }));
+    }
+    for d in devices.iter().filter(|d| d.sessions_unreadable) {
+        checks.push(json!({
+            "name": format!("sign_ins:{}", d.device_name), "ok": false,
+            "detail": format!("WARNING: Vesper can't tell who is signed in on {0}, so time limits, bedtime and Lock may not work there. To see why, run `sudo vesperctl doctor` on {0}", d.device_name)
+        }));
     }
 
     let ntp_ok = Command::new("timedatectl").args(["show", "-p", "NTPSynchronized", "--value"]).output().ok().is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
@@ -3406,7 +3421,7 @@ mod tests {
                             unconfirmed_children: vec![],
                             refused_at: None,
                             refused_reason: None,
-                            login_gate: None,
+                            login_gate: None, sessions_unreadable: false,
                         }],
                         redirect_hub_url: None,
                     });
