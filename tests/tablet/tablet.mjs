@@ -63,6 +63,7 @@ async function tap(what) {
 }
 async function type(text) {
   sh(`input text '${text}'`);
+  await sleep(3000); // the last keys come late
   if (/mInputShown=true/.test(sh('dumpsys input_method'))) sh('input keyevent BACK'); // the keyboard on the screen covers the buttons
   await sleep(1000);
 }
@@ -132,7 +133,9 @@ test('the guide\'s commands give Vesper control of the tablet', async () => {
 test('paired without a child, the tablet stays locked until a parent chooses one', async () => {
   const { sync_token } = await web('POST', '/api/sync/pairing', { device_name: 'test-tablet', kids: ['alex', 'leo'] });
   await tap('Paste Pairing JSON');
-  await type(JSON.stringify({ hub_url: HUB, sync_token }));
+  const code = JSON.stringify({ hub_url: HUB, sync_token });
+  await type(code);
+  await see(code);
   await tap('Pair from JSON');
   await see('Who uses this tablet?');
   await until('the locked screen', () => /LockScreenActivity/.test(front()));
