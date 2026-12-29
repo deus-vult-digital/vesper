@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **A warning when a child can still become an administrator (`vesperd`, `vesperctl doctor`)**: an account outside `wheel`, `sudo` and `vesper-admin` can also get there through a sudo rule of its own or a group such as `docker`. The health check and `vesperctl doctor` now say so on any computer, and Vesper Console says so for the Hub. If the check fails, Vesper says it couldn't check. It changes no accounts.
+
 ### Fixed
 - **Removing Vesper takes it out of the Omarchy bar (`packaging/vesper.install`)**: its entry and its plugin link used to stay in each person's settings. Your other bar settings and your own copy of the plugin stay.
 

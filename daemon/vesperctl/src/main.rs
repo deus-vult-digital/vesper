@@ -18,7 +18,7 @@ use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
-    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility,
+    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility, RootAccess,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
 };
@@ -1948,13 +1948,24 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
     };
     let mut local_children = 0usize;
     let mut remote_children = 0usize;
+    let root_access = match transport {
+        Transport::Local(_) => match send_request(transport, &Request::CheckRootAccess).await {
+            Ok(Response::Ok { data: ResponseData::RootAccess { children } }) => Some(children),
+            _ => None,
+        },
+        Transport::Remote { .. } => None,
+    };
     if let Ok(Response::Ok { data: ResponseData::Children { children } }) = send_request(transport, &Request::ListChildren).await {
         for c in children {
             // By name, because a child added from a laptop can also have an account here.
             let is_admin = matches!(transport, Transport::Local(_)) && username_is_admin(&c.username).unwrap_or(false);
+            let access = match &root_access {
+                Some(found) => found.get(&c.username).cloned(),
+                None => Some(RootAccess::Unknown { why: "vesperd did not answer".to_string() }),
+            };
             if c.uid >= 1_000_000 {
                 remote_children += 1;
-                if !is_admin {
+                if !is_admin && access.is_none() {
                     continue;
                 }
             } else {
@@ -1962,10 +1973,15 @@ async fn run_doctor(transport: &Transport, as_json: bool) -> Result<(), String> 
             }
             if matches!(transport, Transport::Local(_)) {
                 let can = if sync_role == Some(SyncRole::Spoke) { "they can turn Vesper off" } else { "Vesper takes them for a parent: they can change every rule and turn Vesper off" };
-                checks.push(json!({
-                    "name": format!("child_isolation:{}", c.username), "ok": !is_admin,
-                    "detail": if is_admin { format!("WARNING: {} has an administrator account on this computer, so {can}. Take the account out of the groups wheel, sudo and vesper-admin", c.username) } else { format!("{} is isolated (non-admin)", c.username) }
-                }));
+                let name = &c.username;
+                let (ok, detail) = match access {
+                    _ if is_admin => (false, format!("WARNING: {name} has an administrator account on this computer, so {can}. Take the account out of the groups wheel, sudo and vesper-admin")),
+                    Some(RootAccess::Found { ways }) => (false, format!("WARNING: {name} can still become an administrator on this computer and turn Vesper off, through {}. Take these away from the account", ways.join(" and "))),
+                    Some(RootAccess::Unknown { why }) => (false, format!("couldn't check whether {name} can become an administrator: {why}")),
+                    Some(RootAccess::None) => (true, format!("{name} is isolated (non-admin)")),
+                    None => (true, format!("{name} has no account on this computer")),
+                };
+                checks.push(json!({ "name": format!("child_isolation:{name}"), "ok": ok, "detail": detail }));
             }
         }
     }
@@ -2418,6 +2434,7 @@ fn print_human(data: &ResponseData) {
             println!("Spoke unpaired from Hub (cleared {children_cleared} synced child account(s)). This machine is now discoverable for fresh pairing.");
         }
         ResponseData::HubMove(stage) => println!("{stage:?}"),
+        ResponseData::RootAccess { children } => println!("{children:?}"),
         ResponseData::GuardianTokenCreated { token, record } => {
             println!(
                 "Created Guardian API token '{}' (id={}).\nSave this token now — it will not be shown again:\n\n  {token}\n\nConnect a parent desktop with:\n  printf '%s\\n' '{token}' | vesperctl login <hub-url>",

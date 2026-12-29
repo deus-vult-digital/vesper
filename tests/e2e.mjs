@@ -169,6 +169,12 @@ async function signIn() {
   cookie = r.headers['set-cookie'][0].split(';')[0];
 }
 const overviewKid = async (u) => (await web('GET', '/api/overview')).children.find((c) => c.status.child.username === u);
+const laptopId = () => hub.json('pat', ['sync', 'status']).devices[0].device_id;
+/** A parent checks the kid's laptop from the Hub; returns the finished job. */
+async function healthCheck() {
+  const { id } = hub.json('pat', ['maint', 'health-check', '--device', laptopId()]);
+  return until('health check result', () => { const j = hub.json('pat', ['maint', 'log', id]); return j.status === 'succeeded' && j; }, 60000);
+}
 const kidStatus = (u = 'alex') => kid.json(u, ['--local', 'status']).children[0];
 
 before(async () => {
@@ -700,11 +706,6 @@ test('Local AI access is granted per child and revoked on the laptop', async () 
 });
 
 test('a parent checks the laptop for leftover AI keys from the Hub', { skip: process.env.VESPER_HUB_BIN && 'older Hubs have no health check' }, async () => {
-  const device = hub.json('pat', ['sync', 'status']).devices[0].device_id;
-  const healthCheck = async () => {
-    const { id } = hub.json('pat', ['maint', 'health-check', '--device', device]);
-    return until('health check result', () => { const j = hub.json('pat', ['maint', 'log', id]); return j.status === 'succeeded' && j; }, 60000);
-  };
   const setAi = async (on) => {
     hub.ctl('pat', ['ai', on ? 'enable' : 'disable', 'alex']);
     await until(`AI access ${on ? 'on' : 'off'} on laptop`, () => kid.json('sam', ['status']).children.find((c) => c.child.username === 'alex').local_ai.enabled === on, 60000);
@@ -717,7 +718,7 @@ test('a parent checks the laptop for leftover AI keys from the Hub', { skip: pro
   const [major, minor, patch] = kid.json('sam', ['ping']).version.split('.').map(Number);
   if (major === 0 && (minor < 18 || (minor === 18 && patch <= 3))) {
     // These laptops can't read the job. The Hub must refuse it, and new rules must still arrive.
-    hub.refused('pat', ['maint', 'health-check', '--device', device], /newer Vesper/);
+    hub.refused('pat', ['maint', 'health-check', '--device', laptopId()], /newer Vesper/);
     await setAi(true);
     await setAi(false);
   } else {
@@ -1064,6 +1065,61 @@ test('the Hub warns about a child with an administrator account on it, and chang
     ['passwd', 'group'].forEach((f, i) => fs.writeFileSync(etc(f), before[i]));
   }
   assert.deepEqual(await seen(), []);
+});
+
+test('a child who can become root without an administrator account is reported, and one with only the theme rules is not', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions have no such check' }, async () => {
+  const etc = (m, f) => path.join(m.dir, 'etc', f);
+  const hex = '[0-9a-f]'.repeat(6);
+  const browser = '/usr/bin/omarchy-theme-set-browser-policy';
+  const theme = `alex ALL=(root) NOPASSWD: ${browser} ${hex}\n`;
+  const doctor = (m, user) => JSON.parse(m.run(user, ['vesperctl', '--local', '--json', 'doctor']).out).checks.find((c) => c.name === 'child_isolation:alex');
+  const onHub = async () => (await overviewKid('alex')).hub_root_access;
+  const saved = ['passwd', 'group'].map((f) => fs.readFileSync(etc(hub, f), 'utf8'));
+  fs.appendFileSync(etc(hub, 'passwd'), 'alex:x:3001:3001::/home/alex:/bin/bash\n');
+  try {
+    for (const [m, parent] of [[kid, 'sam'], [hub, 'pat']]) {
+      const rules = etc(m, 'sudoers.d/99_test');
+      const groups = fs.readFileSync(etc(m, 'group'), 'utf8');
+      const setRules = (text) => fs.writeFileSync(rules, text, { mode: 0o440 });
+      const expect = async (ok, pattern, result) => {
+        const d = doctor(m, parent);
+        assert.equal(d.ok, ok, d.detail);
+        assert.match(d.detail, pattern);
+        if (m === hub) assert.equal((await onHub()).result, result);
+      };
+      await expect(true, /isolated/, 'none');
+
+      fs.writeFileSync(etc(m, 'group'), `${groups}docker:x:970:alex\n`);
+      await expect(false, /through the group docker/, 'found');
+      if (m === kid) assert.match((await healthCheck()).log_tail, /WARN\] alex: can still become an administrator, through the group docker/);
+      fs.writeFileSync(etc(m, 'group'), groups);
+
+      setRules('alex ALL=(ALL) NOPASSWD: ALL\n');
+      await expect(false, /through the sudo rule \(ALL\) NOPASSWD: ALL/, 'found');
+
+      // The rule that lets a child change Omarchy's theme is fine only while nobody but root can change its script.
+      const root = (cmd) => assert.equal(m.run('root', ['sh', '-ec', cmd]).code, 0, cmd);
+      root(`mkdir -m 755 /run/up /run/work; mount -t overlay -o lowerdir=/usr/bin,upperdir=/run/up,workdir=/run/work theme /usr/bin; printf '#!/bin/sh\\n' > ${browser}; chmod 755 ${browser}`);
+      try {
+        setRules(theme);
+        await expect(true, /isolated/, 'none');
+        root(`chown 3001 ${browser}`);
+        await expect(false, /through the sudo rule .*browser-policy/, 'found');
+      } finally {
+        root('umount -l /usr/bin');
+      }
+      fs.rmSync(rules);
+
+      const sudo = path.join(m.dir, 'bin/sudo');
+      fs.writeFileSync(sudo, '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+      await expect(false, /couldn't check whether alex/, 'unknown');
+      fs.rmSync(sudo);
+      await expect(true, /isolated/, 'none');
+    }
+  } finally {
+    ['passwd', 'group'].forEach((f, i) => fs.writeFileSync(etc(hub, f), saved[i]));
+  }
+  assert.equal(await onHub(), null, 'no account on the Hub, so nothing to say');
 });
 
 test('a child is refused at sign-in only while they should be, and removing the login gate or Vesper refuses nobody', async () => {

@@ -1316,6 +1316,22 @@
       ));
     }
 
+    for (const { hub_root_access: access, status: { child: { username, display_name } } } of kids) {
+      const account = [" the account ", el("code", { class: "mono" }, username), " on the Hub computer"];
+      if (access?.result === "found") out.push(el("div", { class: "card hotp root-access" },
+        makeEyebrow("Administrator Account", "Needs fixing"),
+        el("div", { class: "row-title" }, `${display_name} can still become an administrator`),
+        el("div", { class: "kid-sub" }, "With", ...account, `, ${display_name} can turn Vesper off, through:`),
+        el("ul", { class: "kid-sub" }, ...access.ways.map((way) => el("li", null, way))),
+        el("div", { class: "kid-sub mt-8" }, "To fix it, take these away from the account on the Hub. First check that a parent's account there is still an administrator. Vesper won't change accounts itself.")
+      ));
+      if (access?.result === "unknown") out.push(el("div", { class: "card root-access" },
+        makeEyebrow("Administrator Account", "Couldn't check"),
+        el("div", { class: "row-title" }, `Vesper couldn't check whether ${display_name} can become an administrator`),
+        el("div", { class: "kid-sub" }, "This is about", ...account, `: ${access.why}`)
+      ));
+    }
+
     if (unclaimed.length > 0) {
       out.push(el("div", { class: "card hotp" },
         el("div", { class: "card-head", style: "margin-bottom:6px;" },

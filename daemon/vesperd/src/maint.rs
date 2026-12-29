@@ -11,7 +11,7 @@ use vesper_common::auth::{home_dir_for_uid, username_is_admin};
 use vesper_common::db::{DbResult, Store};
 use vesper_common::protocol::{
     AuditSeverity, DeviceMaintStatus, DevicePlatform, Event, MaintAction, MaintJob, MaintJobStatus,
-    PackageSource, SyncRole,
+    PackageSource, RootAccess, SyncRole,
 };
 
 use crate::apps::read_bounded_utf8;
@@ -398,7 +398,12 @@ fn run_health_check(state: &DaemonState, home_of: impl Fn(u32) -> Option<String>
         if username_is_admin(name).unwrap_or(false) {
             checks.push((false, format!("{name}: has admin rights, so limits can be bypassed")));
         } else {
-            checks.push((true, format!("{name}: no admin rights")));
+            checks.push(match crate::root_access::check(name) {
+                Some(RootAccess::None) => (true, format!("{name}: no admin rights")),
+                None => (true, format!("{name}: no account on this computer")),
+                Some(RootAccess::Found { ways }) => (false, format!("{name}: can still become an administrator, through {}", ways.join(" and "))),
+                Some(RootAccess::Unknown { why }) => (false, format!("{name}: couldn't check for admin rights ({why})")),
+            });
         }
         let keys = match synced_ai_key_names(Path::new(&home)) {
             Ok(keys) => keys,

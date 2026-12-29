@@ -1,5 +1,6 @@
 use chrono::{DateTime, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 /// Stable error codes returned over the Unix socket JSON protocol.
@@ -1663,6 +1664,16 @@ pub enum LanProblem {
     PortInUse,
 }
 
+/// Whether a child's account can become root without being in the groups that make it a parent for Vesper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RootAccess {
+    None,
+    Found { ways: Vec<String> },
+    /// The check failed, so nobody may call the account safe.
+    Unknown { why: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub owner: Option<OwnerRecord>,
@@ -1920,6 +1931,8 @@ pub enum Request {
         days: u32,
     },
     SyncStatus,
+    /// Checks now whether a child's account on this computer can become root.
+    CheckRootAccess,
     GetSetupStatus,
     ConfigureTailscale {
         https_port: u16,
@@ -2306,6 +2319,9 @@ pub enum ResponseData {
         devices: Vec<DeviceRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         redirect_hub_url: Option<String>,
+    },
+    RootAccess {
+        children: BTreeMap<String, RootAccess>,
     },
     SetupStatus(Box<SetupStatus>),
     RemoteStatus(Box<RemoteStatus>),

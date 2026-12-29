@@ -11,6 +11,7 @@ mod openpages;
 mod pair;
 mod phone_alerts;
 mod remote;
+mod root_access;
 mod server;
 mod sessions;
 mod setup;

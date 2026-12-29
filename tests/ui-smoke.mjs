@@ -1289,6 +1289,25 @@ async function main() {
     delete overview.sign_ins;
     await refresh();
     await cdp.waitFor(() => document.querySelector('.sign-in') === null);
+
+    // A child who can still become root on the Hub, or whose account couldn't be checked, gets a card. The others don't.
+    const [first, second, third] = overview.children;
+    first.hub_root_access = { result: 'found', ways: ['the group docker', 'the sudo rule (ALL) NOPASSWD: ALL'] };
+    second.hub_root_access = { result: 'unknown', why: 'could not run sudo' };
+    third.hub_root_access = { result: 'none' };
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => document.querySelectorAll('.root-access').length === 2);
+    const warnings = await cdp.eval(`Array.from(document.querySelectorAll('.root-access')).map((c) => c.innerText)`);
+    assert.match(warnings[0], new RegExp(`${first.status.child.display_name} can still become an administrator[\\s\\S]*the group docker[\\s\\S]*the sudo rule \\(ALL\\) NOPASSWD: ALL`));
+    assert.match(warnings[1], new RegExp(`couldn't check whether ${second.status.child.display_name}[\\s\\S]*could not run sudo`));
+    if (process.env.VESPER_SHOT) {
+      await cdp.eval(`document.querySelector('.root-access').scrollIntoView({ block: 'start' })`);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT, Buffer.from(data, 'base64'));
+    }
+    for (const c of [first, second, third]) delete c.hub_root_access;
+    await refresh();
+    await cdp.waitFor(() => document.querySelector('.root-access') === null);
     await cdp.eval(`window.location.hash = '#settings'`);
     await cdp.waitFor(() => document.querySelector('#sec-settings-access') !== null);
 

@@ -2037,6 +2037,11 @@ impl DaemonState {
             Request::AddChild { username, uid, display_name } => self.handle_add_child(peer, &username, uid, display_name),
             Request::RemoveChild { username } => self.handle_remove_child(peer, &username),
             Request::ListChildren => self.lock_store().list_children().map_or_else(db_err, |children| Response::ok(ResponseData::Children { children })),
+            Request::CheckRootAccess => {
+                let children = self.lock_store().list_children().unwrap_or_default();
+                let children = children.into_iter().filter_map(|c| Some((c.username.clone(), crate::root_access::check(&c.username)?))).collect();
+                Response::ok(ResponseData::RootAccess { children })
+            }
             Request::SetSchedule { username, schedules } => self.handle_set_schedule(peer, &username, &schedules),
             Request::GetSchedule { username } => self.with_child(&username, |store, c| {
                 store.get_schedules(c.uid).map(|schedules| ResponseData::Schedules { username: c.username, schedules })
