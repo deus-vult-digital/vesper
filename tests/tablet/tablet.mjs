@@ -133,6 +133,7 @@ after(() => {
 
 test('the guide\'s commands give Vesper control of the tablet', async () => {
   followLog();
+  sh('settings put global hide_error_dialogs 1'); // a slow simulated tablet covers the app with "System UI isn't responding"
   adb('install', '-r', APK);
   assert.match(adb('shell', 'dpm', 'set-device-owner', `${APP}/.dpc.VesperAdminReceiver`), /Success/);
   adb('shell', 'appops', 'set', APP, 'GET_USAGE_STATS', 'allow');
@@ -216,8 +217,10 @@ test('blocked browsers close, and a web link shows why', async () => {
   await web('POST', '/api/kids/alex/apps', { label: 'Web Browsers', match_type: 'category', match_value: 'browsers', action: 'block' });
   await until('a browser to be blocked', () => /suspended=true/.test(sh('for p in com.android.chrome org.chromium.webview_shell; do dumpsys package $p; done')));
   console.log(sh('am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d https://example.com 2>&1'));
-  await until('the notice', () => front().includes('BrowserBlockedActivity'));
+  // Android shows its own box with Vesper's text for the default browser, and Vesper's page when there is none.
+  await see(/^Blocked by Vesper|^WEB BROWSERS BLOCKED$/);
   shot('blocked-browser');
+  sh('input keyevent BACK');
   await clearRules();
 });
 

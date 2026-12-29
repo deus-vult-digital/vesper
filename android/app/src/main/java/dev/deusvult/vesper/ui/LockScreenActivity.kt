@@ -1,5 +1,6 @@
 package dev.deusvult.vesper.ui
 
+import android.app.ActivityManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -31,6 +32,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.deusvult.vesper.VesperApp
+import dev.deusvult.vesper.model.SpokeEnforcementStateDto
+import kotlinx.coroutines.delay
 
 /**
  * Full-screen Lock Task Mode screen enforced during bedtime, daily limit, or manual parent lock.
@@ -38,6 +41,22 @@ import dev.deusvult.vesper.VesperApp
  * the child redeems earned Time Bank minutes, or a parent enters the offline Parent PIN.
  */
 class LockScreenActivity : ComponentActivity() {
+    private val app get() = application as VesperApp
+
+    private fun mayClose(st: SpokeEnforcementStateDto) = !st.paired || st.access.allowed
+
+    /** Android calls this for every lock, also when this screen is still open from an earlier one. */
+    override fun onResume() {
+        super.onResume()
+        hold()
+    }
+
+    private fun hold() {
+        val held = getSystemService(ActivityManager::class.java).lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+        if (!held && !mayClose(app.status.value.state) && app.deviceOwner.isDeviceOwner()) {
+            runCatching { startLockTask() }
+        }
+    }
 
     @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,11 +67,6 @@ class LockScreenActivity : ComponentActivity() {
             }
         })
 
-        val app = application as VesperApp
-        if (app.deviceOwner.isDeviceOwner()) {
-            runCatching { startLockTask() }
-        }
-
         setContent {
             VesperTheme {
                 val live by app.status.collectAsState()
@@ -62,9 +76,13 @@ class LockScreenActivity : ComponentActivity() {
                 var showReqDialog by remember { mutableStateOf(false) }
                 var notice by remember { mutableStateOf<String?>(null) }
 
-                LaunchedEffect(st.access.allowed, st.paired) {
-                    if (!st.paired || st.access.allowed) {
+                val done = mayClose(st)
+                LaunchedEffect(done) {
+                    if (!done) hold()
+                    // Android lets go of the screen a moment later, and refuses to close it until then.
+                    while (done && !isFinishing) {
                         runCatching { stopLockTask() }
+                        delay(100)
                         finish()
                     }
                 }
