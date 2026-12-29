@@ -4,9 +4,29 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.31] — 2026-12-30
+
+**The daily limit, bedtime and Lock now work on Ubuntu 24.04**, and on other systems with systemd before 256. In earlier versions they did nothing there.
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, also if you did after an earlier update: the PIN box changes only after that. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**On Ubuntu 24.04, limits you already set start working after this update.** Check them before you update a child's computer.
+
+If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it. Vesper then knows whether it has only digits, and tells your laptops.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone:** the PIN box is made for one screen so far.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the PIN box on a real laptop. It was tested in virtual machines.
+
 ### Fixed
-- **The daily limit, bedtime and Lock now work on Ubuntu 24.04.** Vesper asked who is signed in with an option that systemd before 256 doesn't have, and took the refusal for nobody.
+- **Limits on Ubuntu 24.04**: Vesper asked who is signed in with an option that systemd before 256 doesn't have, and took the refusal for nobody.
 - **Vesper says so when it can't tell who is signed in.** Limits may not work then, so **Overview** shows a **Limits Not Working** card for that computer, and `vesperctl doctor` gives the reason.
+- **PIN box (Omarchy)**: Backspace together with Ctrl, Alt or Super no longer deletes a digit.
+
+### Changed
+- **Any key opens the PIN box again (Omarchy)**, not only Enter. That key doesn't count as part of the PIN, so wait for the PIN field before you type it.
 
 ## [0.18.30] — 2026-12-29
 
