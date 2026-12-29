@@ -4,6 +4,22 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.29] — 2026-12-29
+
+This release brings new guides. The programs work as in v0.18.28.
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, unless it already ran v0.18.27 or newer. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+On Omarchy laptops, approving from your phone is still the best choice for now.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the Hub in Docker on a real home server, and the guide's `ufw` commands for it from start to finish.
+
+### Added
+- **A guide for parents (`docs/GUIDE.md`)**: how to set up Vesper, prepare a child's account, choose limits, update, back up and remove it, step by step. The README now starts with what to do.
+- **A guide for the Hub in Docker (`docs/DOCKER.md`)**: how to start, update, back up, restore and remove it, and who can reach it.
+
 ## [0.18.28] — 2026-12-29
 
 Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, unless it already ran v0.18.27. Older Hubs, laptops and tablets keep syncing in the meantime.
