@@ -390,6 +390,8 @@ Item {
       verify(notifyProc.command.indexOf("-t") !== -1)
       verify(notifyProc.command.indexOf("6000") !== -1)
       verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-countdown") !== -1)
+      // Under a fullscreen game Omarchy shows only what has its own name.
+      compare(notifyProc.command[notifyProc.command.indexOf("-a") + 1], "omarchy-action")
 
       // Immediate duplicate within 30s is deduplicated
       notifyProc.running = false
@@ -411,6 +413,7 @@ Item {
       compare(notifyProc.running, true)
       verify(notifyProc.command.indexOf("normal") !== -1)
       verify(notifyProc.command.indexOf("string:x-canonical-private-synchronous:vesper-request") !== -1)
+      compare(notifyProc.command[notifyProc.command.indexOf("-a") + 1], "Vesper")
 
       notifyProc.running = false
       notifyProc.command = []

@@ -305,7 +305,9 @@ Item {
     var nextCache = Object.assign({}, root.lastToastAt || ({}))
     nextCache[dedupeKey] = nowMs
     root.lastToastAt = nextCache
-    var cmd = ["notify-send", "-a", "Vesper", "-u", safeUrgency]
+    // Under a fullscreen window and in Do Not Disturb, Omarchy shows only what has its own name. The one warning
+    // before a child's time runs out must be seen there too.
+    var cmd = ["notify-send", "-a", rawTag === "countdown" ? "omarchy-action" : "Vesper", "-u", safeUrgency]
     if (safeUrgency !== "critical") {
       cmd.push("-t", "6000")
     }
