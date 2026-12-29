@@ -168,8 +168,10 @@ grep -q "docker compose pull" "$WORK/reboot" || fail "A parent isn't told how to
 step "Lose everything, and restore the backup"
 compose down -v 2>/dev/null
 compose up -d --wait 2>/dev/null
-compose cp backup.vesper hub:/var/lib/vesper/backup.vesper 2>/dev/null
-docker exec vt-server sh -c "printf '%s\n' '$PASSPHRASE' | docker compose -f /root/vesper/compose.yaml exec -T hub vesperctl hub import /var/lib/vesper/backup.vesper"
+# Not `compose cp`: that keeps the owner's account on the file, and the Hub may not read another account's.
+docker exec vt-server sh -c "docker compose -f /root/vesper/compose.yaml exec -T hub sh -c 'cat > /tmp/backup.vesper' < /root/vesper/backup.vesper"
+docker exec vt-server sh -c "printf '%s\n' '$PASSPHRASE' | docker compose -f /root/vesper/compose.yaml exec -T hub vesperctl hub import /tmp/backup.vesper"
+hub rm /tmp/backup.vesper
 until_ok "signing in with the PIN from the backup" sign_in
 until_ok "the laptop follows the restored Hub without pairing again" laptop_syncs_since "$(now)"
 until_ok "the laptop has the limit from the backup" laptop_has_limit 95
