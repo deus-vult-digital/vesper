@@ -180,12 +180,12 @@ fn parse_omarchy_colors_toml_with_hint(name: &str, raw: &str, has_light_marker: 
 
     let accent = get_any(&["accent", "color4"], "#ff5a1f");
     let (o1, o2, o3) = derive_gradient_stops(&accent, is_light);
-    let (o1, o2) = (ensure_readable_color(o1, &under_tile_text, &fg, 3.0), ensure_readable_color(o2, &under_tile_text, &fg, 3.0));
-    let on_accent = if contrast_ratio(&o2, "#141013") >= contrast_ratio(&o2, "#fbf8f5") {
-        "#141013".to_string()
-    } else {
-        "#fbf8f5".to_string()
-    };
+    let [o1, o2, o3] = [o1, o2, o3].map(|stop| ensure_readable_color(stop, &under_tile_text, &fg, 3.0));
+    let (dark, light) = ("#141013", "#fbf8f5");
+    let (on_accent, opposite) = if contrast_ratio(&o2, dark) >= contrast_ratio(&o2, light) { (dark, light) } else { (light, dark) };
+    let on_accent = on_accent.to_string();
+    // Buttons run from `o1` to `o3`, and their labels reach the far end.
+    let o3 = ensure_readable_color(o3, std::slice::from_ref(&on_accent), opposite, 4.5);
 
     let readable = |color: String| ensure_readable_color(color, &under_text, &fg, 4.5);
     let ok = readable(get_any(&["green", "color2"], if is_light { "#2d8a4e" } else { "#3ee07a" }));
@@ -649,20 +649,17 @@ light_foreground = "#403E3C"
             assert_eq!(t.mode, expected_mode, "{name} mode");
             assert_eq!(t.on_accent, expected_on_accent, "{name} on_accent");
             for (what, color, least) in [
-                ("fg", &t.fg, 4.5), ("mute", &t.mute, 4.5), ("dim", &t.dim, 3.0), ("o1", &t.o1, 3.0), ("o2", &t.o2, 3.0),
+                ("fg", &t.fg, 4.5), ("mute", &t.mute, 4.5), ("dim", &t.dim, 3.0), ("o1", &t.o1, 3.0), ("o2", &t.o2, 3.0), ("o3", &t.o3, 3.0),
                 ("ok", &t.ok, 4.5), ("warn", &t.warn, 4.5), ("danger", &t.danger, 4.5), ("plan", &t.plan, 4.5),
             ] {
                 assert!(faintest(&t, color) >= least, "{name}: {what} {color} is too faint, {:.2}", faintest(&t, color));
             }
-            for color in [&t.dim, &t.o1, &t.o2] {
+            for color in [&t.dim, &t.o1, &t.o2, &t.o3] {
                 assert!(contrast_ratio(color, &t.panel2) >= 3.0, "{name}: {color} is too faint on a tile under the mouse");
             }
-            assert!(
-                contrast_ratio(&t.o2, &t.on_accent) >= 4.5,
-                "{name} on_accent contrast too low: o2={} on_accent={}",
-                t.o2,
-                t.on_accent
-            );
+            for color in [&t.o2, &t.o3] {
+                assert!(contrast_ratio(color, &t.on_accent) >= 4.5, "{name}: {} is too faint on {color}", t.on_accent);
+            }
             if name == "white" {
                 assert_ne!(t.bg, t.surface, "white theme must separate canvas from cards");
                 assert_ne!(t.mute, t.fg, "white theme mute should step down from pure fg");

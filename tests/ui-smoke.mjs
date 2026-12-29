@@ -600,7 +600,7 @@ async function launchChrome(chromeBin) {
   };
 }
 
-/** In the page: every visible text whose contrast with what is behind it is below 3 to 1. Gradients and disabled controls are left out. */
+/** In the page: every visible text whose contrast with what is behind it is below 3 to 1. Of a gradient, behind the text or in it, the worst color counts. Disabled controls are left out. */
 function faintTexts() {
   const color = (c) => { const v = c.match(/[\d.]+/g).map(Number); return [...v.slice(0, 3).map((x) => (c.startsWith('color(') ? x * 255 : x)), v[3] ?? 1]; };
   const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3]));
@@ -610,20 +610,21 @@ function faintTexts() {
   while (texts.nextNode()) {
     const text = texts.currentNode.data.trim(), el = texts.currentNode.parentElement;
     if (!/[A-Za-z0-9]/.test(text) || el.closest(':disabled, script, style, option') || !el.getClientRects().length || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-    let opacity = 1, gradient = false, behind = [255, 255, 255];
+    let opacity = 1, inks = [], behind = [[255, 255, 255]];
     const styles = [];
     for (let e = el; e; e = e.parentElement) styles.unshift(getComputedStyle(e));
     for (const s of styles) {
       const fill = color(s.backgroundColor);
-      gradient = s.backgroundImage.includes('gradient') || (gradient && fill[3] <= 0.5);
-      behind = over(fill, behind);
+      behind = behind.map((b) => over(fill, b));
+      const stops = s.backgroundImage.includes('gradient') ? s.backgroundImage.match(/(rgba?|color)\([^()]*\)/g).map(color) : [];
+      inks = s.backgroundClip === 'text' ? stops : [color(s.color)];
+      if (stops.length && s.backgroundClip !== 'text') behind = stops.flatMap((stop) => behind.map((b) => over(stop, b)));
       opacity *= Number(s.opacity);
     }
-    if (gradient) continue;
-    const ink = color(getComputedStyle(el).color);
-    ink[3] *= opacity;
-    const [low, high] = [luminance(over(ink, behind)), luminance(behind)].sort((a, b) => a - b);
-    const contrast = (high + 0.05) / (low + 0.05);
+    const contrast = Math.min(...inks.flatMap(([r, g, b, alpha]) => behind.map((back) => {
+      const [low, high] = [luminance(over([r, g, b, alpha * opacity], back)), luminance(back)].sort((x, y) => x - y);
+      return (high + 0.05) / (low + 0.05);
+    })));
     if (contrast < 3) faint.add(`"${text.slice(0, 40)}" has a contrast of ${contrast.toFixed(1)}`);
   }
   return [...faint];
