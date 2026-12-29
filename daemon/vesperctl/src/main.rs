@@ -19,7 +19,7 @@ use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
     LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
-    WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_newer_semver,
+    WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_docker_pkg_manager, is_newer_semver, DOCKER_UPDATE_COMMAND,
 };
 use vesper_common::{DEFAULT_CTL_SOCKET, DEFAULT_WEB_SOCKET, LOGIN_GATE_MARKER, LOGIN_GATE_MODE_FILE, has_login_gate, is_old_login_gate, login_gate_files};
 
@@ -2029,6 +2029,8 @@ fn format_status_update_lines(
                 .map(|d| {
                     let note = if d.updating {
                         ", updating"
+                    } else if is_docker_pkg_manager(&d.pkg_manager) {
+                        ", Docker"
                     } else if d.declarative {
                         ", NixOS"
                     } else if !d.platform.is_linux() {
@@ -2044,12 +2046,16 @@ fn format_status_update_lines(
                 })
                 .collect();
             let can_update = rel.outdated_devices.iter().any(|d| d.can_remote_update && !d.updating);
+            let in_docker = rel.outdated_devices.iter().any(|d| is_docker_pkg_manager(&d.pkg_manager));
+            let on_nixos = rel.outdated_devices.iter().any(|d| d.declarative && !is_docker_pkg_manager(&d.pkg_manager));
             let suffix = if can_update {
-                " — run 'vesperctl maint update-all'"
-            } else if rel.outdated_devices.iter().all(|d| d.declarative) {
-                " — update via NixOS config"
+                " — run 'vesperctl maint update-all'".to_string()
+            } else if !rel.outdated_devices.iter().all(|d| d.declarative) {
+                String::new()
             } else {
-                ""
+                let nixos = on_nixos.then(|| "update via NixOS config".to_string());
+                let docker = in_docker.then(|| format!("on the Hub's server, in the folder with compose.yaml, run '{DOCKER_UPDATE_COMMAND}'"));
+                format!(" — {}", nixos.into_iter().chain(docker).collect::<Vec<_>>().join("; "))
             };
             lines.push(format!("Vesper v{target_ver} behind: {}{suffix}", parts.join(", ")));
         }
@@ -3191,6 +3197,13 @@ mod tests {
         assert!(lines[0].contains("NixOS config"));
         assert!(!lines[0].contains("maint update-all"), "must not suggest maint update-all for NixOS-only hub");
         assert!(!lines[0].contains("this PC"));
+        let docker_hub = OutdatedDeviceInfo { pkg_manager: "docker".into(), ..nix_hub.clone() };
+        let lines_docker = format_status_update_lines(Some(&base_rel(vec![docker_hub.clone()], "0.15.2", "0.16.0", true)), Some("0.15.2"), Some("0.16.0"), true);
+        assert!(lines_docker[0].contains("Home Hub (v0.15.2, Docker)") && lines_docker[0].contains("docker compose pull"));
+        assert!(!lines_docker[0].contains("NixOS") && !lines_docker[0].contains("maint update-all"), "{lines_docker:?}");
+        let nix_laptop = OutdatedDeviceInfo { device_id: "nix-1".into(), device_name: "Den Laptop".into(), is_hub: false, ..nix_hub.clone() };
+        let lines_both = format_status_update_lines(Some(&base_rel(vec![docker_hub, nix_laptop], "0.15.2", "0.16.0", true)), Some("0.15.2"), Some("0.16.0"), true);
+        assert!(lines_both[0].contains("Den Laptop (v0.15.2, NixOS)") && lines_both[0].contains("NixOS config") && lines_both[0].contains("docker compose pull"));
 
         // 2. Remote parent PC itself behind (0.15.2), Hub already on 0.16.0
         let rel_hub_current = base_rel(vec![], "0.16.0", "0.16.0", false);

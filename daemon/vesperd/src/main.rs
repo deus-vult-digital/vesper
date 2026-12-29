@@ -1608,6 +1608,32 @@ mod tests {
         assert_eq!(jobs.iter().map(|j| j.device_id.as_str()).collect::<Vec<_>>(), ["later-pc"]);
     }
 
+    #[test]
+    fn a_docker_hub_updates_laptops_but_never_itself() {
+        let mut hub = make_state(15);
+        hub.local_pkg_manager_override = Some("docker".into());
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        for id in ["kid-pc", "study-pc"] {
+            hub.lock_store().upsert_sync_device(id, id, SyncRole::Spoke, "0.18.4", chrono::Utc::now()).unwrap();
+        }
+        hub.record_release_check(Some("99.0.0".into()), None, None);
+        let ids = |jobs: &[vesper_common::protocol::MaintJob]| { let mut ids: Vec<String> = jobs.iter().map(|j| j.device_id.clone()).collect(); ids.sort(); ids };
+
+        hub.handle_request(&admin, Request::SetAutoUpdate { enabled: true, only_when_idle: false, include_spokes: true });
+        let queued = hub.lock_store().list_maint_jobs(10).unwrap();
+        assert_eq!(ids(&queued), ["kid-pc", "study-pc"]);
+        hub.lock_store().upsert_sync_device("late-pc", "late-pc", SyncRole::Spoke, "0.18.4", chrono::Utc::now()).unwrap();
+        match hub.handle_request(&admin, Request::UpdateAllDevices { only_outdated: true }) {
+            Response::Ok { data: ResponseData::MaintBatch { jobs } } => assert_eq!(ids(&jobs), ["late-pc"]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let run = |action, package_name: Option<&str>| hub.handle_request(&admin, Request::RunMaintJob { device_id: None, action, source: None, package_name: package_name.map(str::to_string) });
+        for (action, package) in [(MaintAction::InstallPackage, Some("vesper")), (MaintAction::SystemUpdate, None), (MaintAction::Reboot, None)] {
+            assert!(matches!(run(action, package), Response::Error { code: ErrorCode::BadRequest, message, .. } if message.contains("docker compose pull")), "{action:?}");
+        }
+    }
+
     #[tokio::test]
     async fn spoke_unpair_restores_unclaimed_pairing_mode() {
         let spoke = Arc::new(make_state(15));

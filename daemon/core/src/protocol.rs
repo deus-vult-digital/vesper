@@ -1351,10 +1351,17 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Returns true when the host uses a declarative OS (such as NixOS) where imperative
-/// `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
+/// How a parent updates a Hub that runs in Docker, in the folder with its `compose.yaml`. The container can't do it.
+pub const DOCKER_UPDATE_COMMAND: &str = "docker compose pull && docker compose up -d --wait";
+
+/// Returns true when a host is updated from outside (NixOS through its configuration, a Hub in Docker through
+/// a new image), so `pacman`/`apt`/`dnf` remote update and package install jobs do not apply.
 pub fn is_declarative_pkg_manager(pkg_manager: &str) -> bool {
-    pkg_manager.eq_ignore_ascii_case("nixos")
+    pkg_manager.eq_ignore_ascii_case("nixos") || is_docker_pkg_manager(pkg_manager)
+}
+
+pub fn is_docker_pkg_manager(pkg_manager: &str) -> bool {
+    pkg_manager.eq_ignore_ascii_case("docker")
 }
 
 /// True when a machine can't update only Vesper yet. Releases up to 0.17.1 look for a `vesper`
