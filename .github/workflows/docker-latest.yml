@@ -1,0 +1,58 @@
+name: Docker image, latest
+
+# Called by release.yml after it published a release, so Docker Hubs never update to a version that isn't out.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The release, such as v0.18.28"
+        required: true
+        type: string
+      digest:
+        description: "The image that docker.yml published for it"
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/deus-vult-digital/vesper-hub
+
+jobs:
+  latest:
+    name: Point latest at this release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ inputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Rerunning an older release must not take Hubs back.
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ "$newest" != "$VERSION" ]]; then
+            echo "::notice::latest stays, because the latest release is $newest."
+            exit
+          fi
+          skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          skopeo copy --all --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:latest"
+
+  pull:
+    name: Pull it as a family does
+    needs: latest
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          if ! docker pull "$IMAGE:${VERSION#v}"; then
+            echo "::error::Nobody can download the image without signing in. An owner has to make the vesper-hub package public, in its settings on GitHub."
+            exit 1
+          fi
+          docker image inspect -f '{{join .RepoDigests "\n"}}' "$IMAGE:${VERSION#v}" | grep -qxF "$IMAGE@$DIGEST"
