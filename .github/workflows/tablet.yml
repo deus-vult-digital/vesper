@@ -1,9 +1,11 @@
 name: Tablet
 
-# The tablet app on a simulated tablet that Vesper controls, as after the setup by cable.
+# The tablet app on a simulated tablet that Vesper controls, as after the setup by cable. It runs beside the other checks and doesn't stop a release.
 on:
   push:
-    branches: [tablet-emulator]
+    branches: [tablet-checks]
+  pull_request:
+    paths: [android/**, daemon/**, tests/tablet/**, .github/workflows/tablet.yml]
   workflow_dispatch:
 
 permissions:
@@ -36,7 +38,7 @@ jobs:
         run: |
           cargo install --locked cargo-ndk@4.1.2
           ./android/build-rust.sh --x86_64-only
-          ./android/gradlew -p android assembleDebug --no-daemon
+          tests/tablet/build.sh
           cargo build --locked --manifest-path daemon/Cargo.toml --bins
       - name: Start the simulated tablet
         run: tests/tablet/start.sh

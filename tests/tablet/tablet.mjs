@@ -1,8 +1,9 @@
 // A tablet test: a real Hub on this machine and the app on a simulated Android tablet, used through its screen.
 //
-//   cargo build --manifest-path daemon/Cargo.toml && tests/tablet/start.sh && node tests/tablet/tablet.mjs
+//   cargo build --manifest-path daemon/Cargo.toml && ./android/build-rust.sh --x86_64-only && tests/tablet/build.sh
+//   tests/tablet/start.sh && node tests/tablet/tablet.mjs
 //
-// Needs `sudo`, Node 22+, adb, and the debug app from ./android/gradlew. Pictures go to tablet-results/.
+// Needs `sudo`, Node 22+ and adb. Pictures go to tablet-results/.
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -14,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const OUT = path.join(root, 'tablet-results');
-const APK = path.join(root, 'android/app/build/outputs/apk/debug/app-debug.apk');
+const apk = (name) => path.join(root, `android/app/build/tablet/${name}.apk`);
 const APP = 'dev.deusvult.vesper';
 const PIN = '482915';
 const LAN = Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(a.address)).address;
@@ -111,6 +112,16 @@ async function web(method, route, body) {
   return answer.data?.payload ?? answer;
 }
 const requests = () => json('requests', 'list').requests;
+const alex = () => json('status', '--user', 'alex').children[0];
+const schedule = (mins, window = '00:00-23:59') => ctl('schedule', 'set', 'alex', '--weekday', String(mins), '--weekend', String(mins), '--window', window);
+/** Stops the Hub meanwhile, so the tablet has only what it saved itself. */
+async function withoutHub(fn) {
+  spawnSync('sudo', ['pkill', '-STOP', '-x', 'vesperd']);
+  try { await fn(); } finally {
+    spawnSync('sudo', ['pkill', '-CONT', '-x', 'vesperd']);
+    spawnSync('sudo', ['kill', '-CONT', String(hub.pid)]); // sudo stops together with its command
+  }
+}
 
 before(async () => {
   hub = spawn('sudo', [path.join(bin, 'vesperd'), '--dry-run', '--headless', '--tick-secs', '1'], { stdio: ['ignore', fs.openSync(path.join(OUT, 'hub.log'), 'w'), fs.openSync(path.join(OUT, 'hub.err'), 'w')] });
@@ -134,7 +145,8 @@ after(() => {
 test('the guide\'s commands give Vesper control of the tablet', async () => {
   followLog();
   sh('settings put global hide_error_dialogs 1'); // a slow simulated tablet covers the app with "System UI isn't responding"
-  adb('install', '-r', APK);
+  sh('settings put system screen_off_timeout 1800000'); // only time with the screen on counts
+  adb('install', '-r', apk('app'));
   assert.match(adb('shell', 'dpm', 'set-device-owner', `${APP}/.dpc.VesperAdminReceiver`), /Success/);
   adb('shell', 'appops', 'set', APP, 'GET_USAGE_STATS', 'allow');
   sh(`pm grant ${APP} android.permission.POST_NOTIFICATIONS`);
@@ -226,16 +238,35 @@ test('blocked browsers close, and a web link shows why', async () => {
 
 // --- The locked screen ----------------------------------------------------------------------------
 
+test('the tablet locks when the daily time runs out, not before, and opens when there is more', async () => {
+  open();
+  const mins = Math.floor(alex().access.active_secs_today / 60) + 2; // one to two minutes more than were used
+  schedule(mins);
+  await see(/^[12]m$/); // what is left
+  assert.doesNotMatch(front(), /LockScreenActivity/);
+  shot('daily-time-nearly-gone');
+  await until('the locked screen', () => /LockScreenActivity/.test(front()), 180000);
+  await see(/^Daily screen time limit reached/);
+  await until('Android to hold it', () => held() === 'LOCKED');
+  shot('daily-time-gone');
+  await until('the Hub to have counted all of it', () => alex().access.active_secs_today >= mins * 60);
+  sh('input keyevent HOME');
+  await sleep(3000);
+  assert.match(front(), /LockScreenActivity/);
+  schedule(120);
+  await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
+});
+
 // Before the next one, because an unlock with the PIN also moves bedtime.
 test('bedtime locks, and only the end of bedtime opens it', async () => {
   const h = (new Date().getUTCHours() + 12) % 24; // twelve hours from now
   const two = (n) => String(n).padStart(2, '0');
   const zone = Number(sh('date +%z').trim()) / 100;
   const at = (h + zone + 24) % 24;
-  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', `${two(at)}:00-${two(at)}:30`);
+  schedule(120, `${two(at)}:00-${two(at)}:30`);
   await see(/paused for downtime/, 90000);
   shot('bedtime');
-  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', '00:00-23:59');
+  schedule(120);
   await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
 });
 
@@ -273,8 +304,7 @@ test('a parent\'s lock holds the screen, and every button can be read and used',
 test('after a restart the lock comes back by itself, also without the Hub', async () => {
   ctl('lock', 'alex');
   await see("TIME'S UP");
-  spawnSync('sudo', ['pkill', '-STOP', '-x', 'vesperd']);
-  try {
+  await withoutHub(async () => {
     adb('reboot');
     await sleep(5000);
     await booted();
@@ -282,17 +312,43 @@ test('after a restart the lock comes back by itself, also without the Hub', asyn
     sh('input keyevent WAKEUP; wm dismiss-keyguard');
     await until('the locked screen', () => /LockScreenActivity/.test(front()) && held() === 'LOCKED', 120000);
     shot('locked-after-restart');
-  } finally {
-    spawnSync('sudo', ['pkill', '-CONT', '-x', 'vesperd']);
-    spawnSync('sudo', ['kill', '-CONT', String(hub.pid)]); // sudo stops together with its command
-  }
+  });
   ctl('unlock', 'alex');
   await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
 });
 
-test('an update keeps the child, the limits and control of the tablet', async () => {
-  adb('install', '-r', APK);
-  await until('Vesper to run again', () => /VesperSpokeService/.test(sh(`dumpsys activity services ${APP}`)));
+test('an update keeps the pairing, the child, the limits and control of the tablet, also without the Hub', async () => {
+  const version = () => Number(sh(`dumpsys package ${APP}`).match(/versionCode=(\d+)/)[1]);
+  const tablets = () => json('sync', 'status').devices.filter((d) => d.device_name === 'test-tablet');
+  const [paired] = tablets(), old = version();
+  await rule('limit', 60);
+  const mins = Math.floor(alex().active_app_limits[0].used_secs_today / 60) + 2; // one to two minutes more than were used
+  await clearRules();
+  await rule('limit', mins);
+  open();
+  await see(/^[12]m remaining$/);
+  await withoutHub(async () => {
+    const refused = spawnSync('adb', ['install', '-r', apk('other-key')], { encoding: 'utf8' });
+    assert.match(refused.stdout + refused.stderr, /INSTALL_FAILED_UPDATE_INCOMPATIBLE/);
+    assert.equal(version(), old);
+
+    assert.match(adb('install', '-r', apk('newer')), /Success/);
+    assert.equal(version(), old + 1);
+    await until('Vesper to run again by itself', () => /VesperSpokeService/.test(sh(`dumpsys activity services ${APP}`)));
+    open();
+    await see(/^alex$/i);
+    await see(/^[12]m remaining$/);
+    shot('after-update');
+    // Android keeps a closed app closed by itself, so only a limit that runs out now shows that Vesper still counts.
+    assert.ok(!suspended(clock));
+    sh(`monkey -p ${clock} -c android.intent.category.LAUNCHER 1`);
+    await until('the app to open', () => front().includes(clock));
+    await until('its time to run out', () => suspended(clock), 180000);
+  });
+  await until('the Hub to hear from the same tablet', () => tablets().some((d) => d.device_id === paired.device_id && d.last_seen > paired.last_seen), 90000);
+  assert.equal(tablets().length, 1);
+  await clearRules();
+  await until('the app to be free', () => !suspended(clock));
   await rule('block');
   await until('the app to be blocked', () => suspended(clock));
 });
