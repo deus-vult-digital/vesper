@@ -101,12 +101,13 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
-    // On one monitor the helper sorts the windows, and a claim made anew under it would hide that the keyboard came back.
-    if (now.ruleIsNew && severalMonitors) ask()
     if (severalMonitors && was && !was.active && now.active) untold = !typedHere
     if (!now.active || severalMonitors) { proven = false; helping = false }
-    else if (slept || now.ruleIsNew || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    else if (slept || (now.ruleIsNew && !proven) || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
+    // The windows need sorting for a new rule. An open helper has done that, and a claim made anew under it would hide
+    // that the keyboard came back. It would also take the PIN someone is typing, so a proven lock sorts them itself.
+    if (now.ruleIsNew && (severalMonitors || proven)) ask()
     // Last, so that nothing is reported on what was true before a silence.
     deskKnown = true
   }

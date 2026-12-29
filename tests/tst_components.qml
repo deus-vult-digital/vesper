@@ -1270,16 +1270,10 @@ Item {
       // The rule that keeps the lock in front is new, as after a reload: Hyprland must sort the windows again.
       overlay.deskSeen(Object.assign({}, now, { ruleIsNew: true }))
       draw(WlrKeyboardFocus.Exclusive)
-      if (data.real === 1) {
-        // The helper does it. A claim made anew while it is open would give the form the keyboard before that counts.
-        compare([overlay.helping, timer.running, claim()], [true, false, WlrKeyboardFocus.Exclusive])
-        prove(overlay, ["one"])
-      } else {
-        compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
-        timer.triggered()
-        compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
-        overlay.askFrames = 2
-      }
+      compare([overlay.helping, timer.running, claim()], [false, true, WlrKeyboardFocus.OnDemand])
+      timer.triggered()
+      compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
+      overlay.askFrames = 2
       compare(timer.running, false)
 
       // Omarchy's own lock and another console have the keyboard rightly.
@@ -1288,6 +1282,28 @@ Item {
         overlay.deskSeen(Object.assign({}, now, away))
         compare(timer.running, false)
       }
+      overlay.destroy()
+    }
+
+    function test_a_new_rule_for_the_lock_keeps_the_pin_that_is_being_typed() {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow")
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      var isNew = desk({ ruleIsNew: true })
+      overlay.typedHere = true
+      pin.text = "48"
+      overlay.deskSeen(isNew)
+      compare([overlay.helping, overlay.lockOnScreen, pin.text], [false, true, "48"])
+
+      // A lock that isn't proven yet needs the helper, which sorts the windows too. A claim made anew while it is open
+      // would give the form the keyboard before that counts.
+      overlay.askFrames = 2
+      overlay.wanted = false
+      overlay.prove()
+      overlay.deskSeen(isNew)
+      overlay.askDrawn(); overlay.askDrawn()
+      compare([overlay.helping, overlay.wanted, screen.shownKeyboardFocus], [true, false, WlrKeyboardFocus.Exclusive])
+      prove(overlay, ["one"])
+      compare(overlay.lockOnScreen, true)
       overlay.destroy()
     }
 
@@ -1349,7 +1365,7 @@ Item {
     function test_the_helper_closes_and_ends_with_the_lock_when_the_pointer_never_comes() {
       var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "proveTimer")
       Quickshell.detached = []
-      overlay.deskSeen(desk({ ruleIsNew: true }))
+      overlay.prove()
       draw(overlay, ["one"])
       for (var i = 0; i < 3; i++) {
         compare(overlay.helping, true)
