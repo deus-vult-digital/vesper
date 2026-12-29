@@ -2734,9 +2734,9 @@ impl DaemonState {
         if !peer.is_admin {
             return match store.get_child_by_uid(peer.uid) {
                 Ok(Some(child)) => self.build_child_status(&store, &child, now_local).map_or_else(db_err, |s| {
-                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, moved_to: None, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve })
+                    Response::ok(ResponseData::Status { managed: true, is_admin: false, caller_is_child: true, daemon_version: ver.clone(), client_version: None, remote_hub: false, moved_to: None, children: vec![s], pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve, reads_pin: true })
                 }),
-                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, moved_to: None, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve }),
+                Ok(None) => Response::ok(ResponseData::Status { managed: false, is_admin: false, caller_is_child: false, daemon_version: ver, client_version: None, remote_hub: false, moved_to: None, children: Vec::new(), pending_requests: Vec::new(), release: None, local_ai_published: false, local_ai_wanted: false, phone_can_approve, reads_pin: true }),
                 Err(e) => db_err(e),
             };
         }
@@ -2778,7 +2778,7 @@ impl DaemonState {
         let local_ai_wanted = !caller_is_child
             && self.effective_sync_role_with_store(&store) != SyncRole::Spoke
             && targets.iter().any(|c| store.get_child_local_ai(c.uid).is_ok_and(|p| p.enabled));
-        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, moved_to: moved_to.filter(|_| !caller_is_child), children: statuses, pending_requests, release, local_ai_published, local_ai_wanted, phone_can_approve })
+        Response::ok(ResponseData::Status { managed: !statuses.is_empty(), is_admin: true, caller_is_child, daemon_version: ver, client_version: None, remote_hub: false, moved_to: moved_to.filter(|_| !caller_is_child), children: statuses, pending_requests, release, local_ai_published, local_ai_wanted, phone_can_approve, reads_pin: true })
     }
 
     fn handle_check_login(&self, username: &str) -> Response {

@@ -2277,6 +2277,9 @@ pub enum ResponseData {
         /// This computer is a Hub that phones can open, or its Hub answered last time, so a parent's phone can approve a request.
         #[serde(default)]
         phone_can_approve: bool,
+        /// vesperd reads the Parent PIN from the keyboard when a child's tray asks with `EnterPin`. An older one can't.
+        #[serde(default)]
+        reads_pin: bool,
     },
     Login(LoginDecision),
     Subscribed,

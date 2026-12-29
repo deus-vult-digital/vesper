@@ -1389,7 +1389,7 @@ Item {
     function test_the_pin_box_doesnt_need_the_keyboard_while_vesperd_reads() {
       var overlay = lockedOverlay(["one"]), told = [], opened = 0
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
-        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true }),
+        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true, readsPin: true }),
         pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function(wish) { told.push(wish) }
       } }) })
       var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
@@ -1646,7 +1646,7 @@ Item {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
-      var child = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached", phoneCanApprove: true })
+      var child = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached", phoneCanApprove: true, readsPin: true })
       svc.familyState = child
       var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
       var field = placeholder => itemsWhere(overlay, item => item.visible && item.placeholderText === placeholder)[0]
@@ -1747,7 +1747,7 @@ Item {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }), hide: function(id) { overlay.close() } })
-      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true, readsPin: true })
       var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
       var box = () => itemsWhere(overlay, item => item.visible && item.password === true)[0]
       var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
@@ -1818,6 +1818,15 @@ Item {
       says({ type: "ok", data: { kind: "pin_unlocked", payload: { grant: {} } } })
       compare(overlay.opened, false)
       verify(!proc.running)
+
+      // The box takes the PIN itself while an older vesperd runs, as during an update.
+      svc.familyState = Object.assign({}, svc.familyState, { readsPin: false, phoneCanApprove: true })
+      open()
+      compare([box().readOnly, proc.running], [false, false])
+      box().text = "482915"
+      shown("pin.submit").clicked()
+      var typed = Array.from(svc.resources).find(item => item.objectName === "pinProc")
+      verify(typed.running && typed.command.includes("unlock"))
 
       // A parent's own desktop reads it as before.
       svc.familyState = Object.assign({}, svc.familyState, { callerIsChild: false, isAdmin: true })

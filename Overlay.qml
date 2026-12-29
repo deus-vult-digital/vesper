@@ -251,10 +251,11 @@ Item {
   property bool showPinForm: false
 
   // On a child's desktop vesperd reads the PIN from the keyboard while the form is open, unless it has letters.
+  // An older vesperd can't.
   property bool pinHasLetters: false
   property bool pinWaits: false    // until someone clicks
   property int pinRefusals: 0
-  readonly property bool pinFromVesperd: famState.callerIsChild && !pinHasLetters
+  readonly property bool pinFromVesperd: famState.callerIsChild && famState.readsPin && !pinHasLetters
   readonly property bool pinWanted: opened && showPinForm && mode !== "pair_request" && pinFromVesperd && !pinWaits && famService !== null
   readonly property string pinBox: (famService && famService.pinBox) || ""
   readonly property bool pinUnavailable: pinFromVesperd && !pinWaits && pinRefusals >= 2
