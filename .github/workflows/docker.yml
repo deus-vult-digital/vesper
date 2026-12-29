@@ -1,0 +1,92 @@
+name: Docker image
+
+# Called by release.yml before it publishes a release. Builds the Hub's image from that run's own tarballs and tests
+# it. For a tag, it then pushes the image under its version only. docker-latest.yml moves "latest" after the release.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The release, such as v0.18.28"
+        required: true
+        type: string
+    outputs:
+      digest:
+        description: "The published image's digest. Empty unless this run is for a tag."
+        value: ${{ jobs.push.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Download this run's tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-${{ matrix.target }}
+          path: dist
+      - name: Unpack it, and the release before it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # A manual run is named after the version it builds on, such as v0.18.28-dev.1a2b3c4.
+          older="$(gh release list --exclude-pre-releases --exclude-drafts -L 20 --json tagName --jq "map(.tagName) | map(select(. != \"${VERSION%-dev.*}\")) | first")"
+          gh release download "$older" -p "vesper-$older-$TARGET.tar.gz" -p SHA256SUMS -D older-dist
+          (cd older-dist && sha256sum -c --ignore-missing --strict SHA256SUMS)
+          mkdir older new
+          tar -xzf "older-dist/vesper-$older-$TARGET.tar.gz" -C older --strip-components=1
+          tar -xzf "dist/vesper-$VERSION-$TARGET.tar.gz" -C new --strip-components=1
+      - name: Set up, pair, update and restore a Docker Hub
+        run: tests/docker.sh older new
+      - name: Save the tested image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker save vesper-hub:test -o "image-$ARCH.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docker-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          overwrite: true
+
+  push:
+    name: Push the tested image
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: docker-*
+          merge-multiple: true
+      - name: Push both kinds of server as one image
+        id: push
+        env:
+          IMAGE: ghcr.io/deus-vult-digital/vesper-hub
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          podman manifest create hub
+          podman manifest add hub docker-archive:image-amd64.tar
+          podman manifest add hub docker-archive:image-arm64.tar
+          podman manifest push --all --digestfile digest hub "docker://$IMAGE:${VERSION#v}"
+          echo "digest=$(cat digest)" | tee -a "$GITHUB_OUTPUT"

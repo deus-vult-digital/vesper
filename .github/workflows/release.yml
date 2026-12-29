@@ -244,9 +244,19 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  docker:
+    name: Docker image
+    needs: [checks, verify, build]
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.verify.outputs.version }}
+
   release:
     name: Publish GitHub Release
-    needs: [checks, verify, build, android-apk]
+    needs: [checks, verify, build, android-apk, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -273,6 +283,7 @@ jobs:
       - name: Generate release notes
         env:
           TAG: ${{ needs.verify.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
         run: |
           python3 - <<'PY'
           import os
@@ -311,6 +322,9 @@ jobs:
               Or download the tarball matching your architecture (`x86_64` or `aarch64`), verify `SHA256SUMS`, and run `sudo ./packaging/install.sh`."""
           )
           body_parts.append(install_notes)
+          body_parts.append(
+              f"### A Hub in Docker\n\n`ghcr.io/deus-vult-digital/vesper-hub:{ver}`, digest `{os.environ['IMAGE_DIGEST']}`"
+          )
           if not any(n.endswith(".apk") for n in os.listdir("dist")):
               body_parts.append("This release has no tablet app. Tablets keep their current version.")
 
@@ -341,3 +355,15 @@ jobs:
             fi
             gh "${ARGS[@]}"
           fi
+
+  docker-latest:
+    name: Docker image, latest
+    needs: [verify, docker, release]
+    if: needs.verify.outputs.is_prerelease == 'false'
+    uses: ./.github/workflows/docker-latest.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.verify.outputs.version }}
+      digest: ${{ needs.docker.outputs.digest }}
