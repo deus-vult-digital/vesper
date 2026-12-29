@@ -1257,13 +1257,12 @@ Item {
       overlay.typedHere = false
       for (var i = 0; i < 2; i++) {
         compare([timer.running, busy.visible], [true, true])
-        overlay.asking = true
+        timer.triggered()
+        // Only while frames are drawn: otherwise Hyprland would hear of the dropped claim, and not of the new one.
+        draw(WlrKeyboardFocus.Exclusive)
         compare(claim(), WlrKeyboardFocus.OnDemand)
         draw(WlrKeyboardFocus.OnDemand)
         compare(claim(), WlrKeyboardFocus.Exclusive, "until it is back")
-        overlay.askFrames = 0
-        compare(timer.interval, 5000, "Hyprland hasn't heard of it yet")
-        overlay.askDrawn(); overlay.askDrawn()
       }
       overlay.typedHere = true
       compare([timer.running, busy.visible], [false, false])
@@ -1274,6 +1273,7 @@ Item {
         compare([overlay.helping, timer.running], [true, false], "the helper does it on every monitor")
         prove(overlay, ["one"])
       }
+      draw(WlrKeyboardFocus.Exclusive)
       compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
       timer.triggered()
       compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")

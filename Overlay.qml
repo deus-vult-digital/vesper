@@ -74,7 +74,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; asking = false; untold = false; deskWatch.running = held; if (!held) dropRule() }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; untold = false; deskWatch.running = held; if (!held) dropRule() }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -101,7 +101,7 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
-    if (now.ruleIsNew) asking = true
+    if (now.ruleIsNew) ask()
     if (severalMonitors && was && !was.active && now.active) untold = !typedHere
     if (!now.active || severalMonitors) { proven = false; helping = false }
     else if (slept || now.ruleIsNew || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
@@ -161,25 +161,33 @@ Item {
   // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the
   // next frame, so a step lasts until a frame that was begun after it is drawn.
   property bool typedHere: false   // the form has the keyboard
+  property bool wanted: false      // the claim is about to be dropped
   property bool asking: false      // the claim is dropped
-  property int askFrames: 2        // drawn since asking changed; the first may have been begun before
+  property int askFrames: 2        // drawn since the last step; the first may have been begun before
   // After a console switch the form has the keyboard, but on several monitors nothing tells it so. Asking goes on
   // quietly, because the form wouldn't hear of another window taking the keyboard either.
   property bool untold: false
-  onAskingChanged: { askFrames = 0; overlayRoot.Window.window?.update() }
+  onAskingChanged: { wanted = false; askFrames = 0; overlayRoot.Window.window?.update() }
+  // After a console switch, or while the screen is off, nothing may be drawn for a long time. A claim that is dropped
+  // then stays dropped, and a new window could take the keyboard. So it's dropped only while frames are drawn.
+  function ask() {
+    if (wanted || asking) return
+    wanted = true
+    askFrames = 0
+    overlayRoot.Window.window?.update()
+  }
   function askDrawn() {
     if (askFrames >= 2) return
     askFrames += 1
     if (askFrames < 2) overlayRoot.Window.window?.update()
-    else asking = false
+    else asking = wanted
   }
   Timer {
     objectName: "askTimer"
-    // Without frames, as while the screen is off, the claim isn't dropped for long, and asking starts over.
-    interval: root.asking || root.askFrames < 2 ? 5000 : root.untold ? 1000 : 200
+    interval: root.asking ? 5000 : root.untold ? 1000 : 200
     repeat: true
     running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
-    onTriggered: root.asking = !root.asking
+    onTriggered: if (root.asking) root.asking = false; else root.ask()
   }
 
   // The helper closes by itself once it is drawn, but never stays longer than this. A lock that isn't proven yet tries
