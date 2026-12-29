@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use vesper_common::auth::PeerIdentity;
@@ -146,13 +146,23 @@ pub struct Turns(Mutex<(bool, Option<Instant>)>);
 pub struct Turn(Arc<Turns>);
 
 impl Turns {
-    fn take(self: &Arc<Self>) -> Option<Turn> {
-        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if turns.0 || turns.1.is_some_and(|ended| ended.elapsed() < PAUSE) {
-            return None;
+    /// Waits until the desktop had the keyboard for long enough. None while another box has it.
+    async fn take(self: &Arc<Self>) -> Option<Turn> {
+        loop {
+            let rest = {
+                let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let rest = turns.1.map_or(Duration::ZERO, |ended| PAUSE.saturating_sub(ended.elapsed()));
+                if turns.0 {
+                    return None;
+                }
+                if rest.is_zero() {
+                    turns.0 = true;
+                    return Some(Turn(Arc::clone(self)));
+                }
+                rest
+            };
+            tokio::time::sleep(rest).await;
         }
-        turns.0 = true;
-        Some(Turn(Arc::clone(self)))
     }
 }
 
@@ -374,7 +384,23 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
     }
 }
 
-/// Answers one PIN box until it closes. The tray may send a line with new minutes, or `enter` for its button.
+/// Takes a line from the tray: new minutes, or `enter` for its button. False once the box is closed.
+async fn hear(lines: &mut Take<BufReader<OwnedReadHalf>>, line: &mut Vec<u8>, wishes: &Wishes) -> bool {
+    lines.set_limit(MAX_LINE as u64);
+    if !lines.read_until(b'\n', line).await.is_ok_and(|n| n > 0) || line.last() != Some(&b'\n') {
+        return false;
+    }
+    let wish = std::str::from_utf8(line).unwrap_or_default().trim();
+    if wish == "enter" {
+        wishes.enter.store(true, Ordering::Relaxed);
+    } else if let Ok(minutes) = wish.parse() {
+        wishes.minutes.store(minutes, Ordering::Relaxed);
+    }
+    line.clear();
+    true
+}
+
+/// Answers one PIN box until it closes.
 pub async fn serve(state: Arc<DaemonState>, peer: PeerIdentity, minutes: u32, target: Option<String>, reader: BufReader<OwnedReadHalf>, mut writer: OwnedWriteHalf) {
     let desktop = match state.pin_box_desktop(&peer) {
         Ok(desktop) => desktop,
@@ -383,11 +409,19 @@ pub async fn serve(state: Arc<DaemonState>, peer: PeerIdentity, minutes: u32, ta
             return;
         }
     };
-    let Some(turn) = state.pin_turns.take() else {
+    let wishes = Arc::new(Wishes { stop: AtomicBool::new(false), enter: AtomicBool::new(false), minutes: AtomicU32::new(minutes) });
+    let mut lines = reader.take(0);
+    let mut line = Vec::new();
+    let turn = loop {
+        tokio::select! {
+            turn = state.pin_turns.take() => break turn,
+            open = hear(&mut lines, &mut line, &wishes) => if !open { return },
+        }
+    };
+    let Some(turn) = turn else {
         let _ = write_json_line(&mut writer, &entry(PinEntryState::Unavailable, 0)).await;
         return;
     };
-    let wishes = Arc::new(Wishes { stop: AtomicBool::new(false), enter: AtomicBool::new(false), minutes: AtomicU32::new(minutes) });
     let (answers, mut answered) = mpsc::unbounded_channel();
     {
         let (state, wishes) = (Arc::clone(&state), Arc::clone(&wishes));
@@ -396,26 +430,13 @@ pub async fn serve(state: Arc<DaemonState>, peer: PeerIdentity, minutes: u32, ta
             hold(&state, &peer, &desktop, target.as_deref(), &wishes, &answers);
         });
     }
-    let mut lines = reader.take(0);
-    let mut line = Vec::new();
     loop {
         tokio::select! {
             answer = answered.recv() => match answer {
                 Some(answer) => if write_json_line(&mut writer, &answer).await.is_err() { break },
                 None => break,
             },
-            read = async { lines.set_limit(MAX_LINE as u64); lines.read_until(b'\n', &mut line).await } => {
-                if !read.is_ok_and(|n| n > 0) || line.last() != Some(&b'\n') {
-                    break;
-                }
-                let wish = std::str::from_utf8(&line).unwrap_or_default().trim();
-                if wish == "enter" {
-                    wishes.enter.store(true, Ordering::Relaxed);
-                } else if let Ok(minutes) = wish.parse() {
-                    wishes.minutes.store(minutes, Ordering::Relaxed);
-                }
-                line.clear();
-            }
+            open = hear(&mut lines, &mut line, &wishes) => if !open { break },
         }
     }
     wishes.stop.store(true, Ordering::Relaxed);
@@ -742,7 +763,8 @@ mod tests {
         state.tray_session = |_, _| Some("d".into());
         state.session_active = |id, _| id == "d";
         state.idle_lock_places = desktop.places.clone();
-        state.keyboards = Arc::new(FakeKernel::default());
+        let kernel = Arc::new(FakeKernel::default());
+        state.keyboards = Arc::clone(&kernel) as Arc<dyn Keyboards>;
         let admin = PeerIdentity::synthetic(4_000_000, "parent", true);
         for request in [
             Request::AddChild { username: "alex".into(), uid: Some(desktop.uid), display_name: None },
@@ -792,11 +814,25 @@ mod tests {
             assert!(told.iter().all(|t| !t.contains(start)), "{told:?}");
         }
 
-        // The desktop has the keyboard for a while before the next box can.
-        ended(open(tray.clone()).0.next_line().await.unwrap(), "unavailable");
-        tokio::time::sleep(PAUSE + Duration::from_millis(200)).await;
+        // The desktop has the keyboard for a while before the next box can. One that is closed meanwhile never gets it.
+        let grabs = kernel.grabs.load(Ordering::SeqCst);
+        let (lines, mut writer) = open(tray.clone());
+        writer.write_all(b"60\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop((lines, writer));
+        tokio::time::sleep(PAUSE + Duration::from_millis(300)).await;
+        assert_eq!(kernel.grabs.load(Ordering::SeqCst), grabs);
         let (mut lines, writer) = open(tray.clone());
+        let soon = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await;
+        ended(soon.expect("it had no turn, so there is no new pause").unwrap(), "reading");
+        drop((lines, writer));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let paused = Instant::now();
+        let (mut lines, mut writer) = open(tray.clone());
+        writer.write_all(b"15\n").await.unwrap();
+        assert!(tokio::time::timeout(PAUSE - Duration::from_millis(600), lines.next_line()).await.is_err());
         ended(lines.next_line().await.unwrap(), "reading");
+        assert!(paused.elapsed() < PAUSE + Duration::from_millis(300), "{:?}", paused.elapsed());
         // Omarchy's lock comes up.
         desktop.say(r#"{"locked": true}"#);
         ended(lines.next_line().await.unwrap(), "unavailable");

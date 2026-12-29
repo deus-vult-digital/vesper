@@ -1513,8 +1513,7 @@ Item {
         proc.running = false
         proc.exited(0, 0)
         compare([box.visible, retry.running, !!shown("pin.starting"), !!shown("pin.again"), !!shown("pin.usePhone")], [false, data.held, data.held, !data.held, false])
-        // vesperd leaves the keyboard to the desktop for three seconds.
-        if (data.held) { verify(retry.interval > 3000); retry.triggered() }
+        if (data.held) { compare(retry.interval, 500); retry.triggered() }
         else if (i < 2) shown("pin.again").clicked()
         compare(proc.running, data.held || i < 2)
       }

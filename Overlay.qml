@@ -296,7 +296,7 @@ Item {
   // without a key, and on a lock screen it takes it again: a key could go to a menu instead of opening the box.
   Timer {
     objectName: "pinRetry"
-    interval: 4000
+    interval: root.pinBox === "waited" ? 500 : 4000    // vesperd waits out its pause
     repeat: true
     running: root.pinWanted && (root.pinBox === "unavailable" || root.pinBox === "waited")
     onTriggered: root.famService.openPinBox(root.selectedMinutes, root.appKey)
