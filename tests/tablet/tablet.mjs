@@ -63,10 +63,15 @@ async function tap(what) {
   await sleep(1000);
 }
 async function type(text) {
-  sh(`input text '${text}'`);
-  // The keys come slowly, and closing the keyboard loses the ones that are still on their way.
-  const there = (n) => n.text === text || n.text === '•'.repeat(text.length);
-  for (let i = 0; i < 20 && !nodes().some(there); i++) await sleep(1000);
+  // A slow tablet drops keys when many come at once, so this types a few and goes on from what has arrived.
+  const arrived = () => Math.max(0, ...nodes().map((n) => n.text).filter((t) => text.startsWith(t) || t === '•'.repeat(t.length)).map((t) => t.length));
+  for (let i = 0, have = 0; have < text.length; i++) {
+    assert.ok(i < 40, `Only ${have} of ${text.length} keys arrived`);
+    const next = text.slice(have, have + 8);
+    sh(`input text '${next}'`);
+    for (let k = 0; k < 10 && arrived() < have + next.length; k++) await sleep(500);
+    have = arrived();
+  }
   if (/mInputShown=true/.test(sh('dumpsys input_method'))) sh('input keyevent BACK'); // the keyboard on the screen covers the buttons
   await sleep(1000);
 }
