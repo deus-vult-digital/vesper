@@ -226,6 +226,19 @@ test('blocked browsers close, and a web link shows why', async () => {
 
 // --- The locked screen ----------------------------------------------------------------------------
 
+// Before the next one, because an unlock with the PIN also moves bedtime.
+test('bedtime locks, and only the end of bedtime opens it', async () => {
+  const h = (new Date().getUTCHours() + 12) % 24; // twelve hours from now
+  const two = (n) => String(n).padStart(2, '0');
+  const zone = Number(sh('date +%z').trim()) / 100;
+  const at = (h + zone + 24) % 24;
+  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', `${two(at)}:00-${two(at)}:30`);
+  await see(/paused for downtime/, 90000);
+  shot('bedtime');
+  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', '00:00-23:59');
+  await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
+});
+
 test('a parent\'s lock holds the screen, and every button can be read and used', async () => {
   ctl('lock', 'alex');
   await see("TIME'S UP");
@@ -253,19 +266,6 @@ test('a parent\'s lock holds the screen, and every button can be read and used',
   await pin('Unlock +30m');
   await until('the PIN to unlock', () => !/LockScreenActivity/.test(front()) && held() !== 'LOCKED');
   ctl('requests', 'deny', requests()[0].id);
-});
-
-test('bedtime locks, and only the end of bedtime opens it', async () => {
-  ctl('unlock', 'alex');
-  const h = (new Date().getUTCHours() + 12) % 24; // twelve hours from now
-  const two = (n) => String(n).padStart(2, '0');
-  const zone = Number(sh('date +%z').trim()) / 100;
-  const at = (h + zone + 24) % 24;
-  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', `${two(at)}:00-${two(at)}:30`);
-  await see(/paused for downtime/, 90000);
-  shot('bedtime');
-  ctl('schedule', 'set', 'alex', '--weekday', '120', '--weekend', '120', '--window', '00:00-23:59');
-  await until('the lock to open', () => !/LockScreenActivity/.test(front()), 90000);
 });
 
 // --- Restart, update and removal --------------------------------------------------------------------
