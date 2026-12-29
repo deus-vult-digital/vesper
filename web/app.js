@@ -196,6 +196,7 @@
     rulesAllKids: false,
     showAddFocusWin: false,
     unsaved: false, // Rules or Setup fields changed since the page was last drawn.
+    hoursDraft: null, // The daily schedule as typed and not saved yet, for one child.
     showCopyRules: false,
     editingFocusWinId: "",
     showAddComputer: false,
@@ -852,6 +853,7 @@
 
   function setTab(tab, opts = {}) {
     state.tab = tab;
+    state.hoursDraft = null;
     const titles = {
       overview: ["Family Overview", "Guardian Console"],
       requests: ["Pending Requests", "1-Tap Time Approvals"],
@@ -2124,6 +2126,7 @@
     const siblings = kids.filter((k) => k.status.child.username !== state.selectedKid);
     const pickKid = (username) => {
       state.rulesAllKids = !username;
+      state.hoursDraft = null;
       if (username) state.selectedKid = username;
       state.editingFocusWinId = "";
       state.editingLimit = "";
@@ -2261,7 +2264,7 @@
       more.clear = () => { more.windows = []; more.node?.remove(); };
       if (more.windows.length) {
         more.node = el("div", { class: "btn-row gap-6", style: "align-items:center;" },
-          el("span", { class: "kid-sub", style: "margin:0;" }, `Also ${more.windows.map(fmtWin).join(", ")}`), btn("Remove", "sm", () => { more.clear(); state.unsaved = true; }));
+          el("span", { class: "kid-sub", style: "margin:0;" }, `Also ${more.windows.map(fmtWin).join(", ")}`), btn("Remove", "sm", () => { more.clear(); keepHours(); }));
       }
       return more;
     };
@@ -2293,6 +2296,23 @@
       syncScheduleUi();
     });
     limitHours.input.addEventListener("change", syncScheduleUi);
+    // Any other change on this page draws it again. Hours the parent hasn't saved yet stay as typed.
+    const hourFields = [wdMins, weMins, wdStart, wdEnd, weStart, weEnd];
+    const keepHours = () => {
+      state.unsaved = true;
+      state.hoursDraft = {
+        kid: state.selectedKid, values: hourFields.map((i) => i.value), checks: [unlimitedDaytime.input.checked, limitHours.input.checked],
+        cleared: [wdMore, weMore].map((more) => !more.windows.length),
+      };
+    };
+    hourFields.forEach((input) => input.addEventListener("input", keepHours));
+    [unlimitedDaytime, limitHours].forEach((box) => box.input.addEventListener("change", keepHours));
+    const draft = state.hoursDraft?.kid === state.selectedKid ? state.hoursDraft : null;
+    if (draft) {
+      hourFields.forEach((input, i) => { input.value = draft.values[i]; });
+      [unlimitedDaytime.input.checked, limitHours.input.checked] = draft.checks;
+      [wdMore, weMore].forEach((more, i) => { if (draft.cleared[i]) more.clear(); });
+    }
     syncScheduleUi();
 
     const formRow = (day_mask, mins, start, end, more) => ({
@@ -2309,6 +2329,7 @@
       const rows = [...form.filter((r) => savedRow(r.day_mask) || r.daily_limit_mins !== null || r.allowed_windows.length), ...overrides];
       return { schedules: rows.length ? rows : form };
     };
+    const saveSchedule = (overrides, toastMsg) => act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(overrides), toastMsg, { onSuccess: () => { state.hoursDraft = null; } });
 
     const hasGamesRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "games");
     const hasChatRule = (current.app_rules || []).some((r) => r.match_type === "category" && String(r.match_value || "").toLowerCase() === "chat");
@@ -2336,7 +2357,7 @@
           : [],
       };
       const mergedOverrides = [...dayOverrides.filter((o) => o.day_mask !== mask), nextOv].sort((a, b) => a.day_mask - b.day_mask);
-      act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(mergedOverrides),
+      saveSchedule(mergedOverrides,
         `Saved ${dayNameForMask(mask)} override for ${current.status.child.display_name}`);
     };
 
@@ -2420,7 +2441,7 @@
       class: "card",
       onSubmit: (e) => {
         e.preventDefault();
-        act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(dayOverrides), `Schedule saved for ${current.status.child.display_name}`);
+        saveSchedule(dayOverrides, `Schedule saved for ${current.status.child.display_name}`);
       },
     },
       makeEyebrow("02", "Daily Schedule & Bedtime"),
@@ -2428,9 +2449,9 @@
         wdMins.value = p.wd === null ? "" : String(p.wd); weMins.value = p.we === null ? "" : String(p.we);
         wdStart.value = p.wdStart; wdEnd.value = p.wdEnd; weStart.value = p.weStart; weEnd.value = p.weEnd;
         wdMore.clear(); weMore.clear();
-        state.unsaved = true;
         unlimitedDaytime.input.checked = p.wd === null && p.we === null;
         limitHours.input.checked = p.enforceHours !== false;
+        keepHours();
         syncScheduleUi();
         showToast(`Preset "${p.label}" loaded — click Save Schedule`);
       }))),
@@ -2466,7 +2487,7 @@
           ),
           btn("Remove", "danger sm", () => {
             const remaining = dayOverrides.filter((o) => o.day_mask !== ov.day_mask);
-            act("PUT", `/api/kids/${kidEnc}/schedule`, schedulesWith(remaining),
+            saveSchedule(remaining,
               `Removed ${dayNameForMask(ov.day_mask)} override`);
           })
         ))
@@ -2632,6 +2653,7 @@
     );
 
     mountRules([toolbar, copyCard, renderLimitsCard([current]), schedForm, focusWinCard, webCard]);
+    state.unsaved = Boolean(draft);
   }
 
   function selectActivityKid(username) {

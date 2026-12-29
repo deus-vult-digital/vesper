@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Hours you haven't saved stay as you typed them** when you change something else under **Rules**, such as clicking **Fun time**. They used to go back to the saved ones.
+
 ## [0.18.31] — 2026-12-30
 
 **The daily limit, bedtime and Lock now work on Ubuntu 24.04**, and on other systems with systemd before 256. In earlier versions they did nothing there.

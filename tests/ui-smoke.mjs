@@ -938,6 +938,33 @@ async function main() {
     assert.equal(await cdp.eval(`${weekdayMins}.value`), '77', 'opening the day override form must not reset the schedule');
     await redrawSchedule(`Array.from(document.querySelectorAll('#sec-rules-schedule button')).find((b) => b.textContent === 'Save Schedule').click()`);
     assert.equal(mayaSaved.schedules[0].daily_limit_mins, 77);
+
+    // Hours that aren't saved yet stay as typed when another change on the page is saved, and are saved afterwards.
+    const hoursShown = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-schedule .form-grid input, #sec-rules-schedule .check-row input')).slice(0, 7).map((i) => i.type === 'checkbox' ? i.checked : i.value)`);
+    const clickIn = (id, label) => `Array.from(document.querySelectorAll('#${id} button')).find((b) => b.textContent.includes('${label}')).click()`;
+    mayaSaved.schedules = split;
+    await redrawSchedule(`document.getElementById('refreshBtn').click()`);
+    const savedHours = await hoursShown();
+    await cdp.eval(clickIn('sec-rules-schedule', 'Open Daytime'));
+    await cdp.eval(`(() => { const i = document.querySelectorAll('#sec-rules-schedule input[type=time]')[1]; i.value = '19:45'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const typedHours = await hoursShown();
+    assert.notDeepEqual(typedHours, savedHours);
+    const setYouTube = (label) => redrawSchedule(`(() => { const s = document.getElementById('limitSearch'); s.value = 'youtube.com'; s.dispatchEvent(new Event('input', { bubbles: true })); ${clickIn('limitResults', label)}; })()`);
+    await setYouTube('Fun time');
+    assert.deepEqual(await hoursShown(), typedHours, 'clicking Fun time must not reset the unsaved hours');
+    assert.deepEqual(mayaSaved.schedules, split, 'and must not save them');
+    await liveUpdate();
+    assert.deepEqual(await hoursShown(), typedHours, 'nor may a live update after it');
+    await redrawSchedule(clickIn('sec-rules-schedule', 'Save Schedule'));
+    assert.deepEqual(mayaSaved.schedules.map((r) => [r.daily_limit_mins, r.allowed_windows.map((w) => w.end.slice(0, 5))]), [[null, ['19:45']], [null, ['21:30']]]);
+    // Leaving the page gives them up, so hours that were never saved don't come back later looking saved.
+    await cdp.eval(clickIn('sec-rules-schedule', 'Open Daytime'));
+    await cdp.eval(`document.querySelector('.nav-btn[data-tab="overview"]').click()`);
+    mayaSaved.schedules = split;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.eval(`document.querySelector('.nav-btn[data-tab="rules"]').click()`);
+    await cdp.waitFor(() => /15:00–20:30/.test(document.getElementById('sec-rules-schedule').textContent));
+    assert.deepEqual(await hoursShown(), savedHours);
     const dnsChoice = () => cdp.eval(`document.querySelector('.provider-btn.selected .provider-title').textContent`);
     const savedDns = await dnsChoice();
     await cdp.eval(`document.querySelectorAll('.provider-btn:not(.selected)')[0].click()`);
