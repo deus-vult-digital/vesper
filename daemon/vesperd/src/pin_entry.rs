@@ -322,11 +322,11 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
             let consoles = CTRL.iter().any(|c| modifiers.contains(c)) && ALT.iter().any(|c| modifiers.contains(c));
             let before = pin.0.len();
             match key(code, consoles) {
-                Key::Back if value != 0 => { pin.0.pop(); }
+                Key::Back if value != 0 && modifiers.is_empty() => { pin.0.pop(); }
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
                 Key::Escape => return Some(PinEntryState::Escape),
-                // A letter with one of those is a shortcut.
+                // A letter with one of those is a shortcut, like Backspace above.
                 Key::Letter if !only_digits && modifiers.is_empty() => return Some(PinEntryState::Letter),
                 Key::Console(number) => {
                     drop(held);
@@ -619,6 +619,20 @@ mod tests {
         });
         assert_eq!(ended, Some(PinEntryState::Waited));
         assert!(started.elapsed() >= LONGEST);
+    }
+
+    #[test]
+    fn a_shortcut_with_backspace_deletes_nothing() {
+        let desktop = desktop();
+        let (ended, _, tried) = entered(&desktop, &FakeKernel::default(), &wishes(), |n| if n == 1 {
+            tap(&desktop, "event0", &[5, 9, 3, 10, 2, 6, 11, 11]);
+            for modifier in [29, 97, 56, 100, 125, 126] {
+                // Held down until it repeats.
+                desktop.send("event0", &[event(1, modifier, 1), event(1, 14, 1), event(1, 14, 2), event(1, 14, 0), event(1, modifier, 0)].concat());
+            }
+            tap(&desktop, "event0", &[14, 28]); // Alone it deletes the last 0.
+        });
+        assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
     }
 
     #[test]
