@@ -311,7 +311,11 @@
     const info = (release?.outdated_devices || []).find((x) => x.device_id === d.device_id);
     return Boolean(info && info.online && (info.platform || "linux") === "linux" && !info.declarative && !info.can_remote_update);
   };
-  const isDeclarativeHost = (d) => d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
+  const isDockerHost = (d) => d.pkg_manager === "docker";
+  const DOCKER_UPDATE_COMMAND = "docker compose pull && docker compose up -d --wait";
+  const isDeclarativeHost = (d) => isDockerHost(d) || d.pkg_manager === "nixos" || (d.distro || "").toLowerCase() === "nixos";
+  // Beside a Hub in Docker, "Update Now" would read as if it updated the Hub.
+  const updateLabel = (ready) => (state.overview.maint?.devices || []).some((d) => d.is_local && isDockerHost(d)) ? `Update ${ready[0].device_name}` : "Update Now";
   const isMobileHost = (d) => (d.platform && d.platform !== "linux") || d.pkg_manager === "apk" || d.pkg_manager === "appstore";
   const isSelfManagedHost = (d) => isDeclarativeHost(d) || isMobileHost(d);
   const installedVersion = (d) => (d.is_local ? state.overview.version : (state.overview.sync?.devices || []).find((x) => x.device_id === d.device_id)?.version) || "";
@@ -1359,11 +1363,13 @@
       const ready = maintDevs.filter(canUpdateNow);
       const localDev = maintDevs.find((d) => d.is_local);
       updateCard("hotp", makeEyebrow("Vesper Update Available", `v${release.latest_version}`), `Vesper v${release.latest_version} is ready`,
-        ready.length === 0 && localDev && isSelfManagedHost(localDev)
+        localDev && isDockerHost(localDev)
+          ? `The Hub is on v${release.current_version} and runs in Docker, so update it on its server. The command is in Setup → 04 · System Maintenance.`
+        : ready.length === 0 && localDev && isSelfManagedHost(localDev)
           ? `Hub (${localDev.device_name || "this host"}) is on v${release.current_version} (NixOS — update via system config).`
           : `Running v${release.current_version} · Signed update via ${release.source || "pkg.deusvult.dev"}. Only Vesper is updated.`,
         maintDevs.some((d) => d.active_job_id) ? btn((state.overview.maint?.jobs || []).some((j) => j.waits_for) ? "Update Waiting…" : "Updating…", "sm", () => navigate("settings/maint"))
-          : ready.length > 0 ? updateAll(ready.length > 1 ? `Update All (${ready.length} PCs)` : "Update Now", "hot sm", `Queued Vesper v${release.latest_version} update`)
+          : ready.length > 0 ? updateAll(ready.length > 1 ? `Update All (${ready.length} PCs)` : updateLabel(ready), "hot sm", `Queued Vesper v${release.latest_version} update`)
             : btn("Details", "sm", () => navigate("settings/maint")));
     } else {
       const ready = maintDevs.filter((d) => !d.is_local && canUpdateNow(d));
@@ -3705,7 +3711,7 @@
               return r?.update_available ? `Vesper v${r.latest_version} is available!` : `Up to date (v${r?.current_version || hubVerSet})`;
             })),
             updatableOutdated.length > 0 && (relInfo.update_available || anyOutdated)
-              ? btn(updatableOutdated.length > 1 ? `Update All (${updatableOutdated.length})` : "Update Now", "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${maintTargetVer} update`))
+              ? btn(updatableOutdated.length > 1 ? `Update All (${updatableOutdated.length})` : updateLabel(updatableOutdated), "hot sm", () => act("POST", "/api/maint/update-all", { only_outdated: true }, `Queued Vesper v${maintTargetVer} update`))
               : null
           )
         ),
@@ -3739,7 +3745,7 @@
           : mobile
             ? `${mobileLabel} (app self-updates)`
             : declarative
-              ? `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
+              ? isDockerHost(d) ? "Docker" : `NixOS (declarative${d.has_flatpak ? " + flatpak" : ""})`
               : `${d.distro || "Linux"} (${d.pkg_manager}${d.has_flatpak ? " + flatpak" : ""})`;
         // An update replaces the tray's files, but the one that is running stays until the desktop restarts.
         const tray = d.online && d.is_omarchy ? d.tray_version : null;
@@ -3748,16 +3754,19 @@
           ? `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${d.reboot_required ? " · REBOOT NEEDED" : ""}`
           : `${devVer ? ` · v${devVer}` : ""}${!d.is_local && !d.online ? " · offline" : ""}${outdated ? " · OUTDATED" : ""} · ${pend} pending${d.reboot_required ? " · REBOOT NEEDED" : ""}`;
         return el("div", { class: "list-row", style: "flex-wrap:wrap;gap:8px;" },
-          el("div", null,
+          el("div", { style: "min-width:0;max-width:100%;" },
             el("div", { class: "row-title" }, `${d.device_name}${d.is_local ? " · This Host" : ""}`),
             el("div", { class: "kid-sub mono" }, `${osLabel}${statusTail}`),
             oldTray ? el("div", { class: "kid-sub" }, `The tray still runs v${tray}. Restart this computer to finish the update to v${devVer}.`) : null,
+            isDockerHost(d) ? el("div", { class: "kid-sub mt-10" },
+              `${semverNewer(targetVersion(), devVer) ? `v${targetVersion()} is ready. ` : ""}To update this Hub, run this on its server, in the folder with compose.yaml:`,
+              codeLine(DOCKER_UPDATE_COMMAND, "Update command copied")) : null,
             fullFirst ? el("div", { class: "kid-sub" }, "Needs one full system update. After that, Update Now works.") : null,
             waiting ? el("div", { class: "kid-sub" }, `The update waits until ${waiting.waits_for.child} may use the computer or signs out (until ${fmtAuditTime(waiting.waits_for.until)} at the latest). Sending it now could log ${waiting.waits_for.child} out and lose unsaved work.`) : null
           ),
           el("div", { class: "btn-row gap-6" },
             selfManaged
-              ? makePill(mobile ? "plan" : "", mobile ? mobileLabel : "Declarative")
+              ? makePill(mobile ? "plan" : "", mobile ? mobileLabel : isDockerHost(d) ? "Docker" : "Declarative")
               : btn("Check", "sm", () => triggerMaint({ device_id: d.device_id, action: "check_updates" }, `Checking updates on ${d.device_name}`), { disabled: Boolean(d.active_job_id) }),
             selfManaged
               ? null

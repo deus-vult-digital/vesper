@@ -892,6 +892,13 @@ TestCase {
     verify(nixSum.summaryLine.indexOf("v0.15.2") !== -1)
     verify(nixSum.summaryLine.indexOf("NixOS") !== -1)
     compare(nixSum.detailLine, "This PC is up to date (v0.16.0).")
+    var dockerHub = Object.assign({}, nixHubOnly.releaseOutdatedDevices[0], { pkgManager: "docker" })
+    var dockerSum = Model.buildUpdateSummary(Object.assign({}, nixHubOnly, { releaseOutdatedDevices: [dockerHub] }), "0.16.0", "0.16.0")
+    compare(dockerSum.summaryLine, "Home Hub is on v0.15.2. Update it with Docker, on its server.")
+    verify(!dockerSum.canUpdateNow)
+    var nixLaptop = Object.assign({}, nixHubOnly.releaseOutdatedDevices[0], { deviceId: "nix-1", deviceName: "Den Laptop", isHub: false })
+    var twoSum = Model.buildUpdateSummary(Object.assign({}, nixHubOnly, { releaseOutdatedDevices: [dockerHub, nixLaptop] }), "0.16.0", "0.16.0")
+    verify(twoSum.detailLine.indexOf("NixOS hosts update via system config. Update the Hub with Docker, on its server.") !== -1)
 
     // 2. Remote parent PC itself behind (0.15.2) while remote Hub is already up to date (0.16.0):
     //    flags this PC as behind, offers Update Now (this PC updates itself, not through the Hub),

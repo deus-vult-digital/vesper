@@ -76,7 +76,10 @@ pub fn is_valid_job_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub use vesper_common::protocol::{is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, supports_health_check};
+/// Only the Docker image has this file (`packaging/docker/Dockerfile`).
+const DOCKER_IMAGE_MARKER: &str = "/usr/share/vesper/docker-image";
+
+pub use vesper_common::protocol::{DOCKER_UPDATE_COMMAND, is_declarative_pkg_manager, is_docker_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, supports_health_check};
 
 /// Probes local distro, Omarchy presence, package manager, Flatpak, and reboot-needed state.
 pub fn probe_local_maint_status(
@@ -91,7 +94,9 @@ pub fn probe_local_maint_status(
     } else {
         detect_os_release_id().unwrap_or_else(|| "linux".to_string())
     };
-    let pkg_manager = if distro == "nixos" || Path::new("/etc/NIXOS").exists() {
+    let pkg_manager = if Path::new(DOCKER_IMAGE_MARKER).exists() {
+        "docker"
+    } else if distro == "nixos" || Path::new("/etc/NIXOS").exists() {
         "nixos"
     } else if command_exists("pacman") {
         "pacman"

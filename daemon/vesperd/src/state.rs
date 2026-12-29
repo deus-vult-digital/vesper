@@ -48,7 +48,7 @@ use crate::local_ai::{
 };
 use crate::maint::{
     DEFAULT_MAINT_DIR, VESPER_PACKAGE, describe_job_action, fetch_latest_vesper_release,
-    is_declarative_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
+    DOCKER_UPDATE_COMMAND, is_declarative_pkg_manager, is_docker_pkg_manager, is_newer_semver, needs_system_update_for_vesper, parse_semver_triple, plain_version, poll_local_maint_jobs, probe_local_maint_status, supports_health_check,
     read_log_tail, updates_vesper, validate_package_name,
 };
 use crate::notify::{NotificationConfig, validate_notification_config};
@@ -4036,6 +4036,12 @@ impl DaemonState {
                     "'{target_name}' is a {} device and does not support Linux maintenance jobs (it updates via the app).",
                     effective_platform.display_name()
                 ),
+            );
+        }
+        if target_maint.as_ref().is_some_and(|st| is_docker_pkg_manager(&st.pkg_manager)) && action != MaintAction::HealthCheck {
+            return Response::err(
+                ErrorCode::BadRequest,
+                format!("'{target_name}' runs in Docker, so Vesper can't update or restart it. On its server, in the folder with compose.yaml, run: {DOCKER_UPDATE_COMMAND}"),
             );
         }
         if let Some(ref st) = target_maint

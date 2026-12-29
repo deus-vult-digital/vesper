@@ -1152,6 +1152,17 @@ async function main() {
     assert.deepEqual(recordedMaintJobs.at(-1), ['job-w', 'now']);
     await showMaya(null);
     await cdp.waitFor(() => !document.getElementById('sec-settings-maint').textContent.includes('waits until Maya'));
+
+    // A Hub in Docker can't update itself, so the page shows the command, and no button that would fail.
+    const hubDevice = overview.maint.devices.find((d) => d.device_id === 'hub-server'), nixHub = { ...hubDevice };
+    Object.assign(hubDevice, { distro: 'debian', pkg_manager: 'docker' });
+    await showMaya(null);
+    await cdp.waitFor(() => document.getElementById('sec-settings-maint').textContent.includes('docker compose pull && docker compose up -d --wait'));
+    assert.deepEqual(await cdp.eval(`Array.from(Array.from(document.querySelectorAll('#sec-settings-maint .list-row')).find((r) => r.textContent.includes('hub-server')).querySelectorAll('button')).map((b) => b.textContent)`), ['Copy']);
+    const topButtons = () => cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-maint .sub-box .card-head button')).map((b) => b.textContent)`);
+    assert.ok((await topButtons()).includes('Update maya-desktop'), 'beside a Hub in Docker, the button names what it updates');
+    Object.assign(hubDevice, nixHub);
+    await showMaya(null);
     await cdp.eval(`(() => {
       const mayaAiRow = Array.from(document.querySelectorAll('#sec-settings-local_ai .list-row')).find((r) => r.textContent.includes('Maya'));
       mayaAiRow.querySelector('input[role=switch]').click();
