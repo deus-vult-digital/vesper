@@ -1413,6 +1413,56 @@ Item {
       overlay.destroy()
     }
 
+    function test_any_key_opens_the_pin_box_again_data() {
+      return [{ tag: "digit", key: Qt.Key_4, focus: "field" }, { tag: "keypad digit", key: Qt.Key_4, with: Qt.KeypadModifier, focus: "field" },
+        { tag: "letter", key: Qt.Key_A, focus: "field" }, { tag: "Shift", key: Qt.Key_Shift, focus: "field" }, { tag: "Backspace", key: Qt.Key_Backspace, focus: "field" },
+        { tag: "digit on a button", key: Qt.Key_4, focus: "button" }, { tag: "digit while Qt moves its focus", key: Qt.Key_4, focus: "nothing" }]
+    }
+    function test_any_key_opens_the_pin_box_again(data) {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true, readsPin: true })
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
+      var box = itemsWhere(overlay, item => item.password === true)[0]
+      var note = itemsWhere(overlay, item => item.placeholderText === "request.notePlaceholder")[0]
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var told = entry => proc.stdout.read(JSON.stringify({ type: "ok", data: { kind: "pin_entry", payload: entry } }))
+      var lockWindow = createTemporaryQmlObject("import QtQuick; FocusScope {}", harness)
+      overlay.parent = lockWindow
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      shown("pin.openInstead").clicked()
+      box.forceActiveFocus()
+      wait(0)
+      told({ state: "waited", digits: 0 })
+      proc.running = false
+      proc.exited(0, 0)
+      verify(shown("pin.again") && !box.visible)
+      if (data.focus === "button") shown("pin.again").forceActiveFocus()
+      if (data.focus === "nothing") lockWindow.focus = false
+
+      keyClick(Qt.Key_Escape)
+      compare([overlay.opened, overlay.showPinForm, proc.running, overlay.pinWaits], [true, true, false, true], "Escape opens no box and closes no lock")
+      keyClick(data.key, data.with || Qt.NoModifier)
+      compare([proc.running, overlay.pinWaits, shown("pin.again")], [true, false, undefined])
+      told({ state: "reading", digits: 0 })
+      compare([box.visible, box.text], [true, ""], "that key is no part of the PIN")
+
+      // A button keeps its own keys, and a note for a parent is typed as usual.
+      told({ state: "waited", digits: 0 })
+      proc.running = false
+      proc.exited(0, 0)
+      shown("request.section").forceActiveFocus()
+      keyClick(Qt.Key_Return)
+      compare([proc.running, overlay.pinWaits, overlay.showPinForm], [false, true, false])
+      note.forceActiveFocus()
+      keyClick("4")
+      keyClick(Qt.Key_Shift)
+      compare([note.text, proc.running, overlay.pinWaits], ["4", false, true])
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_a_lock_that_is_announced_again_keeps_what_was_typed() {
       var overlay = lockedOverlay(["one"])
       var field = placeholder => itemsWhere(overlay, item => item.placeholderText === placeholder)[0]

@@ -253,12 +253,13 @@ Item {
   // On a child's desktop vesperd reads the PIN from the keyboard while the form is open, unless it has letters.
   // An older vesperd can't.
   property bool pinHasLetters: false
-  property bool pinWaits: false    // until someone clicks
+  property bool pinWaits: false    // until someone clicks or presses a key
   property int pinRefusals: 0
   property int pinFailures: 0      // since the lock screen opened
   readonly property bool pinFromVesperd: famState.callerIsChild && famState.readsPin && !pinHasLetters
   readonly property bool pinWanted: opened && showPinForm && mode !== "pair_request" && pinFromVesperd && !pinWaits && famService !== null
   readonly property string pinBox: (famService && famService.pinBox) || ""
+  readonly property bool pinClosed: showPinForm && pinFromVesperd && pinWaits
   readonly property bool pinUnavailable: pinFromVesperd && !pinWaits && pinRefusals >= 2
   onPinWantedChanged: {
     pinRefusals = 0
@@ -511,12 +512,14 @@ Item {
       focus: root.opened
 
       Keys.onEscapePressed: root.dismiss()
+      // Any key opens the PIN box again, and doesn't count as part of the PIN.
+      Keys.onPressed: event => { if (root.pinClosed) { event.accepted = true; root.submitPin() } }
       // While Qt moves its focus from one lock window to the next, it drops the keys. A shortcut still gets them, but
       // only from inside a window that is open.
       Shortcut {
-        sequences: ["Return", "Enter"]
+        sequences: ["Return", "Enter", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
         context: Qt.ApplicationShortcut
-        enabled: root.pinWaits && pinInput.focus && (root.held || overlayRoot.active)
+        enabled: root.pinClosed && pinInput.focus && (root.held || overlayRoot.active)
         onActivated: root.submitPin()
       }
 
@@ -851,6 +854,7 @@ Item {
               accent: root.surfaceAccent
               font.family: Style.font.menuFamily
               onAccepted: root.submitPin()
+              Keys.forwardTo: root.pinClosed ? [overlayRoot] : []   // the field would keep some keys
             }
 
             // Shows as many dots as vesperd has digits.

@@ -27,4 +27,8 @@ BorderSurface {
   signal clicked()
   signal rightClicked()
   signal hovered(bool isHovered)
+
+  Keys.onReturnPressed: if (focusable) root.clicked()
+  Keys.onEnterPressed: if (focusable) root.clicked()
+  Keys.onSpacePressed: if (focusable) root.clicked()
 }
