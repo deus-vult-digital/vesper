@@ -1304,6 +1304,18 @@ Item {
       overlay.destroy()
     }
 
+    function test_a_lock_that_is_announced_again_keeps_what_was_typed() {
+      var overlay = lockedOverlay(["one"])
+      var field = placeholder => itemsWhere(overlay, item => item.placeholderText === placeholder)[0]
+      overlay.showPinForm = true
+      field("pin.placeholder").text = "48"
+      field("request.notePlaceholder").text = "Homework"
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", message: "Time is up", graceSecs: 15, enforced: true }))
+      compare([field("pin.placeholder").text, field("request.notePlaceholder").text, overlay.showPinForm], ["48", "Homework", true])
+      compare([overlay.message, overlay.graceRemaining], ["Time is up", 15])
+      overlay.destroy()
+    }
+
     function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
       var overlay = lockedOverlay(["one"])
       Quickshell.detached = []

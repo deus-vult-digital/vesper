@@ -244,7 +244,8 @@ Item {
   function open(payloadJson) {
     var payload = Model.parseOverlayPayload(payloadJson)
     // A lock screen stays until the child may continue. Nothing they can close may take its place.
-    if (opened && enforced && (!payload.enforced || payload.onlyIfClosed)) return
+    var again = opened && enforced
+    if (again && (!payload.enforced || payload.onlyIfClosed)) return
     mode = payload.mode
     reason = payload.reason
     appKey = payload.appKey
@@ -256,6 +257,9 @@ Item {
     enforced = payload.enforced
     graceRemaining = payload.graceSecs
     logsOut = payload.logsOut
+    graceTimer.restart()
+    // vesperd announces a lock that may be on display already. What is being typed there stays.
+    if (again) return
     // The lock screen asks for a phone's approval first, or for the PIN when no phone can answer.
     showPinForm = payload.mode === "pin" || (payload.mode === "lock" && !famState.phoneCanApprove)
     selectedMinutes = 30
@@ -265,8 +269,6 @@ Item {
     pinInput.text = ""
     noteInput.text = ""
     opened = true
-
-    graceTimer.restart()
 
     Qt.callLater(function() {
       if (root.showPinForm) pinInput.forceActiveFocus()
