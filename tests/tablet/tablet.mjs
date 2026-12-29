@@ -19,6 +19,7 @@ const APP = 'dev.deusvult.vesper';
 const PIN = '482915';
 const LAN = Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(a.address)).address;
 const HUB = `http://${LAN}:8480`;
+process.env.PATH += `:${process.env.ANDROID_HOME}/platform-tools`;
 fs.mkdirSync(OUT, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -140,8 +141,9 @@ test('paired without a child, the tablet stays locked until a parent chooses one
   await tap('Parent PIN');
   type('000000');
   await tap('Choose alex');
+  await sleep(3000);
+  await tap('Cancel');
   await see(/Incorrect Parent PIN/);
-  sh('input keyevent BACK');
   await tap('alex');
   await pin('Choose alex');
   await until('the locked screen to close', () => !/LockScreenActivity/.test(front()));
