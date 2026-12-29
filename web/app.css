@@ -308,7 +308,7 @@ input[type="text"], input[type="number"], input[type="password"], input[type="ur
 }
 input.pin-mask { -webkit-text-security: disc; font-family: var(--mono); letter-spacing: 0.08em; }
 select option { background: var(--panel); color: var(--fg); }
-:root:not([data-theme-mode="light"]) input[type="time"]::-webkit-calendar-picker-indicator { filter: invert(0.85); cursor: pointer; }
+input[type="time"]::-webkit-calendar-picker-indicator { cursor: pointer; }
 input:hover:not(:focus), select:hover:not(:focus) { border-color: rgba(var(--fg-rgb), 0.34); }
 input:focus, select:focus { outline: none; border-color: var(--o2); box-shadow: 0 0 0 3px rgba(var(--o2-rgb), 0.22); }
 
