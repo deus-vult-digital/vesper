@@ -1240,16 +1240,15 @@ Item {
       overlay.destroy()
     }
 
-    function test_the_lock_screen_takes_the_keyboard_back_data() { return [{ tag: "one", real: 1 }, { tag: "several", real: 2 }] }
-    function test_the_lock_screen_takes_the_keyboard_back(data) {
+    function test_the_lock_screen_takes_the_keyboard_back() {
       var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
       var busy = findChild(overlay, "keyboardBusy")
-      var claim = () => screen.shownKeyboardFocus, now = desk({ real: data.real })
+      var claim = () => screen.shownKeyboardFocus, now = desk()
       // Real frames would come in between. These stand for a frame begun before the step and one begun after it.
       var draw = function(expected) { overlay.askFrames = 0; overlay.askDrawn(); compare(claim(), expected, "too early"); overlay.askDrawn() }
       overlay.typedHere = true
       overlay.deskSeen(now)
-      if (data.real === 1) prove(overlay, ["one"])
+      prove(overlay, ["one"])
       overlay.askFrames = 2
       compare([timer.running, claim(), busy.visible], [false, WlrKeyboardFocus.Exclusive, false])
 
@@ -1307,18 +1306,79 @@ Item {
       overlay.destroy()
     }
 
-    // After a console switch on several monitors the form has the keyboard, but Qt never says so.
-    function test_the_lock_screen_does_not_call_the_keyboard_busy_after_a_console_switch() {
-      var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "askTimer"), busy = findChild(overlay, "keyboardBusy")
-      var now = desk({ real: 2 })
+    // On several monitors the lock works as it did before it had a rule and took the keyboard back: a dropped claim
+    // would give the keyboard to a window on a monitor without a cover.
+    function test_several_monitors_have_no_rule_and_the_claim_stays() {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0], busy = findChild(overlay, "keyboardBusy")
+      var several = changes => desk(Object.assign({ monitors: ["one", "two"], real: 2 }, changes))
+      var unchanged = function(why) {
+        overlay.askDrawn(); overlay.askDrawn()
+        compare([timer.running, overlay.asking, overlay.helping, screen.shownKeyboardFocus, busy.visible], [false, false, false, WlrKeyboardFocus.Exclusive, false], why)
+      }
+      overlay.showPinForm = true
       overlay.typedHere = true
-      overlay.deskSeen(now)
+      overlay.deskSeen(several())
+      pin.text = "48"
       overlay.typedHere = false
-      overlay.askFrames = 2
-      compare(busy.visible, true, "another window took it")
-      overlay.deskSeen(Object.assign({}, now, { active: false }))
-      overlay.deskSeen(now)
-      compare([busy.visible, timer.running], [false, true], "it still asks, in case another window has it")
+      unchanged("another window took the keyboard")
+      overlay.deskSeen(several({ ruleIsNew: true }))
+      unchanged("a late answer about the rule")
+      overlay.deskSeen(several({ active: false }))
+      unchanged("another console")
+      overlay.deskSeen(several())
+      unchanged("back")
+      compare([overlay.lockOnScreen, pin.text], [true, "48"])
+
+      // Hyprland itself decides about the rule, in the same answer: off with several real monitors, before anything sets it.
+      var rule = overlay.frontRule, off = rule.indexOf("if real > 1 then"), otherwise = rule.indexOf(" elseif ", off)
+      verify(off > 0 && otherwise > off && rule.indexOf("hl.layer_rule") > otherwise)
+      verify(/vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(rule.slice(off, otherwise)))
+      verify(findChild(overlay, "deskWatch").command[2].includes("repl " + rule + "'"))
+      overlay.destroy()
+    }
+
+    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs_data() {
+      return [{ tag: "claim about to be dropped", frames: 0 }, { tag: "claim dropped", frames: 2 }, { tag: "helper open", helper: true }]
+    }
+    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs(data) {
+      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
+      if (data.helper) overlay.prove()
+      else {
+        overlay.typedHere = true
+        overlay.typedHere = false
+        timer.triggered()
+        overlay.askFrames = 0
+        for (var i = 0; i < data.frames; i++) overlay.askDrawn()
+      }
+      compare([overlay.helping, overlay.wanted, overlay.asking], [!!data.helper, !data.helper && !data.frames, !!data.frames])
+      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
+      compare([overlay.helping, overlay.wanted, overlay.asking, timer.running, screen.shownKeyboardFocus], [false, false, false, false, WlrKeyboardFocus.Exclusive])
+      overlay.askDrawn(); overlay.askDrawn()
+      compare([overlay.asking, overlay.lockOnScreen], [false, true])
+
+      // Unplugged: the rule is new again, and the helper sorts the windows and proves the lock.
+      overlay.deskSeen(desk({ ruleIsNew: true }))
+      compare([overlay.helping, overlay.wanted, overlay.lockOnScreen], [true, false, false])
+      prove(overlay, ["one"])
+      overlay.typedHere = false
+      compare([overlay.lockOnScreen, timer.running], [true, true])
+      overlay.destroy()
+    }
+
+    function test_the_pin_starts_over_only_on_one_monitor_data() {
+      return [{ tag: "one", screens: ["one"], real: 1, left: "" }, { tag: "one, not known yet", screens: ["one"], left: "" },
+        { tag: "several", screens: ["one", "two"], real: 2, left: "48" }, { tag: "several, not known yet", screens: ["one", "two"], left: "48" }]
+    }
+    function test_the_pin_starts_over_only_on_one_monitor(data) {
+      var overlay = lockedOverlay(["one"])
+      Quickshell.screens = data.screens.map(name => ({ name: name }))
+      overlay.desk = data.real ? desk({ real: data.real }) : null
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      overlay.typedHere = true
+      pin.text = "48"
+      overlay.typedHere = false
+      compare(pin.text, data.left)
       overlay.destroy()
     }
 

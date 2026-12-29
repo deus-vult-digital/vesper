@@ -74,7 +74,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; untold = false; if (held) lockNumber = Date.now(); deskWatch.running = held; if (!held) dropRule() }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; if (held) lockNumber = Date.now(); deskWatch.running = held; if (!held) dropRule() }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -101,13 +101,13 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
-    if (severalMonitors && was && !was.active && now.active) untold = !typedHere
+    if (severalMonitors) { wanted = false; asking = false }
     if (!now.active || severalMonitors) { proven = false; helping = false }
     else if (slept || (now.ruleIsNew && !proven) || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
     // The windows need sorting for a new rule. An open helper has done that, and a claim made anew under it would hide
     // that the keyboard came back. It would also take the PIN someone is typing, so a proven lock sorts them itself.
-    if (now.ruleIsNew && (severalMonitors || proven)) ask()
+    if (now.ruleIsNew && proven) ask()
     // Last, so that nothing is reported on what was true before a silence.
     deskKnown = true
   }
@@ -154,24 +154,28 @@ Item {
     if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
   }
 
-  // Omarchy's menus and notifications are on the lock's layer. A rule for Hyprland keeps Vesper's windows in front, and
-  // the watch sets it again after a reload of Hyprland's settings. Its last answer may come after the lock has ended,
-  // so each lock has a number, and its rule doesn't come back once it is over. The helper needs a place of its own in
-  // front of the lock: Hyprland lists a new window before it knows the window's rule, which leaves it behind its equals.
+  // Omarchy's menus and notifications are on the lock's layer. On one real monitor a rule for Hyprland keeps Vesper's
+  // windows in front, and the watch sets it again after a reload of Hyprland's settings. Its last answer may come after
+  // the lock has ended, so each lock has a number, and its rule doesn't come back once it is over. The helper needs a
+  // place of its own in front of the lock: Hyprland lists a new window before it knows the window's rule, which leaves
+  // it behind its equals.
+  // Hyprland counts the monitors itself, as Model.parseDesk does, so the rule is never there with several, not even
+  // before the first answer, and goes with the answer that shows a second one.
   property double lockNumber: 0
-  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) return "new" end`
-  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end`]) }
+  readonly property string ruleOff: "if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end"
+  readonly property string frontRule: `local real = 0 for _, m in ipairs(hl.get_monitors()) do for card = 0, 9 do local f = io.open("/sys/class/drm/card" .. card .. "-" .. m.name .. "/status") if f then if f:read() == "connected" then real = real + 1 end f:close() end end end if real > 1 then ${ruleOff} elseif vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) return "new" end`
+  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} ${ruleOff}`]) }
 
   // A window behind the lock still takes the keyboard when it opens. The form takes it back by dropping its claim and
   // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the
-  // next frame, so a step lasts until a frame that was begun after it is drawn.
+  // next frame, so a step lasts until a frame that was begun after it is drawn. On several monitors a dropped claim
+  // would give the keyboard to a window on a monitor without a cover, so there the form never drops it.
   property bool typedHere: false   // the form has the keyboard
   property bool wanted: false      // the claim is about to be dropped
   property bool asking: false      // the claim is dropped
   property int askFrames: 2        // drawn since the last step; the first may have been begun before
-  // After a console switch the form has the keyboard, but on several monitors nothing tells it so. Asking goes on
-  // quietly, because the form wouldn't hear of another window taking the keyboard either.
-  property bool untold: false
+  // The rest of the PIN went elsewhere, so it starts over. Before the first answer only the shell knows the monitors.
+  onTypedHereChanged: if (!typedHere && held && (desk ? !severalMonitors : Quickshell.screens.length < 2)) pinInput.text = ""
   onAskingChanged: { wanted = false; askFrames = 0; overlayRoot.Window.window?.update() }
   // After a console switch, or while the screen is off, nothing may be drawn for a long time. A claim that is dropped
   // then stays dropped, and a new window could take the keyboard. So it's dropped only while frames are drawn.
@@ -189,9 +193,9 @@ Item {
   }
   Timer {
     objectName: "askTimer"
-    interval: root.asking ? 5000 : root.untold ? 1000 : 200
+    interval: root.asking ? 5000 : 200
     repeat: true
-    running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
+    running: root.held && root.deskActive && !root.severalMonitors && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
     onTriggered: if (root.asking) root.asking = false; else root.ask()
   }
 
@@ -454,8 +458,6 @@ Item {
       readonly property bool active: Window.active
       onActiveChanged: {
         root.typedHere = active
-        if (active) root.untold = false
-        else if (root.held) pinInput.text = ""   // the rest of the PIN went elsewhere, so it starts over
         root.keyboardChanged(active)
         // When the desktop leaves the screen, Qt takes the focus from the form and never gives it back. The keys still
         // arrive after the return, so the form keeps its focus.
@@ -785,7 +787,7 @@ Item {
 
             Txt {
               objectName: "keyboardBusy"
-              visible: root.held && root.desk !== null && root.desk.keyboards && !root.typedHere && !root.untold
+              visible: root.held && root.desk !== null && !root.severalMonitors && root.desk.keyboards && !root.typedHere
               width: parent.width
               text: strings.t("pin.keyboardBusy")
               wrapMode: Text.WordWrap
