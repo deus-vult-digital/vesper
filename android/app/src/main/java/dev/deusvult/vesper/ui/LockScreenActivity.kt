@@ -2,6 +2,7 @@ package dev.deusvult.vesper.ui
 
 import android.app.ActivityManager
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -80,10 +81,12 @@ class LockScreenActivity : ComponentActivity() {
                 LaunchedEffect(done) {
                     if (!done) hold()
                     // Android lets go of the screen a moment later, and refuses to close it until then.
+                    var tries = 0
                     while (done && !isFinishing) {
                         runCatching { stopLockTask() }
-                        delay(100)
+                        delay(if (tries < 50) 100 else 5_000)
                         finish()
+                        if (++tries == 50) Log.w("VesperLock", "Android keeps the lock screen open")
                     }
                 }
 
