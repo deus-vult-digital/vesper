@@ -74,7 +74,7 @@ Item {
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; untold = false; deskWatch.running = held; if (!held) dropRule() }
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; untold = false; if (held) lockNumber = Date.now(); deskWatch.running = held; if (!held) dropRule() }
   onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -153,9 +153,11 @@ Item {
   }
 
   // Omarchy's menus and notifications are on the lock's layer. A rule for Hyprland keeps Vesper's windows in front, and
-  // the watch sets it again after a reload of Hyprland's settings.
-  readonly property string frontRule: `if not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper.*" }, order = -1000 }) return "new" end`
-  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", "if vesper_front then vesper_front:set_enabled(false) end"]) }
+  // the watch sets it again after a reload of Hyprland's settings. Its last answer may come after the lock has ended,
+  // so each lock has a number, and its rule doesn't come back once it is over.
+  property double lockNumber: 0
+  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper.*" }, order = -1000 }) return "new" end`
+  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} if vesper_front then vesper_front:set_enabled(false) end`]) }
 
   // A window behind the lock still takes the keyboard when it opens. The form takes it back by dropping its claim and
   // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the

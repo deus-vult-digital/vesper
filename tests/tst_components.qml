@@ -1319,9 +1319,13 @@ Item {
     function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
       var overlay = lockedOverlay(["one"])
       Quickshell.detached = []
+      var watch = findChild(overlay, "deskWatch").command[2]
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
       compare(Quickshell.detached.length, 1)
       verify(/hyprctl eval .*vesper_front:set_enabled\(false\)/.test(Quickshell.detached[0]))
+      // The watch may still be asking Hyprland then, and must not set the rule again.
+      var over = Quickshell.detached[0].match(/vesper_over = (\d+)/)
+      verify(over && Number(over[1]) > 0 && watch.includes("if vesper_over ~= " + over[1] + " and "))
       overlay.destroy()
     }
 
