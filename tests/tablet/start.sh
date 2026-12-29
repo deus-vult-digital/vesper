@@ -2,7 +2,7 @@
 # Starts a simulated Android tablet without a window and waits until it is ready. Needs KVM and the Android SDK in $ANDROID_HOME.
 set -euo pipefail
 API="${API:-35}"
-IMAGE="system-images;android-$API;google_apis;x86_64"
+IMAGE="system-images;android-$API;default;x86_64"   # the one with Google apps has an account, and Android then refuses a device owner
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 export ANDROID_AVD_HOME="$HOME/.android/avd"   # the two tools below disagree about the default
 mkdir -p tablet-results "$ANDROID_AVD_HOME"
