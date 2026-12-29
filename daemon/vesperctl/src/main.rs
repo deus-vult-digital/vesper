@@ -9,6 +9,7 @@ use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use vesper_common::auth::username_is_admin;
@@ -1244,10 +1245,52 @@ fn parse_day_mask(spec: &str) -> Result<u8, String> {
     }
 }
 
+/// The terminal's settings from before a secret prompt, for when a signal ends vesperctl there.
+static BEFORE_SECRET: OnceLock<libc::termios> = OnceLock::new();
+
+extern "C" fn show_typing_and_quit(signal: libc::c_int) {
+    // SAFETY: all of these may be called from a signal handler. The raised signal ends vesperctl once this returns.
+    unsafe {
+        if let Some(before) = BEFORE_SECRET.get() {
+            libc::tcsetattr(0, libc::TCSANOW, before);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
 fn read_secret_from_stdin(prompt: &str, allow_empty: bool) -> Result<String, String> {
-    if std::io::IsTerminal::is_terminal(&io::stdin()) { eprint!("{prompt}"); let _ = io::stderr().flush(); }
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line).map_err(|e| format!("failed reading input from stdin: {e}"))?;
+    let read = if std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        // SAFETY: a termios is plain numbers. Both calls get a valid one, for a terminal that stays open.
+        let shown = unsafe {
+            let mut shown: libc::termios = std::mem::zeroed();
+            (libc::tcgetattr(0, &mut shown) == 0).then_some(shown)
+        };
+        let set = |to: &libc::termios| unsafe { libc::tcsetattr(0, libc::TCSANOW, to) };
+        if let Some(shown) = shown {
+            let _ = BEFORE_SECRET.set(shown);
+            for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: the handler only makes calls that are allowed there. An ignored signal stays ignored.
+                unsafe {
+                    if libc::signal(signal, show_typing_and_quit as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                        libc::signal(signal, libc::SIG_IGN);
+                    }
+                }
+            }
+            set(&libc::termios { c_lflag: shown.c_lflag & !libc::ECHO | libc::ECHONL, ..shown });
+        }
+        let read = io::stdin().lock().read_line(&mut line);
+        if let Some(shown) = shown {
+            set(&shown);
+        }
+        read
+    } else {
+        io::stdin().lock().read_line(&mut line)
+    };
+    read.map_err(|e| format!("failed reading input from stdin: {e}"))?;
     let trimmed = line.trim().to_string();
     if !allow_empty && trimmed.is_empty() { Err("empty input provided on stdin".to_string()) } else { Ok(trimmed) }
 }

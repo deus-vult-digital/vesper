@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **PINs and passphrases typed in a terminal are hidden (`vesperctl`)**.
+
 ## [0.18.25] — 2026-12-28
 
 Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.

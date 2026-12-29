@@ -1324,6 +1324,38 @@ test('uninstalling Vesper removes the login gate, its firewall rules and keys, a
   }
 });
 
+// Types a secret and one key at a prompt on a real terminal. Prints whether the secret was visible, and whether typing is afterwards.
+const TYPE_SECRET = `
+import os, pty, signal, sys, termios, time
+key, command = sys.argv[1], sys.argv[2:]
+screen, tty = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.login_tty(tty)
+    os.execvp(command[0], command)
+visible = lambda: bool(termios.tcgetattr(tty)[3] & termios.ECHO)
+text = b""
+while not text.endswith(b": "): text += os.read(screen, 4096)
+end = time.monotonic() + 3
+while visible() and time.monotonic() < end: time.sleep(0.02)
+os.write(screen, b"73915946" + key.encode())
+os.waitpid(pid, 0)
+os.set_blocking(screen, False)
+try:
+    while True: text += os.read(screen, 4096)
+except OSError: pass
+print("shown" if b"73915946" in text else "hidden", "then", "shown" if visible() else "hidden")
+`;
+
+test('a PIN or passphrase is hidden while it is typed, and typing shows again afterwards', { skip: process.env.VESPER_KID_BIN && 'older versions show it' }, () => {
+  const type = (key, ...args) => kid.run('sam', ['python3', '-c', TYPE_SECRET, key, 'vesperctl', ...args]);
+  for (const [key, ...args] of [['\x03', 'pin', 'set'], ['\x03', 'pin', 'unlock'], ['\x03', 'hub', 'export', '/tmp/x'], ['\n', 'hub', 'import', '/etc/hostname']]) {
+    const r = type(key, ...args);
+    assert.equal(r.out.trim(), 'hidden then shown', `${JSON.stringify(key)} ${args.join(' ')}: ${r.err}`);
+  }
+});
+
 /** Saves rules the way `ufw` does. `systemd-run` runs it here directly, as there is no systemd. */
 const FAKE_UFW = `#!/usr/bin/env python3
 import os, sys
