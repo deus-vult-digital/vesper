@@ -1715,11 +1715,11 @@ Item {
       field("pin.placeholder").text = "12"
       shown("pin.submit").clicked()
       compare(shown("pin.invalid").color, Color.urgent)
-      compare(field("pin.placeholder").text, "")
+      overlay.pinHasLetters = true
       field("pin.placeholder").text = "1234"
       shown("pin.submit").clicked()
       compare(Array.from(svc.resources).find(item => item.objectName === "pinProc").running, true)
-      compare(shown("pin.submit").enabled, false)
+      compare(svc.actionBusy, true)
       svc.pinUnlockFinished(false, "Incorrect parent PIN")
       compare(shown("Incorrect parent PIN").color, Color.urgent)
       svc.pinUnlockFinished(true, "Session unlocked")
@@ -1832,6 +1832,48 @@ Item {
       svc.familyState = Object.assign({}, svc.familyState, { callerIsChild: false, isAdmin: true })
       overlay.open(JSON.stringify({ mode: "pin", targetUser: "alex" }))
       compare([box().readOnly, proc.running], [false, false])
+      overlay.destroy()
+      svc.destroy()
+    }
+
+    // A letter opens an ordinary box, for one PIN only.
+    function test_the_box_for_letters_doesnt_stay_data() {
+      return [{ tag: "form closed" }, { tag: "a PIN was tried" }, { tag: "too short to try" }, { tag: "a minute is over" }]
+    }
+    function test_the_box_for_letters_doesnt_stay(data) {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true, readsPin: true })
+      var shown = text => itemsWhere(overlay, item => item.visible && item.text === text)[0]
+      var box = itemsWhere(overlay, item => item.password === true)[0]
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var idle = findChild(overlay, "letterTimer")
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      shown("pin.openInstead").clicked()
+      compare(idle.running, false)
+      proc.stdout.read(JSON.stringify({ type: "ok", data: { kind: "pin_entry", payload: { state: "letter", digits: 0 } } }))
+      proc.running = false
+      proc.exited(0, 0)
+      compare([box.visible, box.readOnly, proc.running, idle.running, idle.interval], [true, false, false, true, 60000])
+
+      if (data.tag === "form closed") {
+        shown("request.section").clicked()
+        shown("pin.openInstead").clicked()
+      } else if (data.tag === "a minute is over") {
+        // Typing doesn't make it longer.
+        idle.interval = 400
+        box.text = "a"
+        compare(overlay.pinHasLetters, true)
+        for (var i = 0; i < 4; i++) { wait(150); if (!box.readOnly) box.text += "a" }
+        compare(overlay.pinHasLetters, false)
+        compare(shown("pin.fromTheStart"), undefined)
+      } else {
+        box.text = data.tag === "a PIN was tried" ? "secret" : "ab"
+        shown("pin.submit").clicked()
+        compare(Array.from(svc.resources).find(item => item.objectName === "pinProc").running, data.tag === "a PIN was tried")
+      }
+      compare([box.visible, box.readOnly, box.text, proc.running, idle.running], [false, true, "", true, false])
       overlay.destroy()
       svc.destroy()
     }

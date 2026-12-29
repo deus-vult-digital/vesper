@@ -265,6 +265,15 @@ Item {
     else if (famService) famService.closePinBox()
   }
   onSelectedMinutesChanged: if (pinWanted) famService.tellPinBox(selectedMinutes)
+  // The box that takes letters serves one PIN, for a minute at most. After that vesperd reads again.
+  onShowPinFormChanged: if (!showPinForm) pinHasLetters = false
+  Timer {
+    id: letterTimer
+    objectName: "letterTimer"
+    interval: 60000
+    running: root.pinHasLetters
+    onTriggered: { root.feedbackText = ""; root.pinHasLetters = false }
+  }
   onPinBoxChanged: {
     if (!pinWanted) return
     if (pinBox === "reading") pinRefusals = 0
@@ -380,6 +389,7 @@ Item {
     if (pinFromVesperd) return famService ? famService.tellPinBox("enter") : fail(strings.t("status.offline"))
     var candidate = pinInput.text
     pinInput.text = ""
+    pinHasLetters = false
     if (!Model.validatePinInput(candidate)) return fail(strings.t("pin.invalid"))
     if (!famService) return fail(strings.t("status.offline"))
     famService.submitPinUnlock(candidate, selectedMinutes, targetUser, appKey)
