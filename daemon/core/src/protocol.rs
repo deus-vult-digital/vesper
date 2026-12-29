@@ -796,6 +796,9 @@ pub struct SyncedRequestResolution {
 pub struct SyncHeartbeatResponse {
     pub hub_time: DateTime<Utc>,
     pub parent_pin_hash: Option<String>,
+    /// The Hub knows that the PIN has only digits. It doesn't until that PIN was set or used on this version.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent_pin_only_digits: bool,
     pub children: Vec<ChildPolicyBundle>,
     #[serde(default)]
     pub pending_maint_jobs: Vec<MaintJob>,

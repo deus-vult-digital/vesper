@@ -2059,6 +2059,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hub_and_laptop_learn_that_the_pin_has_only_digits() {
+        let mut hub = make_state(15);
+        hub.sync.role = SyncRole::Hub;
+        let mut spoke = make_state(0);
+        spoke.sync.role = SyncRole::Spoke;
+        spoke.sync.device_id = "kid-laptop".into();
+        let admin = PeerIdentity::synthetic(0, "parent", true);
+        enroll(&hub, &admin, "alex", 900_001, "Alex");
+        enroll(&spoke, &admin, "alex", 1001, "Alex");
+        let set = |pin: &str| assert!(matches!(hub.handle_request(&admin, Request::SetParentPin { pin: pin.into(), current_pin: None }), Response::Ok { .. }));
+        let known = || {
+            apply_spoke_bundle(&spoke, handle_hub_heartbeat(&hub, build_spoke_heartbeat(&spoke), None).unwrap()).unwrap();
+            (hub.pin_has_only_digits(), spoke.pin_has_only_digits())
+        };
+
+        assert_eq!(known(), (false, false), "no PIN yet");
+        set("482910");
+        assert_eq!(known(), (true, true));
+        let kid = PeerIdentity::synthetic(1001, "alex", false);
+        let shown = serde_json::to_string(&spoke.handle_request(&kid, Request::GetStatus { username: None })).unwrap();
+        assert!(shown.contains("reads_pin") && !shown.contains("digits"), "a child isn't told: {shown}");
+        set("48291a");
+        assert_eq!(known(), (false, false), "another PIN, with a letter");
+        hub.check_parent_pin("48291a", None).unwrap();
+        assert_eq!(known(), (false, false));
+
+        // PINs that were set by an older version, whose Hub didn't say.
+        let older = |state: &DaemonState, pin: &str| state.lock_store().set_setting("parent_pin_hash", &vesper_common::auth::hash_pin(pin).unwrap()).unwrap();
+        older(&hub, "739201");
+        assert_eq!(known(), (false, false));
+        let unlock = |pin: &str| spoke.handle_request(&kid, Request::VerifyPinUnlock { pin: pin.into(), grant_mins: 30, username: None, target: None });
+        assert!(matches!(unlock("111111"), Response::Error { code: ErrorCode::InvalidPin, .. }));
+        assert_eq!(known(), (false, false), "a wrong PIN says nothing");
+        assert!(matches!(unlock("739201"), Response::Ok { .. }));
+        assert_eq!(known(), (false, true), "the laptop saw it, and keeps it when the Hub doesn't know");
+        hub.check_parent_pin("739201", None).unwrap();
+        assert_eq!(known(), (true, true));
+    }
+
+    #[tokio::test]
     async fn spoke_pin_unlock_persists_across_hub_sync_manual_lock_and_stale_responses() {
         let mut hub = make_state(15);
         hub.sync.role = SyncRole::Hub;

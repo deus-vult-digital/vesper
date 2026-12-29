@@ -648,6 +648,8 @@ pub fn handle_hub_heartbeat(
     }
 
     let parent_pin_hash = store.get_setting("parent_pin_hash").ok().flatten();
+    // Only an Omarchy tray has a use for it.
+    let parent_pin_only_digits = req.platform == DevicePlatform::Linux && crate::state::pin_has_only_digits(&store);
     let mut pending_maint_jobs = store
         .list_queued_maint_jobs_for_device(req.device_id.trim())
         .unwrap_or_default();
@@ -695,6 +697,7 @@ pub fn handle_hub_heartbeat(
     Ok(SyncHeartbeatResponse {
         hub_time: now,
         parent_pin_hash,
+        parent_pin_only_digits,
         children: bundles,
         pending_maint_jobs,
         remote_keys,
@@ -721,6 +724,9 @@ pub fn apply_spoke_bundle(state: &DaemonState, mut resp: SyncHeartbeatResponse) 
         let store = state.lock_store();
         if let Some(ref hash) = resp.parent_pin_hash {
             let _ = store.set_setting("parent_pin_hash", hash);
+            if resp.parent_pin_only_digits {
+                let _ = store.set_setting(crate::state::SETTING_DIGITS_PIN_HASH, hash);
+            }
         }
         if !resp.acked_pin_unlock_ids.is_empty() {
             let _ = store.mark_spoke_pin_unlocks_synced(&resp.acked_pin_unlock_ids);

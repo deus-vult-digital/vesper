@@ -1789,6 +1789,7 @@ mod tests {
         let hub_resp = SyncHeartbeatResponse {
             hub_time: now,
             parent_pin_hash: Some(pin_hash),
+            parent_pin_only_digits: false,
             children: vec![ChildPolicyBundle {
                 username: "alex".into(),
                 display_name: "Alex".into(),
@@ -2063,6 +2064,7 @@ mod tests {
         let hub_resp = SyncHeartbeatResponse {
             hub_time: Utc::now(),
             parent_pin_hash: None,
+            parent_pin_only_digits: false,
             children: vec![ChildPolicyBundle {
                 username: "sam".into(),
                 display_name: "Sam".into(),

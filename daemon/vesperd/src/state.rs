@@ -75,6 +75,8 @@ use crate::theme::load_active_omarchy_theme;
 use crate::webfilter::{apply_web_policies, blocks, domain_in, normalize_rule_domain, validate_web_policy};
 
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
+/// The hash of the last PIN that was seen to have only digits. It says nothing about a PIN with another hash.
+pub(crate) const SETTING_DIGITS_PIN_HASH: &str = "digits_pin_hash";
 const SETTING_LOCAL_AI_HOST_REPORT: &str = "local_ai_host_report";
 const SETTING_NOTIFICATIONS: &str = "notification_config";
 const SETTING_OWNER_RECORD: &str = "owner_record";
@@ -1503,6 +1505,7 @@ impl DaemonState {
             {
                 let store = self.lock_store();
                 let _ = store.clear_pin_failures(limit_id);
+                note_digits(&store, pin, &hash);
                 if let Some(ip) = address {
                     known.retain(|k| *k != ip);
                     known.push(ip);
@@ -2940,6 +2943,10 @@ impl DaemonState {
         (self.session_active)(&desktop.session, desktop.uid) && !idle_lock::locked(desktop.uid, &self.idle_lock_places) && (!desktop.blocked || self.is_blocked(desktop.uid))
     }
 
+    pub fn pin_has_only_digits(&self) -> bool {
+        pin_has_only_digits(&self.lock_store())
+    }
+
     pub fn try_pin(&self, peer: &PeerIdentity, pin: &str, grant_mins: u32, target: Option<&str>) -> Response {
         self.handle_verify_pin_unlock(peer, pin, grant_mins, None, target)
     }
@@ -2998,6 +3005,7 @@ impl DaemonState {
             }
 
             let _ = store.clear_pin_failures(child.uid);
+            note_digits(&store, pin, &stored_hash);
             let (child, grant, synced_grants, cleared_manual_lock_until, audit_detail) = if let Some(app_target) = target_app {
                 let expires_at = self.app_unlock_expires_at(&store, &child, Some(app_target.as_str()), grant_mins, now);
                 let app_grant = match store.add_grant(NewGrant {
@@ -3158,8 +3166,8 @@ impl DaemonState {
         if existing.is_some() && !same_login {
             self.alert_parents("owner_claimed", "Vesper has a new owner. If that wasn't you, open Vesper now.");
         }
-        if let Some(hashed) = hashed_pin
-            && let Err(e) = self.save_parent_pin(peer, &hashed, current_pin)
+        if let (Some(pin), Some(hashed)) = (pin, hashed_pin)
+            && let Err(e) = self.save_parent_pin(peer, &pin, &hashed, current_pin)
         {
             return db_err(e);
         }
@@ -4721,12 +4729,12 @@ impl DaemonState {
         if let Err(refusal) = self.confirm_pin_change(peer, current_pin) {
             return owner_refusal(refusal);
         }
-        self.save_parent_pin(peer, &hash, current_pin).map_or_else(db_err, |()| Response::ok(ResponseData::PinUpdated))
+        self.save_parent_pin(peer, pin, &hash, current_pin).map_or_else(db_err, |()| Response::ok(ResponseData::PinUpdated))
     }
 
     /// Saves a PIN that `peer` may set, and tells parents when it replaces another. The owner over Tailscale and an
     /// administrator on this computer don't need the old one, so a wrong one from them counts as none.
-    fn save_parent_pin(&self, peer: &PeerIdentity, hash: &str, current_pin: Option<&str>) -> Result<(), DbError> {
+    fn save_parent_pin(&self, peer: &PeerIdentity, pin: &str, hash: &str, current_pin: Option<&str>) -> Result<(), DbError> {
         let old = self.get_setting_str(SETTING_PARENT_PIN_HASH).filter(|h| !h.trim().is_empty());
         let without_old = old.as_deref().is_some_and(|h| !current_pin.is_some_and(|pin| verify_pin(pin, h)));
         let (severity, details) = if !without_old {
@@ -4739,6 +4747,7 @@ impl DaemonState {
         {
             let store = self.lock_store();
             store.set_setting(SETTING_PARENT_PIN_HASH, hash)?;
+            note_digits(&store, pin, hash);
             let _ = store.append_audit(severity, &peer.username, "parent_pin_updated", &details);
         }
         self.clear_all_web_sessions();
@@ -6076,6 +6085,18 @@ fn canonical_rule_app_key(rule: &AppRule) -> String {
         AppMatchType::AndroidPackage => format!("android:{}", val.strip_prefix("android:").unwrap_or(val)),
         AppMatchType::AppleBundleId => format!("ios:{}", val.strip_prefix("ios:").unwrap_or(val)),
     }
+}
+
+/// Remembers that the PIN with this hash has only digits.
+fn note_digits(store: &Store, pin: &str, hash: &str) {
+    if pin.trim().bytes().all(|b| b.is_ascii_digit()) {
+        let _ = store.set_setting(SETTING_DIGITS_PIN_HASH, hash);
+    }
+}
+
+pub(crate) fn pin_has_only_digits(store: &Store) -> bool {
+    let read = |key| store.get_setting(key).ok().flatten();
+    read(SETTING_PARENT_PIN_HASH).is_some_and(|hash| read(SETTING_DIGITS_PIN_HASH) == Some(hash))
 }
 
 fn require_child(store: &Store, username: &str) -> Result<ChildRecord, Box<Response>> {

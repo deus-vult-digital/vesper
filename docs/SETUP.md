@@ -147,7 +147,9 @@ vesperctl grant alex 30 --kind app-unlock --target steam:413150
 
 ### The Parent PIN on a Child's Omarchy Screen
 
-While the PIN box is open, Vesper reads the PIN from the keyboard itself. It needs every keyboard for that, and it gives them back when the box closes, on Escape, after 30 seconds without a key and after two minutes at most. Ctrl+Alt+F1 to F12 still switch consoles. A PIN of 6 or more digits works on every lock screen. If yours has letters, type a letter and the box takes the whole PIN from the start.
+While the PIN box is open, Vesper reads the PIN from the keyboard itself. It needs every keyboard for that, and it gives them back when the box closes, on Escape, after 30 seconds without a key and after two minutes at most. Ctrl+Alt+F1 to F12 still switch consoles. A PIN of 6 or more digits works on every lock screen. If yours has letters, type a letter and the box takes the whole PIN from the start. Once Vesper has seen that your PIN has only digits, letters do nothing there. It sees that when you set the PIN, sign in to the parent page with it or use it on that computer.
+
+Vesper goes by where the keys are, so it can't read a PIN typed on a layout that moves the digits themselves, such as Programmer Dvorak. Use your phone there, or a keyboard with a number pad.
 
 If another program has a keyboard, the box goes away and comes back by itself once Vesper can read the PIN. Key remappers such as `keyd` always have it, so there is no PIN box on those computers. You can still let your child in:
 

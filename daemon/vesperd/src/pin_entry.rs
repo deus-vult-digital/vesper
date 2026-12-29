@@ -2,7 +2,7 @@
 //!
 //! The child's tray asks for it when the box opens and stays connected while it is open. It hears how many digits
 //! there are and whether the PIN was right. The keyboard goes back to the desktop when the box closes, on Escape or a
-//! letter, after a while without a key, when the desktop leaves the screen, and when vesperd ends.
+//! letter unless the PIN is known to have only digits, after a while without a key, when the desktop leaves the screen, and when vesperd ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -93,6 +93,7 @@ enum Key {
 
 const CTRL: [u16; 2] = [29, 97];
 const ALT: [u16; 2] = [56, 100];
+const SUPER: [u16; 2] = [125, 126];
 
 /// By the key's place, as printed on nearly every keyboard, so the layout and Num Lock don't matter.
 fn key(code: u16, consoles: bool) -> Key {
@@ -285,8 +286,9 @@ pub fn entry(state: PinEntryState, digits: usize) -> Response {
     Response::ok(ResponseData::PinEntry { state, digits: digits as u32 })
 }
 
-/// Has the keyboard until something ends it. `say` answers the tray, and `check` tries a PIN with that many minutes.
-fn read_pin(kernel: &dyn Keyboards, places: &Places, wishes: &Wishes, say: &dyn Fn(Response), check: &dyn Fn(&str, u32) -> Response) -> Option<PinEntryState> {
+/// Has the keyboard until something ends it. With `only_digits`, letters do nothing, so they
+/// can't end the box. `say` answers the tray, and `check` tries a PIN with that many minutes.
+fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: &Wishes, say: &dyn Fn(Response), check: &dyn Fn(&str, u32) -> Response) -> Option<PinEntryState> {
     let Ok(mut held) = Held::take(kernel, places, wishes) else { return Some(PinEntryState::Unavailable) };
     let mut pin = Digits(Vec::with_capacity(MAX_DIGITS));
     let mut modifiers = BTreeSet::new();
@@ -313,7 +315,7 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, wishes: &Wishes, say: &dyn 
         for key_event in &mut keys {
             let (code, value) = std::mem::take(key_event);
             last_key = Instant::now();
-            if CTRL.contains(&code) || ALT.contains(&code) {
+            if [CTRL, ALT, SUPER].iter().any(|m| m.contains(&code)) {
                 if value == 0 { modifiers.remove(&code) } else { modifiers.insert(code) };
                 continue;
             }
@@ -324,7 +326,8 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, wishes: &Wishes, say: &dyn 
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
                 Key::Escape => return Some(PinEntryState::Escape),
-                Key::Letter => return Some(PinEntryState::Letter),
+                // A letter with one of those is a shortcut.
+                Key::Letter if !only_digits && modifiers.is_empty() => return Some(PinEntryState::Letter),
                 Key::Console(number) => {
                     drop(held);
                     if let Err(e) = kernel.show_console(number) {
@@ -425,7 +428,7 @@ fn hold(state: &Arc<DaemonState>, peer: &PeerIdentity, desktop: &Desktop, target
                 }
             }
         });
-        let ended = read_pin(&*state.keyboards, &state.idle_lock_places, wishes, &say, &|pin, minutes| state.try_pin(peer, pin, minutes, target));
+        let ended = read_pin(&*state.keyboards, &state.idle_lock_places, state.pin_has_only_digits(), wishes, &say, &|pin, minutes| state.try_pin(peer, pin, minutes, target));
         wishes.stop.store(true, Ordering::Relaxed);
         if let Some(ended) = ended {
             say(entry(ended, 0));
@@ -437,7 +440,7 @@ fn hold(state: &Arc<DaemonState>, peer: &PeerIdentity, desktop: &Desktop, target
 mod tests {
     use super::*;
     use crate::idle_lock::fake;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::AtomicUsize;
     use tokio::net::UnixStream;
     use vesper_common::db::Store;
@@ -506,7 +509,7 @@ mod tests {
     /// PINs that were tried.
     fn entered(desktop: &fake::Desktop, kernel: &FakeKernel, wishes: &Wishes, then: impl Fn(usize)) -> (Option<PinEntryState>, Vec<u32>, Vec<(String, u32)>) {
         let (counts, tried) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-        let ended = read_pin(kernel, &desktop.places, wishes, &|answer| {
+        let ended = read_pin(kernel, &desktop.places, false, wishes, &|answer| {
             if let Response::Ok { data: ResponseData::PinEntry { state: PinEntryState::Reading, digits } } = answer {
                 counts.borrow_mut().push(digits);
                 then(counts.borrow().len());
@@ -566,7 +569,7 @@ mod tests {
     #[test]
     fn everything_that_gives_the_keyboard_back() {
         type Then = fn(&fake::Desktop, &Wishes);
-        let ends: [(&str, Then, PinEntryState); 8] = [
+        let ends: [(&str, Then, PinEntryState); 10] = [
             ("Escape", |d, _| tap(d, "event0", &[2, 1]), PinEntryState::Escape),
             ("a letter", |d, _| tap(d, "event0", &[2, 30, 3]), PinEntryState::Letter),
             ("no key for a while", |_, _| {}, PinEntryState::Waited),
@@ -574,6 +577,19 @@ mod tests {
             ("the only keyboard is unplugged", |d, _| fs::remove_file(d.places.input.join("event0")).unwrap(), PinEntryState::Unavailable),
             ("keys were lost", |d, _| d.send("event0", &event(0, 3, 0)), PinEntryState::Unavailable),
             ("F1 alone does nothing", |d, _| tap(d, "event0", &[59, 88]), PinEntryState::Waited),
+            ("a shortcut", |d, _| {
+                for modifier in [29, 56, 125] {
+                    d.send("event0", &event(1, modifier, 1));
+                    tap(d, "event0", &[37]);
+                    d.send("event0", &event(1, modifier, 0));
+                }
+            }, PinEntryState::Waited),
+            ("a letter after a shortcut", |d, _| {
+                d.send("event0", &event(1, 125, 1));
+                tap(d, "event0", &[37]);
+                d.send("event0", &event(1, 125, 0));
+                tap(d, "event0", &[37]);
+            }, PinEntryState::Letter),
             ("Ctrl let go before F3", |d, _| {
                 d.send("event0", &[event(1, 29, 1), event(1, 56, 1), event(1, 29, 0)].concat());
                 tap(d, "event0", &[61]);
@@ -603,6 +619,17 @@ mod tests {
         });
         assert_eq!(ended, Some(PinEntryState::Waited));
         assert!(started.elapsed() >= LONGEST);
+    }
+
+    #[test]
+    fn letters_do_nothing_when_the_pin_has_only_digits() {
+        let desktop = desktop();
+        let (said, tried) = (Cell::new(0), RefCell::new(Vec::new()));
+        let ended = read_pin(&FakeKernel::default(), &desktop.places, true, &wishes(), &|_| {
+            said.set(said.get() + 1);
+            if said.get() == 1 { tap(&desktop, "event0", &[30, 2, 57, 3, 44, 28]) } // A 1 space 2 Z Enter
+        }, &|pin, _| { tried.borrow_mut().push(pin.to_string()); Response::ok(ResponseData::LockScreenNoted) });
+        assert_eq!((ended, tried.into_inner()), (None, vec!["12".to_string()]));
     }
 
     #[test]
