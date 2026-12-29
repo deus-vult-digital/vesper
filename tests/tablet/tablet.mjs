@@ -43,9 +43,10 @@ function shot(name) { fs.writeFileSync(path.join(OUT, `${String(++shots).padStar
 function nodes() {
   const xml = sh('uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && cat /sdcard/ui.xml');
   const plain = (s) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-  return [...xml.matchAll(/<node (?:"[^"]*"|[^">])*>/g)].map(([n]) => {
+  return [...xml.matchAll(/<node (?:"[^"]*"|'[^']*'|[^"'>])*>/g)].map(([n]) => {
     const [x1, y1, x2, y2] = n.match(/bounds="\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"/).slice(1).map(Number);
-    return { text: plain(n.match(/ text="([^"]*)"/)[1]), app: n.match(/ package="([^"]*)"/)[1], w: x2 - x1, h: y2 - y1, x: (x1 + x2) >> 1, y: (y1 + y2) >> 1 };
+    const text = n.match(/ text=(?:"([^"]*)"|'([^']*)')/); // single quotes around a text that has double ones
+    return { text: plain(text[1] ?? text[2]), app: n.match(/ package="([^"]*)"/)[1], w: x2 - x1, h: y2 - y1, x: (x1 + x2) >> 1, y: (y1 + y2) >> 1 };
   });
 }
 const texts = () => nodes().map((n) => n.text).filter(Boolean);
@@ -117,7 +118,6 @@ test('the guide\'s commands give Vesper control of the tablet', async () => {
   assert.match(adb('shell', 'dpm', 'set-device-owner', `${APP}/.dpc.VesperAdminReceiver`), /Success/);
   adb('shell', 'appops', 'set', APP, 'GET_USAGE_STATS', 'allow');
   sh(`pm grant ${APP} android.permission.POST_NOTIFICATIONS`);
-  for (const keyboard of sh('ime list -s').split(/\s+/).filter(Boolean)) sh(`ime disable ${keyboard}`); // it would cover the buttons
   open();
   await see('Device Owner');
   shot('not-paired');
