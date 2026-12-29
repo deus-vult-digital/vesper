@@ -1006,7 +1006,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1186,13 +1186,14 @@ mod tests {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
             candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false }],
+            admin_users: vec![],
             nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_idle)).await.starts_with("HTTP/1.1 200 OK"));
         assert!(matches!(hub.handle_request(&admin, Request::ListUnclaimedDevices), Response::Ok { data: ResponseData::UnclaimedDevices { devices } } if devices.len() == 1 && !devices[0].code_ready && !devices[0].challenged));
 
         // 2. Hub clicks Claim -> sends challenge; Spoke polls, generates on-demand 6-digit code, and commits.
-        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "alex-laptop-id".into(), device_name: Some("Alex Laptop".into()), kids: vec!["alex".into()], prefer_lan: true }), Response::Ok { data: ResponseData::PairingChallenged { .. } }));
+        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "alex-laptop-id".into(), device_name: Some("Alex Laptop".into()), kids: vec!["alex".into()], prefer_lan: true, keep_code: false, kids_chosen: false }), Response::Ok { data: ResponseData::PairingChallenged { .. } }));
         let poll_req = format!("GET /api/pair/poll?device_id=alex-laptop-id&nonce={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let r_chal = raw_tcp_http(addr, &poll_req).await;
         assert!(r_chal.starts_with("HTTP/1.1 200 OK"));
@@ -1205,6 +1206,7 @@ mod tests {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
             candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false }],
+            admin_users: vec![],
             nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &announce_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1243,6 +1245,7 @@ mod tests {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
             candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }],
+            admin_users: vec![],
             nonce: nonce2.clone(), commitment: String::new(),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1251,7 +1254,7 @@ mod tests {
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/local-accept", "", &unchal_body)).await.starts_with("HTTP/1.1 403"));
         // Once Hub clicks Claim (challenge), local-accept requires a committed code first (409),
         // then succeeds once the Spoke announces its commitment and returns the encrypted grant!
-        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true }), Response::Ok { .. }));
+        assert!(matches!(hub.handle_request(&admin, Request::ChallengeUnclaimedDevice { device_id: "sam-pc-id".into(), device_name: Some("Sam Desktop".into()), kids: vec!["sam".into()], prefer_lan: true, keep_code: false, kids_chosen: false }), Response::Ok { .. }));
         assert_eq!(hub.poll_unclaimed_grant("sam-pc-id", &nonce2).status, "challenge");
         let (code2, _, _) = spoke2.activate_incoming_pair_challenge("family-hub", &format!("http://{addr}"));
         let acc_body = format!("{{\"device_id\":\"sam-pc-id\",\"nonce\":\"{nonce2}\",\"code\":\"{code2}\"}}");
@@ -1260,6 +1263,7 @@ mod tests {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
             candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }],
+            admin_users: vec![],
             nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
         }).unwrap();
         assert!(raw_tcp_http(addr, &post_json_req("/api/pair/announce", "", &ann2_commit)).await.starts_with("HTTP/1.1 200 OK"));
@@ -1373,6 +1377,141 @@ mod tests {
         assert!(matches!(hub.handle_request(&admin, Request::RemoveFocusWindow { window_id: fw_id }), Response::Ok { data: ResponseData::FocusWindowRemoved { .. } }));
     }
 
+    const CLAIM_NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A Hub that takes `dana` for an administrator there, and a new computer with these accounts that a parent claims.
+    fn claimed_computer(accounts: &[&str], admins: &[&str], enrolled: &[&str]) -> (Arc<DaemonState>, PeerIdentity, crate::pair::PairAnnounceBody) {
+        use crate::pair::PairAnnounceBody;
+        let mut hub = make_state(15);
+        hub.is_admin_here = |name| name == "dana";
+        let hub = Arc::new(hub);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        for request in [
+            Request::ClaimOwner { display_name: None, tailscale_login: None, pin: Some("123498".into()), enable_tailscale: false, https_port: 8443, current_pin: None },
+            Request::SetLanWeb { enabled: true, port: Some(8480) },
+            Request::AddCoGuardian { login: "robin@example.com".into() },
+        ] {
+            assert!(matches!(hub.handle_request(&admin, request), Response::Ok { .. }));
+        }
+        for name in enrolled {
+            assert!(matches!(hub.handle_request(&admin, Request::AddChild { username: name.to_string(), uid: Some(2001), display_name: None }), Response::Ok { .. }));
+        }
+        let account = |name: &&str| CandidateAccount { username: name.to_string(), uid: 1000, display_name: String::new(), admin: false, password_locked: false, account_expired: false };
+        let computer = PairAnnounceBody {
+            device_id: "attic-pc".into(), hostname: "attic-pc".into(), version: "0.18.31".into(), distro: "Arch".into(), is_omarchy: false,
+            platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.70".into()),
+            candidate_users: accounts.iter().map(account).collect(), admin_users: admins.iter().map(account).collect(),
+            nonce: CLAIM_NONCE.into(), commitment: String::new(),
+        };
+        hub.record_unclaimed_announcement(computer.clone()).unwrap();
+        send_code(&hub, &admin, claim(&[], false), computer.clone());
+        (hub, admin, computer)
+    }
+
+    /// Claims the computer with a new code, which it then shows.
+    fn send_code(hub: &DaemonState, admin: &PeerIdentity, claim: Request, computer: crate::pair::PairAnnounceBody) {
+        assert!(matches!(hub.handle_request(admin, claim), Response::Ok { .. }));
+        assert_eq!(hub.poll_unclaimed_grant("attic-pc", CLAIM_NONCE).status, "challenge");
+        hub.record_unclaimed_announcement(crate::pair::PairAnnounceBody { commitment: crate::pair::compute_commitment(CLAIM_NONCE, "482917"), ..computer }).unwrap();
+    }
+
+    /// Clicks Accept on that computer. Returns the children it connects.
+    fn accept(hub: &DaemonState) -> Result<Vec<String>, (u16, String)> {
+        use crate::pair::{PairLocalDecisionBody, open_pairing_grant};
+        let reply = hub.handle_pair_local_accept(PairLocalDecisionBody { device_id: "attic-pc".into(), nonce: CLAIM_NONCE.into(), code: Some("482917".into()) })?;
+        Ok(open_pairing_grant(CLAIM_NONCE, "482917", &reply.grant.unwrap()).unwrap().kids)
+    }
+
+    fn claim(kids: &[&str], keep_code: bool) -> Request {
+        Request::ChallengeUnclaimedDevice { device_id: "attic-pc".into(), device_name: None, kids: kids.iter().map(|k| k.to_string()).collect(), prefer_lan: true, keep_code, kids_chosen: false }
+    }
+
+    fn enrolled(hub: &DaemonState) -> Vec<String> {
+        hub.lock_store().list_children().unwrap().into_iter().map(|c| c.username).collect()
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_a_choice_connects_only_accounts_that_are_no_administrators() {
+        let approve = |kids: &[&str]| Request::ApproveUnclaimedDevice { device_id: "attic-pc".into(), code: "482917".into(), device_name: None, kids: kids.iter().map(|k| k.to_string()).collect(), prefer_lan: true };
+
+        let (hub, _, _) = claimed_computer(&["alex"], &["sam"], &[]);
+        assert_eq!(accept(&hub).unwrap(), ["alex"]);
+        assert_eq!(enrolled(&hub), ["alex"]);
+
+        // With administrators only, nobody is connected until a parent chooses.
+        let (hub, admin, _) = claimed_computer(&[], &["alex", "sam"], &[]);
+        assert_eq!(accept(&hub).unwrap_err().0, 409);
+        assert!(matches!(hub.handle_request(&admin, approve(&[])), Response::Error { .. }));
+        assert_eq!(enrolled(&hub), Vec::<String>::new());
+        assert!(matches!(hub.handle_request(&admin, approve(&["alex"])), Response::Ok { .. }));
+        assert_eq!(enrolled(&hub), ["alex"]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_never_connects_a_parent() {
+        // The owner, a co-guardian and an administrator of the Hub, also with a plain account on the child's computer.
+        let (hub, admin, _) = claimed_computer(&["parent", "robin", "dana", "alex"], &[], &[]);
+        let Response::Ok { data: ResponseData::UnclaimedDevices { devices } } = hub.handle_request(&admin, Request::ListUnclaimedDevices) else { panic!() };
+        assert_eq!(devices[0].candidate_users.iter().map(|c| c.username.as_str()).collect::<Vec<_>>(), ["alex"]);
+        assert!(matches!(hub.handle_request(&admin, claim(&["parent", "robin", "dana"], true)), Response::Ok { .. }));
+        assert_eq!(accept(&hub).unwrap_err().0, 409);
+        assert!(matches!(hub.handle_request(&admin, claim(&["parent", "robin", "dana", "alex"], true)), Response::Ok { .. }));
+        assert_eq!(accept(&hub).unwrap(), ["alex"]);
+        assert_eq!(enrolled(&hub), ["alex"]);
+
+        // A child who already has limits keeps them, also as an administrator of the Hub.
+        let (hub, _, _) = claimed_computer(&["dana"], &[], &["dana"]);
+        assert_eq!(accept(&hub).unwrap(), ["dana"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_code_keeps_the_choice_of_nobody() {
+        let approve = || Request::ApproveUnclaimedDevice { device_id: "attic-pc".into(), code: "482917".into(), device_name: None, kids: vec![], prefer_lan: true };
+        let new_code = |kids: &[&str], kids_chosen| Request::ChallengeUnclaimedDevice { device_id: "attic-pc".into(), device_name: None, kids: kids.iter().map(|k| k.to_string()).collect(), prefer_lan: true, keep_code: false, kids_chosen };
+        let refuses = |hub: &DaemonState, admin: &PeerIdentity| {
+            let (status, why) = accept(hub).unwrap_err();
+            assert!(status == 409 && why.starts_with("Choose your child's account"), "{status} {why}");
+            let Response::Error { message, .. } = hub.handle_request(admin, approve()) else { panic!("approved") };
+            assert!(message.starts_with("Choose your child's account"), "{message}");
+            assert_eq!(enrolled(hub), Vec::<String>::new());
+        };
+
+        // Everyone unticked, then a new code. The first claim made no choice.
+        let (hub, admin, computer) = claimed_computer(&["max", "eva"], &[], &[]);
+        send_code(&hub, &admin, new_code(&[], true), computer);
+        refuses(&hub, &admin);
+
+        // An older parent page sends the ticked accounts with Claim, then none and no sign of a choice.
+        let (hub, admin, computer) = claimed_computer(&["max", "eva"], &[], &[]);
+        send_code(&hub, &admin, new_code(&["max", "eva"], false), computer.clone());
+        send_code(&hub, &admin, new_code(&[], false), computer.clone());
+        refuses(&hub, &admin);
+
+        // After a new claim, the code and the choice from before no longer count.
+        send_code(&hub, &admin, new_code(&["max", "eva"], true), computer.clone());
+        assert!(matches!(hub.handle_request(&admin, new_code(&["max"], true)), Response::Ok { .. }));
+        assert_eq!(accept(&hub).unwrap_err().0, 409);
+        assert_eq!(enrolled(&hub), Vec::<String>::new());
+        send_code(&hub, &admin, new_code(&["max"], true), computer);
+        assert_eq!(accept(&hub).unwrap(), ["max"]);
+
+        // Without any choice, the default stays the accounts that are no administrator's.
+        let (hub, admin, computer) = claimed_computer(&["max", "eva"], &["jo"], &[]);
+        send_code(&hub, &admin, new_code(&[], false), computer);
+        assert!(matches!(hub.handle_request(&admin, approve()), Response::Ok { .. }));
+        assert_eq!(enrolled(&hub), ["eva", "max"]);
+    }
+
+    #[tokio::test]
+    async fn accepting_on_the_childs_computer_connects_the_last_choice() {
+        let (hub, admin, _) = claimed_computer(&["max", "eva"], &["alex"], &[]);
+        assert!(matches!(hub.handle_request(&admin, claim(&[], true)), Response::Ok { .. }));
+        assert_eq!(accept(&hub).unwrap_err().0, 409, "nobody is ticked");
+        assert!(matches!(hub.handle_request(&admin, claim(&["max", "alex"], true)), Response::Ok { .. }));
+        assert_eq!(accept(&hub).unwrap(), ["max", "alex"]);
+        assert!(matches!(hub.handle_request(&admin, claim(&["max"], true)), Response::Error { .. }), "the claim is over");
+    }
+
     #[tokio::test]
     async fn pairing_auto_enrolls_remote_kid_on_hub_and_surfaces_spoke_users() {
         use crate::pair::{PairAnnounceBody, PairLocalDecisionBody, compute_commitment, open_pairing_grant};
@@ -1417,6 +1556,7 @@ mod tests {
                 password_locked: false,
                 account_expired: false,
             }],
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment: String::new(),
         })
@@ -1429,6 +1569,8 @@ mod tests {
                 device_name: Some("Kid Laptop".into()),
                 kids: vec![],
                 prefer_lan: true,
+                keep_code: false,
+                kids_chosen: false,
             }),
             Response::Ok { .. }
         ));
@@ -1451,6 +1593,7 @@ mod tests {
                 password_locked: false,
                 account_expired: false,
             }],
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment: compute_commitment(&nonce, code),
         })
@@ -1493,6 +1636,7 @@ mod tests {
             local_users: vec![
                 CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false, password_locked: false, account_expired: false },
                 CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false, password_locked: false, account_expired: false },
+                CandidateAccount { username: "robin".into(), uid: 1002, display_name: "Robin".into(), admin: false, password_locked: false, account_expired: false },
             ],
             gliff_ready: false, remote_needs: None, remote_host_key: None,
             installed_apps: vec![],
@@ -1503,12 +1647,17 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
 
+        // A co-guardian's account there is not offered as a child.
+        assert!(matches!(hub.handle_request(&admin, Request::AddCoGuardian { login: "robin@example.com".into() }), Response::Ok { .. }));
+        let Response::Ok { data: ResponseData::SyncStatus { devices, .. } } = hub.handle_request(&admin, Request::SyncStatus) else { panic!() };
+        assert_eq!(devices[0].local_users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["kid_remote_test", "sibling_remote_test"]);
         let setup = hub.build_setup_status();
+        assert!(!setup.candidate_accounts.iter().any(|c| c.username == "robin"));
         assert!(setup.candidate_accounts.iter().any(|c| c.username == "sibling_remote_test"));
         assert!(!setup.candidate_accounts.iter().any(|c| c.username == "kid_remote_test"));
 
@@ -1546,7 +1695,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1588,7 +1737,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false,
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -3309,7 +3458,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -3785,7 +3934,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
@@ -5359,7 +5508,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -5459,7 +5608,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -5485,7 +5634,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false,
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
         }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

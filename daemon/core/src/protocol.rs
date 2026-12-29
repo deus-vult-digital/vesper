@@ -396,6 +396,9 @@ pub struct DeviceRecord {
     /// It can't tell who is signed in, so time limits, bedtime and locks may not work there.
     #[serde(default)]
     pub sessions_unreadable: bool,
+    /// The children whose account there is an administrator.
+    #[serde(default)]
+    pub admin_children: Vec<String>,
 }
 
 /// Whether this computer refuses a child's sign-in at bedtime.
@@ -491,6 +494,10 @@ pub struct PairAnnounceBody {
     pub address: Option<String>,
     #[serde(default)]
     pub candidate_users: Vec<CandidateAccount>,
+    /// Its administrators, when it also has other accounts. Apart from those, because an older Hub picks everyone in
+    /// `candidate_users`.
+    #[serde(default)]
+    pub admin_users: Vec<CandidateAccount>,
     pub nonce: String,
     pub commitment: String,
 }
@@ -787,6 +794,8 @@ pub struct SyncHeartbeatRequest {
     pub login_gate: Option<LoginGate>,
     #[serde(default)]
     pub sessions_unreadable: bool,
+    #[serde(default)]
+    pub admin_children: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1597,7 +1606,7 @@ pub struct CandidateAccount {
     pub username: String,
     pub uid: u32,
     pub display_name: String,
-    /// The only account on that computer, so also its administrator.
+    /// An administrator on that computer. Never picked for a parent.
     #[serde(default)]
     pub admin: bool,
     /// OpenSSH refuses the account, so no parent can see its screen. Only a paired laptop says so, to its Hub.
@@ -2146,6 +2155,14 @@ pub enum Request {
         kids: Vec<String>,
         #[serde(default)]
         prefer_lan: bool,
+        /// Only changes the choice of children in a claim that is under way. The code stays the same, and with no
+        /// children nobody is connected.
+        #[serde(default)]
+        keep_code: bool,
+        /// A parent chose `kids`, also when it is empty. Without this, an empty list means no choice yet, as from an
+        /// older parent page.
+        #[serde(default)]
+        kids_chosen: bool,
     },
     /// Admin on an unclaimed kid's PC directly accepts an active Hub pairing request (dual approval).
     AcceptPairingChallenge,

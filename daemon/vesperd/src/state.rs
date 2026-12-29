@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 use vesper_common::auth::{
-    PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, username_for_uid, verify_pin,
+    PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, username_for_uid, username_is_admin, verify_pin,
 };
 use vesper_common::db::{DbError, NewAppRule, NewGrant, SETTING_DEVICE_ID, Store};
 use vesper_common::policy::{
@@ -23,7 +23,7 @@ use vesper_common::policy::{
 use vesper_common::protocol::{
     HubAnswer, HubMove, SignedHubTerm,
     ActiveRemoteSession, AppAction, AppDecision, AppLimitStatus, AppMatchType, AppRule,
-    ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, ChildBackupEntry,
+    ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, CandidateAccount, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
     DeviceMaintStatus, DevicePlatform, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
     InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
@@ -280,6 +280,8 @@ pub struct DaemonState {
     pub pin_turns: Arc<Turns>,
     /// Whether this user's session is the one on the screen.
     pub session_active: fn(&str, u32) -> bool,
+    /// Whether this name has an administrator account on this computer.
+    pub is_admin_here: fn(&str) -> bool,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// How the last sync with the Hub went.
@@ -434,6 +436,7 @@ impl DaemonState {
             keyboards: Arc::new(Kernel),
             pin_turns: Arc::default(),
             session_active,
+            is_admin_here: |name| username_is_admin(name) == Some(true),
             trays_running: Mutex::default(),
             hub_answer: Mutex::new(HubAnswer::Waiting),
             on_tailscale: AtomicBool::new(false),
@@ -1208,13 +1211,14 @@ impl DaemonState {
         let Some(code) = body.code.as_deref() else {
             return Err((400, "missing 6-digit code".to_string()));
         };
-        let Some((dev, opts)) = self.hub_pairing.lock().expect("hub pairing lock").challenge_options_for(&body.device_id) else {
-            return Err((404, "no active pairing request for this computer".to_string()));
-        };
         if self.ensure_hub_token_and_enable().is_err() {
             return Err((500, "failed to prepare Hub sync token".to_string()));
         }
+        // This can take seconds, so it comes before reading what the parent chose.
         let (ts_url, lan_url) = self.probe_hub_urls();
+        let Some((dev, opts)) = self.hub_pairing.lock().expect("hub pairing lock").challenge_options_for(&body.device_id) else {
+            return Err((404, "no active pairing request for this computer".to_string()));
+        };
         let hub_url = if opts.prefer_lan || dev.transport == "lan" { lan_url.or(ts_url) } else { ts_url.or(lan_url) }
             .ok_or_else(|| (400, "Hub has no active LAN or Tailscale URL".to_string()))?;
         let device_name = opts
@@ -1224,11 +1228,7 @@ impl DaemonState {
             .filter(|s| !s.is_empty() && s.len() <= 64)
             .unwrap_or(&dev.hostname)
             .to_string();
-        let kids: Vec<String> = if !opts.kids.is_empty() {
-            opts.kids
-        } else {
-            dev.candidate_users.iter().map(|c| c.username.clone()).collect()
-        };
+        let kids = self.children_to_connect(opts.kids, &dev.candidate_users).map_err(|e| (409, e))?;
         let sync_token = self
             .issue_device_key(Some(body.device_id.trim()), &device_name, &kids, None)
             .map_err(|e| (500, format!("failed to create this computer's sync key: {e}")))?;
@@ -1238,16 +1238,9 @@ impl DaemonState {
             .lock()
             .expect("hub pairing lock")
             .accept_local(&body.device_id, &body.nonce, code, payload)?;
-        let owner_user = self.get_owner().map(|o| o.username);
         let auto_enrolled = {
             let store = self.lock_store();
-            let added = self.enroll_hub_children_from_pairing(
-                &store,
-                &kids,
-                &dev.candidate_users,
-                owner_user.as_deref(),
-                "local-accept",
-            );
+            let added = self.enroll_hub_children_from_pairing(&store, &kids, &dev.candidate_users, "local-accept");
             let _ = store.append_audit(
                 AuditSeverity::Info,
                 "local-accept",
@@ -1273,8 +1266,34 @@ impl DaemonState {
         self.hub_pairing.lock().expect("hub pairing lock").poll(device_id, nonce)
     }
 
+    /// Never offers a parent's account for a child.
     pub fn list_unclaimed_devices(&self) -> Vec<UnclaimedDevice> {
-        self.hub_pairing.lock().expect("hub pairing lock").list_unclaimed()
+        let mut devices = self.hub_pairing.lock().expect("hub pairing lock").list_unclaimed();
+        devices.iter_mut().for_each(|d| d.candidate_users.retain(|c| !self.is_parent_account(&c.username)));
+        devices
+    }
+
+    /// Whether this name is a parent's: the owner, a co-guardian or an administrator of this Hub. A child who is
+    /// already enrolled stays one.
+    fn is_parent_account(&self, name: &str) -> bool {
+        let name = name.trim();
+        if self.lock_store().get_child_by_username(name).ok().flatten().is_some() {
+            return false;
+        }
+        let co_guardian = |login: &String| login.eq_ignore_ascii_case(name) || login.split('@').next().is_some_and(|user| user.eq_ignore_ascii_case(name));
+        self.get_owner().is_some_and(|o| o.username.eq_ignore_ascii_case(name)) || self.get_co_guardians().iter().any(co_guardian) || (self.is_admin_here)(name)
+    }
+
+    /// The children a claim connects, never a parent. Without a choice these are the accounts that are no
+    /// administrator's.
+    fn children_to_connect(&self, chosen: Option<Vec<String>>, candidates: &[CandidateAccount]) -> Result<Vec<String>, String> {
+        let nobody_to_choose = chosen.is_none() && candidates.is_empty();
+        let names = chosen.unwrap_or_else(|| candidates.iter().filter(|c| !c.admin).map(|c| c.username.clone()).collect());
+        let kids: Vec<String> = names.into_iter().filter(|name| name != "root" && !self.is_parent_account(name)).collect();
+        if kids.is_empty() && !nobody_to_choose {
+            return Err("Choose your child's account on that computer first. Vesper never chooses an administrator or a parent for you.".to_string());
+        }
+        Ok(kids)
     }
 
     pub fn activate_paired_spoke(&self, grant: &PairingGrantPayload) -> Result<(), String> {
@@ -1676,7 +1695,7 @@ impl DaemonState {
             let owner = store.get_setting(SETTING_OWNER_RECORD).ok().flatten().and_then(|r| serde_json::from_str::<OwnerRecord>(&r).ok());
             let pin = store.get_setting(SETTING_PARENT_PIN_HASH).ok().flatten().is_some_and(|v| !v.trim().is_empty());
             let names: HashSet<String> = store.list_children().unwrap_or_default().into_iter().map(|c| c.username).collect();
-            let remote: Vec<vesper_common::protocol::CandidateAccount> = store
+            let remote: Vec<CandidateAccount> = store
                 .list_sync_devices(Utc::now())
                 .unwrap_or_default()
                 .into_iter()
@@ -1684,14 +1703,13 @@ impl DaemonState {
                 .collect();
             (owner, pin, names, remote)
         };
-        let owner_user = owner.as_ref().map(|o| o.username.as_str());
         let mut candidate_accounts = discover_candidate_accounts(&enrolled);
         let mut seen: HashSet<String> = candidate_accounts.iter().map(|c| c.username.clone()).collect();
         for cand in remote_users {
             if cand.username.trim().is_empty()
                 || cand.username == "root"
                 || enrolled.contains(&cand.username)
-                || owner_user.is_some_and(|o| o.eq_ignore_ascii_case(&cand.username))
+                || self.is_parent_account(&cand.username)
             {
                 continue;
             }
@@ -2139,7 +2157,9 @@ impl DaemonState {
             }),
             Request::SyncStatus => {
                 let (role, hub_url, device_name) = (self.effective_sync_role(), self.effective_sync_hub_url(), self.effective_device_name());
-                let devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+                let mut devices = self.lock_store().list_sync_devices(Utc::now()).unwrap_or_default();
+                // The parent page offers these accounts as children.
+                devices.iter_mut().for_each(|d| d.local_users.retain(|u| !self.is_parent_account(&u.username)));
                 let redirect_hub_url = self.effective_redirect_hub_url();
                 Response::ok(ResponseData::SyncStatus {
                     role,
@@ -2204,10 +2224,14 @@ impl DaemonState {
             Request::GetPairCode { refresh } => Response::ok(ResponseData::PairCode(self.get_pair_code_info(refresh))),
             Request::JoinHubManual { hub_url } => self.handle_join_hub_manual(&hub_url),
             Request::ListUnclaimedDevices => Response::ok(ResponseData::UnclaimedDevices { devices: self.list_unclaimed_devices() }),
-            Request::ChallengeUnclaimedDevice { device_id, device_name, kids, prefer_lan } => {
+            Request::ChallengeUnclaimedDevice { device_id, device_name, kids, prefer_lan, keep_code, kids_chosen } => {
                 let hub_name = self.effective_device_name();
-                let opts = ChallengeOptions { device_name, kids, prefer_lan };
-                match self.hub_pairing.lock().expect("hub pairing lock").challenge(&device_id, &hub_name, opts) {
+                let opts = ChallengeOptions { device_name, kids: (kids_chosen || keep_code || !kids.is_empty()).then_some(kids), prefer_lan };
+                let result = {
+                    let mut pairing = self.hub_pairing.lock().expect("hub pairing lock");
+                    if keep_code { pairing.change_options(&device_id, opts) } else { pairing.challenge(&device_id, &hub_name, opts) }
+                };
+                match result {
                     Ok(count) => {
                         self.emit(Event::UnclaimedDevicesChanged { count });
                         Response::ok(ResponseData::PairingChallenged { device_id })
@@ -3186,18 +3210,13 @@ impl DaemonState {
         &self,
         store: &Store,
         kids: &[String],
-        candidates: &[vesper_common::protocol::CandidateAccount],
-        owner_username: Option<&str>,
+        candidates: &[CandidateAccount],
         actor: &str,
     ) -> Vec<String> {
         let mut added = Vec::new();
         for raw_kid in kids {
             let username = raw_kid.trim();
-            if username.is_empty()
-                || username.len() > 64
-                || username == "root"
-                || owner_username.is_some_and(|o| o.eq_ignore_ascii_case(username))
-            {
+            if username.is_empty() || username.len() > 64 {
                 continue;
             }
             if store.get_child_by_username(username).ok().flatten().is_some() {
@@ -5388,10 +5407,16 @@ impl DaemonState {
         };
 
         let final_name = device_name.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or(&default_name).to_string();
-        let mut clean_kids: Vec<String> = kids.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.len() <= 32).collect();
-        if clean_kids.is_empty() {
-            clean_kids = dev_candidates.iter().map(|c| c.username.clone()).collect();
-        }
+        let clean_kids: Vec<String> = kids.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.len() <= 32).collect();
+        let chosen = if clean_kids.is_empty() {
+            self.hub_pairing.lock().expect("hub pairing lock").challenge_options_for(device_id).and_then(|(_, claim)| claim.kids)
+        } else {
+            Some(clean_kids)
+        };
+        let clean_kids = match self.children_to_connect(chosen, &dev_candidates) {
+            Ok(kids) => kids,
+            Err(e) => return Response::err(ErrorCode::BadRequest, e),
+        };
         let sync_token = match self.issue_device_key(Some(device_id.trim()), &final_name, &clean_kids, None) {
             Ok(key) => key,
             Err(e) => return Response::err(ErrorCode::Internal, format!("failed to create this computer's sync key: {e}")),
@@ -5400,16 +5425,9 @@ impl DaemonState {
 
         match self.hub_pairing.lock().expect("hub pairing lock").approve(device_id, code, payload) {
             Ok((approved_name, remaining)) => {
-                let owner_user = self.get_owner().map(|o| o.username);
                 let auto_enrolled = {
                     let store = self.lock_store();
-                    let added = self.enroll_hub_children_from_pairing(
-                        &store,
-                        &clean_kids,
-                        &dev_candidates,
-                        owner_user.as_deref(),
-                        &peer.username,
-                    );
+                    let added = self.enroll_hub_children_from_pairing(&store, &clean_kids, &dev_candidates, &peer.username);
                     let _ = store.append_audit(
                         AuditSeverity::Info,
                         &peer.username,

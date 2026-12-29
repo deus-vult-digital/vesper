@@ -154,6 +154,7 @@ pub fn handle_hub_heartbeat(
     let _ = store.set_sync_device_platform(req.device_id.trim(), req.platform);
     let _ = store.set_sync_device_login_gate(req.device_id.trim(), req.login_gate);
     let _ = store.set_sync_device_sessions_unreadable(req.device_id.trim(), req.sessions_unreadable);
+    let _ = store.set_sync_device_admin_children(req.device_id.trim(), &req.admin_children);
     let apps_opt = if req.installed_apps.is_empty() {
         None
     } else {
@@ -884,6 +885,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let mut app_usage_today = Vec::new();
     let mut web_usage_today = Vec::new();
     let mut recent_web_visits = Vec::new();
+    let admin_children = children.iter().map(|c| c.username.clone()).filter(|c| (state.is_admin_here)(c)).collect();
     for child in children {
         let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
         usage_today.push(ChildSyncUsage {
@@ -952,7 +954,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
 
     let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
     let active_users = state.local_active_child_usernames();
-    let mut local_users = discover_spoke_accounts(&HashSet::new());
+    let (mut local_users, _) = discover_spoke_accounts();
     local_users.iter_mut().for_each(|u| (u.password_locked, u.account_expired) = crate::remote::refused_account(&u.username));
     let env = probe_remote_environment();
     let gliff_ready = env.ready_for_older_hubs(ssh_host.as_deref(), lan_ip.as_deref());
@@ -988,6 +990,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         hub_term,
         login_gate: Some(login_gate::status()),
         sessions_unreadable: state.sessions_error().is_some(),
+        admin_children,
     }
 }
 

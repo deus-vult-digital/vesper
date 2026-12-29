@@ -397,6 +397,7 @@ impl Store {
             ("children", "bedtime_no_login", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "login_gate", "TEXT"),
             ("sync_devices", "sessions_unreadable", "INTEGER NOT NULL DEFAULT 0"),
+            ("sync_devices", "admin_children_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1459,10 +1460,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_sync_device_admin_children(&self, device_id: &str, children: &[String]) -> DbResult<()> {
+        self.conn.execute("UPDATE sync_devices SET admin_children_json = ?2 WHERE device_id = ?1", params![device_id, serde_json::to_string(children)?])?;
+        Ok(())
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key, sessions_unreadable
+                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key, sessions_unreadable, admin_children_json
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1490,6 +1496,7 @@ impl Store {
                     unconfirmed_children: Vec::new(),
                     login_gate: r.get::<_, Option<String>>(13)?.and_then(|g| serde_json::from_str(&g).ok()),
                     sessions_unreadable: r.get(16)?,
+                    admin_children: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
                 })
             },
         )?;

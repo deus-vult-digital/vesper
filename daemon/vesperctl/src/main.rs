@@ -2447,7 +2447,7 @@ fn print_human(data: &ResponseData) {
             if devices.is_empty() { println!("No unclaimed Vesper computers discovered right now."); return; }
             println!("Discovered unclaimed computers ({}):", devices.len());
             for d in devices {
-                let users = if d.candidate_users.is_empty() { "none".into() } else { d.candidate_users.iter().map(|u| u.username.as_str()).collect::<Vec<_>>().join(", ") };
+                let users = if d.candidate_users.is_empty() { "none".into() } else { d.candidate_users.iter().map(|u| if u.admin { format!("{} (administrator)", u.username) } else { u.username.clone() }).collect::<Vec<_>>().join(", ") };
                 println!("  {} ({}) | {} | {} {} | accounts: {users}\n    Approve: vesperctl sync approve {} <6-digit-code>", d.hostname, d.device_id, if d.is_omarchy { "Omarchy" } else { d.distro.as_str() }, d.transport, d.address.as_deref().unwrap_or(""), d.device_id);
             }
         }
@@ -3430,7 +3430,7 @@ mod tests {
                             unconfirmed_children: vec![],
                             refused_at: None,
                             refused_reason: None,
-                            login_gate: None, sessions_unreadable: false,
+                            login_gate: None, sessions_unreadable: false, admin_children: vec![],
                         }],
                         redirect_hub_url: None,
                     });

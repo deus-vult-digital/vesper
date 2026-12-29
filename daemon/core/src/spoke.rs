@@ -417,6 +417,7 @@ impl SpokeEngine {
             transport: transport.trim().to_string(),
             address: address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             candidate_users: candidates,
+            admin_users: vec![],
             nonce,
             commitment,
         };
@@ -687,7 +688,7 @@ impl SpokeEngine {
             pin_unlocks,
             local_ai_check: None, remote_views: vec![],
             hub_term: None,
-            login_gate: None, sessions_unreadable: false,
+            login_gate: None, sessions_unreadable: false, admin_children: vec![],
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();

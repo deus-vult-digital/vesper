@@ -1474,6 +1474,8 @@ async fn route_api(
                 device_name: opt!(v, "device_name"),
                 kids: def!(v, "kids", Vec::new()),
                 prefer_lan: def!(v, "prefer_lan", false),
+                keep_code: def!(v, "keep_code", false),
+                kids_chosen: def!(v, "kids_chosen", false),
             })
         }
         ("POST", ["api", "pair", "approve"]) => {

@@ -35,7 +35,8 @@ const MAX_CODE_ATTEMPTS: u8 = 5;
 #[derive(Debug, Clone, Default)]
 pub struct ChallengeOptions {
     pub device_name: Option<String>,
-    pub kids: Vec<String>,
+    /// `None` until a parent chooses.
+    pub kids: Option<Vec<String>>,
     pub prefer_lan: bool,
 }
 
@@ -148,6 +149,7 @@ impl HubPairingRegistry {
             candidate_users: body
                 .candidate_users
                 .into_iter()
+                .chain(body.admin_users.into_iter().map(|u| CandidateAccount { admin: true, ..u }))
                 .filter(|u| u.username.chars().any(char::is_alphanumeric) && u.username.chars().count() <= 32 && !u.username.chars().any(is_hidden))
                 .map(|u| CandidateAccount { display_name: sanitize_label(&u.display_name, "", 64), ..u })
                 .take(16)
@@ -251,9 +253,13 @@ impl HubPairingRegistry {
         &mut self,
         device_id: &str,
         hub_name: &str,
-        options: ChallengeOptions,
+        mut options: ChallengeOptions,
     ) -> Result<usize, (u16, String)> {
         let entry = self.find(device_id)?;
+        // An older parent page doesn't say that a parent unticked everyone. It sends no children after it sent some.
+        if options.kids.is_none() && entry.challenge_options.kids.is_some() {
+            options.kids = Some(Vec::new());
+        }
         entry.restart(String::new());
         entry.challenge = Some(Challenge {
             hub_name: sanitize_label(hub_name, "Vesper Hub", 64),
@@ -262,6 +268,16 @@ impl HubPairingRegistry {
         });
         entry.challenge_options = options;
         entry.device.challenged = true;
+        Ok(self.visible_count())
+    }
+
+    /// Changes what a claim under way connects, and keeps its code.
+    pub fn change_options(&mut self, device_id: &str, options: ChallengeOptions) -> Result<usize, (u16, String)> {
+        let entry = self.find(device_id)?;
+        if entry.challenge.is_none() {
+            return Err((409, "this claim has ended — click Claim again".to_string()));
+        }
+        entry.challenge_options = options;
         Ok(self.visible_count())
     }
 
@@ -632,8 +648,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                     None,
                     None,
                 );
-                let empty_set = HashSet::new();
-                let candidates = discover_spoke_accounts(&empty_set);
+                let (candidates, admins) = discover_spoke_accounts();
                 let (ssh_host, lan_ip) = state.local_ssh_host_and_lan_ip();
                 let mut active_code = code_digits_opt;
                 let mut commitment = match (&active_code, cached_commit.as_ref()) {
@@ -662,6 +677,7 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
                         transport: transport.to_string(),
                         address: addr.clone(),
                         candidate_users: candidates.clone(),
+                        admin_users: admins.clone(),
                         nonce: nonce.clone(),
                         commitment: commitment.clone(),
                     };
@@ -792,6 +808,7 @@ mod tests {
                     password_locked: false,
                     account_expired: false,
                 }],
+                admin_users: vec![],
                 nonce: nonce.clone(),
                 commitment,
             })
@@ -849,6 +866,7 @@ mod tests {
                 password_locked: false,
                 account_expired: false,
             }],
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment,
         };
@@ -939,6 +957,7 @@ mod tests {
             transport: "lan".to_string(),
             address: None,
             candidate_users: Vec::new(),
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment,
         };
@@ -988,6 +1007,7 @@ mod tests {
             transport: "lan".to_string(),
             address: Some("192.168.1.43".to_string()),
             candidate_users: vec![],
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment: String::new(),
         })
@@ -1004,6 +1024,7 @@ mod tests {
             transport: "lan".to_string(),
             address: Some("192.168.1.43".to_string()),
             candidate_users: vec![],
+            admin_users: vec![],
             nonce: nonce.clone(),
             commitment: compute_commitment(&nonce, code),
         })
@@ -1032,6 +1053,7 @@ mod tests {
             transport: "lan".to_string(),
             address: address.map(str::to_string),
             candidate_users: Vec::new(),
+            admin_users: vec![],
             nonce: nonce.to_string(),
             commitment,
         };

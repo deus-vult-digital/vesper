@@ -1344,8 +1344,21 @@ async function main() {
     }
     delete den.sessions_unreadable;
     delete overview.setup.sessions_error;
+    // A child who is an administrator on their own computer gets a card. An account that is no child's doesn't.
+    den.admin_children = ['alex', 'robin'];
     await refresh();
-    await cdp.waitFor(() => document.querySelector('.sign-ins-unread') === null);
+    await cdp.waitFor(() => document.querySelector('.sign-ins-unread') === null && document.querySelector('.device-admin'));
+    const deviceAdmins = await cdp.eval(`Array.from(document.querySelectorAll('.device-admin')).map((c) => c.innerText)`);
+    assert.equal(deviceAdmins.length, 1);
+    assert.match(deviceAdmins[0], /Alex can turn Vesper off on alex-laptop/);
+    if (process.env.VESPER_SHOT_ADMINS) {
+      await cdp.eval(`document.querySelector('.device-admin').scrollIntoView({ block: 'start' })`);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT_ADMINS, Buffer.from(data, 'base64'));
+    }
+    delete den.admin_children;
+    await refresh();
+    await cdp.waitFor(() => document.querySelector('.device-admin') === null);
 
     // A child who can still become root on the Hub, or whose account couldn't be checked, gets a card. The others don't.
     const [first, second, third] = overview.children;
@@ -1774,13 +1787,39 @@ async function main() {
     await found('');
 
     // Claiming a new computer: ask it for a code, then send the code with the children to manage.
-    const newPc = { device_id: 'pc-9', hostname: 'attic-pc', transport: 'lan', version: '0.11.1', distro: 'Arch', address: '192.168.1.70', code_ready: true, candidate_users: [{ username: 'max', display_name: 'Max' }, { username: 'eva', display_name: 'Eva' }] };
+    const newPc = { device_id: 'pc-9', hostname: 'attic-pc', transport: 'lan', version: '0.11.1', distro: 'Arch', address: '192.168.1.70', code_ready: true, candidate_users: [{ username: 'max', display_name: 'Max' }, { username: 'eva', display_name: 'Eva' }, { username: 'jo', display_name: 'Jo', admin: true }] };
     overview.sync.unclaimed = [newPc];
     await open('settings/computers', '#sec-settings-computers');
     await refresh();
     const pair = (name, body) => [`POST /api/pair/${name}`, { device_id: 'pc-9', ...body }];
-    await sends('#sec-settings-computers', 'Claim', pair('challenge', { device_name: 'attic-pc', kids: ['max', 'eva'], prefer_lan: true }));
-    await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-computers .check-row')).find((r) => r.textContent.includes('@eva')).click()`);
+    await sends('#sec-settings-computers', 'Claim', pair('challenge', { device_name: 'attic-pc', kids: ['max', 'eva'], kids_chosen: true, prefer_lan: true }));
+    // An administrator is never ticked. Accept on that computer uses the ticks too, so each change goes to the Hub.
+    const tick = async (name, kids) => {
+      const from = sent.length;
+      await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-computers .check-row')).find((r) => r.textContent.includes('@${name}')).click()`);
+      await idle();
+      assert.deepEqual(sent.slice(from), [pair('challenge', { device_name: 'attic-pc', kids, kids_chosen: true, prefer_lan: true, keep_code: true })]);
+    };
+    assert.match(await cdp.eval(`document.querySelector('.claim-admins').innerText`), /never ticks one for you[\s\S]*attic-pc/);
+    if (process.env.VESPER_SHOT_CLAIM) {
+      await cdp.eval(`document.querySelector('.claim-admins').scrollIntoView({ block: 'end' })`);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT_CLAIM, Buffer.from(data, 'base64'));
+    }
+    await tick('eva', ['max']);
+    await tick('jo', ['max', 'jo']);
+    // The ticks stay when the page is drawn again.
+    await cdp.eval(`document.activeElement?.blur()`);
+    await refresh();
+    assert.deepEqual(await cdp.eval(`Array.from(document.querySelectorAll('#sec-settings-computers form.sub-box .check-row input')).map((i) => i.checked)`), [true, false, true]);
+    await tick('jo', ['max']);
+    await tick('max', []);
+    await sends('#sec-settings-computers', 'Re-send Code', pair('challenge', { device_name: 'attic-pc', kids: [], kids_chosen: true, prefer_lan: true }));
+    await fill('#sec-settings-computers form.sub-box', { '6-digit Pair Code': '482-917' });
+    await sends('#sec-settings-computers', 'Confirm & Pair');
+    await toastSays("Tick your child's account first");
+    await tick('max', ['max']);
+    await fill('#sec-settings-computers form.sub-box', { '6-digit Pair Code': '' });
     await sends('#sec-settings-computers', 'Confirm & Pair');
     await toastSays('Enter the 6-digit code');
     await fill('#sec-settings-computers form.sub-box', { '6-digit Pair Code': '482-917', 'Friendly machine name': 'attic' });

@@ -135,22 +135,18 @@ pub fn discover_candidate_accounts(enrolled_usernames: &HashSet<String>) -> Vec<
     })
 }
 
-/// Discovers human login accounts on a kid's Spoke computer for pairing & Hub enrollment.
-/// Prefers non-admin accounts, but falls back to all regular human login accounts (UID 1000..65534)
-/// when a single-user Omarchy/Linux laptop only has an initial `wheel` user.
-pub fn discover_spoke_accounts(enrolled_usernames: &HashSet<String>) -> Vec<CandidateAccount> {
-    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
-        return Vec::new();
-    };
-    let non_admin = parse_passwd_candidates(&passwd, enrolled_usernames, |user| {
-        username_is_admin(user).unwrap_or(false)
-    });
-    if !non_admin.is_empty() {
-        return non_admin;
-    }
-    let mut only = parse_passwd_candidates(&passwd, enrolled_usernames, |_| false);
-    only.iter_mut().for_each(|c| c.admin = true);
-    only
+/// The accounts people sign in with on a kid's computer, and its administrators apart from those. When all are
+/// administrators, as on a new Omarchy laptop, they come first instead, marked as such.
+pub fn discover_spoke_accounts() -> (Vec<CandidateAccount>, Vec<CandidateAccount>) {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    spoke_accounts(&passwd, |user| username_is_admin(user).unwrap_or(false))
+}
+
+fn spoke_accounts(passwd: &str, is_admin: impl Fn(&str) -> bool) -> (Vec<CandidateAccount>, Vec<CandidateAccount>) {
+    let mut all = parse_passwd_candidates(passwd, &HashSet::new(), |_| false);
+    all.iter_mut().for_each(|c| c.admin = is_admin(&c.username));
+    let (admins, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|c| c.admin);
+    if others.is_empty() { (admins, others) } else { (others, admins) }
 }
 
 fn parse_tailscale_status_json(val: &Value, info: &mut TailscaleInfo) {
@@ -361,6 +357,23 @@ svc:x:1003:1003:Service:/var/lib/svc:/usr/bin/nologin
         assert_eq!(candidates[0].username, "sam");
         assert_eq!(candidates[0].display_name, "Sam");
         assert_eq!(candidates[0].uid, 1002);
+    }
+
+    #[test]
+    fn administrators_on_a_kids_computer_are_marked() {
+        let passwd = "\
+sam:x:1000:1000::/home/sam:/bin/bash
+alex:x:1001:1001::/home/alex:/bin/bash
+";
+        let names = |list: Vec<CandidateAccount>| list.into_iter().map(|c| (c.username, c.admin)).collect::<Vec<_>>();
+        let accounts = |admins: &'static [&'static str]| {
+            let (first, second) = spoke_accounts(passwd, |u| admins.contains(&u));
+            (names(first), names(second))
+        };
+        let (sam, alex) = (|admin| ("sam".to_string(), admin), |admin| ("alex".to_string(), admin));
+        assert_eq!(accounts(&["sam"]), (vec![alex(false)], vec![sam(true)]));
+        assert_eq!(accounts(&["sam", "alex"]), (vec![alex(true), sam(true)], vec![]));
+        assert_eq!(accounts(&[]), (vec![alex(false), sam(false)], vec![]));
     }
 
     #[test]

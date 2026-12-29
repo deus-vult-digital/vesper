@@ -266,7 +266,8 @@ const waiting = async () => (await web('GET', '/api/pair/unclaimed')).devices.fi
 test("a kid's new laptop shows up on the Hub, and can decline a claim", async () => {
   kid.ctl('sam', ['setup', 'join', HUB_URL]);
   const dev = await until('kid-pc to appear', waiting);
-  assert.deepEqual(dev.candidate_users.map((c) => c.username).sort(), ['alex', 'leo']);
+  assert.deepEqual(dev.candidate_users.filter((c) => !c.admin).map((c) => c.username).sort(), ['alex', 'leo']);
+  if (!process.env.VESPER_HUB_BIN && !process.env.VESPER_KID_BIN) assert.deepEqual(dev.candidate_users.filter((c) => c.admin).map((c) => c.username), ['sam']);
   assert.match(hub.ctl('pat', ['sync', 'unclaimed']), process.env.VESPER_HUB_BIN ? /kid-pc/ : /^    Approve: vesperctl sync approve kid-pc\S* <6-digit-code>$/m);
 
   await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: ['alex'], prefer_lan: true });

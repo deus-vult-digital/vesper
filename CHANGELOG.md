@@ -9,6 +9,11 @@ All notable changes to **Vesper** are documented in this file.
 - **`vesperctl hub export` asks for a new passphrase twice.** If the two differ, it makes no backup. A typo used to leave a backup that nobody could open. Scripts that pass the passphrase in work as before.
 - **A child's computer you removed can be set up again by installing Vesper on it.** It used to keep its old pairing and never appeared in the list. This happens only when your Hub confirms that you removed it. If it can't, for example because it's off, nothing changes and the installer says what to run.
 
+### Changed
+- **Claim shows which accounts on a child's computer are administrators and never ticks one for you.** To connect one, tick it yourself, or pass `--kid` to `vesperctl sync approve`. A parent's account is never connected as a child.
+- **Accept & Connect on the child's computer connects the accounts you ticked last**, also when you change the ticks after clicking **Claim**.
+- **Overview shows an Administrator Account card** when a child has an administrator account on their own computer. Children who already have limits keep them.
+
 ## [0.18.31] — 2026-12-30
 
 **The daily limit, bedtime and Lock now work on Ubuntu 24.04**, and on other systems with systemd before 256. In earlier versions they did nothing there.

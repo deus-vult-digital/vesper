@@ -220,6 +220,7 @@
     appGrantPickerKid: "",
     bankPickerKid: "",
     connectingDeviceId: "",
+    connectingKids: [],
     openSections: {},
     showManualPairing: false,
     hubPairing: null,
@@ -887,7 +888,7 @@
   );
 
   const candidateButtons = (candidates) => candidates.length > 0
-    ? el("div", { class: "btn-row mb-10" }, ...candidates.map((c) => btn(`+ 1-Click Enroll ${c.display_name} (@${c.username})`, "hot sm", () => enrollChildWithPreset(c.username, c.display_name, state.enrollPreset))))
+    ? el("div", { class: "btn-row mb-10" }, ...candidates.map((c) => btn(`+ 1-Click Enroll ${c.display_name} (@${c.username}${c.admin ? ", administrator" : ""})`, "hot sm", () => enrollChildWithPreset(c.username, c.display_name, state.enrollPreset))))
     : null;
 
   // The Hub this home already has, while this computer is set up as nothing yet. Empty once a parent asks for a second one.
@@ -1090,21 +1091,32 @@
   function renderUnclaimedRow(u, rerender) {
     const expanded = state.connectingDeviceId === u.device_id;
     const cands = u.candidate_users || [];
+    const admins = cands.filter((c) => c.admin);
+    const challenge = (deviceName, extra) => api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: deviceName, kids: state.connectingKids, kids_chosen: cands.length > 0, prefer_lan: u.transport === "lan", ...extra });
     let form = null;
     if (expanded) {
       const codeIn = el("input", { type: "text", class: "mono", placeholder: "482-917", inputmode: "numeric", maxlength: "9" });
       const nameIn = el("input", { type: "text", value: u.hostname || "kids-pc", placeholder: "e.g. alex-laptop" });
-      const kidBoxes = cands.map((c) => ({ username: c.username, box: makeCheckbox(true, `${c.display_name || c.username} (@${c.username})`) }));
+      const kidBoxes = cands.map(({ username, display_name, admin }) => {
+        const box = makeCheckbox(state.connectingKids.includes(username), `${display_name || username} (@${username})${admin ? " · administrator" : ""}`);
+        // Accept on that computer connects the children ticked here.
+        box.input.addEventListener("change", async () => {
+          state.connectingKids = cands.map((c) => c.username).filter((name) => name === username ? box.input.checked : state.connectingKids.includes(name));
+          try { await challenge(nameIn.value.trim() || u.hostname, { keep_code: true }); } catch (e) { showToast(e.message); }
+        });
+        return box;
+      });
       form = el("form", {
         class: "sub-box",
         onSubmit: (e) => {
           e.preventDefault();
           const code = codeIn.value.trim();
           if (!code) { showToast("Enter the 6-digit code shown on the kid's computer (or click Accept on it)"); return; }
+          if (cands.length > 0 && state.connectingKids.length === 0) { showToast("Tick your child's account first"); return; }
           const dName = nameIn.value.trim() || u.hostname;
           act("POST", "/api/pair/approve", {
             device_id: u.device_id, code, device_name: dName,
-            kids: kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username), prefer_lan: u.transport === "lan",
+            kids: state.connectingKids, prefer_lan: u.transport === "lan",
           }, `Connected ${dName}!`, { onSuccess: () => { state.connectingDeviceId = ""; setTimeout(() => refreshOverview(true), 2500); } });
         },
       },
@@ -1114,12 +1126,20 @@
         el("div", { class: "form-grid two" }, field("6-digit Pair Code", codeIn), field("Friendly machine name", nameIn)),
         kidBoxes.length > 0 ? el("div", { class: "mt-10" },
           el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Will auto-create child account(s) on this Hub and start managing immediately:"),
-          ...kidBoxes.map((kb) => el("div", { style: "margin-bottom:4px;" }, kb.box.row))
+          ...kidBoxes.map((box) => el("div", { style: "margin-bottom:4px;" }, box.row))
+        ) : null,
+        admins.length > 0 ? el("div", { class: "kid-sub mt-8 claim-admins" },
+          "An administrator can change Vesper's rules and turn it off, so Vesper never ticks one for you. If your child uses ",
+          admins.length === 1 ? el("code", { class: "mono" }, admins[0].username) : "one of these accounts",
+          `, first make sure that a parent has an administrator account on ${u.hostname}. Then take your child's account there out of the groups wheel, sudo and vesper-admin.`
+        ) : null,
+        kidBoxes.length === 0 && !isMobileHost(u) ? el("div", { class: "kid-sub mt-8" },
+          `Vesper found no account for a child on ${u.hostname}. It leaves out parents and administrators of this Hub. Create an account for your child there first.`
         ) : null,
         el("div", { class: "btn-row mt-10" },
           submitBtn("Confirm & Pair", "hot sm"),
           btn("Re-send Code", "sm", async () => {
-            try { await api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: nameIn.value.trim() || u.hostname, kids: kidBoxes.filter((kb) => kb.box.input.checked).map((kb) => kb.username), prefer_lan: u.transport === "lan" }); showToast(`Sent fresh code request to ${u.hostname}`); } catch (e) { showToast(e.message); }
+            try { await challenge(nameIn.value.trim() || u.hostname); showToast(`Sent fresh code request to ${u.hostname}`); } catch (e) { showToast(e.message); }
           }),
           btn("Cancel", "sm ml-auto", () => { state.connectingDeviceId = ""; rerender(); })
         )
@@ -1137,9 +1157,10 @@
           btn(expanded ? "Close" : "Claim", expanded ? "sm" : "hot sm", async () => {
             if (expanded) { state.connectingDeviceId = ""; rerender(); return; }
             state.connectingDeviceId = u.device_id;
+            state.connectingKids = cands.filter((c) => !c.admin).map((c) => c.username);
             rerender();
             try {
-              await api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: u.hostname, kids: cands.map((c) => c.username), prefer_lan: u.transport === "lan" });
+              await challenge(u.hostname);
               showToast(`Requested code on ${u.hostname} — enter it here or click Accept on ${u.hostname}`);
             } catch (e) { showToast(e.message); }
           })
@@ -1333,6 +1354,17 @@
       ));
     }
 
+    for (const { device_name, admin_children } of state.overview.sync?.devices || []) {
+      for (const { username, display_name } of kids.map((k) => k.status.child).filter((c) => admin_children?.includes(c.username))) {
+        out.push(el("div", { class: "card hotp device-admin" },
+          makeEyebrow("Administrator Account", "Needs fixing"),
+          el("div", { class: "row-title" }, `${display_name} can turn Vesper off on ${device_name}`),
+          el("div", { class: "kid-sub" }, "The account ", el("code", { class: "mono" }, username), " there is an administrator. Time limits still apply while Vesper runs."),
+          el("div", { class: "kid-sub mt-8" }, "To fix it, first make sure that a parent has an administrator account on that computer. Then take your child's account there out of the groups wheel, sudo and vesper-admin. Vesper won't change accounts itself.")
+        ));
+      }
+    }
+
     for (const { hub_root_access: access, status: { child: { username, display_name } } } of kids) {
       const account = [" the account ", el("code", { class: "mono" }, username), " on the Hub computer"];
       if (access?.result === "found") out.push(el("div", { class: "card hotp root-access" },
@@ -1427,7 +1459,7 @@
         presetChips(renderOverview),
         el("div", { class: "btn-row mt-10" },
           ...pairedUnenrolled.map(({ device, user }) =>
-            btn(`+ Enroll ${user.display_name || user.username} (@${user.username} on ${device.device_name})`, "hot sm", () =>
+            btn(`+ Enroll ${user.display_name || user.username} (@${user.username} on ${device.device_name}${user.admin ? ", administrator" : ""})`, "hot sm", () =>
               enrollChildWithPreset(user.username, user.display_name || user.username, state.enrollPreset, device))
           )
         )
@@ -3475,7 +3507,7 @@
               d.unconfirmed_children?.length ? el("div", { class: "kid-sub" }, `Waiting for your OK: ${d.unconfirmed_children.map((n) => kids.find((k) => k.status.child.username === n)?.status.child.display_name || n).join(", ")}. Limits and screen time already count here; requests, unlocks and Time Bank use from this computer wait until you allow them.`) : null,
               el("div", { class: "kid-sub mono" }, `${d.device_id} · v${d.version}${d.platform && d.platform !== "linux" ? ` · ${d.platform === "ipados" ? "iPadOS" : d.platform === "ios" ? "iOS" : titleCaseToken(d.platform)}` : ""}${d.ssh_host || d.lan_ip ? ` · ${d.ssh_host || d.lan_ip}` : ""}${d.active_users?.length ? ` · active: ${d.active_users.join(", ")}` : ""}`)),
             el("div", { class: "btn-row gap-6" },
-              ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset, d))),
+              ...newUsers.map((u) => btn(`+ Enroll ${u.display_name || u.username}${u.admin ? " (administrator)" : ""}`, "hot sm", () => enrollChildWithPreset(u.username, u.display_name || u.username, state.enrollPreset, d))),
               ...(d.unconfirmed_children || []).map((name) => {
                 const label = kids.find((k) => k.status.child.username === name)?.status.child.display_name || name;
                 return btn(`Allow ${label} here`, "hot sm", () => act("POST", `/api/sync/devices/${enc(d.device_id)}/children`, { username: name }, `${d.device_name} now manages ${label}`));
