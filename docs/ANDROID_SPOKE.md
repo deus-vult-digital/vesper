@@ -1,5 +1,7 @@
 # Vesper Android Tablet Spoke (Device Owner DPC)
 
+**Current releases don't have the tablet app yet**, so the download steps below don't work for now. If a tablet already has the app, leave it on the version it has. It keeps working.
+
 The Vesper Android app (`dev.deusvult.vesper`) turns a kid's Android tablet (Android 10 / API 29+) into a hardened Vesper Spoke directly outside the Google Play Store.
 
 It embeds Vesper's shared Rust `vesper-core` engine via UniFFI (`libvesper_core.so`) for identical policy evaluation, pooled household screen-time budgets, offline Argon2id Parent PIN verification, Time Bank redemptions, and 6-digit pairing crypto—while enforcing hard OS-level controls via Android's **Device Policy Controller (Device Owner)** APIs.

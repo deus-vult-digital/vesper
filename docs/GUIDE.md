@@ -18,7 +18,7 @@ How to set up Vesper, use it, keep it up to date and remove it. You need no othe
 
 One computer is the **Hub**. It keeps the rules and shows the parent page. Every child's computer connects to it. A family needs one Hub, and it should be on most of the day. If it is off, children's computers keep their last rules, but you can't change them or answer requests.
 
-Vesper runs on Linux with systemd: Omarchy, Arch, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. On other systems the limits work the same, but you give extra time from the parent page.
+Vesper runs on Linux with systemd: Omarchy, Arch, Debian, Ubuntu, Fedora and others. On Omarchy, children see their time in the bar, get warnings, can ask for more time and can have you type the PIN on their screen. For now, approving from your phone is still the best choice there. On other systems the limits work the same, but you give extra time from the parent page.
 
 Run the install commands from an administrator's account, in a terminal. Never run them from your child's account.
 
@@ -67,11 +67,13 @@ sudo passwd alex
    ```bash
    sudo useradd -m -s /bin/bash -G wheel sam    # on Debian and Ubuntu: -G sudo
    sudo passwd sam
-   echo 'sam ALL=(ALL:ALL) ALL' | sudo tee /etc/sudoers.d/10_sam
-   sudo chmod 440 /etc/sudoers.d/10_sam
-   sudo visudo -c
+   echo 'sam ALL=(ALL:ALL) ALL' > /tmp/10_sam
+   sudo visudo -cf /tmp/10_sam
    ```
-   Every line of the last command must end in `parsed OK`. If one doesn't, delete the file it names and start this step again.
+   **Go on only if it says `parsed OK`.** Otherwise type the `echo` line again and repeat the check. No rule has changed yet. Then put it in place:
+   ```bash
+   sudo install -m 440 /tmp/10_sam /etc/sudoers.d/10_sam
+   ```
 2. Press Ctrl+Alt+F3, sign in as `sam` and run `sudo whoami`. **Go on only if it prints `root`.** Otherwise nobody could manage the computer any more. Stay signed in there for the next steps.
 3. Change the password of `root` to a new one that only you know, and keep it somewhere safe. On Omarchy it starts as your child's password:
    ```bash
@@ -83,7 +85,7 @@ sudo passwd alex
    sudo gpasswd -d alex docker
    sudo grep -rl '^alex ' /etc/sudoers.d
    ```
-   If the last command prints a file, such as `/etc/sudoers.d/10_alex`, move it away with `sudo mv /etc/sudoers.d/10_alex /root/`. Then run `sudo visudo -c` again.
+   If the last command prints a file, such as `/etc/sudoers.d/10_alex`, move it away with `sudo mv /etc/sudoers.d/10_alex /root/`.
 5. Restart with `sudo reboot`. Your child keeps the old rights until then. Omarchy still signs your child in by itself, and Ctrl+Alt+F3 still takes you to your own account.
 6. Check the result. In your child's terminal, `sudo whoami` and `su` must both refuse your child's password. In your own account, this must say that alex **is not allowed to run sudo**:
    ```bash
@@ -92,12 +94,14 @@ sudo passwd alex
 
 If `sudo` ever stops working, sign in as yourself, run `su -` and type the root password from step 3.
 
-**On Omarchy, also delete the old snapshots.** Older snapshots still give your child administrator rights, and anyone can start one from the boot menu. When everything above works, list them and delete every one made before today. **This can't be undone.** Replace `1-5` with the first and last of those numbers:
+**On Omarchy, also delete the old snapshots.** Older snapshots still give your child administrator rights, and anyone can start one from the boot menu. When everything above works, list them and delete every one made before you restarted in step 5, also those from earlier the same day. **This can't be undone.** Replace `1-5` with the first and last of those numbers:
 
 ```bash
 sudo snapper -c root list
 sudo snapper -c root delete 1-5
 ```
+
+Then restart once more and check that the boot menu no longer offers the old ones.
 
 ## 3. Add your child's computer
 
@@ -107,6 +111,10 @@ sudo snapper -c root delete 1-5
 4. A 6-digit code appears on your child's screen. Type it in Vesper and click **Confirm & Pair**, or click **Accept & Connect** on your child's screen. If no code appears, run `sudo vesperctl setup pair-code` there.
 
 If your child uses the Hub computer itself, skip this step. Open **Setup → 02 · Household Accounts** and click **+ 1-Click Enroll** next to their name.
+
+If Vesper says that your child can still become an administrator, go back to [step 2](#2-prepare-your-childs-account).
+
+**Android tablets:** current releases don't have the tablet app yet. If a tablet already has it, leave it on the version it has. It keeps working.
 
 ## 4. Choose the limits
 
@@ -158,7 +166,7 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 
 A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends.
 
-On Omarchy you can also type the PIN on your child's screen to give time. This works without internet.
+On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now.
 
 **Forgot the PIN?** Run `vesperctl pin set` on the Hub, signed in as an administrator.
 
