@@ -57,6 +57,7 @@ Item {
     })
     readonly property var overlays: ({
       "lock": { mode: "lock", enforced: true, targetUser: "alex" },
+      "lock-busy": { mode: "lock", enforced: true, targetUser: "alex" },
       "lock-ask": { mode: "lock", enforced: true, targetUser: "alex" },
       "lock-app": { mode: "app_blocked", appKey: "steam:413150", appLabel: "Stardew Valley", message: "Stardew Valley is not allowed right now." },
       "lock-pair": { mode: "pair_request", pairCode: "418220", hubName: "Family Hub" }
@@ -149,6 +150,11 @@ Item {
           var overlay = create("Overlay.qml", { shell: fakeBar.shell, width: stage.width, height: stage.height })
           overlay.open(JSON.stringify(overlays[state]))
           if (state === "lock-ask") overlay.showPinForm = false
+          if (state === "lock-busy") {
+            overlay.showPinForm = true
+            overlay.desk = { active: true, layout: ["one"], monitors: ["one"], real: 1, inputs: ["k"], mice: false, keyboards: true }
+            overlay.typedHere = false
+          }
           bad = bad.concat(faint(overlay, theme + "--" + state))
           overlay.destroy(); svc.destroy(); wait(5)
         }

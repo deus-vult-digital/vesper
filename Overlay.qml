@@ -24,7 +24,7 @@ Item {
   readonly property color surfaceForeground: Commons.Color.menu.text
   readonly property color surfaceScrim: Commons.Color.menu.scrim
   readonly property color surfaceAccent: Commons.Color.accent
-  readonly property color surfaceUrgent: Commons.Color.urgent
+  readonly property color surfaceUrgent: Model.readable(Commons.Color.urgent, 1, surfaceForeground, [lockBackground])
   readonly property var famService: {
     if (!root.shell) return null
     var map = root.shell.services
