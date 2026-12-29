@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Run the Hub in Docker (`packaging/docker/`)**: on a Linux server at home that already has Docker, you can now start the Hub from one `compose.yaml` file. Your data stays when you restart or update it. Children's computers and tablets still need the normal install. This Hub works at home only: to reach it from elsewhere through Tailscale, use the normal Hub install. **Update Now** and automatic updates can't update it, so **Setup → 04 · System Maintenance** shows the command to run on the server. They still update your children's laptops.
+
 ## [0.18.25] — 2026-12-28
 
 Update your Hub first, then parents' computers, then children's laptops while no child is signed in. Then **restart each Omarchy laptop once**. Older Hubs, laptops and tablets keep syncing in the meantime.

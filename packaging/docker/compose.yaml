@@ -1,0 +1,31 @@
+# A Vesper Hub for your home. Children's computers and tablets need the normal install.
+#
+#   Start:   docker compose up -d --wait && docker compose exec hub vesperctl setup hub
+#   Update:  docker compose pull && docker compose up -d --wait
+#
+# Everything the Hub knows is in the volume "vesper-hub". `docker compose down -v` deletes it.
+name: vesper
+services:
+  hub:
+    image: ghcr.io/deus-vult-digital/vesper-hub:latest
+    restart: unless-stopped
+    # Children's computers find the Hub on your home network, and it tells them this server's own address.
+    # It opens TCP 8480 (the parent page) and UDP 8481 (finding the Hub).
+    network_mode: host
+    # vesperd runs as root in here, without any of root's powers over this server.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/run:mode=0755", /tmp]
+    volumes:
+      - data:/var/lib/vesper
+      # Bedtimes and daily limits follow this server's time zone.
+      - type: bind
+        source: /etc/localtime
+        target: /etc/localtime
+        read_only: true
+        bind: { create_host_path: false }
+    logging: { driver: local }
+volumes:
+  data:
+    name: vesper-hub
