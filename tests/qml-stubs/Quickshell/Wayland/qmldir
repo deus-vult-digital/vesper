@@ -1,4 +1,5 @@
 module Quickshell.Wayland
+IdleInhibitor 1.0 IdleInhibitor.qml
 WlrLayer 1.0 WlrLayer.qml
 WlrKeyboardFocus 1.0 WlrKeyboardFocus.qml
 singleton WlrLayershell 1.0 WlrLayershell.qml

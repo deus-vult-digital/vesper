@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ const IDLE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Dura
 const LONGEST: Duration = if cfg!(test) { Duration::from_millis(4000) } else { Duration::from_secs(120) };
 /// How long the desktop has the keyboard before it can be taken again.
 const PAUSE: Duration = Duration::from_secs(3);
+/// How long keys at a dark screen only wake it. After that they count, in case it stays dark or only seems to be.
+const WAKING: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
 /// How long to wait until no key is down.
 const ALL_UP: Duration = Duration::from_secs(3);
 const MAX_DIGITS: usize = 32;
@@ -179,6 +182,14 @@ fn open(places: &Places, name: &str) -> io::Result<File> {
     File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW).open(places.input.join(name))
 }
 
+/// Whether the kernel says that every connected monitor is off. A key then only turns them on, and is no part of the PIN.
+fn dark(places: &Places) -> bool {
+    let says = |screen: &Path, what: &str| fs::read_to_string(screen.join(what)).unwrap_or_default().trim().to_string();
+    let screens = fs::read_dir(&places.screens).into_iter().flatten().flatten().map(|e| e.path());
+    let mut connected = screens.filter(|s| says(s, "status") == "connected").peekable();
+    connected.peek().is_some() && connected.all(|s| says(&s, "dpms") == "Off")
+}
+
 /// The keyboards, while only vesperd gets their keys.
 struct Held<'a> {
     kernel: &'a dyn Keyboards,
@@ -294,6 +305,7 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
     let mut modifiers = BTreeSet::new();
     let started = Instant::now();
     let (mut last_key, mut looked) = (started, started);
+    let mut woken: Option<Instant> = None;
     say(entry(PinEntryState::Reading, 0));
     loop {
         if wishes.stop.load(Ordering::Relaxed) {
@@ -317,11 +329,17 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
             last_key = Instant::now();
             if [CTRL, ALT, SUPER].iter().any(|m| m.contains(&code)) {
                 if value == 0 { modifiers.remove(&code) } else { modifiers.insert(code) };
+                if value == 1 { say(entry(PinEntryState::Reading, pin.0.len())) }
                 continue;
             }
             let consoles = CTRL.iter().any(|c| modifiers.contains(c)) && ALT.iter().any(|c| modifiers.contains(c));
             let before = pin.0.len();
-            match key(code, consoles) {
+            let key = key(code, consoles);
+            if value != 0 {
+                woken = dark(places).then(|| woken.unwrap_or_else(Instant::now));
+            }
+            match key {
+                _ if value != 0 && !matches!(key, Key::Console(_)) && woken.is_some_and(|at| at.elapsed() < WAKING) => {}
                 Key::Back if value != 0 && modifiers.is_empty() => { pin.0.pop(); }
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
@@ -348,7 +366,8 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
                 }
                 _ => {}
             }
-            if pin.0.len() != before {
+            // The tray hears of every key, because the desktop gets none and would think nobody is there.
+            if value == 1 || pin.0.len() != before {
                 say(entry(PinEntryState::Reading, pin.0.len()));
             }
         }
@@ -539,7 +558,7 @@ mod tests {
             tap(&desktop, "event2", &[79, 76, 82, 96]); // 1 5 0 on the pad, and its Enter
         });
         assert_eq!(ended, None, "the right PIN ends it");
-        assert_eq!(counts, [0, 1, 2, 3, 4, 3, 4, 5, 6, 7]);
+        assert_eq!(counts, [0, 1, 2, 3, 4, 3, 4, 4, 4, 5, 6, 7]);
         assert_eq!(tried, [("4829150".to_string(), 30)]);
         assert_eq!(kernel.grabs.load(Ordering::SeqCst), 2, "only the two with digits");
     }
@@ -633,6 +652,37 @@ mod tests {
             tap(&desktop, "event0", &[14, 28]); // Alone it deletes the last 0.
         });
         assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
+    }
+
+    #[test]
+    fn a_key_at_a_dark_screen_is_no_part_of_the_pin() {
+        let screen = |desktop: &fake::Desktop, name: &str, status: &str, dpms: &str| {
+            let screen = desktop.places.screens.join(name);
+            fs::create_dir_all(&screen).unwrap();
+            for (what, says) in [("status", status), ("dpms", dpms)] {
+                fs::write(screen.join(what), format!("{says}\n")).unwrap();
+            }
+        };
+        // A socket without a monitor and the graphics card itself don't count.
+        for (second, lit, wakes, digits) in [("On", true, true, "482915"), ("Off", false, true, "2915"), ("Off", false, false, "2915")] {
+            let desktop = desktop();
+            screen(&desktop, "card1-HDMI-A-1", "disconnected", "On");
+            fs::create_dir_all(desktop.places.screens.join("card1")).unwrap();
+            screen(&desktop, "card1-DP-1", "connected", "Off");
+            screen(&desktop, "card1-DP-2", "connected", second);
+            let (ended, counts, tried) = entered(&desktop, &FakeKernel::default(), &wishes(), |n| match n {
+                // Not even Escape or a letter closes the box while it can't be seen.
+                1 => tap(&desktop, "event0", if lit { &[5, 9] } else { &[1, 30, 5, 9] }),
+                n if n == if lit { 3 } else { 5 } => {
+                    if wakes { screen(&desktop, "card1-DP-2", "connected", "On") } else { std::thread::sleep(WAKING) }
+                    tap(&desktop, "event0", &[3, 10, 2, 6, 28]);
+                }
+                _ => {}
+            });
+            assert_eq!((ended, tried), (Some(PinEntryState::Waited), vec![(digits.to_string(), 30)]));
+            assert_eq!(counts[..5], if lit { [0, 1, 2, 3, 4] } else { [0; 5] }, "the tray hears of each key");
+        }
+        assert!(!dark(&desktop().places), "a computer that doesn't tell");
     }
 
     #[test]

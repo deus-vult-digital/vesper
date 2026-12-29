@@ -1460,6 +1460,34 @@ Item {
       svc.destroy()
     }
 
+    // The desktop gets no keys while vesperd reads them. The tray keeps it awake and lights a dark screen.
+    function test_a_key_for_vesperd_wakes_the_desktop() {
+      var svc = create("Service.qml")
+      var overlay = create("Overlay.qml")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex", phoneCanApprove: true, readsPin: true })
+      var proc = Array.from(svc.resources).find(item => item.objectName === "pinBoxProc")
+      var awake = findChild(overlay, "idleInhibitor")
+      var reads = digits => proc.stdout.read(JSON.stringify({ type: "ok", data: { kind: "pin_entry", payload: { state: "reading", digits: digits } } }))
+      var lit = () => Quickshell.detached.filter(command => command === "omarchy-brightness-display on").length
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      itemsWhere(overlay, item => item.visible && item.text === "pin.openInstead")[0].clicked()
+      Quickshell.detached = []
+      reads(0)
+      compare([awake.enabled, lit()], [false, 0], "nobody pressed a key yet")
+      verify(awake.window === findChild(overlay, "overlayWindow"))
+      reads(0)
+      compare([awake.enabled, lit()], [true, 1], "a key that is no digit")
+      for (var digits = 1; digits <= 6; digits++) reads(digits)
+      compare([awake.enabled, lit()], [true, 1], "one command for a whole PIN")
+      findChild(overlay, "pinKeyTimer").interval = 50
+      tryCompare(awake, "enabled", false)
+      reads(7)
+      compare([awake.enabled, lit()], [true, 2])
+      overlay.destroy()
+      svc.destroy()
+    }
+
     // After a while without a key vesperd gives the keyboard back. A lock screen asks for it again by itself, because
     // the next key could go to a menu. Another window can be closed, so it waits for a key.
     function test_the_pin_box_comes_back_on_a_lock_screen_data() {

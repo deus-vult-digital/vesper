@@ -31,13 +31,14 @@ pub struct Places {
     pub proc: PathBuf,
     pub input: PathBuf,
     pub input_info: PathBuf,
+    pub screens: PathBuf,
     /// Who must own Hyprland's program.
     pub trusted_owner: u32,
 }
 
 impl Default for Places {
     fn default() -> Self {
-        Self { run_user: "/run/user".into(), proc: "/proc".into(), input: "/dev/input".into(), input_info: "/sys/class/input".into(), trusted_owner: 0 }
+        Self { run_user: "/run/user".into(), proc: "/proc".into(), input: "/dev/input".into(), input_info: "/sys/class/input".into(), screens: "/sys/class/drm".into(), trusted_owner: 0 }
     }
 }
 
@@ -239,7 +240,7 @@ pub mod fake {
             // SAFETY: only reads this process's user number.
             let uid = unsafe { libc::getuid() };
             let at = |p: &str| dir.path().join(p);
-            let places = Places { run_user: at("run"), proc: at("proc"), input: at("input"), input_info: at("info"), trusted_owner: uid };
+            let places = Places { run_user: at("run"), proc: at("proc"), input: at("input"), input_info: at("info"), screens: at("screens"), trusted_owner: uid };
             let me = places.proc.join(std::process::id().to_string());
             for d in [&places.input, &me.join("fd"), &at(&format!("run/{uid}/hypr/a"))] {
                 fs::create_dir_all(d).unwrap();

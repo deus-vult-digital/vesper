@@ -498,6 +498,7 @@ Item {
 
   function tellPinBox(wish) { if (pinBoxProc.running) pinBoxProc.write(wish + "\n") }
   function closePinBox() { pinBoxProc.running = false }
+  signal pinKeyPressed()
 
   function readPinBox(line) {
     var answer = Model.parsePinBox(line)
@@ -509,6 +510,8 @@ Item {
       reportPin(false, answer.error)
       if (!answer.again) pinBox = "failed"
     } else {
+      // After the first answer, vesperd says it for each key.
+      if (answer.state === "reading" && pinBox === "reading") pinKeyPressed()
       pinBoxDigits = answer.digits
       pinBox = answer.state
     }

@@ -412,6 +412,11 @@ Item {
       root.feedbackText = ok ? strings.t("request.sent") : Model.sanitizePlainText(msg, 140)
       if (!ok) root.waitingApproval = false
     }
+    // Hyprland gets no keys while vesperd reads them, so to the desktop nobody seems to be there.
+    function onPinKeyPressed() {
+      if (!pinKeyTimer.running) Quickshell.execDetached(["omarchy-brightness-display", "on"])
+      pinKeyTimer.restart()
+    }
     function onPinUnlockFinished(ok, msg) {
       root.feedbackOk = ok
       root.feedbackText = Model.sanitizePlainText(msg, 140)
@@ -420,6 +425,14 @@ Item {
         root.close()
       } else root.pinFailures += 1
     }
+  }
+
+  // To Omarchy this is someone at the computer: its screensaver ends, and its lock waits.
+  Timer { id: pinKeyTimer; objectName: "pinKeyTimer"; interval: 5000 }
+  IdleInhibitor {
+    objectName: "idleInhibitor"
+    window: overlayWindow
+    enabled: pinKeyTimer.running
   }
 
   Timer {
