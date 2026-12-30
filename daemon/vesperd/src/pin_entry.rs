@@ -386,7 +386,8 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
 
 /// Takes a line from the tray: new minutes, or `enter` for its button. False once the box is closed.
 async fn hear(lines: &mut Take<BufReader<OwnedReadHalf>>, line: &mut Vec<u8>, wishes: &Wishes) -> bool {
-    lines.set_limit(MAX_LINE as u64);
+    // An answer to the tray can interrupt this, and `line` then keeps what came so far.
+    lines.set_limit((MAX_LINE - line.len()) as u64);
     if !lines.read_until(b'\n', line).await.is_ok_and(|n| n > 0) || line.last() != Some(&b'\n') {
         return false;
     }
@@ -841,10 +842,18 @@ mod tests {
         ended(open(tray.clone()).0.next_line().await.unwrap(), "unavailable");
         desktop.say(r#"{"locked": false}"#);
 
-        // The tray closes the box, and a parent lets the child in from a phone.
+        // The tray's box closes, and a parent lets the child in from a phone.
         tokio::time::sleep(PAUSE + Duration::from_millis(200)).await;
-        let (mut lines, writer) = open(tray.clone());
+        let (mut lines, mut writer) = open(tray.clone());
         ended(lines.next_line().await.unwrap(), "reading");
+        // A line that never ends closes it too, also when it comes in parts.
+        writer.write_all(&[b'1'; 20]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tap(&desktop, "event0", &[2]);
+        ended(lines.next_line().await.unwrap(), "reading");
+        writer.write_all(&[b'1'; 20]).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await;
+        assert_eq!(closed.expect("the box is still open").unwrap(), None);
         drop((lines, writer));
         tokio::time::sleep(PAUSE + Duration::from_millis(500)).await;
         state.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: None });
