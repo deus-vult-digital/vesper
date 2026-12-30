@@ -53,7 +53,7 @@ Item {
   property bool accountChecked: false
   property var heldWatchLines: []
   // vesperd ends a blocked child's session if no report comes for two minutes, so report while the lock is on screen.
-  property bool lockScreenShowing: false
+  property string lockReport: ""
   property var setupState: Model.defaultSetupState()
   property bool actionBusy: false
   property bool setupBusy: false
@@ -256,21 +256,26 @@ Item {
     summonOverlay({ mode: "lock", reason: s.lockReason, message: Model.lockMessage(s), graceSecs: 0, enforced: true, onlyIfClosed: true })
   }
 
-  // The overlay tells the tray when its lock screen is really on display, for a blocked child only.
-  function setLockScreenShowing(showing) {
-    var on = showing === true && !Model.isParentView(root.familyState)
-    if (on === root.lockScreenShowing) return
-    root.lockScreenShowing = on
-    if (on) { reportLockScreen(); lockReportTimer.restart() }
+  // The overlay says "shown" while its lock screen is really on display, else what is missing. For a blocked child only.
+  function setLockReport(report) {
+    if (Model.isParentView(root.familyState)) report = ""
+    if (report === root.lockReport) return
+    root.lockReport = report
+    if (report) { lockReportedAt = Date.now(); reportLockScreen(); lockReportTimer.restart() }
     else lockReportTimer.stop()
   }
 
   // Goes only to this computer's vesperd. An older vesperctl rejects it, which is harmless: vesperd never marked the child.
+  // After a sleep the clock has jumped ahead, and the overlay checks the lock screen again before it counts.
+  property double lockReportedAt: 0
   function reportLockScreen() {
-    // Stop a report that hangs, or that was sent before the lock screen was back, so this one gets through.
+    const woke = Date.now() - lockReportedAt > 25000
+    lockReportedAt = Date.now()
+    if (woke) return
+    // "shown" stops a report that hangs, or that was sent before the lock screen was back. A reason waits for it.
     lockReportAgain = lockReportProc.running
-    if (lockReportAgain) { lockReportProc.signal(9); return }
-    lockReportProc.command = ctlArgs(["lock-screen", "shown"])
+    if (lockReportAgain) { if (lockReport === "shown") lockReportProc.signal(9); return }
+    lockReportProc.command = ctlArgs(["lock-screen"].concat(lockReport === "shown" ? "shown" : ["waiting", lockReport]))
     lockReportProc.running = true
   }
 
@@ -764,7 +769,7 @@ Item {
   Process {
     id: lockReportProc
     objectName: "lockReportProc"
-    onExited: if (root.lockReportAgain && root.lockScreenShowing) root.reportLockScreen()
+    onExited: if (root.lockReportAgain && root.lockReport) root.reportLockScreen()
   }
 
   Process {

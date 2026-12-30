@@ -6,10 +6,15 @@ All notable changes to **Vesper** are documented in this file.
 
 Update your Hub first, then your children's computers. **Lock** arrives at once only when both have this version.
 
+### Added
+- **Activity says why a lock screen could not be confirmed (Omarchy)** when a child is logged out for it.
+
 ### Fixed
 - **Lock, Dinner, Pause All, extra time and rule changes reach a connected computer within seconds.** Before, they could take 30 seconds. Your child still gets 15 seconds' warning before the screen locks.
 - **The parent page says Locked only once the computer has confirmed it.** Until then it says **Locking…**. If the computer is off or offline, the page says that it locks when it connects. Before, the page said **Locked** as soon as you clicked.
 - **A child's computer that loses its connection shows as offline sooner:** usually within 40 seconds, or about 10 seconds after you click **Lock**. Before, it took two minutes or more.
+- **The lock screen covers and checks every monitor (Omarchy)**, and stays in front of notifications, menus and panels there too. Before, it did that only on computers with one screen.
+- **Programs stay away from the keyboard and mouse while the lock screen is up (Omarchy)**, also on a monitor that is plugged in meanwhile. After the unlock, the program that had the keyboard gets it back. A fullscreen program leaves fullscreen when a monitor is plugged in during a lock.
 
 ## [1.0.1] — 2026-12-31
 

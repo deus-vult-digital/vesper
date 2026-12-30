@@ -21,6 +21,9 @@ Item {
     property var moduleWidgets: function(id) { return [] }
   }
 
+  FocusScope { id: formWindow; anchors.fill: parent }
+  FocusScope { id: coverWindow; anchors.fill: parent }
+
   TestCase {
     name: "VesperQmlComponents"
     when: windowShown
@@ -952,7 +955,7 @@ Item {
       // This is a child's computer.
       svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, isAdmin: false, callerIsChild: true, allowed: false, username: "alex", lockReason: "daily_limit_reached" })
       svc.childHere = true; svc.accountChecked = true
-      compare(svc.lockScreenShowing, false, "nothing is reported before the lock is drawn")
+      compare(svc.lockReport, "", "nothing is reported before the lock is drawn")
 
       // Summoned but not yet drawn: no report until the compositor reveals it.
       var win = findChild(overlay, "overlayWindow")
@@ -961,14 +964,14 @@ Item {
       svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "daily_limit_reached", grace_secs: 15, message: "Time is up" }))
       compare(overlay.opened, true)
       compare(overlay.lockOnScreen, false, "nothing is reported before the lock is drawn")
-      compare(svc.lockScreenShowing, false)
+      compare(svc.lockReport, "")
 
       // Once drawn: report at once, then every 15 s.
       win.contentRevealed = true
       compare(overlay.lockOnScreen, false)
       prove(overlay, ["one"])
       compare(overlay.lockOnScreen, true)
-      compare(svc.lockScreenShowing, true)
+      compare(svc.lockReport, "shown")
       compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
       compare(timer.running, true)
       compare(timer.interval, 15000)
@@ -978,10 +981,18 @@ Item {
       timer.triggered()
       compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
 
+      // The first tick after a sleep comes before the overlay has checked the lock screen again.
+      report.running = false
+      svc.lockReportedAt -= 30000
+      timer.triggered()
+      compare(report.running, false)
+      timer.triggered()
+      compare(report.running, true)
+
       // An older vesperctl rejecting the command does not stop later reports.
       report.running = false
       report.exited(2, 0)
-      compare(svc.lockScreenShowing, true)
+      compare(svc.lockReport, "shown")
       compare(timer.running, true)
 
       // A report that hangs is stopped, and the one it held up goes out at once.
@@ -993,23 +1004,69 @@ Item {
       report.exited(0, 1)
       compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
 
+      // While it can't be confirmed, the reason goes out instead, once a check has failed.
+      const checks = findChild(overlay, "proveTimer"), waiting = ["--local", "--json", "lock-screen", "waiting"]
+      const failCheck = function() { if (overlay.helping) checks.triggered(); report.running = false; checks.triggered() }
+      report.running = false
+      overlay.deskSeen(desk({ active: false }))
+      compare(asked(report), waiting.concat("away"))
+      overlay.deskSeen(desk())
+      compare(svc.lockReport, "", "the check has only begun")
+      failCheck()
+      compare(asked(report), waiting.concat("not-drawn"))
+      draw(overlay, ["one"])
+      failCheck()
+      compare(asked(report), waiting.concat("no-keyboard"))
+      draw(overlay, ["one"])
+      checks.triggered()
+      overlay.keyboardChanged(true)
+      failCheck()
+      compare(asked(report), waiting.concat("no-pointer"))
+
+      // A reason never holds up "shown", and waits until one has gone out.
+      prove(overlay, ["one"])
+      compare(report.lastSignal, 9)
+      report.running = false
+      report.exited(0, 1)
+      compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
+      report.lastSignal = 0
+      overlay.deskSeen(desk({ inputs: ["m2", "k"] }))
+      compare(svc.lockReport, "", "the old reason is over")
+      draw(overlay, ["one"])
+      checks.triggered()
+      overlay.keyboardChanged(true)
+      checks.triggered()
+      compare([report.lastSignal, report.command[report.command.length - 1]], [0, "shown"])
+      report.running = false
+      report.exited(0, 0)
+      compare(asked(report), waiting.concat("no-pointer"), "the same one again")
+      report.running = false
+      findChild(overlay, "deskTimer").triggered()
+      compare(asked(report), waiting.concat("no-answer"))
+      report.running = false
+      overlay.deskSeen(desk({ inputs: ["m2", "k"] }))
+      prove(overlay, ["one"])
+      report.running = false
+      report.exited(0, 1)
+      compare(asked(report), ["--local", "--json", "lock-screen", "shown"])
+
       // When the child may continue, the lock closes and reports stop.
       svc.familyState = Object.assign({}, svc.familyState, { allowed: true })
       svc.hideOverlay()
       compare(overlay.lockOnScreen, false)
-      compare(svc.lockScreenShowing, false)
+      compare(svc.lockReport, "")
       compare(timer.running, false)
       overlay.destroy()
       svc.destroy()
     }
 
     function desk(changes) {
-      return Object.assign({ active: true, layout: ["one"], monitors: ["one"], real: 1, inputs: ["m", "k"], mice: true, keyboards: true }, changes)
+      return Object.assign({ active: true, layout: ["one"], monitors: ["one"], inputs: ["m", "k"], mice: true, keyboards: true }, changes)
     }
 
     // The same as the watch writes it, on a computer with one monitor.
     function deskLine(inputs) {
-      return ["yes", "one", JSON.stringify([{ name: "one", dpmsStatus: true }]), JSON.stringify({ mice: [{ address: inputs[0] }], keyboards: [{ address: inputs[1] }] })].join("\t\t\t")
+      return ["yes", JSON.stringify([{ name: "one", dpmsStatus: true }]), JSON.stringify({ mice: [{ address: inputs[0] }], keyboards: [{ address: inputs[1] }] })].join("\t\t\t")
     }
 
     function draw(overlay, monitors) { monitors.forEach(function(name) { overlay.lockDrawn(name); overlay.lockDrawn(name) }) }
@@ -1079,7 +1136,6 @@ Item {
     function test_the_lock_screen_counts_only_with_everything_in_place_data() {
       return [
         { tag: "all", ok: true },
-        { tag: "no real monitor", desk: { real: 0 }, pointer: false, ok: false },
         { tag: "one monitor not drawn", drawn: ["one"], ok: false },
         { tag: "that monitor is off", drawn: ["one"], desk: { monitors: ["one"] }, ok: true },
         { tag: "no keyboard focus", keyboard: false, ok: false },
@@ -1115,7 +1171,7 @@ Item {
       var watch = findChild(overlay, "deskWatch").stdout, timer = findChild(overlay, "deskTimer")
       var uptime = overlay.watchRanAt
       var read = function(seconds, rest) { uptime += seconds; watch.read(uptime.toFixed(2) + " " + rest) }
-      var answer = deskLine(["m", "k"]), none = "yes\t\t\tone\t\t\t"
+      var answer = deskLine(["m", "k"]), none = "yes\t\t\t"
       read(2, answer)
       compare(overlay.lockOnScreen, true)
       for (const turns of [14, 5]) {
@@ -1151,21 +1207,128 @@ Item {
       overlay.destroy()
     }
 
-    function test_two_real_monitors_are_reported_as_before() {
+    function test_the_lock_screen_is_checked_again_when_a_monitor_leaves() {
+      var two = { layout: ["one", "two"], monitors: ["one", "two"] }
       var overlay = lockedOverlay(["one"])
-      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2, inputs: ["m2", "k2"] }))
-      compare(overlay.lockOnScreen, true, "a second monitor")
-      compare(overlay.helping, false)
-      overlay.deskSeen(desk({ active: false, monitors: ["one", "two"], real: 2 }))
-      compare(overlay.lockOnScreen, false, "on another console")
-      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
-      compare(overlay.lockOnScreen, true, "back")
-      // Down to one: nothing until everything is in place again.
+      overlay.deskSeen(desk(two))
+      compare(overlay.lockOnScreen, false, "plugged in")
+      prove(overlay, ["one", "two"])
+      overlay.deskSeen(desk(Object.assign({}, two, { monitors: ["one"] })))
+      compare(overlay.lockOnScreen, true, "only asleep")
       overlay.deskSeen(desk())
-      compare(overlay.lockOnScreen, false)
+      compare(overlay.lockOnScreen, false, "it may have had the keyboard")
       prove(overlay, ["one"])
+      overlay.deskSeen(desk({ layout: [], monitors: [] }))
+      compare(overlay.lockOnScreen, true, "nothing left to check")
+      overlay.destroy()
+    }
+
+    // The form's monitor sleeps while the other is on. That one shows a solid cover, so the reports may go on.
+    function test_a_lit_monitor_is_checked_while_the_forms_sleeps() {
+      var overlay = lockedOverlay(["one", "two"]), timer = findChild(overlay, "proveTimer")
+      var pin = itemsWhere(overlay, item => item.password === true)[0]
+      var both = { layout: ["one", "two"], monitors: ["one", "two"] }, lit = Object.assign({}, both, { monitors: ["two"] })
+      var form = findChild(overlay, "overlayWindow")
+      overlay.showPinForm = true
+      overlay.deskSeen(desk(Object.assign({}, both, { active: false })))
+      overlay.deskSeen(desk(lit))
+      // The sleeping monitor draws nothing, so the helper closes by itself.
+      timer.triggered()
+      overlay.keyboardChanged(true)
+      overlay.pointerEntered()
+      overlay.lockDrawn("two")
+      compare(overlay.lockOnScreen, false, "the desktop may still be on the lit monitor")
+      overlay.lockDrawn("two")
+      compare(overlay.lockOnScreen, true)
+      for (const missing of ["keyboard", "pointer"]) {
+        overlay.prove()
+        timer.triggered()
+        draw(overlay, ["two"])
+        if (missing !== "keyboard") overlay.keyboardChanged(true)
+        if (missing !== "pointer") overlay.pointerEntered()
+        compare(overlay.lockOnScreen, false, "no " + missing)
+        overlay.keyboardChanged(true)
+        overlay.pointerEntered()
+        compare(overlay.lockOnScreen, true)
+      }
+
+      // It wakes: everything is checked again, and the form is as it was.
+      overlay.deskSeen(desk(both))
+      compare([overlay.lockOnScreen, overlay.helping], [false, true])
+      compare([form.screen.name, form.shown, overlay.showPinForm, pin.visible], ["one", true, true, true])
+      prove(overlay, ["one", "two"])
       compare(overlay.lockOnScreen, true)
       overlay.destroy()
+    }
+
+    // Typing in the PIN form. The test's window stands in for the lock's.
+    function pinForm(monitors) {
+      var overlay = lockedOverlay(monitors)
+      var field = itemsWhere(overlay, item => item.password === true)[0]
+      overlay.showPinForm = true
+      field.forceActiveFocus()
+      keyClick("1")
+      compare(field.text, "1")
+      return { overlay: overlay, field: field }
+    }
+
+    function test_the_pin_field_keeps_its_focus_when_the_desktop_leaves_the_screen() {
+      var form = pinForm(["one"])
+      var win = harness.Window.window
+      win.visible = false
+      tryCompare(harness.Window, "active", false)
+      keyClick("2")
+      compare(form.field.text, "12")
+      win.visible = true
+      tryCompare(harness.Window, "active", true)
+      form.overlay.destroy()
+    }
+
+    function test_typing_in_another_lock_window_reaches_the_pin_field_data() { return [{ tag: "cover" }, { tag: "helper" }] }
+
+    function test_typing_in_another_lock_window_reaches_the_pin_field(data) {
+      var form = pinForm(["one", "two"])
+      var windows = Array.from(form.overlay.resources).find(item => item.count === 2 && item.objectAt(0).objectName === data.tag)
+      // Each window remembers its own focus, as these do.
+      form.overlay.parent = formWindow
+      windows.objectAt(1).parent = coverWindow
+      form.field.forceActiveFocus()
+      windows.objectAt(1).children[0].forceActiveFocus()
+      compare(form.field.activeFocus, false)
+      keyClick("2")
+      compare(form.field.text, "12")
+
+      // vesperd reads a child's PIN itself, but once it stopped waiting, Enter opens the box again from here too.
+      var opened = 0
+      form.overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
+        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true, readsPin: true }),
+        openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function() { fail("nobody typed this") }
+      } }) })
+      keyClick(Qt.Key_Return)
+      compare(opened, 1, "the box is open already")
+      form.overlay.pinWaits = true
+      keyClick(Qt.Key_Return)
+      compare([opened, form.overlay.pinWaits], [2, false])
+      for (const key of [Qt.Key_3, Qt.Key_A, Qt.Key_Shift]) {
+        form.overlay.pinWaits = true
+        keyClick(key)
+        compare([opened, form.overlay.pinWaits], [3, false])
+        opened = 2
+      }
+
+      // While Qt moves its focus from one of these windows to the next, no item gets the keys.
+      form.overlay.pinWaits = true
+      coverWindow.focus = false
+      compare(harness.Window.activeFocusItem, harness.Window.contentItem)
+      keyClick(Qt.Key_Enter, Qt.KeypadModifier)
+      compare([opened, form.overlay.pinWaits], [3, false])
+
+      // A button keeps its own Enter.
+      form.overlay.pinWaits = true
+      itemsWhere(form.overlay, item => item.focusable === true && item.visible).pop().forceActiveFocus()
+      keyClick(Qt.Key_Return)
+      compare([opened, form.overlay.pinWaits], [3, true])
+      form.overlay.destroy()
     }
 
     function test_a_desktop_without_input_devices_is_still_coming_back() {
@@ -1189,7 +1352,7 @@ Item {
       var overlay = lockedOverlay(["one"])
       var watch = findChild(overlay, "deskWatch"), timer = findChild(overlay, "deskTimer")
       compare([watch.running, timer.running], [true, true])
-      watch.stdout.read("1002.5 yes\t\t\tone\t\t\thyprctl: no answer")
+      watch.stdout.read("1002.5 yes\t\t\thyprctl: no answer")
       compare(overlay.lockOnScreen, true, "one failed call")
       timer.triggered()
       compare(overlay.lockOnScreen, false)
@@ -1231,6 +1394,30 @@ Item {
       overlay.destroy()
     }
 
+    // The new monitor shows a program, and Hyprland gives that the keyboard. The watch asks Hyprland only once a second,
+    // so the cover doesn't wait for its answer.
+    function test_a_monitor_plugged_in_during_a_lock_is_covered_at_once() {
+      var overlay = lockedOverlay(["one"])
+      Quickshell.screens = [{ name: "one" }, { name: "two" }]
+      var covers = Array.from(overlay.resources).find(item => item.count === 2 && item.objectAt(0).objectName === "cover")
+      var cover = covers.objectAt(1)
+      compare([cover.shown, cover.shownKeyboardFocus], [true, WlrKeyboardFocus.Exclusive], "before the watch knows")
+      overlay.deskSeen(desk({ layout: ["one", "two"], monitors: ["one", "two"], real: 2 }))
+      compare([cover.shown, cover.shownKeyboardFocus], [true, WlrKeyboardFocus.Exclusive], "and after")
+      // Nothing is reported until the new monitor shows the lock too.
+      compare(overlay.lockOnScreen, false)
+      overlay.helperDrawn("one"); overlay.helperDrawn("one")
+      draw(overlay, ["one"])
+      overlay.keyboardChanged(true)
+      overlay.pointerEntered()
+      compare(overlay.lockOnScreen, false)
+      draw(overlay, ["two"])
+      overlay.keyboardChanged(true)
+      overlay.pointerEntered()
+      compare(overlay.lockOnScreen, true)
+      overlay.destroy()
+    }
+
     function test_covers_wait_until_the_monitors_are_known() {
       Quickshell.screens = [{ name: "one" }, { name: "two" }]
       var overlay = create("Overlay.qml")
@@ -1241,48 +1428,77 @@ Item {
       compare(covers.objectAt(1).shown, false)
       findChild(overlay, "answerTimer").triggered()
       compare(covers.objectAt(1).shown, true, "no answer")
-      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
-      compare(covers.objectAt(1).shown, false, "several real monitors")
+      overlay.answerLate = false
+      compare(covers.objectAt(1).shown, false)
+      overlay.deskSeen(desk({ monitors: ["one", "two"] }))
+      compare(covers.objectAt(1).shown, true)
       overlay.destroy()
     }
 
     function test_the_lock_screen_takes_the_keyboard_back() {
       var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
-      var busy = findChild(overlay, "keyboardBusy")
+      var busy = findChild(overlay, "keyboardBusy"), pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
       var claim = () => screen.shownKeyboardFocus, now = desk()
       // Real frames would come in between. These stand for a frame begun before the step and one begun after it.
       var draw = function(expected) { overlay.askFrames = 0; overlay.askDrawn(); compare(claim(), expected, "too early"); overlay.askDrawn() }
-      overlay.typedHere = true
+      overlay.keyboardChanged(true)
       overlay.deskSeen(now)
       prove(overlay, ["one"])
       overlay.askFrames = 2
+      overlay.showPinForm = true
+      pin.text = "48"
       compare([timer.running, claim(), busy.visible], [false, WlrKeyboardFocus.Exclusive, false])
 
       // Another window took it. Hyprland gives it to the form when that drops its claim and makes it anew.
-      overlay.typedHere = false
+      overlay.keyboardChanged(false)
       for (var i = 0; i < 2; i++) {
-        compare([timer.running, busy.visible], [true, true])
+        compare([timer.running, timer.interval, busy.visible], [true, 200, true])
         timer.triggered()
         // Only while frames are drawn: otherwise Hyprland would hear of the dropped claim, and not of the new one.
         draw(WlrKeyboardFocus.Exclusive)
-        compare(claim(), WlrKeyboardFocus.OnDemand)
+        compare([claim(), pin.text], [WlrKeyboardFocus.OnDemand, ""])
         draw(WlrKeyboardFocus.OnDemand)
         compare(claim(), WlrKeyboardFocus.Exclusive, "until it is back")
       }
-      overlay.typedHere = true
+      overlay.keyboardChanged(true)
       compare([timer.running, busy.visible], [false, false])
+
+      // On a slow computer it comes back when the next try is already under way. That would give it away again.
+      overlay.keyboardChanged(false)
+      timer.triggered()
+      overlay.keyboardChanged(true)
+      draw(WlrKeyboardFocus.Exclusive)
+      compare(claim(), WlrKeyboardFocus.Exclusive)
+
+      // vesperd reads a child's PIN by itself, whichever window has the keyboard.
+      overlay.keyboardChanged(false)
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true, readsPin: true }), openPinBox: () => {}, closePinBox: () => {}, pinBoxDigits: 2 } }) })
+      compare([timer.running, busy.visible], [true, false])
+      overlay.keyboardChanged(true)
 
       // The rule that keeps the lock in front is new, as after a reload: Hyprland must sort the windows again.
       overlay.deskSeen(Object.assign({}, now, { ruleIsNew: true }))
+      overlay.keyboardChanged(true)
       draw(WlrKeyboardFocus.Exclusive)
-      compare([overlay.helping, timer.running, claim()], [false, true, WlrKeyboardFocus.OnDemand])
+      compare([overlay.helping, claim()], [false, WlrKeyboardFocus.OnDemand])
+      draw(WlrKeyboardFocus.OnDemand)
+      timer.triggered()
+      compare([timer.running, claim()], [false, WlrKeyboardFocus.Exclusive])
+      overlay.askFrames = 2
+
+      // A claim that is dropped when the frames stop is made anew all the same.
+      overlay.keyboardChanged(false)
+      timer.triggered()
+      draw(WlrKeyboardFocus.Exclusive)
+      compare([timer.running, claim()], [true, WlrKeyboardFocus.OnDemand])
       timer.triggered()
       compare(claim(), WlrKeyboardFocus.Exclusive, "never dropped for long, even without frames")
+      overlay.keyboardChanged(true)
       overlay.askFrames = 2
       compare(timer.running, false)
 
       // Omarchy's own lock and another console have the keyboard rightly.
-      overlay.typedHere = false
+      overlay.keyboardChanged(false)
       for (const away of [{ locked: true }, { active: false }]) {
         overlay.deskSeen(Object.assign({}, now, away))
         compare(timer.running, false)
@@ -1291,128 +1507,21 @@ Item {
     }
 
     function test_a_new_rule_for_the_lock_keeps_the_pin_that_is_being_typed() {
-      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow")
-      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      var overlay = lockedOverlay(["one"]), pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
       var isNew = desk({ ruleIsNew: true })
-      overlay.typedHere = true
+      overlay.showPinForm = true
       pin.text = "48"
       overlay.deskSeen(isNew)
-      compare([overlay.helping, overlay.lockOnScreen, pin.text], [false, true, "48"])
+      compare([overlay.helping, overlay.wanted, overlay.lockOnScreen, pin.text], [false, true, true, "48"])
 
       // A lock that isn't proven yet needs the helper, which sorts the windows too. A claim made anew while it is open
       // would give the form the keyboard before that counts.
-      overlay.askFrames = 2
       overlay.wanted = false
       overlay.prove()
       overlay.deskSeen(isNew)
-      overlay.askDrawn(); overlay.askDrawn()
-      compare([overlay.helping, overlay.wanted, screen.shownKeyboardFocus], [true, false, WlrKeyboardFocus.Exclusive])
+      compare([overlay.helping, overlay.wanted], [true, false])
       prove(overlay, ["one"])
       compare(overlay.lockOnScreen, true)
-      overlay.destroy()
-    }
-
-    // On several monitors the lock works as it did before it had a rule and took the keyboard back: a dropped claim
-    // would give the keyboard to a window on a monitor without a cover.
-    function test_several_monitors_have_no_rule_and_the_claim_stays() {
-      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
-      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0], busy = findChild(overlay, "keyboardBusy")
-      var several = changes => desk(Object.assign({ monitors: ["one", "two"], real: 2 }, changes))
-      var unchanged = function(why) {
-        overlay.askDrawn(); overlay.askDrawn()
-        compare([timer.running, overlay.asking, overlay.helping, screen.shownKeyboardFocus, busy.visible], [false, false, false, WlrKeyboardFocus.Exclusive, false], why)
-      }
-      overlay.showPinForm = true
-      overlay.typedHere = true
-      overlay.deskSeen(several())
-      pin.text = "48"
-      overlay.typedHere = false
-      unchanged("another window took the keyboard")
-      overlay.deskSeen(several({ ruleIsNew: true }))
-      unchanged("a late answer about the rule")
-      overlay.deskSeen(several({ active: false }))
-      unchanged("another console")
-      overlay.deskSeen(several())
-      unchanged("back")
-      compare([overlay.lockOnScreen, pin.text], [true, "48"])
-
-      // Hyprland itself decides about the rule, in the same answer: off with several real monitors, before anything sets it.
-      var rule = overlay.frontRule, off = rule.indexOf("if real > 1 then"), otherwise = rule.indexOf(" elseif ", off)
-      verify(off > 0 && otherwise > off && rule.indexOf("hl.layer_rule") > otherwise)
-      verify(/vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(rule.slice(off, otherwise)))
-      verify(findChild(overlay, "deskWatch").command[2].includes("repl " + rule + "'"))
-      overlay.destroy()
-    }
-
-    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs_data() {
-      return [{ tag: "claim about to be dropped", frames: 0 }, { tag: "claim dropped", frames: 2 }, { tag: "helper open", helper: true }]
-    }
-    function test_a_second_monitor_during_a_lock_ends_what_one_monitor_needs(data) {
-      var overlay = lockedOverlay(["one"]), screen = findChild(overlay, "overlayWindow"), timer = findChild(overlay, "askTimer")
-      if (data.helper) overlay.prove()
-      else {
-        overlay.typedHere = true
-        overlay.typedHere = false
-        timer.triggered()
-        overlay.askFrames = 0
-        for (var i = 0; i < data.frames; i++) overlay.askDrawn()
-      }
-      compare([overlay.helping, overlay.wanted, overlay.asking], [!!data.helper, !data.helper && !data.frames, !!data.frames])
-      overlay.deskSeen(desk({ monitors: ["one", "two"], real: 2 }))
-      compare([overlay.helping, overlay.wanted, overlay.asking, timer.running, screen.shownKeyboardFocus], [false, false, false, false, WlrKeyboardFocus.Exclusive])
-      overlay.askDrawn(); overlay.askDrawn()
-      compare([overlay.asking, overlay.lockOnScreen], [false, true])
-
-      // Unplugged: the rule is new again, and the helper sorts the windows and proves the lock.
-      overlay.deskSeen(desk({ ruleIsNew: true }))
-      compare([overlay.helping, overlay.wanted, overlay.lockOnScreen], [true, false, false])
-      prove(overlay, ["one"])
-      overlay.typedHere = false
-      compare([overlay.lockOnScreen, timer.running], [true, true])
-      overlay.destroy()
-    }
-
-    function test_the_pin_starts_over_only_on_one_monitor_data() {
-      return [{ tag: "one", screens: ["one"], real: 1, left: "" }, { tag: "one, not known yet", screens: ["one"], left: "" },
-        { tag: "several", screens: ["one", "two"], real: 2, left: "48" }, { tag: "several, not known yet", screens: ["one", "two"], left: "48" }]
-    }
-    function test_the_pin_starts_over_only_on_one_monitor(data) {
-      var overlay = lockedOverlay(["one"])
-      Quickshell.screens = data.screens.map(name => ({ name: name }))
-      overlay.desk = data.real ? desk({ real: data.real }) : null
-      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
-      overlay.typedHere = true
-      pin.text = "48"
-      overlay.typedHere = false
-      compare(pin.text, data.left)
-      overlay.destroy()
-    }
-
-    // The form can lose the keyboard while vesperd reads the PIN. The digits are still there, and nothing asks to wait.
-    function test_the_pin_box_doesnt_need_the_keyboard_while_vesperd_reads() {
-      var overlay = lockedOverlay(["one"]), told = [], opened = 0
-      overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
-        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true, readsPin: true }),
-        pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function(wish) { told.push(wish) }
-      } }) })
-      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
-      overlay.showPinForm = true
-      compare([opened, pin.readOnly, pin.text.length], [1, true, 2])
-      overlay.typedHere = true
-      overlay.typedHere = false
-      compare([pin.text.length, findChild(overlay, "keyboardBusy").visible, findChild(overlay, "askTimer").running], [2, false, true])
-      keyClick("7")
-      compare(pin.text.length, 2)
-
-      // Once it stopped waiting, Enter opens the box again, even while Qt moves its focus and no item gets the keys.
-      overlay.pinWaits = true
-      var lockWindow = createTemporaryQmlObject("import QtQuick; FocusScope {}", harness)
-      overlay.parent = lockWindow
-      pin.forceActiveFocus()
-      lockWindow.focus = false
-      compare(harness.Window.activeFocusItem, harness.Window.contentItem)
-      keyClick(Qt.Key_Return)
-      compare([opened, overlay.pinWaits, told], [2, false, []])
       overlay.destroy()
     }
 
@@ -1461,6 +1570,34 @@ Item {
       compare([note.text, proc.running, overlay.pinWaits], ["4", false, true])
       overlay.destroy()
       svc.destroy()
+    }
+
+    // The form can lose the keyboard while vesperd reads the PIN. The digits are still there, and nothing asks to wait.
+    function test_the_pin_box_doesnt_need_the_keyboard_while_vesperd_reads() {
+      var overlay = lockedOverlay(["one"]), told = [], opened = 0
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": {
+        familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false, callerIsChild: true, readsPin: true }),
+        pinBox: "reading", pinBoxDigits: 2, openPinBox: function() { opened += 1 }, closePinBox: function() {}, tellPinBox: function(wish) { told.push(wish) }
+      } }) })
+      var pin = itemsWhere(overlay, item => item.placeholderText === "pin.placeholder")[0]
+      overlay.showPinForm = true
+      compare([opened, pin.readOnly, pin.text.length], [1, true, 2])
+      overlay.typedHere = true
+      overlay.typedHere = false
+      compare([pin.text.length, findChild(overlay, "keyboardBusy").visible, findChild(overlay, "askTimer").running], [2, false, true])
+      keyClick("7")
+      compare(pin.text.length, 2)
+
+      // Once it stopped waiting, Enter opens the box again, even while Qt moves its focus and no item gets the keys.
+      overlay.pinWaits = true
+      var lockWindow = createTemporaryQmlObject("import QtQuick; FocusScope {}", harness)
+      overlay.parent = lockWindow
+      pin.forceActiveFocus()
+      lockWindow.focus = false
+      compare(harness.Window.activeFocusItem, harness.Window.contentItem)
+      keyClick(Qt.Key_Return)
+      compare([opened, overlay.pinWaits, told], [2, false, []])
+      overlay.destroy()
     }
 
     // The desktop gets no keys while vesperd reads them. The tray keeps it awake and lights a dark screen.
@@ -1549,16 +1686,108 @@ Item {
       overlay.destroy()
     }
 
-    function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
+    // Hyprland gives a program that had the keyboard last both that and the pointer, whatever the lock claims, unless a
+    // rule says no program may have them.
+    function test_no_program_gets_the_keyboard_or_the_mouse_during_a_lock_and_one_gets_them_back_after_it() {
+      var overlay = lockedOverlay(["one"]), drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
+      var family = allowed => ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: allowed }) } }) })
+      var leaving = findChild(overlay, "leavingWindow"), timer = findChild(overlay, "leavingTimer")
+      var rule = findChild(overlay, "deskWatch").command[2].match(/hl\.window_rule\(\{[^}]*match = \{ class = "([^"]*)" \}[^}]*no_focus = true \}\) (\w+):set_enabled\(true\)/)
+      verify(rule)
+      for (const program of ["foot", "org.gnome.Nautilus", ""]) verify(new RegExp("^(" + rule[1] + ")$").test(program), program)
+      verify(drop.command.join(" ").includes(rule[2] + ":set_enabled(false)"))
+      // Hyprland ignores the rule for a fullscreen program.
+      verify(new RegExp('hl\\.on\\("monitor\\.added", function\\(\\) if ' + rule[2] + ' and ' + rule[2] + ':is_enabled\\(\\) then for .*hl\\.get_windows\\(\\).*fullscreen_state\\(\\{ internal = 0,').test(findChild(overlay, "deskWatch").command[2]))
+
+      // Hyprland looks for a program to give the keyboard to when a window like the lock closes, and by then the rule
+      // must be off. So one more window opens and closes, whatever hyprctl does.
+      compare([leaving.shown, timer.running], [false, false])
+      overlay.shell = family(true)
+      compare([overlay.opened && overlay.held, leaving.shown, leaving.shownKeyboardFocus], [false, true, WlrKeyboardFocus.Exclusive])
+      verify(timer.running && timer.interval <= 10000)
+      timer.triggered()
+      compare([leaving.shown, timer.running], [false, false], "even if it is never drawn")
+      again.triggered()
+      compare(leaving.shown, false, "once is enough, someone may be typing")
+      // A new lock at that moment keeps the keyboard.
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      overlay.shell = family(true)
+      compare(leaving.shown, true)
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      compare(leaving.shown, false)
+      overlay.destroy()
+    }
+
+    // The rules can be switched off during a lock: by the last window of one that has just ended, or by a program.
+    function test_the_watch_turns_the_rules_on_again_during_a_lock() {
       var overlay = lockedOverlay(["one"])
-      Quickshell.detached = []
+      var lua = findChild(overlay, "deskWatch").command[2].match(/repl if (.*?) then /)[1]
+      var condition = lua.replace(/~=/g, "!==").replace(/\bnot\b/g, "!").replace(/\band\b/g, "&&").replace(/\bor\b/g, "||").replace(/:is_enabled\(\)/g, ".on")
+      var sets = new Function("vesper_over", "vesper_front", "vesper_away", "return !!(" + condition + ")")
+      var on = { on: true }, off = { on: false }, now = overlay.lockNumber
+      compare(sets(undefined, undefined, undefined), true, "the first time, or after a reload")
+      compare(sets(undefined, on, on), false, "nothing to do")
+      compare(sets(undefined, on, off), true, "programs could get the keyboard")
+      compare(sets(undefined, off, on), true, "the lock could be behind")
+      compare(sets(undefined, on, undefined), true, "an older Vesper set only the front rule")
+      compare(sets(now - 1, on, off), true, "the last lock is over, this one isn't")
+      compare([sets(now, on, off), sets(now, off, off)], [false, false], "this one is over")
+      overlay.destroy()
+    }
+
+    // A shell that ended during a lock, and doesn't open it again, must not leave the programs without a keyboard.
+    function test_a_shell_that_starts_without_a_lock_removes_the_rules_of_the_last_one() {
+      var overlay = create("Overlay.qml")
+      compare(findChild(overlay, "dropRule").running, true)
+      overlay.destroy()
+    }
+
+    function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
+      var overlay = lockedOverlay(["one"]), drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
+      var family = allowed => ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: allowed }) } }) })
+      var asked = function(exitCode) {
+        var was = drop.running
+        drop.running = false
+        if (was) drop.exited(exitCode, 0)
+        return was
+      }
       var watch = findChild(overlay, "deskWatch").command[2]
-      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
-      compare(Quickshell.detached.length, 1)
-      verify(/hyprctl eval .*vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(Quickshell.detached[0]))
+      compare([drop.running, again.running], [false, false])
+      overlay.shell = family(true)
+      verify(/hyprctl eval .*vesper_front:set_enabled\(false\).*vesper_helper:set_enabled\(false\)/.test(drop.command.join(" ")))
       // The watch may still be asking Hyprland then, and must not set the rule again.
-      var over = Quickshell.detached[0].match(/vesper_over = (\d+)/)
+      var over = drop.command.join(" ").match(/vesper_over = (\d+)/)
       verify(over && Number(over[1]) > 0 && watch.includes("if vesper_over ~= " + over[1] + " and "))
+      // After a reload Hyprland has forgotten the number, and the watch's last answer sets the rule once more.
+      verify(asked(0) && again.running && again.interval > 15000)
+      again.triggered()
+      verify(asked(0) && !again.running)
+
+      // Hyprland doesn't answer: it is asked again until it does, but not forever.
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      overlay.shell = family(true)
+      verify(asked(6))
+      again.triggered()
+      verify(asked(6) && again.running)
+      again.triggered()
+      verify(asked(0) && !again.running)
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      overlay.shell = family(true)
+      asked(6)
+      for (var i = 0; i < 50 && again.running; i++) { again.triggered(); asked(6) }
+      verify(i > 3 && i < 50)
+
+      // The next lock keeps its rule.
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      overlay.shell = family(true)
+      overlay.shell = family(false)
+      overlay.open(JSON.stringify({ mode: "lock", enforced: true }))
+      compare([drop.running, again.running], [false, false])
       overlay.destroy()
     }
 
@@ -1579,7 +1808,6 @@ Item {
 
     function test_the_helper_closes_and_ends_with_the_lock_when_the_pointer_never_comes() {
       var overlay = lockedOverlay(["one"]), timer = findChild(overlay, "proveTimer")
-      Quickshell.detached = []
       overlay.prove()
       draw(overlay, ["one"])
       for (var i = 0; i < 3; i++) {
@@ -1594,8 +1822,7 @@ Item {
       }
       compare(overlay.helping, true)
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
-      compare([overlay.helping, timer.running, Quickshell.detached.length], [false, false, 1])
-      verify(Quickshell.detached[0].includes("vesper_helper:set_enabled(false)"))
+      compare([overlay.helping, timer.running, findChild(overlay, "dropRule").running], [false, false, true])
       overlay.destroy()
     }
 
@@ -1668,8 +1895,8 @@ Item {
 
       // A parent's own tray: the PIN overlay a parent opens must never report.
       svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: false, isAdmin: true, callerIsChild: false, allowed: true })
-      svc.setLockScreenShowing(true)
-      compare(svc.lockScreenShowing, false)
+      svc.setLockReport("shown")
+      compare(svc.lockReport, "")
       compare(timer.running, false)
       overlay.destroy()
       svc.destroy()

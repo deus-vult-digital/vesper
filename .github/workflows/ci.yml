@@ -112,6 +112,6 @@ jobs:
       - name: Lint and test QML components
         run: |
           /usr/lib/qt6/bin/qmllint -I tests/qml-stubs Service.qml Panel.qml Overlay.qml
-          QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= /usr/lib/qt6/bin/qmltestrunner -import tests/qml-stubs -input tests/
+          QT_QPA_PLATFORM=vnc:port=5977 QT_QPA_PLATFORMTHEME= /usr/lib/qt6/bin/qmltestrunner -import tests/qml-stubs -input tests/
       - name: Run headless Chromium UI smoke tests
         run: node tests/ui-smoke.mjs

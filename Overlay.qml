@@ -49,16 +49,18 @@ Item {
   property bool enforced: false
   readonly property bool held: opened && enforced && famState.managed && !famState.allowed
   // Really on screen: the enforced lock for a blocked child, drawn by the compositor, not merely summoned.
-  readonly property bool lockOnScreen: held && deskKnown && deskActive && (proven || severalMonitors) && overlayWindow.contentRevealed
+  readonly property bool lockOnScreen: held && deskKnown && deskActive && proven && overlayWindow.contentRevealed
+  // What vesperd is told: "shown", or why that can't be said, which parents see if the child is logged out for it.
+  readonly property string lockReport: !held ? "" : lockOnScreen ? "shown" : silence > 0 ? "no-answer" : desk && !desk.active ? "away" : missing
+  property string missing: ""      // what the last failed check lacked
 
   // The lock screen is reported only once it is really in use: freshly drawn on every monitor that is on, holding the
   // keyboard, and under the pointer. prove() starts over when the lock opens, the desktop comes back to the screen, a
-  // monitor lights up, an input device appears or the computer wakes. Until it succeeds nothing is reported. With
-  // several real monitors none of this happens yet, and a drawn lock screen on the child's desktop is enough.
+  // monitor lights up or leaves, an input device appears or the computer wakes. Until it succeeds nothing is reported.
   //
   // Hyprland hands the keyboard and the pointer to a window only when something changes, so prove() opens a clear
   // helper window over every monitor for a moment. It takes both, and closing it gives them to the lock window under
-  // the pointer. The helper drops whatever it receives, and none of that proves anything.
+  // the pointer. Nothing it receives proves anything.
   property var desk: null          // Model.parseDesk's last answer
   property bool deskKnown: false   // and whether it is recent
   property double watchRanAt: 0    // when the watch last wrote a line, in seconds since the computer started
@@ -70,12 +72,12 @@ Item {
   property bool hasPointer: false
   property var frames: ({})        // monitor name -> lock frames drawn since prove()
   readonly property bool deskActive: desk !== null && desk.active
-  readonly property bool severalMonitors: desk !== null && desk.real > 1
   readonly property string formScreen: overlayWindow.screen ? overlayWindow.screen.name : ""
   signal redraw()
 
-  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; wanted = false; asking = false; if (held) lockNumber = Date.now(); deskWatch.running = held; if (!held) dropRule() }
-  onFormScreenChanged: if (held && deskActive && !severalMonitors) prove()
+  onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; silence = 0; missing = ""; wanted = false; sorting = false; asking = false; if (held) lockNumber = Date.now(); deskWatch.running = held; dropRule.running = !held; dropAgain.tries = 0; dropAgain.running = !held; leaving = !held }
+  Component.onCompleted: if (!held) dropRule.running = true   // a shell that ended during a lock left its rules
+  onFormScreenChanged: if (held && deskActive) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
   // away, the computer has none.
@@ -101,13 +103,14 @@ Item {
     if (now.locked && Model.needsPluginReload("0.18.19", famState.daemonVersion)) now.active = false
     var was = desk
     desk = now
-    if (severalMonitors) { wanted = false; asking = false }
-    if (!now.active || severalMonitors) { proven = false; helping = false }
-    else if (slept || (now.ruleIsNew && !proven) || Model.deskGained(was, now) || was.real > 1 || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
+    // When one of several monitors leaves, its lock window may take the keyboard with it.
+    var left = was !== null && now.layout.length > 0 && was.layout.some(function(name) { return now.layout.indexOf(name) < 0 })
+    if (!now.active) { proven = false; helping = false; missing = "" }
+    else if (slept || left || (now.ruleIsNew && !proven) || Model.deskGained(was, now) || (helping && String([was.layout, was.monitors]) !== String([now.layout, now.monitors]))) prove()
     else settle()
     // The windows need sorting for a new rule. An open helper has done that, and a claim made anew under it would hide
     // that the keyboard came back. It would also take the PIN someone is typing, so a proven lock sorts them itself.
-    if (now.ruleIsNew && proven) ask()
+    if (now.ruleIsNew && proven) { sorting = true; ask() }
     // Last, so that nothing is reported on what was true before a silence.
     deskKnown = true
   }
@@ -131,7 +134,7 @@ Item {
   // Both return whether that window should draw again. A second frame is drawn only after the compositor has answered
   // the first, so two of them show it is listening.
   function lockDrawn(name) {
-    if (proven || !deskActive || severalMonitors) return false
+    if (proven || !deskActive) return false
     frames[name] = (frames[name] || 0) + 1
     settle()
     return !proven && frames[name] < 2
@@ -144,39 +147,65 @@ Item {
     return helperFrames < 2
   }
 
+  // When the desktop leaves the screen, Qt takes the focus from a window's content and gives it back late or never.
+  // The keys still arrive after the return, in any of these windows, so each keeps its focus. Qt ignores this while
+  // another window has the keyboard.
+  signal focusLost()
+  function keepFocus(item) { if (held && item.Window.contentItem) item.Window.contentItem.focus = true }
+
   // Only what arrives after the helper has closed counts.
-  function keyboardChanged(on) { hasKeyboard = on && !helping; settle() }
+  function keyboardChanged(on) { typedHere = on; hasKeyboard = on && !helping; if (on && !sorting) wanted = false; settle() }
   function pointerEntered() { if (!helping) { hasPointer = true; settle() } }
 
+  function allDrawn() { return desk.monitors.every(function(name) { return frames[name] >= 2 }) }
+
   function settle() {
-    if (!held || proven || !deskActive || severalMonitors || desk.monitors.some(function(name) { return !(frames[name] >= 2) })) return
+    if (!held || proven || !deskActive || !allDrawn()) return
     if (helping && helperFrames >= 2) helping = false
     if (!helping) proven = (hasKeyboard || !desk.keyboards) && (hasPointer || !desk.mice)
+    if (proven) missing = ""
   }
 
-  // Omarchy's menus and notifications are on the lock's layer. On one real monitor a rule for Hyprland keeps Vesper's
-  // windows in front, and the watch sets it again after a reload of Hyprland's settings. Its last answer may come after
-  // the lock has ended, so each lock has a number, and its rule doesn't come back once it is over. The helper needs a
-  // place of its own in front of the lock: Hyprland lists a new window before it knows the window's rule, which leaves
-  // it behind its equals.
-  // Hyprland counts the monitors itself, as Model.parseDesk does, so the rule is never there with several, not even
-  // before the first answer, and goes with the answer that shows a second one.
+  // Omarchy's menus and notifications are on the lock's layer. A rule for Hyprland keeps Vesper's windows in front, and
+  // the watch sets it again after a reload of Hyprland's settings. Its last answer may come after the lock has ended,
+  // so each lock has a number, and its rule doesn't come back once it is over. The helper needs a place of its own in
+  // front of the lock: Hyprland lists a new window before it knows the window's rule, which leaves it behind its equals.
+  //
+  // The other rule hides every program from the mouse and the keyboard. Without it, one under the pointer gets both when
+  // a monitor is plugged in, or after a console switch: Hyprland gives them back to the program that had them last,
+  // whatever claim a window like the lock has, and long before the lock could cover a new monitor. It must be off when
+  // the lock closes, because only then does Hyprland look for the program to give the keyboard to. An answer from
+  // hyprctl would come too late, so a last window opens for a moment, and Hyprland ends that rule when it sees it.
+  // The watch turns it on again if that happens during a lock, as when a lock opens while the last one is closing.
+  // Hyprland doesn't look at that rule for a fullscreen program, so a new monitor ends fullscreen before it is used.
   property double lockNumber: 0
-  readonly property string ruleOff: "if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end"
-  readonly property string frontRule: `local real = 0 for _, m in ipairs(hl.get_monitors()) do for card = 0, 9 do local f = io.open("/sys/class/drm/card" .. card .. "-" .. m.name .. "/status") if f then if f:read() == "connected" then real = real + 1 end f:close() end end end if real > 1 then ${ruleOff} elseif vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) return "new" end`
-  function dropRule() { Quickshell.execDetached(["/usr/bin/hyprctl", "eval", `vesper_over = ${lockNumber} ${ruleOff}`]) }
+  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled() and vesper_away and vesper_away:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) vesper_away = hl.window_rule({ name = "vesper-away", match = { class = ".*" }, no_focus = true }) vesper_away:set_enabled(true) vesper_leaving = vesper_leaving or hl.on("layer.opened", function(opened) if opened.namespace == "dev-deusvult-vesper-leaving" and vesper_away then vesper_away:set_enabled(false) end end) vesper_plugged = vesper_plugged or hl.on("monitor.added", function() if vesper_away and vesper_away:is_enabled() then for _, window in ipairs(hl.get_windows()) do if window.fullscreen > 0 then hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = window })) end end end end) return "new" end`
+  Process {
+    id: dropRule
+    objectName: "dropRule"
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `vesper_over = ${root.lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end if vesper_away then vesper_away:set_enabled(false) end`]
+    onExited: function(exitCode) { if (exitCode === 0 && dropAgain.tries > 0) dropAgain.stop() }
+  }
+  // Once more, because a reload in between makes Hyprland forget that number, and the last answer comes within 15
+  // seconds. A busy Hyprland may not answer at all, so it is asked until it does, for a few minutes.
+  Timer {
+    id: dropAgain
+    objectName: "dropAgain"
+    property int tries: 0
+    interval: 20000
+    repeat: true
+    onTriggered: { tries += 1; dropRule.running = true; if (tries >= 10) stop() }
+  }
 
   // A window behind the lock still takes the keyboard when it opens. The form takes it back by dropping its claim and
-  // making it anew, which also puts the windows in order for a rule that is new. Hyprland hears of each step with the
-  // next frame, so a step lasts until a frame that was begun after it is drawn. On several monitors a dropped claim
-  // would give the keyboard to a window on a monitor without a cover, so there the form never drops it.
-  property bool typedHere: false   // the form has the keyboard
-  property bool wanted: false      // the claim is about to be dropped
+  // making it anew. Hyprland hears of each step with the next frame, so a step lasts until a frame that was begun after
+  // it is drawn.
+  property bool typedHere: false   // one of the lock's windows has the keyboard
+  property bool wanted: false      // the claim is about to be dropped, unless the keyboard comes back first
+  property bool sorting: false     // or to put the windows in order, whoever has the keyboard
   property bool asking: false      // the claim is dropped
   property int askFrames: 2        // drawn since the last step; the first may have been begun before
-  // The rest of the PIN went elsewhere, so it starts over. Before the first answer only the shell knows the monitors.
-  onTypedHereChanged: if (!typedHere && held && !pinFromVesperd && (desk ? !severalMonitors : Quickshell.screens.length < 2)) pinInput.text = ""
-  onAskingChanged: { wanted = false; askFrames = 0; overlayRoot.Window.window?.update() }
+  onAskingChanged: { wanted = false; sorting = false; askFrames = 0; overlayRoot.Window.window?.update() }
   // After a console switch, or while the screen is off, nothing may be drawn for a long time. A claim that is dropped
   // then stays dropped, and a new window could take the keyboard. So it's dropped only while frames are drawn.
   function ask() {
@@ -195,8 +224,12 @@ Item {
     objectName: "askTimer"
     interval: root.asking ? 5000 : 200
     repeat: true
-    running: root.held && root.deskActive && !root.severalMonitors && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
-    onTriggered: if (root.asking) root.asking = false; else root.ask()
+    running: root.held && root.deskActive && !root.desk.locked && !root.helping && (root.asking || (root.desk.keyboards && !root.typedHere))
+    onTriggered: {
+      if (!root.typedHere && !root.pinFromVesperd) pinInput.text = ""   // the rest of the PIN went elsewhere, so it starts over
+      if (root.asking) root.asking = false
+      else root.ask()
+    }
   }
 
   // The helper closes by itself once it is drawn, but never stays longer than this. A lock that isn't proven yet tries
@@ -206,8 +239,12 @@ Item {
     objectName: "proveTimer"
     interval: root.helping ? 45000 : 30000
     repeat: true
-    running: root.held && root.deskActive && !root.severalMonitors && !root.proven
-    onTriggered: { if (root.helping) root.helping = false; else root.tryAgain() }
+    running: root.held && root.deskActive && !root.proven
+    onTriggered: {
+      if (root.helping) { root.helping = false; return }
+      root.missing = !root.allDrawn() ? "not-drawn" : !root.hasKeyboard && root.desk.keyboards ? "no-keyboard" : "no-pointer"
+      root.tryAgain()
+    }
   }
 
   // Without an answer for this long, nothing is reported. A late answer that shows no change is enough to go on. The
@@ -230,9 +267,8 @@ Item {
   Process {
     id: deskWatch
     objectName: "deskWatch"
-    // The connectors come after Hyprland's answer: a monitor is connected before Hyprland lists it. The uptime also
-    // counts sleep.
-    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/timeout 15 /usr/bin/hyprctl -j --batch 'monitors ; devices ; locked ; repl ${root.frontRule}'); real=; for c in /sys/class/drm/*/status; do read -r on < "$c" && [ "$on" = connected ] && c=\${c%/status} && c=\${c##*/} && real="$real \${c#card*-}"; done; read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s\\t\\t\\t%s' "$up" "$a" "$real" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
+    // The uptime also counts sleep.
+    command: ["/usr/bin/sh", "-c", `while :; do a=$(/usr/bin/loginctl show-session "\${XDG_SESSION_ID:-auto}" -p Active --value); h=$(/usr/bin/timeout 15 /usr/bin/hyprctl -j --batch 'monitors ; devices ; locked ; repl ${root.frontRule}'); read -r up on < /proc/uptime; printf '%s %s\\t\\t\\t%s' "$up" "$a" "$h" | /usr/bin/tr '\\n' '\\t'; echo; /usr/bin/sleep 1; done`]
     stdout: SplitParser {
       onRead: function(line) {
         var time = line.indexOf(" ")
@@ -243,8 +279,8 @@ Item {
     }
   }
 
-  onLockOnScreenChanged: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(lockOnScreen)
-  Component.onDestruction: if (famService && typeof famService.setLockScreenShowing === "function") famService.setLockScreenShowing(false)
+  onLockReportChanged: if (famService && typeof famService.setLockReport === "function") famService.setLockReport(lockReport)
+  Component.onDestruction: if (famService && typeof famService.setLockReport === "function") famService.setLockReport("")
   property int graceRemaining: 0
   property bool logsOut: false
   property int selectedMinutes: 30
@@ -449,8 +485,12 @@ Item {
     }
   }
 
-  // The form is on one monitor. Unless several are real, every other output gets a plain cover. How many are real is
-  // known after the first answer, so the covers wait for it, but not for long.
+  // The keyboard follows the pointer to a cover, and the helper takes it for a moment. What is typed there still
+  // belongs in the form.
+  readonly property var typedInto: pinClosed ? [overlayRoot] : pinInput.focus && !pinFromVesperd ? [pinInput] : noteInput.focus ? [noteInput] : []
+
+  // The form is on one monitor and every other one gets a plain cover. The covers let the form open first, but don't
+  // wait long.
   property bool answerLate: false
   Timer {
     objectName: "answerTimer"
@@ -465,7 +505,7 @@ Item {
       required property var modelData
       objectName: "cover"
       screen: modelData
-      shown: root.held && (root.desk !== null || root.answerLate) && !root.severalMonitors
+      shown: root.held && (root.desk !== null || root.answerLate)
         && (modelData.name !== root.formScreen || !overlayWindow.backingWindowVisible)
       shownKeyboardFocus: WlrKeyboardFocus.Exclusive
       Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-cover"
@@ -474,8 +514,13 @@ Item {
         id: sheet
         anchors.fill: parent
         color: root.lockBackground
+        focus: true
+        Keys.forwardTo: root.typedInto
         readonly property bool active: Window.active
-        onActiveChanged: root.keyboardChanged(active)
+        onActiveChanged: {
+          root.keyboardChanged(active)
+          if (!active) root.focusLost()
+        }
         HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
         Connections {
           target: sheet.Window.window
@@ -484,6 +529,7 @@ Item {
         Connections {
           target: root
           function onRedraw() { sheet.Window.window?.requestUpdate() }
+          function onFocusLost() { root.keepFocus(sheet) }
         }
       }
     }
@@ -499,10 +545,13 @@ Item {
       shown: root.held && root.helping
       shownKeyboardFocus: modelData.name === root.formScreen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
       Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-helper"
+      onBackingWindowVisibleChanged: if (backingWindowVisible) root.keepFocus(pane)
 
       Item {
         id: pane
         anchors.fill: parent
+        focus: true
+        Keys.forwardTo: root.typedInto
         Connections {
           target: pane.Window.window
           function onFrameSwapped() { if (root.helperDrawn(helper.modelData.name)) pane.Window.window.requestUpdate() }
@@ -543,11 +592,8 @@ Item {
 
       readonly property bool active: Window.active
       onActiveChanged: {
-        root.typedHere = active
         root.keyboardChanged(active)
-        // When the desktop leaves the screen, Qt takes the focus from the form and never gives it back. The keys still
-        // arrive after the return, so the form keeps its focus.
-        if (!active && root.held && Window.contentItem) Window.contentItem.focus = true
+        if (!active) root.focusLost()
       }
       HoverHandler { onHoveredChanged: if (hovered) root.pointerEntered() }
       Connections {
@@ -560,6 +606,7 @@ Item {
       Connections {
         target: root
         function onRedraw() { overlayRoot.Window.window?.requestUpdate() }
+        function onFocusLost() { root.keepFocus(overlayRoot) }
       }
 
       // Fullscreen backdrop; clicking outside dismisses only when not hard-enforced. The lock screen's is solid
@@ -886,7 +933,7 @@ Item {
 
             Txt {
               objectName: "keyboardBusy"
-              visible: root.held && root.desk !== null && !root.severalMonitors && root.desk.keyboards && !root.typedHere && !root.pinFromVesperd
+              visible: root.held && root.desk !== null && root.desk.keyboards && !root.typedHere && !root.pinFromVesperd
               width: parent.width
               text: strings.t("pin.keyboardBusy")
               wrapMode: Text.WordWrap
@@ -951,6 +998,32 @@ Item {
             }
           }
         }
+      }
+    }
+  }
+
+  // Closes once it is drawn. That may take a while on a slow computer.
+  property bool leaving: false
+  Timer {
+    objectName: "leavingTimer"
+    interval: 10000
+    running: root.leaving
+    onTriggered: root.leaving = false
+  }
+  Ui.OverlayWindow {
+    id: leavingWindow
+    objectName: "leavingWindow"
+    screen: overlayWindow.screen
+    shown: root.leaving
+    shownKeyboardFocus: WlrKeyboardFocus.Exclusive
+    Component.onCompleted: WlrLayershell.namespace = "dev-deusvult-vesper-leaving"
+
+    Item {
+      id: leavingRoot
+      anchors.fill: parent
+      Connections {
+        target: leavingRoot.Window.window
+        function onFrameSwapped() { root.leaving = false }
       }
     }
   }
