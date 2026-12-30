@@ -1,5 +1,5 @@
 use vesper_common::protocol::{AppMatchType, AppRule, InstalledApp};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -114,6 +114,8 @@ const KNOWN_PROGRAMS: &[(&str, &str, &[&str])] = &[
     ("browsers", "Brave Origin", &["brave-origin", "brave-origin-beta", "brave-origin-nightly"]),
     ("browsers", "Chromium", &["chromium"]),
     ("browsers", "Google Chrome", &["chrome", "google-chrome", "google-chrome-stable"]),
+    ("browsers", "Google Chrome Beta", &["google-chrome-beta"]),
+    ("browsers", "Google Chrome Dev", &["google-chrome-unstable"]),
     ("browsers", "Firefox", &["firefox", "firefox-esr", "firefox-bin"]),
     ("browsers", "Zen Browser", &["zen-bin", "zen"]),
     ("browsers", "LibreWolf", &["librewolf", "librewolf-bin"]),
@@ -181,6 +183,36 @@ const KNOWN_PROGRAMS: &[(&str, &str, &[&str])] = &[
     ("", "Tux Paint", &["tuxpaint"]),
     ("", "Tensaku", &["tensaku"]),
 ];
+
+/// Programs that run under another name than the command in their `.desktop` entry, with that command.
+const RUNS_AS: &[(&str, &[&str])] = &[
+    ("firefox-bin", &["firefox"]),
+    ("chrome", &["google-chrome", "google-chrome-stable"]),
+    ("msedge", &["microsoft-edge", "microsoft-edge-stable"]),
+    ("brave", &["brave-browser"]),
+    ("zen-bin", &["zen", "zen-browser"]),
+    ("vivaldi-bin", &["vivaldi-stable"]),
+    ("librewolf-bin", &["librewolf"]),
+    ("floorp-bin", &["floorp"]),
+    ("waterfox-bin", &["waterfox"]),
+    ("soffice.bin", &["libreoffice"]),
+    ("localsend_app", &["localsend"]),
+    ("zed-editor", &["zed"]),
+    ("pyrogenesis", &["0ad"]),
+];
+
+/// Programs with the file name of another app: the file, part of the path to it, and the name used for it.
+const SAME_FILE_NAME: &[(&str, &str, &str)] = &[
+    ("brave", "/brave-origin", "brave-origin"),
+    ("chrome", "/chrome-beta/", "google-chrome-beta"),
+    ("chrome", "/chrome-unstable/", "google-chrome-unstable"),
+];
+
+/// The `source` of an entry that opens a website in the browser. Only a website limit reaches it.
+const WEB_APP: &str = "webapp";
+
+/// The entry that stands for every LibreOffice app. They all run in one program.
+const LIBREOFFICE: &str = "libreoffice-startcenter";
 
 /// Windows / Wine OS and launcher helper executables that must not be tracked as standalone games
 /// when running outside a SteamAppId context.
@@ -250,6 +282,9 @@ pub struct RunningApp {
     pub flatpak_id: Option<String>,
     pub steam_appid: Option<String>,
     pub desktop_id: Option<String>,
+    /// A second entry whose rules apply too, because the launcher's mark and the program name different ones.
+    /// Empty when only the mark names an entry: then the rules on the program itself apply too.
+    pub also_entry: Option<String>,
     pub category: Option<String>,
     pub app_key: String,
     pub app_label: String,
@@ -303,6 +338,7 @@ impl RunningApp {
             flatpak_id,
             steam_appid,
             desktop_id,
+            also_entry: None,
             category,
             app_key,
             app_label,
@@ -390,6 +426,13 @@ fn proc_pids() -> impl Iterator<Item = u32> {
     fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|pid| *pid > 1)
 }
 
+/// The file name of a program, or a name of our own when another app's program has the same file name.
+fn program_name(exe: &Path) -> String {
+    let path = exe.to_string_lossy();
+    let file = exe.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()).unwrap_or_default();
+    SAME_FILE_NAME.iter().find(|(name, folder, _)| file == *name && path.contains(folder)).map_or(file, |(_, _, own)| own.to_string())
+}
+
 fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> {
     let proc_dir = Path::new("/proc").join(pid.to_string());
     let status_text = fs::read_to_string(proc_dir.join("status")).ok()?;
@@ -403,11 +446,7 @@ fn inspect_proc_pid(pid: u32, target_uids: &HashSet<u32>) -> Option<RunningApp> 
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let exe_name = fs::read_link(proc_dir.join("exe"))
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .map(|s| s.trim_end_matches(" (deleted)").to_string())
-        .unwrap_or_default();
+    let exe_name = program_name(&fs::read_link(proc_dir.join("exe")).unwrap_or_default());
 
     let cmdline_bytes = read_bounded_bytes(&proc_dir.join("cmdline"), MAX_CMDLINE_BYTES);
     // The sandbox itself says which Flatpak app it holds, so its own file is used, not the variable.
@@ -571,6 +610,12 @@ pub fn parse_proc_process(
         {
             env.desktop_id = None;
         }
+    }
+
+    // LibreOffice says which of its apps it was started as.
+    if lower_bin == "soffice.bin" && env.desktop_id.is_none() {
+        let is_app = |a: &&str| matches!(*a, "writer" | "calc" | "impress" | "draw" | "math" | "base");
+        env.desktop_id = args.iter().filter_map(|a| a.strip_prefix("--")).find(is_app).map(|a| format!("libreoffice-{a}"));
     }
 
     // A browser or chat app opened from a game inherits the game's Steam ID, but is not the game.
@@ -960,6 +1005,11 @@ fn normalize_electron_segment(seg: &str) -> String {
     .to_string()
 }
 
+/// Whether an entry with this command starts the program `bin`.
+fn runs(command: &str, bin: &str) -> bool {
+    command.eq_ignore_ascii_case(bin) || RUNS_AS.iter().any(|(program, commands)| program.eq_ignore_ascii_case(bin) && commands.contains(&command))
+}
+
 fn is_inheritable_launcher_desktop_id(desk: &str) -> bool {
     let low = desk.trim().trim_end_matches(".desktop").to_ascii_lowercase();
     let tail = low.rsplit('.').next().unwrap_or(&low);
@@ -1088,6 +1138,10 @@ pub struct DesktopAppMeta {
     pub desktop_id: Option<String>,
     pub label: String,
     pub category: Option<String>,
+    /// The program that its `Exec=` names. Empty for a web app, which runs in a browser.
+    pub command: Option<String>,
+    /// Whether it lies in the system's folders, where a child cannot add one.
+    pub system: bool,
 }
 
 /// Enriched lookup index built from installed Steam, Heroic, Lutris, Flatpak, and `.desktop` apps.
@@ -1139,13 +1193,17 @@ impl InstalledAppIndex {
                     if is_ignored_desktop_id(&app.match_value) {
                         continue;
                     }
-                    let meta = DesktopAppMeta {
+                    let full = app.match_value.to_ascii_lowercase();
+                    let meta = self.by_desktop.entry(full.clone()).or_insert_with(|| DesktopAppMeta {
                         desktop_id: Some(app.match_value.clone()),
                         label: app.label.clone(),
                         category: app.category.clone(),
-                    };
-                    let full = app.match_value.to_ascii_lowercase();
-                    self.by_desktop.entry(full.clone()).or_insert_with(|| meta.clone());
+                        command: None,
+                        system: false,
+                    }).clone();
+                    if app.source == WEB_APP {
+                        continue;
+                    }
                     let short = app
                         .match_value
                         .rsplit('.')
@@ -1166,6 +1224,8 @@ impl InstalledAppIndex {
                             desktop_id: None,
                             label: app.label.clone(),
                             category: app.category.clone(),
+                            command: None,
+                            system: false,
                         });
                     }
                 }
@@ -1186,7 +1246,11 @@ impl InstalledAppIndex {
 
     fn lookup_bin(&self, bin: &str) -> Option<&DesktopAppMeta> {
         let low = bin.trim().to_ascii_lowercase();
-        self.by_bin.get(&low).or_else(|| self.by_bin.get(&dash_name(&clean_game_exe_stem(bin))))
+        let commands = RUNS_AS.iter().find(|(program, _)| *program == low).map_or(&[][..], |(_, commands)| commands);
+        let names: Vec<String> = [low, dash_name(&clean_game_exe_stem(bin))].into_iter().chain(commands.iter().map(ToString::to_string)).collect();
+        let found = || names.iter().filter_map(|name| self.by_bin.get(name));
+        // An entry that a child wrote never hides the system's.
+        found().find(|meta| meta.system).or_else(|| found().next())
     }
 
     pub fn knows_binary(&self, bin: &str) -> bool {
@@ -1197,6 +1261,27 @@ impl InstalledAppIndex {
         self.lookup_bin(bin)
             .and_then(|m| m.desktop_id.as_ref())
             .map(|id| format!("desktop:{id}"))
+    }
+
+    /// Every key that time in the app `key` can be counted under: its entry, and its program's names, which older
+    /// versions used. LibreOffice as a whole includes each of its apps.
+    pub fn keys_of(&self, key: &str) -> BTreeSet<String> {
+        let mut keys = BTreeSet::from([key.to_string()]);
+        let entry = match key.split_once(':') {
+            Some(("desktop", _)) => key.to_string(),
+            Some(("bin", bin)) => self.desktop_key_for_binary(bin).unwrap_or_default(),
+            _ => return keys,
+        };
+        if entry.is_empty() {
+            return keys;
+        }
+        let names = self.by_bin.keys().map(String::as_str).chain(RUNS_AS.iter().map(|(program, _)| *program));
+        keys.extend(names.filter(|name| self.desktop_key_for_binary(name).is_some_and(|k| k.eq_ignore_ascii_case(&entry))).map(|name| format!("bin:{name}")));
+        if entry.eq_ignore_ascii_case(&format!("desktop:{LIBREOFFICE}")) {
+            keys.extend(self.by_desktop.values().filter_map(|m| m.desktop_id.as_ref()).filter(|id| id.starts_with("libreoffice-")).map(|id| format!("desktop:{id}")));
+        }
+        keys.insert(entry);
+        keys
     }
 
     /// Enriches a running process with installed Steam, Flatpak, Heroic, Lutris, and `.desktop`
@@ -1220,27 +1305,41 @@ impl InstalledAppIndex {
             }
             return;
         }
-        if let Some(ref desk) = app.desktop_id
-            && let Some(meta) = self.by_desktop.get(&desk.to_ascii_lowercase())
-        {
-            app.app_label = meta.label.clone();
-            if app.category.is_none() && meta.category.is_some() {
-                app.category = meta.category.clone();
+        // The launcher's mark comes from the child's environment, and a program passes it on to those it starts.
+        // So it counts only for a program that has no entry of its own, or when it names an entry of that program.
+        let bin = app.bin().to_string();
+        let marked = app.desktop_id.clone().map(|id| (self.by_desktop.get(&id.to_ascii_lowercase()), id));
+        let mut meta = marked.as_ref().and_then(|(meta, _)| *meta);
+        if let Some(own) = self.lookup_bin(&bin).filter(|own| own.desktop_id.is_some()) {
+            let browser = infer_category(&bin, None, None).as_deref() == Some("browsers");
+            let stands_for_it = meta.is_some_and(|m| m.command.as_deref().map_or(browser, |command| runs(command, &bin)));
+            let own_id = own.desktop_id.clone();
+            if !stands_for_it {
+                app.desktop_id = own_id;
+                meta = Some(own);
+            } else if !meta.is_some_and(|m| m.system && m.command.is_some()) {
+                app.also_entry = std::mem::replace(&mut app.desktop_id, own_id);
+                meta = Some(own);
+            } else {
+                app.also_entry = own_id;
             }
-            return;
+            app.also_entry = app.also_entry.take().filter(|id| Some(id) != app.desktop_id.as_ref());
+            if app.category.is_none() {
+                app.category = own.category.clone();
+            }
+        } else if app.desktop_id.is_none() {
+            meta = self.lookup_bin(&bin);
+        } else {
+            app.also_entry = Some(String::new());
         }
-        let bin = app.bin();
-        if let Some(meta) = self.lookup_bin(bin) {
+        if let Some(meta) = meta {
             app.app_label = meta.label.clone();
-            if app.category.is_none() && meta.category.is_some() {
+            if app.category.is_none() {
                 app.category = meta.category.clone();
             }
-            if app.desktop_id.is_none()
-                && let Some(ref did) = meta.desktop_id
-            {
-                app.desktop_id = Some(did.clone());
-                app.app_key = format!("desktop:{did}");
-            }
+        }
+        if let Some(ref id) = app.desktop_id {
+            app.app_key = format!("desktop:{id}");
         }
     }
 
@@ -1283,7 +1382,7 @@ pub fn is_trackable_user_app(app: &RunningApp, has_rule: bool, known_desktop_bin
 
 #[cfg(test)]
 fn index_of(bins: &HashMap<String, String>, steam: &HashMap<String, String>) -> InstalledAppIndex {
-    let meta = |label: &String| DesktopAppMeta { desktop_id: None, label: label.clone(), category: None };
+    let meta = |label: &String| DesktopAppMeta { desktop_id: None, label: label.clone(), category: None, command: None, system: false };
     InstalledAppIndex {
         by_steam: steam.clone(),
         by_bin: bins.iter().map(|(bin, label)| (bin.clone(), meta(label))).collect(),
@@ -1687,6 +1786,7 @@ pub fn rule_matches_app(rule: &AppRule, app: &RunningApp) -> bool {
             let clean = val.strip_prefix("desktop:").unwrap_or(val).trim_end_matches(".desktop");
             let tail = clean.rsplit('.').next().unwrap_or(clean);
             is(&app.desktop_id, clean)
+                || is(&app.also_entry, clean)
                 || !tail.is_empty()
                     && app.steam_appid.is_none()
                     && app.flatpak_id.is_none()
@@ -1701,11 +1801,11 @@ pub fn rule_matches_app(rule: &AppRule, app: &RunningApp) -> bool {
     }
 }
 
-/// Finds the highest-precedence matching rule for `app`.
+/// The rules that `app` has to follow: the highest-precedence one for each entry that it stands for.
 /// Specific rules (`SteamAppId`, `Flatpak`, `DesktopId`, `Binary`) take precedence
 /// over broad `Category` rules so parents can limit `category:games` while explicitly
 /// allowing an educational game or blocking a specific Steam AppID.
-pub fn find_matching_rule<'a>(rules: &'a [AppRule], app: &RunningApp) -> Option<&'a AppRule> {
+pub fn matching_rules<'a>(rules: &'a [AppRule], app: &RunningApp) -> Vec<&'a AppRule> {
     let specificity = |mt: AppMatchType| -> u8 {
         match mt {
             AppMatchType::SteamAppId => 5,
@@ -1716,10 +1816,16 @@ pub fn find_matching_rule<'a>(rules: &'a [AppRule], app: &RunningApp) -> Option<
             AppMatchType::Category => 1,
         }
     };
-    rules
-        .iter()
-        .filter(|r| rule_matches_app(r, app))
-        .max_by_key(|r| specificity(r.match_type))
+    let first = |app: RunningApp| rules.iter().filter(|r| rule_matches_app(r, &app)).max_by_key(|r| specificity(r.match_type));
+    let as_entry = |id: Option<String>, category| first(RunningApp { desktop_id: id, also_entry: None, category, ..app.clone() });
+    let mut found: Vec<_> = as_entry(app.desktop_id.clone(), app.category.clone()).into_iter().collect();
+    let also = match app.also_entry.as_deref() {
+        Some("") => as_entry(None, infer_category(app.bin(), None, None)),
+        Some(id) => as_entry(Some(id.to_string()), app.category.clone()),
+        None => None,
+    };
+    found.extend(also.filter(|rule| found.iter().all(|r| r.id != rule.id)));
+    found
 }
 
 const MAX_DISCOVERY_FILE_BYTES: usize = 64 * 1024;
@@ -1842,7 +1948,7 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
         }
     }
     for (app, aliases) in launcher_games {
-        let meta = DesktopAppMeta { desktop_id: None, label: app.label.clone(), category: app.category.clone() };
+        let meta = DesktopAppMeta { desktop_id: None, label: app.label.clone(), category: app.category.clone(), command: None, system: false };
         for alias in aliases {
             index.register_desktop_alias(&alias, &meta);
         }
@@ -1856,13 +1962,18 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
         (flatpak_dirs, ".local/share/flatpak/exports/share/applications", AppMatchType::Flatpak, "flatpak"),
         (roots.system_desktop_dirs.clone(), ".local/share/applications", AppMatchType::DesktopId, "desktop"),
     ] {
+        let of_system = dirs.len();
         dirs.extend(home_dirs.iter().map(|home| home.join(per_user)));
-        for dir in dirs {
-            scan_desktop_dir(&dir, match_type, source, &mut index, &mut push_unique);
+        for (i, dir) in dirs.iter().enumerate() {
+            scan_desktop_dir(dir, match_type, source, i < of_system, &mut index, &mut push_unique);
         }
     }
 
     index.merge_installed(&found);
+    // Its apps open one another without a new program, so only a limit on all of LibreOffice holds.
+    if index.by_desktop.contains_key(LIBREOFFICE) {
+        found.retain(|a| !a.match_value.starts_with("libreoffice-") || a.match_value == LIBREOFFICE);
+    }
 
     found.sort_by(|a, b| {
         let rank = |src: &str, cat: Option<&str>| match (src, cat) {
@@ -1883,6 +1994,7 @@ pub fn discover_installed_catalog_in(roots: &DiscoveryRoots) -> InstalledCatalog
 
 struct ParsedDesktopEntry {
     app: InstalledApp,
+    command: Option<String>,
     exec_aliases: Vec<String>,
 }
 
@@ -1890,6 +2002,7 @@ fn scan_desktop_dir<F>(
     dir: &Path,
     match_type: AppMatchType,
     source: &str,
+    system: bool,
     index: &mut InstalledAppIndex,
     mut push: F,
 ) where
@@ -1917,7 +2030,10 @@ fn scan_desktop_dir<F>(
                     desktop_id: Some(parsed.app.match_value.clone()),
                     label: parsed.app.label.clone(),
                     category: parsed.app.category.clone(),
+                    command: parsed.command.clone(),
+                    system,
                 };
+                index.by_desktop.entry(stem.to_ascii_lowercase()).or_insert_with(|| meta.clone());
                 for alias in &parsed.exec_aliases {
                     index.register_desktop_alias(alias, &meta);
                 }
@@ -2204,6 +2320,7 @@ fn parse_desktop_entry_full(
     {
         return Some(ParsedDesktopEntry {
             app: installed_game(name, AppMatchType::SteamAppId, steam_id, "steam"),
+            command: None,
             exec_aliases: Vec::new(),
         });
     }
@@ -2227,6 +2344,7 @@ fn parse_desktop_entry_full(
 
     // Reject `.desktop` entries whose command is an ignored infra binary or background server
     // (unless it's a Flatpak entry or a web-app launcher that runs a browser).
+    let mut web_app = false;
     if match_type == AppMatchType::DesktopId
         && let Some(ref eb) = exec_bin
     {
@@ -2235,32 +2353,20 @@ fn parse_desktop_entry_full(
         if is_ignored_terminal_invocation(&eb_low, &exec_tokens, Some(stem)) {
             return None;
         }
-        if is_ignored_infra(&eb_low)
-            && !eb_low.starts_with("omarchy-launch-webapp")
-            && eb_low != "flatpak"
-        {
+        web_app = eb_low.starts_with("omarchy-launch-webapp") || exec_tokens.iter().any(|t| t.starts_with("--app=") || t.starts_with("--app-id="));
+        if is_ignored_infra(&eb_low) && !web_app && eb_low != "flatpak" {
             return None;
         }
     }
 
+    let command = exec_bin.as_ref().filter(|_| !web_app).map(|eb| eb.to_ascii_lowercase());
     let mut exec_aliases = Vec::new();
-    if let Some(eb) = exec_bin {
+    if let Some(eb) = exec_bin.filter(|_| !web_app) {
         let eb_low = eb.to_ascii_lowercase();
-        if !eb_low.is_empty() && eb_low != "flatpak" && !is_ignored_infra(&eb_low) {
-            if eb_low != "libreoffice" || stem.eq_ignore_ascii_case("libreoffice-startcenter") {
-                exec_aliases.push(eb_low.clone());
-            }
-            // Common distro wrapper -> actual `/proc/<pid>/exe` binary aliases.
-            match eb_low.as_str() {
-                "libreoffice" if stem.eq_ignore_ascii_case("libreoffice-startcenter") => {
-                    exec_aliases.push("soffice.bin".to_string());
-                }
-                "vivaldi-stable" => exec_aliases.push("vivaldi-bin".to_string()),
-                "zen-browser" => exec_aliases.push("zen-bin".to_string()),
-                "brave-browser" => exec_aliases.push("brave".to_string()),
-                "0ad" => exec_aliases.push("pyrogenesis".to_string()),
-                _ => {}
-            }
+        if !eb_low.is_empty() && eb_low != "flatpak" && !is_ignored_infra(&eb_low)
+            && (eb_low != "libreoffice" || stem.eq_ignore_ascii_case("libreoffice-startcenter"))
+        {
+            exec_aliases.push(eb_low);
         }
     }
     if let Some(te) = try_exec_bin {
@@ -2281,10 +2387,11 @@ fn parse_desktop_entry_full(
             label: name,
             match_type,
             match_value: stem.to_string(),
-            source: source.to_string(),
+            source: if web_app { WEB_APP } else { source }.to_string(),
             category,
             device_name: None,
         },
+        command,
         exec_aliases,
     })
 }
@@ -2522,7 +2629,7 @@ mod tests {
             },
         ];
 
-        let matched = find_matching_rule(&rules, &game).expect("matched rule");
+        let matched = matching_rules(&rules, &game)[0];
         assert_eq!(matched.id, "r-stardew");
         assert_eq!(matched.action, AppAction::Allow);
     }
@@ -3218,5 +3325,16 @@ mod tests {
         catalog.index.enrich_running_app(&mut spotify);
         assert_eq!(catalog.index.friendly_label(&spotify), "Spotify");
     }
-}
 
+    #[test]
+    fn programs_with_the_same_file_name_are_told_apart_by_their_folder() {
+        for (exe, name) in [
+            ("/opt/google/chrome/chrome", "chrome"),
+            ("/opt/google/chrome-beta/chrome", "google-chrome-beta"),
+            ("/opt/brave-bin/brave (deleted)", "brave"),
+            ("/opt/brave-origin-bin/brave", "brave-origin"),
+        ] {
+            assert_eq!(program_name(Path::new(exe)), name, "{exe}");
+        }
+    }
+}

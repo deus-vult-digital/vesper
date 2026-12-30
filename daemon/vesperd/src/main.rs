@@ -3653,6 +3653,146 @@ mod tests {
         );
     }
 
+    /// A child's computer with these programs, as their packages install them: the entry, its lines and the program that runs.
+    const PACKAGED: &[(&str, &str, &str)] = &[
+        ("firefox", "Exec=/usr/lib/firefox/firefox %u\nStartupWMClass=firefox\nCategories=Network;WebBrowser;", "firefox-bin"),
+        ("google-chrome", "Exec=/usr/bin/google-chrome-stable %U\nStartupWMClass=Google-chrome\nCategories=Network;WebBrowser;", "chrome"),
+        ("microsoft-edge", "Exec=/usr/bin/microsoft-edge-stable %U\nStartupWMClass=microsoft-edge\nCategories=Network;WebBrowser;", "msedge"),
+        ("brave-browser", "Exec=brave %U\nStartupWMClass=brave-browser\nCategories=Network;WebBrowser;", "brave"),
+        ("brave-origin", "Exec=brave-origin %U\nStartupWMClass=brave-origin\nCategories=Network;WebBrowser;", "brave-origin"),
+        ("zen", "Exec=/opt/zen-browser-bin/zen-bin %u\nStartupWMClass=zen\nCategories=Network;WebBrowser;", "zen-bin"),
+        ("vivaldi-stable", "Exec=/usr/bin/vivaldi-stable %U\nStartupWMClass=vivaldi\nCategories=Network;WebBrowser;", "vivaldi-bin"),
+        ("localsend", "Exec=localsend\nCategories=Utility;Network;", "localsend_app"),
+        ("dev.zed.Zed", "TryExec=zeditor\nExec=zeditor %U\nCategories=Utility;TextEditor;", "zed-editor"),
+        ("libreoffice-startcenter", "Exec=libreoffice %U\nStartupWMClass=libreoffice-startcenter\nCategories=Office;", "soffice.bin"),
+        ("libreoffice-writer", "Exec=libreoffice --writer %U\nStartupWMClass=libreoffice-writer\nCategories=Office;", "soffice.bin"),
+        ("libreoffice-calc", "Exec=libreoffice --calc %U\nStartupWMClass=libreoffice-calc\nCategories=Office;", "soffice.bin"),
+        ("gimp", "Exec=gimp-3.2 %U\nStartupWMClass=gimp\nCategories=Graphics;", "gimp-3.2"),
+        ("YouTube", "Exec=omarchy-launch-webapp https://youtube.com/", ""),
+    ];
+
+    fn packaged_family() -> (tempfile::TempDir, DaemonState, PeerIdentity) {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = tmp.path().join("usr/share/applications");
+        let own = tmp.path().join("home/alex/.local/share/applications");
+        std::fs::create_dir_all(&entries).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        for (id, lines, _) in PACKAGED {
+            std::fs::write(entries.join(format!("{id}.desktop")), format!("[Desktop Entry]\nType=Application\nName={id}\n{lines}\n")).unwrap();
+        }
+        // An entry that the child wrote.
+        std::fs::write(own.join("firefox-bin.desktop"), "[Desktop Entry]\nType=Application\nName=Mine\nExec=firefox-bin\n").unwrap();
+        let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 600);
+        state.set_installed_catalog_for_test(crate::apps::discover_installed_catalog_in(&crate::apps::DiscoveryRoots {
+            homes_dir: tmp.path().join("home"), system_flatpak_dir: tmp.path().join("none"), system_desktop_dirs: vec![entries],
+        }));
+        (tmp, state, admin)
+    }
+
+    fn entry_rule(state: &DaemonState, admin: &PeerIdentity, id: &str, action: AppAction, daily_limit_mins: Option<u32>) {
+        assert!(matches!(state.handle_request(admin, Request::AddAppRule {
+            username: "alex".into(), label: id.into(), match_type: AppMatchType::DesktopId, match_value: id.into(), action,
+            daily_limit_mins, allowed_day_mask: None, allowed_window: None,
+        }), Response::Ok { .. }));
+    }
+
+    /// The program `exe` as vesperd finds it: with its command line, and the launcher's mark if it has one.
+    fn started(pid: u32, exe: &str, command: &[&str], mark: Option<&str>) -> RunningApp {
+        let env = mark.map(|id| format!("GIO_LAUNCHED_DESKTOP_FILE=/usr/share/applications/{id}.desktop\0GIO_LAUNCHED_DESKTOP_FILE_PID={pid}")).unwrap_or_default();
+        crate::apps::parse_proc_process(pid, 1001, command[0].into(), exe.into(), command.join("\0").as_bytes(), env.as_bytes()).expect("an app")
+    }
+
+    fn closed(state: &DaemonState, apps: Vec<RunningApp>, secs: u64) -> Vec<u32> {
+        let procs = FakeProcessProvider::new(apps);
+        state.tick(&FakeProvider::new(vec![active_session("s1", 1001, "alex")]), &procs, Duration::from_secs(secs), Local::now());
+        let mut pids: Vec<u32> = procs.signals.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    #[test]
+    fn a_block_on_an_installed_app_holds_however_it_is_started() {
+        for (id, _, exe) in PACKAGED.iter().filter(|(id, _, exe)| !exe.is_empty() && *id != "gimp" && !id.starts_with("libreoffice-w") && !id.starts_with("libreoffice-c")) {
+            let (_tmp, state, admin) = packaged_family();
+            entry_rule(&state, &admin, id, AppAction::Block, None);
+            entry_rule(&state, &admin, "gimp", AppAction::Allow, None);
+            // Its own command line and process name are the child's to choose, and so is the mark.
+            let ways = vec![
+                started(1, exe, &[exe], None),
+                started(2, exe, &[exe], Some(id)),
+                started(3, exe, &["gimp"], None),
+                started(4, exe, &[exe], Some("gimp")),
+                started(5, exe, &[exe], Some("firefox-bin")),
+                started(6, "gimp-3.2", &["gimp-3.2"], Some("gimp")),
+                started(7, "gimp-3.2", &[exe], None),
+            ];
+            assert_eq!(closed(&state, ways, 5), [1, 2, 3, 4, 5], "{id}: every way to start it, and nothing else");
+        }
+    }
+
+    #[test]
+    fn a_limit_on_libreoffice_covers_its_apps_and_one_on_writer_only_writer() {
+        let writer = || vec![started(1, "soffice.bin", &["soffice.bin", "--writer"], Some("libreoffice-writer")), started(2, "soffice.bin", &["soffice.bin", "--writer"], None)];
+        let others = || vec![started(3, "soffice.bin", &["soffice.bin", "--calc"], Some("libreoffice-calc")), started(4, "soffice.bin", &["soffice.bin"], None)];
+        let all = || writer().into_iter().chain(others()).collect();
+        for (id, expected) in [("libreoffice-writer", vec![1, 2]), ("libreoffice-startcenter", vec![1, 2, 3, 4])] {
+            let (_tmp, state, admin) = packaged_family();
+            entry_rule(&state, &admin, id, AppAction::Block, None);
+            assert_eq!(closed(&state, all(), 5), expected, "{id}");
+        }
+        let offered = packaged_family().1.cached_local_installed_apps();
+        assert!(!offered.iter().any(|a| a.match_value == "libreoffice-writer"), "only the whole of LibreOffice is offered");
+    }
+
+    #[test]
+    fn time_in_an_app_counts_once_and_under_all_its_names() {
+        let (_tmp, state, admin) = packaged_family();
+        entry_rule(&state, &admin, "firefox", AppAction::Limit, Some(1));
+        let today = Local::now().date_naive();
+        // Counted earlier today, by a version that knew the program by two names.
+        for (key, secs) in [("bin:firefox-bin", 30), ("desktop:firefox", 15), ("desktop:gimp", 500), ("bin:chrome", 500)] {
+            state.lock_store().record_app_usage(1001, today, key, "x", None, secs).unwrap();
+        }
+        let used = || {
+            let Response::Ok { data } = state.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) else { panic!("status") };
+            let vesper_common::protocol::ResponseData::Status { children, .. } = data else { panic!("status") };
+            children[0].active_app_limits[0].used_secs_today
+        };
+        assert_eq!(used(), 45);
+        let both = || vec![started(1, "firefox-bin", &["firefox-bin"], None), started(2, "firefox-bin", &["firefox-bin"], Some("firefox"))];
+        assert_eq!(closed(&state, both(), 10), [0u32; 0]);
+        assert_eq!(used(), 55, "10 seconds with both open are 10 seconds");
+        assert_eq!(closed(&state, both(), 5), [1, 2]);
+        assert!(matches!(state.handle_request(&admin, Request::GrantTime { username: "alex".into(), minutes: 5, kind: GrantKind::AppUnlock, target: Some("desktop:firefox".into()), reason: None }), Response::Ok { .. }));
+        assert_eq!(closed(&state, vec![started(3, "firefox-bin", &["firefox-bin"], None)], 5), [0u32; 0], "approved time opens it");
+
+        entry_rule(&state, &admin, "libreoffice-startcenter", AppAction::Limit, Some(1));
+        let office = || vec![started(4, "soffice.bin", &["soffice.bin"], Some("libreoffice-writer")), started(5, "soffice.bin", &["soffice.bin"], Some("libreoffice-calc"))];
+        for _ in 0..5 { assert_eq!(closed(&state, office(), 10), [0u32; 0], "50 seconds with both open are under a minute"); }
+        assert_eq!(closed(&state, office(), 10), [4, 5]);
+    }
+
+    #[test]
+    fn approved_time_for_chrome_does_not_open_chrome_beta() {
+        let (_tmp, state, admin) = packaged_family();
+        entry_rule(&state, &admin, "google-chrome", AppAction::Block, None);
+        entry_rule(&state, &admin, "google-chrome-beta", AppAction::Block, None);
+        assert!(matches!(state.handle_request(&admin, Request::GrantTime { username: "alex".into(), minutes: 5, kind: GrantKind::AppUnlock, target: Some("desktop:google-chrome".into()), reason: None }), Response::Ok { .. }));
+        assert_eq!(closed(&state, vec![started(1, "chrome", &["chrome"], None), started(2, "google-chrome-beta", &["chrome"], None)], 5), [2]);
+    }
+
+    #[test]
+    fn a_saved_limit_on_a_web_app_still_applies_when_its_entry_started_the_browser() {
+        let (_tmp, state, admin) = packaged_family();
+        entry_rule(&state, &admin, "YouTube", AppAction::Block, None);
+        assert_eq!(closed(&state, vec![started(1, "chrome", &["chrome"], Some("YouTube")), started(2, "chrome", &["chrome"], None)], 5), [1]);
+        let app = state.cached_local_installed_apps().into_iter().find(|a| a.match_value == "YouTube").unwrap();
+        assert_eq!(app.source, "webapp", "the parent page offers its website instead");
+    }
+
     #[test]
     fn fun_time_is_shared_counted_once_and_longer_on_weekends() {
         let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);

@@ -310,6 +310,8 @@ pub fn grant_target_matches_app(target: &str, app_key: &str, rule: Option<&AppRu
             AppMatchType::Category => t_cat,
             AppMatchType::AndroidPackage => after(t, "android:"),
             AppMatchType::AppleBundleId => after(t, "ios:"),
+            AppMatchType::Binary => after(t, "bin:"),
+            AppMatchType::DesktopId => after(t, "desktop:"),
             _ => None,
         };
         if t == r.id || t.eq_ignore_ascii_case(&r.match_value) || is(t_name, &r.match_value) || r.in_fun_time() && is(t_cat, FUN_TIME) {
@@ -852,6 +854,11 @@ mod tests {
         assert_eq!(d_sat.remaining_secs, Some(90 * 60));
         let d_sat_done = evaluate_app_rule_at(&weekend_games, "steam:413150", 120 * 60, &[], sat, false, FunTime::default());
         assert!(!d_sat_done.allowed);
+
+        // The child asks for what the rule names, whatever key the program runs under.
+        let firefox = AppRule { match_type: crate::protocol::AppMatchType::Binary, match_value: "firefox-bin".into(), ..weekend_games.clone() };
+        assert!(grant_target_matches_app("bin:firefox-bin", "desktop:firefox", Some(&firefox), Some("browsers")));
+        assert!(!grant_target_matches_app("bin:chrome", "desktop:firefox", Some(&firefox), Some("browsers")));
 
         // Category unlock grant ("category:games") unlocks All Games block rule AND matches weekend-only
         // limit outside allowed days for ONLY the granted unlock duration (30m, not the 120m weekend cap).

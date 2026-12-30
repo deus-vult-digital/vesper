@@ -36,9 +36,9 @@ use vesper_common::protocol::{
 use vesper_common::{DEFAULT_WEB_SOCKET, MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 
 use crate::apps::{
-    InstalledCatalog, LEGACY_INFRA_APP_KEYS, ONE_TIME_STALE_APP_KEYS, ProcessProvider, ProcfsProvider, RunningApp,
+    InstalledAppIndex, InstalledCatalog, LEGACY_INFRA_APP_KEYS, ONE_TIME_STALE_APP_KEYS, ProcessProvider, ProcfsProvider, RunningApp,
     STALE_APP_PRUNE_SETTING_KEY, canonical_installed_app_key, discover_installed_catalog,
-    find_matching_rule, is_game_launcher, is_generic_game_store, is_steam_client,
+    is_game_launcher, is_generic_game_store, is_steam_client, matching_rules,
     is_trackable_user_app_with_index,
 };
 use crate::login_gate;
@@ -1664,9 +1664,13 @@ impl DaemonState {
     }
 
     #[cfg(test)]
+    pub fn set_installed_catalog_for_test(&self, catalog: InstalledCatalog) {
+        *self.installed_apps_cache.lock().expect("installed apps cache lock") = Some((Instant::now(), catalog));
+    }
+
+    #[cfg(test)]
     pub fn set_installed_apps_cache_for_test(&self, apps: Vec<InstalledApp>) {
-        *self.installed_apps_cache.lock().expect("installed apps cache lock") =
-            Some((Instant::now(), InstalledCatalog::from_apps(apps)));
+        self.set_installed_catalog_for_test(InstalledCatalog::from_apps(apps));
     }
 
     /// Resolves a raw grant/request target (e.g. `steam:413150`, `category:games`,
@@ -2639,6 +2643,7 @@ impl DaemonState {
 
         let fun_time = store.get_fun_time(child.uid);
         let now_utc: DateTime<Utc> = now_local.into();
+        let index = self.app_index(store);
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<RequestableGame> = Vec::new();
 
@@ -2675,7 +2680,7 @@ impl DaemonState {
             {
                 (false, Some(0))
             } else if let Some(rule) = matched_rule {
-                let used_secs = store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id);
+                let used_secs = self.rule_used_secs(store, child, today, rule, &app_key, &index);
                 let dec = evaluate_app_rule_at(rule, &app_key, used_secs, active_grants, now_local, holiday_today, fun_time);
                 (dec.allowed, dec.remaining_secs)
             } else if let Some(until) = app_unlocked_until {
@@ -2706,6 +2711,23 @@ impl DaemonState {
         out
     }
 
+    /// The apps installed here and on the family's other computers.
+    fn app_index(&self, store: &Store) -> InstalledAppIndex {
+        let mut index = self.cached_local_installed_catalog().index;
+        index.merge_installed(&store.list_synced_installed_apps().unwrap_or_default());
+        index
+    }
+
+    /// The time that counts toward `rule` for the app `app_key`. A rule on one app counts it under all its names.
+    fn rule_used_secs(&self, store: &Store, child: &ChildRecord, today: chrono::NaiveDate, rule: &AppRule, app_key: &str, index: &InstalledAppIndex) -> u64 {
+        if rule.in_fun_time() || rule.match_type == AppMatchType::Category {
+            return store.app_rule_used_secs(child, today, Some(rule), app_key, &self.sync.device_id);
+        }
+        let mut keys = index.keys_of(&canonical_rule_app_key(rule));
+        keys.insert(app_key.to_string());
+        keys.iter().map(|key| store.app_rule_used_secs(child, today, None, key, &self.sync.device_id)).sum()
+    }
+
     fn build_active_app_limits(
         &self,
         store: &Store,
@@ -2727,6 +2749,7 @@ impl DaemonState {
         sites.retain(|r| r.action == WebRuleAction::Limit);
         let first_site = rules.len();
         rules.extend(sites.iter().map(website_limit_rule));
+        let index = self.app_index(store);
         let mut out = Vec::new();
         for (i, rule) in rules.iter().enumerate() {
             if rule.action == AppAction::Allow
@@ -2736,20 +2759,11 @@ impl DaemonState {
                 continue;
             }
             let app_key = canonical_rule_app_key(rule);
-            let mut used_secs_today = if i >= first_site {
+            let used_secs_today = if i >= first_site {
                 store.pooled_web_usage_today_for_domain(child, today, &rule.match_value, &self.sync.device_id)
             } else {
-                store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id)
+                self.rule_used_secs(store, child, today, rule, &app_key, &index)
             };
-            if rule.match_type == AppMatchType::Binary
-                && let Some(desk_key) = self
-                    .cached_local_installed_catalog()
-                    .index
-                    .desktop_key_for_binary(&rule.match_value)
-                && !desk_key.eq_ignore_ascii_case(&app_key)
-            {
-                used_secs_today = used_secs_today.saturating_add(store.app_rule_used_secs(child, today, Some(rule), &desk_key, &self.sync.device_id));
-            }
             let decision = evaluate_app_rule_at(rule, &app_key, used_secs_today, active_grants, now_local, holiday_today, fun_time);
             out.push(AppLimitStatus {
                 label: rule.label.clone(),
@@ -5857,27 +5871,23 @@ impl DaemonState {
         let mut running = proc_provider.list_user_apps(&uids);
         // Fun time runs once per child however many of its websites and apps are open.
         let mut fun_time_counted = self.tick_websites(children, proc_provider, &running, sessions_by_uid, allowed_active_uids, delta_secs, today, now_mono);
-        let mut catalog = self.cached_local_installed_catalog();
-        if let Ok(synced) = self.lock_store().list_synced_installed_apps()
-            && !synced.is_empty()
-        {
-            catalog.index.merge_installed(&synced);
-        }
+        let index = self.app_index(&self.lock_store());
         for app in &mut running {
-            catalog.index.enrich_running_app(app);
+            index.enrich_running_app(app);
         }
 
         let live_pids: HashSet<u32> = running.iter().map(|a| a.pid).collect();
         self.term_sent_at.lock().expect("term lock").retain(|pid, _| live_pids.contains(pid));
 
-        let mut grouped: HashMap<(u32, String), Vec<RunningApp>> = HashMap::new();
+        let mut grouped: HashMap<(u32, String, Option<String>), Vec<RunningApp>> = HashMap::new();
         for app in running {
-            grouped.entry((app.uid, app.app_key.clone())).or_default().push(app);
+            grouped.entry((app.uid, app.app_key.clone(), app.also_entry.clone())).or_default().push(app);
         }
+        let mut counted: HashSet<(u32, String)> = HashSet::new();
 
         // The open app that each limit stops first: its time left, and the warning it may bring.
         let mut ends_first: HashMap<(u32, String), ((bool, u64), Event)> = HashMap::new();
-        for ((uid, app_key), instances) in grouped {
+        for ((uid, app_key, _), instances) in grouped {
             let Some(child) = child_by_uid.get(&uid) else { continue };
             let rep = instances
                 .iter()
@@ -5898,13 +5908,20 @@ impl DaemonState {
                 )
             };
 
-            let matched_rule = find_matching_rule(&rules, rep);
-            if !is_trackable_user_app_with_index(rep, matched_rule.is_some(), &catalog.index) {
+            // The strictest of them decides: a launcher's mark never frees a program from a limit.
+            let (matched_rule, used_before) = matching_rules(&rules, rep)
+                .into_iter()
+                .map(|rule| (rule, self.rule_used_secs(&self.lock_store(), child, today, rule, &app_key, &index)))
+                .min_by_key(|(rule, used)| {
+                    let d = evaluate_app_rule_at(rule, &app_key, *used, &grants, now_local.clone(), holiday_today, fun_time);
+                    (d.allowed, d.remaining_secs.unwrap_or(u64::MAX))
+                })
+                .map_or((None, 0), |(rule, used)| (Some(rule), used));
+            if !is_trackable_user_app_with_index(rep, matched_rule.is_some(), &index) {
                 continue;
             }
             let in_fun_time = matched_rule.is_some_and(AppRule::in_fun_time);
-            let used_before = self.lock_store().app_rule_used_secs(child, today, matched_rule, &app_key, &self.sync.device_id);
-            let resolved_label = catalog.index.friendly_label(rep);
+            let resolved_label = index.friendly_label(rep);
             // Category rules (e.g. "All Games", "Web Browsers") must still record and display each
             // individual game/app's resolved name rather than collapsing every game into "All Games".
             let display_label = match matched_rule {
@@ -5966,11 +5983,16 @@ impl DaemonState {
             };
 
             let used_after = if delta_secs > 0 && can_accrue && decision_before.as_ref().is_none_or(|d| d.allowed) {
-                if let Err(e) = self.lock_store().record_app_usage(uid, today, &app_key, display_label, rep.category.as_deref(), delta_secs) {
+                // Programs that share an app's name or its rule use up time once, and `used_before` has it already.
+                let one_app = matched_rule.filter(|r| r.match_type != AppMatchType::Category).map(|r| format!("rule {}", r.id));
+                let first = counted.insert((uid, app_key.clone())) & one_app.is_none_or(|rule| counted.insert((uid, rule)));
+                if first
+                    && let Err(e) = self.lock_store().record_app_usage(uid, today, &app_key, display_label, rep.category.as_deref(), delta_secs)
+                {
                     warn!("failed to record app usage for {app_key}: {e}");
                 }
                 if !in_fun_time {
-                    used_before.saturating_add(delta_secs)
+                    used_before.saturating_add(if first { delta_secs } else { 0 })
                 } else if !is_steam_client(rep) && fun_time_counted.insert(uid) {
                     // Steam often starts with the computer, so only its games use up Fun time.
                     if let Err(e) = self.lock_store().record_app_usage(uid, today, FUN_TIME_KEY, "Fun time", Some(FUN_TIME), delta_secs) {
@@ -6052,7 +6074,7 @@ impl DaemonState {
                             (app_key.clone(), resolved_label.clone())
                         }
                     } else {
-                        (app_key.clone(), rule.label.clone())
+                        (canonical_rule_app_key(rule), rule.label.clone())
                     }
                 } else {
                     (app_key.clone(), resolved_label.clone())

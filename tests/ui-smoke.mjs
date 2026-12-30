@@ -412,6 +412,7 @@ async function startMockServer() {
       res.end(JSON.stringify({ apps: [
         { label: 'Stardew Valley', match_type: 'steam_app_id', match_value: '413150', source: 'steam', category: 'games', device_name: 'alex-laptop' },
         { label: 'Krita', match_type: 'flatpak', match_value: 'org.kde.krita', source: 'flatpak', category: null, device_name: 'maya-desktop' },
+        { label: 'Netflix', match_type: 'desktop_id', match_value: 'Netflix', source: 'webapp', category: null, device_name: 'alex-laptop' },
       ] }));
       return;
     }
@@ -825,6 +826,18 @@ async function main() {
     await cdp.eval(`document.querySelector('#toast button').click()`);
     await cdp.waitFor(() => document.getElementById('toast').textContent === 'Undone');
     assert.deepEqual(gamesOf(), gamesBefore);
+
+    // A web app runs in the browser: the search offers its website, and a limit saved on the app says so.
+    const rulesBefore = overview.children[0].app_rules;
+    overview.children[0].app_rules = [...rulesBefore, { id: 'webapp', child_uid: 1001, label: 'Netflix', match_type: 'desktop_id', match_value: 'Netflix', action: 'block', daily_limit_mins: null, allowed_day_mask: null, allowed_window: null }];
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => /Netflix[^]*Limit its website instead/.test(document.getElementById('sec-rules-apps').innerText));
+    overview.children[0].app_rules = rulesBefore;
+    await cdp.eval(`document.getElementById('refreshBtn').click()`);
+    await cdp.waitFor(() => !document.getElementById('sec-rules-apps').innerText.includes('Limit its website instead'));
+    await searchLimits('netflix');
+    assert.deepEqual(await cdp.eval(`Array.from(document.querySelectorAll('#limitResults .kid-sub')).map((d) => d.textContent)`), ['Website, netflix.com']);
+    await searchLimits('');
 
     // Fun time: one click adds a game or website, and weekdays and weekends have their own amounts.
     const funTime = () => cdp.eval(`document.getElementById('funTime')?.innerText || ''`);

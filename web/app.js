@@ -2007,6 +2007,7 @@
     };
     const noun = (category) => ({ games: "Game", chat: "Chat app", browsers: "Browser" })[category] || "App";
     for (const a of state.installedApps || []) {
+      if (a.source === "webapp") continue; // It runs in the browser, so its website is what can be limited.
       const thing = add(a.label, [{ match_type: a.match_type, match_value: a.match_value }], a.category, noun(a.category));
       if (a.device_name) thing.sub += `${thing.sub.includes(" on ") ? "," : " on"} ${a.device_name}`;
     }
@@ -2097,9 +2098,11 @@
   function renderLimitRow(kids, thing) {
     const editing = state.editingLimit === thing.key;
     const rule = limitRules(kids[0], thing.key)[0];
+    const webApp = (state.installedApps || []).some((a) => a.source === "webapp" && limitKeyOf(a) === thing.key);
     const canGrant = kids.length === 1 && (rule.domain ? rule.daily_limit_mins : rule.action !== "allow" || rule.allowed_day_mask || rule.allowed_window);
     return el("div", { class: "list-row limit-row" },
-      el("div", null, el("div", { class: "row-title" }, thing.label), el("div", { class: "kid-sub" }, currentLimit(kids, thing))),
+      el("div", null, el("div", { class: "row-title" }, thing.label), el("div", { class: "kid-sub" }, currentLimit(kids, thing)),
+        webApp ? el("div", { class: "kid-sub" }, "This opens in the browser, so the limit may not apply. Limit its website instead.") : null),
       el("div", { class: "btn-row gap-6" },
         canGrant ? btn("+30m", "ok sm", () => grantApp(kids[0].status.child, thing.label, appRuleTargetKey(rule), 30), { title: `Allow ${thing.label} for 30 more minutes` }) : null,
         btn(editing ? "Close" : "Change", "sm", () => { state.editingLimit = editing ? "" : thing.key; renderRules(); }, { "aria-expanded": editing }),
