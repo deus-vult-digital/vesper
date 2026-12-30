@@ -1814,19 +1814,26 @@ Item {
     function test_a_shell_that_starts_without_a_lock_removes_the_rules_of_the_last_one() {
       var overlay = create("Overlay.qml")
       var drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
-      var says = (known, state) => overlay.shell = ({ services: ({ "dev.deusvult.vesper": { accountKnown: known, familyState: Object.assign({}, Model.defaultState(), state) } }) })
+      var go = findChild(overlay, "leftoversTimer")
+      var says = state => overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), state) } }) })
       // A block may still be on. Then the rules and marks keep every program away until this shell's own lock does.
-      compare([drop.running, again.running], [false, false], "no service yet")
-      says(false, {})
-      compare([drop.running, again.running], [false, false], "vesperd didn't answer yet")
-      says(true, { managed: true, allowed: false })
-      compare([drop.running, again.running], [false, false], "a block is on")
-      says(true, { managed: false })
-      compare([drop.running, again.running], [true, true], "not a child")
-      says(true, { managed: true, allowed: false })
-      compare([drop.running, again.running], [false, false], "a block began")
-      says(true, { managed: true, allowed: true })
-      compare([drop.running, again.running], [true, true], "a child without a block")
+      compare([go.running, drop.running, again.running], [false, false, false], "no service yet")
+      says({})
+      compare(go.running, false, "vesperd didn't answer yet")
+      says({ daemonReachable: true, errorMessage: "busy" })
+      compare(go.running, false, "nor said whose account this is")
+      says({ daemonReachable: true, managed: true, allowed: false })
+      compare(go.running, false, "a block is on")
+      for (const state of [{ daemonReachable: true }, { daemonReachable: true, isAdmin: true }, { daemonReachable: true, managed: true, allowed: true }]) {
+        says(state)
+        compare([go.running, go.interval, drop.running, again.running], [true, 1000, false, false], "no block, but not at once")
+        go.triggered()
+        compare([drop.running, again.running], [true, true], "no block")
+        says({ daemonReachable: true, managed: true, allowed: false })
+        compare([go.running, drop.running, again.running], [false, false, false], "a block began")
+      }
+      says({ daemonReachable: true, managed: true, allowed: true })
+      go.triggered()
       // Then a program gets the keyboard back without a mouse move. After a lock, the leaving window does that.
       var command = () => drop.command.join(" "), raises = 'alter_zorder({ mode = "top"'
       verify(command().includes('set_prop({ prop = "no_focus", value = "unset"') && command().indexOf(raises) > command().indexOf("no_focus"))
@@ -1838,14 +1845,38 @@ Item {
       compare([drop.running, again.running], [true, true])
 
       // A lock ends it.
-      says(true, { managed: true, allowed: false })
+      says({ daemonReachable: true, managed: true, allowed: false })
       overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
       compare([overlay.held, drop.running, again.running], [true, false, false])
       verify(!command().includes(raises))
-      says(true, { managed: true, allowed: true })
+      says({ daemonReachable: true, managed: true, allowed: true })
       compare([overlay.held, drop.running, again.running], [false, true, true])
       verify(!command().includes(raises))
       overlay.destroy()
+    }
+
+    // The first answer changes several properties of the service, one after the other. None of the steps in between may
+    // look like the end of a block.
+    function test_a_shell_that_starts_during_a_block_leaves_the_rules_of_the_last_one() {
+      var blocked = Object.assign({}, Model.defaultState(), { daemonReachable: true, managed: true, callerIsChild: true, allowed: false, username: "alex" })
+      var steps = createTemporaryQmlObject("import QtQuick; QtObject { property bool accountKnown: false; property var familyState }", harness)
+      steps.familyState = Model.defaultState()
+      for (const [what, svc, answer] of [
+        ["one at a time", steps, () => { steps.accountKnown = true; steps.familyState = blocked }],
+        ["the real service", create("Service.qml"), svc => { svc.familyState = blocked }],
+      ]) {
+        var overlay = create("Overlay.qml"), drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain"), started = 0
+        for (const process of [drop, again, findChild(overlay, "leftoversTimer")]) process.runningChanged.connect(() => started += 1)
+        overlay.shell = ({ services: ({ "dev.deusvult.vesper": svc }) })
+        answer(svc)
+        compare([overlay.famState.managed, overlay.famState.allowed, started], [true, false, 0], what)
+        // Nor may an answer that is taken back at once.
+        svc.familyState = Object.assign({}, blocked, { allowed: true })
+        svc.familyState = blocked
+        wait(1100)
+        compare([drop.running, again.running, started], [false, false, 2], what)
+        overlay.destroy()
+      }
     }
 
     function test_the_rule_that_keeps_the_lock_in_front_ends_with_the_lock() {
