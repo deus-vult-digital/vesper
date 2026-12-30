@@ -4,6 +4,29 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.30] — 2026-12-29
+
+**On a child's Omarchy laptop, Vesper itself now reads the Parent PIN** while the PIN box is open, instead of the desktop.
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, also if you did after an earlier update: the PIN box changes only after that. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**After updating your Hub, sign in to the parent page once with your PIN.** Vesper then knows whether it has only digits, and tells your laptops.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone:** the new PIN box is made for one screen so far.
+
+**On Ubuntu 24.04, the daily limit and Lock don't work yet.** A fix is being prepared.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the new PIN box on a real laptop. It was tested in virtual machines.
+
+### Changed
+- **Parent PIN on the lock screen (Omarchy)**: Vesper takes the keyboard while the PIN box is open, and gives it back when the box closes, on Escape or after 30 seconds without a key. Consoles still switch with Ctrl+Alt+F1 to F12.
+- **Type the PIN only while you see the PIN field.** If it is gone, press Enter and wait until it is back.
+- **PINs with letters** still work: type a letter, then the whole PIN from the start. If your PIN has only digits, letters do nothing in the box.
+- **Key remappers such as `keyd`** keep the keyboard to themselves, so there is no PIN box on those computers. Approve from your phone, or see `docs/SETUP.md` for other ways.
+- After two wrong PINs, the lock screen points to the phone.
+
 ## [0.18.29] — 2026-12-29
 
 This release brings new guides. The programs work as in v0.18.28.
