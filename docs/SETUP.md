@@ -149,7 +149,7 @@ vesperctl grant alex 30 --kind app-unlock --target steam:413150
 
 While the PIN box is open, Vesper reads the PIN from the keyboard itself. It needs every keyboard for that, and it gives them back when the box closes, on Escape, after 30 seconds without a key and after two minutes at most. On the lock screen the box comes back by itself about four seconds later, until you close it. Ctrl+Alt+F1 to F12 still switch consoles.
 
-Type the PIN only while you see the PIN field. If it is gone, wait until it is back. If a button says **Enter the PIN**, press Enter first.
+Type the PIN only while you see the PIN field. If it is gone, wait until it is back. If a button says **Enter the PIN**, press Enter first. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there.
 
 The lock screen covers only the monitor with the PIN box, so a child can keep using a second one. With a second monitor connected, always approve from your phone.
 
@@ -178,7 +178,8 @@ Configure web filtering per child in **Rules → 04 · DNS & Browser Safety** (o
 - **Website Rules & Managed Browser Policies**: Search for a site in **Rules → 01 · Games, Apps & Websites** to block, pause or limit it, or for a group (**Video sites**, **Social media sites**, **Game sites**). Vesper writes managed enterprise policies for Brave, Chromium, Chrome, Vivaldi (`/etc/vivaldi/policies/managed/vesper.json`), and Firefox (`/etc/firefox/policies/policies.json`).
   - **Your own Firefox policies stay.** If you already have that file, Vesper adds the limits to your settings, and a limit wins where the two conflict. Your file waits beside it as `policies.json.before-vesper` and comes back once no child has a limit for browsers, or when you remove Vesper. Changes you make in the meantime are kept too. If Vesper can't read your file, only its limits apply until then. Your own Firefox settings for proxies, DNS or private browsing can undo Vesper's browser limits, so leave those out.
 - **Website Time (Linux)**: A website uses its limit while the child is on it, even behind another window, and while it plays in a hidden tab. In Brave, Chromium, Chrome and Vivaldi that is the page opened last and not closed since. In Firefox, Zen and LibreWolf it is the selected tab. Firefox records a switch to another open tab only once the child does something there, so until then the earlier site keeps counting. Vesper reads this from files the browser already keeps and from the desktop's media controls, needs no extension, and stores only the seconds per site. Subdomains such as `music.youtube.com` count toward `youtube.com`.
-  - At the limit, new pages on the site are blocked and a video that is already open is paused. A page without sound, such as a web game or a video that was silent from the start, stays usable until it is reloaded or left.
+  - At the limit, new pages on the site are blocked and a video that is already open is paused. A page that is already open can stay usable, such as a web game or a video that was silent from the start.
+  - In Firefox, a limit or an approval takes effect the next time Firefox is opened. Until then, a Firefox that is already open can still open pages of the site.
   - Private windows are not counted. Turn on **Disable Incognito / Private windows** to close that gap.
 - **Combined Activity & Browser URL Tracking**: The **Activity** tab defaults to an **All Children** 7-day view with a per-child filter, screen-time chart, Apps & Games breakdown, Websites & Recent URLs, Audit Trail, and CSV export. Vesper tracks browser histories across Brave, Brave Origin, Chrome, Chromium, Vivaldi, Firefox, Zen, and LibreWolf (native, Flatpak, and Snap).
 

@@ -166,7 +166,11 @@ Open **Rules** and choose your child.
 
 Search for **All Games**, **Web Browsers** or **Video sites** to limit a whole group. Click **All kids** at the top to set a limit for everyone.
 
-A website counts while it is the open page. Firefox applies a new website limit after it restarts. [How website time is counted](SETUP.md#4-web-filtering-website-rules--browser-activity).
+A website counts while it is the open page. [How website time is counted](SETUP.md#4-web-filtering-website-rules--browser-activity).
+
+**In Firefox, a website limit or your approval takes effect the next time Firefox is opened.** Until then, a Firefox that is already open can still open pages of that website. In Chromium, reload the page after an approval.
+
+In any browser, a page that was open before the limit can stay usable. If your child has to stop now, ask them to close the browser, or click **Lock**.
 
 ## 5. Use Vesper on your phone or another computer
 
@@ -199,7 +203,7 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 
 A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends. With **Open Daytime**, extra time moves bedtime later. To allow one game or app now, use **App Time…**.
 
-On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now. If you use the PIN, type it only while you see the PIN field.
+On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now. If you use the PIN, type it only while you see the PIN field. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there.
 
 **With a second monitor, the lock screen covers only the one with the PIN box.** At bedtime, when the daily time is up or when you click **Lock**, your child can keep using the other monitor. Unplug it if that matters to you. With a second monitor connected, always approve from your phone.
 

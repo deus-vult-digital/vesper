@@ -14,7 +14,7 @@ If your Hub ran a version before 0.18.30, **sign in to the parent page once with
 
 **On Omarchy, the lock screen covers only the monitor with the PIN box.** With a second monitor connected, your child can keep using that one at bedtime, when the daily time is up or when you click **Lock**.
 
-On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone.** If you use the PIN box, type the PIN only while you see the PIN field.
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone.** If you use the PIN box, type the PIN only while you see the PIN field. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there.
 
 **On systems other than Omarchy, your child can unlock the screen with their own password.** The daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
 
@@ -25,12 +25,12 @@ On Omarchy laptops, approving from your phone is still the best choice for now. 
 
 ### Fixed
 - **The "is paused" box closes by itself (Omarchy)** once a parent gives that game or app more time.
-- **A website with its own limit can get more time.** A parent can approve a request for it or click **+30m**. On Omarchy, the child sees the website and its time left in the tray and can ask there. Before, an approved request opened nothing.
+- **A website with its own limit can get more time.** A parent can approve a request for it or click **+30m**. On Omarchy, the child sees the website and its time left in the tray and can ask there. Before, an approved request opened nothing. Reload the page after an approval. In Firefox, a website limit or an approval takes effect the next time Firefox is opened; until then, a Firefox that is already open can still open pages of that website.
 - **The Keyboard Access card stays until the child's computer has restarted.** Programs that were running keep the group `input` until then.
 - **Warnings on the lock screen (Omarchy)** are readable in every theme. "Wait, the keyboard is busy" and a wrong PIN's message were too faint in themes such as Miasma and Solitude.
 
 ### Changed
-- **The parent guide says what the lock screen covers** when a second monitor is connected, and that a child can unlock the screen with their own password on systems other than Omarchy.
+- **The parent guide says more plainly what Vesper doesn't do:** what the lock screen covers when a second monitor is connected, that a child can unlock the screen with their own password on systems other than Omarchy, and when website limits take effect in Firefox.
 
 ## [0.18.32] — 2026-12-30
 
