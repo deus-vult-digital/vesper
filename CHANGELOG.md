@@ -4,15 +4,27 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-31
+
+**Setting up a child's computer with Debian, Ubuntu or Fedora is easier, and a website's daily limit now counts across all of your child's computers.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. A website's shared limit needs this version on the Hub and on the laptops. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+If you haven't restarted an Omarchy laptop since you updated it to 0.18.33, **restart it once.** If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it.
+
+**On Omarchy, the lock screen covers only the monitor with the PIN box.** With a second monitor connected, your child can keep using that one, so always approve from your phone then. The [parent guide](https://github.com/deus-vult-digital/vesper/blob/main/docs/GUIDE.md) says what else Vesper doesn't do.
+
+**Leave tablets on the version they have.** This release has no tablet app.
+
 ### Fixed
-- **One install command for every computer.** The command under **Connect a Kid's Computer** now also works on Debian, Ubuntu, Fedora and other Linux systems with systemd. Before, it worked only on Omarchy, Arch and CachyOS.
+- **The command under Connect a Kid's Computer** now also works on Debian, Ubuntu, Fedora and other Linux systems with systemd. Before, it worked only on Omarchy, Arch and CachyOS.
 - **The code of a child's computer without Omarchy** now appears in the terminal where you installed Vesper, after you choose **A child's computer** and click **Claim**. The parent page says where to find it. Before, it said that the code was on the screen, but nothing showed it.
+- **A website's own daily limit** now counts across all of your child's computers, like a game's. Before, each computer gave the full time again.
 - **Removing Vesper when `vesperctl` is missing or broken** now also takes its lines out of the system's sign-in files. They refused nobody, but stayed behind.
 - **Installing again on Arch** works when the first try stopped before Vesper's signing key was trusted.
 
 ### Changed
 - **`vesperctl setup hub` asks for a new Parent PIN twice**, so that a typo can't lock you out of the parent page.
-- **A website's own daily limit** now counts across all of your child's computers, like a game's. Before, each computer gave the full time again. The Hub and the laptops need this version.
 
 ## [1.0.0] — 2026-12-31
 
