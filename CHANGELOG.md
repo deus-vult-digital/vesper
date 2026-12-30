@@ -4,6 +4,9 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A website limit or your approval now takes effect in a Firefox that is already open**, from the next page. Before, your child had to close Firefox and open it again. This needs Firefox 150 or newer and no add-on. After this update, close Firefox once and open it again. A Firefox that already has its own AutoConfig file still follows limits only when it is opened again.
+
 ### Changed
 - **One command removes Vesper on every Linux system:** `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --uninstall`. Before, Debian, Ubuntu and Fedora needed five lines, which didn't check that the download was signed. This command does.
 - **The install command takes its second script from the same release** instead of the newest code on GitHub.

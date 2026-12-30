@@ -2167,7 +2167,7 @@
       ...limited.map((t) => renderLimitRow(kids, t)),
       fun || limited.length ? null : el("div", { class: "hint" }, "No limits yet. Choose Fun time on a few things and they share one daily limit."),
       state.showExactApp ? renderExactAppForm() : null,
-      el("div", { class: "hint" }, "Firefox applies website limits after it restarts. On a shared computer they apply to everyone. ",
+      el("div", { class: "hint" }, "On a shared computer they apply to everyone. ",
         el("button", { class: "inline-link", type: "button", onClick: () => { state.showExactApp = !state.showExactApp; renderRules(); } }, state.showExactApp ? "Cancel" : "Use an exact app ID"))
     );
     search.addEventListener("input", (e) => {

@@ -1531,6 +1531,7 @@ test('uninstalling Vesper removes the login gate, its firewall rules and keys, a
   // Without a vesperd that works, both scripts still take out the browser limits, and only those.
   fs.rmSync(downloaded);
   const limits = ['brave', 'chromium', 'opt/chrome', 'vivaldi'].map((b) => path.join(kid.dir, 'etc', b, 'policies/managed/vesper.json'));
+  limits.push(...['removed-files', 'defaults/pref/vesper.js'].map((f) => path.join(kid.dir, 'etc/firefox', f)));
   const firefox = path.join(kid.dir, 'etc/firefox/policies/policies.json');
   const [ours, theirs] = [{ policies: {}, vesper: {} }, { policies: { DisablePocket: true } }].map((p) => JSON.stringify(p, null, 2));
   for (const f of [...limits, firefox]) fs.mkdirSync(path.dirname(f), { recursive: true });

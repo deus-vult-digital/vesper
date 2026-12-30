@@ -81,6 +81,7 @@ struct Args {
 /// Neither removal script needs to know what Vesper changed. Vesper's own data stays.
 fn clean_up() -> Result<(), String> {
     webfilter::apply_web_policies(&[], false);
+    webfilter::sync_firefox_live(false, false);
     let keys = remote::sync_authorized_keys_dir(Path::new(remote::DEFAULT_REMOTE_KEYS_DIR), &[], &[], "").map(drop);
     let screen = firewall::set_screen(false, &[]).map(drop);
     firewall::close_others(None).map(drop).and(screen).and(keys)

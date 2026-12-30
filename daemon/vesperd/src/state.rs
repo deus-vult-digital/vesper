@@ -72,7 +72,7 @@ use crate::setup::{
 use crate::tls::HubTls;
 use crate::sync::SyncConfig;
 use crate::theme::load_active_omarchy_theme;
-use crate::webfilter::{apply_web_policies, blocks, domain_in, normalize_rule_domain, validate_web_policy};
+use crate::webfilter::{apply_web_policies, blocks, domain_in, normalize_rule_domain, sync_firefox_live, validate_web_policy};
 
 const SETTING_PARENT_PIN_HASH: &str = "parent_pin_hash";
 /// The hash of the last PIN that was seen to have only digits. It says nothing about a PIN with another hash.
@@ -1799,6 +1799,7 @@ impl DaemonState {
             if child.uid >= REMOTE_UID_BASE {
                 continue;
             }
+            fp_parts.push(child.uid.to_string());
             let mut pol = store.get_web_policy(child.uid).unwrap_or_default();
             let rules = store.list_web_rules(child.uid).unwrap_or_default();
             let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
@@ -1842,6 +1843,9 @@ impl DaemonState {
         let (policies, fingerprint) = self.current_web_policies();
         *self.last_web_blocked_fingerprint.lock().expect("web fp lock") = fingerprint;
         apply_web_policies(&policies, self.dry_run);
+        // Before the first limit too: a Firefox that opens without it follows none.
+        let has_child = self.lock_store().list_children().is_ok_and(|c| c.iter().any(|c| c.uid < REMOTE_UID_BASE));
+        sync_firefox_live(has_child, self.dry_run);
     }
 
     pub fn sync_remote_authorized_keys(&self) {

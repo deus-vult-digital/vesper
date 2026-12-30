@@ -24,6 +24,18 @@ const FIREFOX_KEPT_NAME: &str = "policies.json.before-vesper";
 const FIREFOX_MARK: &str = "vesper";
 /// The Firefox policies that Vesper sets or, for the last one, takes out.
 const FIREFOX_KEYS: [&str; 5] = ["DisablePrivateBrowsing", "DisableDeveloperTools", "DNSOverHTTPS", "WebsiteFilter", "PrivateBrowsingModeAvailability"];
+const FIREFOX_CONFIG_DIR: &str = "/etc/firefox";
+/// Has an open Firefox follow a change of the blocked websites. The first file's name is explained in the second one.
+/// Where Firefox has no empty file with that name, it shows an error if it finds only the second one, so that one is
+/// written last and removed first.
+const FIREFOX_LIVE_FILES: [(&str, &str); 2] = [
+    ("removed-files", include_str!("../../../packaging/firefox/vesper.cfg")),
+    ("defaults/pref/vesper.js", include_str!("../../../packaging/firefox/vesper-pref.js")),
+];
+/// Older ones look for the first file in their own folder only, where some distributions leave it out.
+const FIREFOX_LIVE_SINCE: u32 = 150;
+/// Where Firefox is installed. A parent's own configuration may be in there too.
+const FIREFOX_PROGRAM_DIRS: [&str; 5] = ["/usr/lib/firefox", "/usr/lib64/firefox", "/usr/lib/firefox-esr", "/usr/lib64/firefox-esr", "/opt/firefox"];
 
 /// Strictly validates DNS server IPs and domain patterns before persistence or nftables rendering.
 pub fn validate_web_policy(policy: &WebFilterPolicy) -> Result<(), String> {
@@ -246,6 +258,59 @@ pub fn apply_web_policies(entries: &[(u32, WebFilterPolicy)], dry_run: bool) {
     }
 }
 
+/// Puts in or takes out what an open Firefox needs to follow website limits.
+pub fn sync_firefox_live(wanted: bool, dry_run: bool) {
+    // The installer makes the folder, except on a server without a screen.
+    if dry_run || !Path::new(FIREFOX_CONFIG_DIR).is_dir() {
+        return;
+    }
+    let programs = FIREFOX_PROGRAM_DIRS.map(Path::new);
+    if let Err(e) = set_firefox_live(Path::new(FIREFOX_CONFIG_DIR), &programs, wanted) {
+        warn!("an open Firefox will not follow website limits until it is restarted: {e}");
+    }
+}
+
+fn set_firefox_live(dir: &Path, programs: &[&Path], wanted: bool) -> Result<(), String> {
+    let [config, start] = FIREFOX_LIVE_FILES.map(|(name, text)| (dir.join(name), text));
+    // Firefox runs only one such configuration, so a parent's own one stays the one.
+    let in_the_way = if !wanted {
+        None
+    } else if programs.iter().any(|d| firefox_version(d).is_some_and(|v| v < FIREFOX_LIVE_SINCE)) {
+        Some(format!("it is older than Firefox {FIREFOX_LIVE_SINCE}"))
+    } else if programs.iter().chain([&dir]).any(|d| has_own_config(&d.join("defaults/pref"), &start.0)) {
+        Some("it already has a configuration of its own".to_string())
+    } else {
+        None
+    };
+    if wanted && in_the_way.is_none() {
+        for (path, text) in [config, start] {
+            if fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
+                write_atomic(&path, text.as_bytes())?;
+            }
+        }
+        return Ok(());
+    }
+    for path in [&start.0, &config.0] {
+        fs::remove_file(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) })?;
+    }
+    // Only goes if empty.
+    let _ = fs::remove_dir(dir.join("defaults/pref")).and_then(|()| fs::remove_dir(dir.join("defaults")));
+    in_the_way.map_or(Ok(()), Err)
+}
+
+/// 0 if Firefox is there but doesn't say.
+fn firefox_version(program: &Path) -> Option<u32> {
+    let about = program.join("application.ini");
+    let text = fs::read_to_string(&about).ok().or_else(|| about.exists().then(String::new))?;
+    let version = text.lines().find_map(|l| l.strip_prefix("Version=")).unwrap_or_default();
+    Some(version.split('.').next().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn has_own_config(prefs: &Path, ours: &Path) -> bool {
+    let files = fs::read_dir(prefs).into_iter().flatten().flatten().map(|f| f.path());
+    files.filter(|f| f != ours).any(|f| fs::read(f).is_ok_and(|text| String::from_utf8_lossy(&text).contains("general.config.filename")))
+}
+
 /// Adds the limits to the Firefox policies a parent set themselves. Without limits, puts the parent's file back.
 fn apply_firefox_policy(path: &Path, limits: &Map<String, Value>) -> Result<(), String> {
     let kept = path.with_file_name(FIREFOX_KEPT_NAME);
@@ -419,11 +484,14 @@ fn apply_nft_stdin(script: &str) -> Result<(), String> {
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    write_atomic(path, &serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
@@ -547,6 +615,41 @@ mod tests {
         fs::write(&path, r#"{"policies": {"BlockAboutConfig": true}}"#).unwrap();
         assert_eq!(firefox(&path, None), json!({"BlockAboutConfig": true}));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn firefox_gets_both_live_files_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etc, program) = (dir.path().join("etc"), dir.path().join("program"));
+        fs::create_dir_all(etc.join("policies")).unwrap();
+        fs::create_dir_all(program.join("defaults/pref")).unwrap();
+        fs::write(program.join("defaults/pref/channel-prefs.js"), "pref(\"app.update.channel\", \"release\");").unwrap();
+        let there = || FIREFOX_LIVE_FILES.map(|(name, _)| etc.join(name).exists());
+        let set = |wanted| set_firefox_live(&etc, &[&program], wanted);
+
+        for _ in 0..2 {
+            set(true).unwrap();
+            assert_eq!(there(), [true, true]);
+        }
+        set(false).unwrap();
+        assert_eq!(fs::read_dir(&etc).unwrap().count(), 1);
+
+        // A Firefox before 150 can show an error with these files.
+        for (version, fits) in [("149.0.2", false), ("150.0", true), ("99.0", false), ("153.9.0", true), ("", false)] {
+            fs::write(program.join("application.ini"), format!("[App]\nName=Firefox\nVersion={version}\n")).unwrap();
+            assert_eq!(set(true).is_ok(), fits, "{version}");
+            assert_eq!(there(), [fits, fits], "{version}");
+        }
+        fs::remove_file(program.join("application.ini")).unwrap();
+
+        for theirs in [program.join("defaults/pref/autoconfig.js"), etc.join("defaults/pref/autoconfig.js")] {
+            set(true).unwrap();
+            fs::write(&theirs, "pref(\"general.config.filename\", \"mine.cfg\");").unwrap();
+            assert!(set(true).is_err());
+            assert_eq!(there(), [false, false]);
+            assert!(theirs.exists());
+            fs::remove_file(&theirs).unwrap();
+        }
     }
 
     #[test]
