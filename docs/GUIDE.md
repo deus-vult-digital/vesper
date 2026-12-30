@@ -22,6 +22,8 @@ Vesper runs on Linux with systemd: Omarchy, Arch, CachyOS, Debian, Ubuntu, Fedor
 
 The daily limit, bedtime and Lock were tested on Ubuntu 24.04, Debian 13 and Fedora 45 with GNOME, and on CachyOS with KDE Plasma. On a system or desktop not named here, set a short limit first and check that the screen locks.
 
+**On systems other than Omarchy, Vesper uses the system's own lock screen.** Your child can unlock it with their own password, so the daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
+
 Run the install commands from an administrator's account, in a terminal. Never run them from your child's account.
 
 ## 1. Set up the Hub
