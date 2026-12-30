@@ -1088,7 +1088,7 @@
     );
   }
 
-  const inputGroupFix = (username, computer) => ["run ", el("code", { class: "mono" }, `sudo gpasswd -d ${username} input`), ` on ${computer} from a parent's account, then restart that computer.`];
+  const inputGroupFix = (username, computer) => ["run ", el("code", { class: "mono" }, `sudo gpasswd -d ${username} input`), ` on ${computer} from a parent's account, then restart that computer. Did you already run it? Then only the restart is missing: programs that were running keep the group until then.`];
 
   function renderUnclaimedRow(u, rerender) {
     const expanded = state.connectingDeviceId === u.device_id;
@@ -1378,7 +1378,7 @@
       out.push(el("div", { class: "card hotp input-group" },
         makeEyebrow("Keyboard Access", "Needs fixing"),
         el("div", { class: "row-title" }, `${display_name} can read every key typed on ${computer}`),
-        el("div", { class: "kid-sub" }, "The account ", el("code", { class: "mono" }, username), " there is in the group ", el("code", { class: "mono" }, "input"), "."),
+        el("div", { class: "kid-sub" }, "The account ", el("code", { class: "mono" }, username), " there gets this from the group ", el("code", { class: "mono" }, "input"), "."),
         el("div", { class: "kid-sub mt-8" }, "To fix it, ", ...inputGroupFix(username, computer), " Vesper won't change accounts itself.")
       ));
     }

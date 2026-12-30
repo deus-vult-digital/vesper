@@ -1366,7 +1366,7 @@ async function main() {
     await refresh();
     await cdp.waitFor(() => document.querySelectorAll('.input-group').length === 2);
     const inputCards = await cdp.eval(`Array.from(document.querySelectorAll('.input-group')).map((c) => c.innerText)`);
-    assert.match(inputCards[0], /Alex can read every key typed on the Hub computer[\s\S]*sudo gpasswd -d alex input/);
+    assert.match(inputCards[0], /Alex can read every key typed on the Hub computer[\s\S]*sudo gpasswd -d alex input[\s\S]*Then only the restart is missing/);
     assert.match(inputCards[1], /Maya can read every key typed on alex-laptop[\s\S]*sudo gpasswd -d maya input/);
     if (process.env.VESPER_SHOT_INPUT) {
       await cdp.eval(`document.querySelector('.input-group').scrollIntoView({ block: 'start' })`);

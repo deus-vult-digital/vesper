@@ -1,4 +1,4 @@
-use vesper_common::auth::{groups_among, username_is_admin};
+use vesper_common::auth::{gid_for_group, groups_among, uid_for_username, username_is_admin};
 use vesper_common::{has_login_gate, login_gate_files};
 use vesper_common::protocol::{CandidateAccount, PamStatus, TailscaleInfo};
 use serde_json::Value;
@@ -144,8 +144,21 @@ pub fn discover_spoke_accounts() -> (Vec<CandidateAccount>, Vec<CandidateAccount
     (first, admins)
 }
 
+/// Whether this account can read every key typed here. Programs that were running when it left the group keep the
+/// group until the computer restarts, so they count too.
 pub fn in_input_group(username: &str) -> bool {
     groups_among(username, &["input"]).is_some_and(|groups| !groups.is_empty())
+        || uid_for_username(username).zip(gid_for_group("input")).is_some_and(|(uid, gid)| runs_with_group(Path::new("/proc"), uid, gid))
+}
+
+fn runs_with_group(proc: &Path, uid: u32, gid: u32) -> bool {
+    let has = |status: &str, field: &str, id: u32| {
+        status.lines().find_map(|l| l.strip_prefix(field)).is_some_and(|ids| ids.split_whitespace().any(|i| i == id.to_string()))
+    };
+    std::fs::read_dir(proc).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|e| std::fs::read_to_string(e.path().join("status")).ok())
+        .any(|status| has(&status, "Uid:", uid) && has(&status, "Groups:", gid))
 }
 
 fn spoke_accounts(passwd: &str, is_admin: impl Fn(&str) -> bool) -> (Vec<CandidateAccount>, Vec<CandidateAccount>) {
@@ -297,6 +310,27 @@ fn title_case(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_program_that_still_has_the_input_group_counts_until_it_ends() {
+        let proc = tempfile::tempdir().unwrap();
+        let program = |pid: &str, uid: u32, groups: &str| {
+            std::fs::create_dir_all(proc.path().join(pid)).unwrap();
+            std::fs::write(proc.path().join(pid).join("status"), format!("Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\nGroups:\t{groups} \nVmPeak:\t 994 kB\n")).unwrap();
+        };
+        let alex = || runs_with_group(proc.path(), 1001, 994);
+        std::fs::write(proc.path().join("uptime"), "994 994").unwrap();
+        std::fs::create_dir(proc.path().join("77")).unwrap(); // It ended while Vesper looked.
+        program("100", 1000, "994 1000");
+        program("101", 1001, "");
+        program("102", 1001, "99 1001 9940");
+        program("self", 1001, "994");
+        assert!(!alex(), "another account's, or another group");
+        program("103", 1001, "992 994 1001");
+        assert!(alex());
+        std::fs::remove_dir_all(proc.path().join("103")).unwrap();
+        assert!(!alex());
+    }
 
     #[test]
     fn parses_tailscale_status_and_serve_json() {
