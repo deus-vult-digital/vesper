@@ -53,8 +53,11 @@ if [[ "$ACTION" == "uninstall" ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now vesperd.service 2>/dev/null || true
   fi
-  # An older vesperctl does not know --for-switch.
-  "$BIN_DIR/vesperctl" --local setup pam --disable --for-switch >/dev/null 2>&1 || "$BIN_DIR/vesperctl" --local setup pam --disable >/dev/null || true
+  # An older vesperctl does not know --for-switch. The installed one may be missing or broken.
+  for vesperctl in "$ROOT/bin/vesperctl" "$BIN_DIR/vesperctl"; do
+    [[ -x "$vesperctl" ]] || continue
+    if "$vesperctl" --local setup pam --disable --for-switch >/dev/null 2>&1 || "$vesperctl" --local setup pam --disable >/dev/null; then break; fi
+  done
   if has_old_login_gate; then
     echo "Vesper's bedtime login gate is still in /etc/pam.d, and removing Vesper now would lock everyone out." >&2
     echo "Delete the lines containing vesper-pam-check from /etc/pam.d, then run this again. No files were removed." >&2
