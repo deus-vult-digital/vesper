@@ -10,6 +10,7 @@ pub use vesper_common::crypto::{
     compute_commitment, format_pair_code, generate_pair_code_digits, normalize_pair_code,
     open_pairing_grant, seal_pairing_grant,
 };
+use vesper_common::auth::PeerIdentity;
 use vesper_common::crypto::generate_random_hex;
 use vesper_common::db::is_plain_host;
 pub use vesper_common::discovery::DISCOVERY_UDP_PORT;
@@ -17,7 +18,7 @@ use vesper_common::discovery::{discover_lan_hubs_tcp, discover_lan_hubs_udp, dis
 pub use vesper_common::protocol::{
     PairAnnounceBody, PairLocalDecisionBody, PairPollResponse, PairingGrantPayload, SealedGrant,
 };
-use vesper_common::protocol::{CandidateAccount, DevicePlatform, Event, SpokePairCodeInfo, UnclaimedDevice};
+use vesper_common::protocol::{CandidateAccount, DevicePlatform, ErrorCode, Event, Request, Response, SpokePairCodeInfo, UnclaimedDevice};
 use vesper_common::is_hidden;
 
 use crate::local_ai::sanitize_label;
@@ -31,6 +32,8 @@ const CHALLENGE_TTL_SECS: i64 = 5 * 60;
 const UNCLAIMED_TTL_SECS: i64 = 90;
 const MAX_UNCLAIMED_DEVICES: usize = 32;
 const MAX_CODE_ATTEMPTS: u8 = 5;
+/// Shorter than the 16 seconds the tray waits for a command.
+const ACCEPT_ANSWER_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Default)]
 pub struct ChallengeOptions {
@@ -533,6 +536,41 @@ fn join_hub(state: &DaemonState, nonce: &str, code: &str, sealed: &SealedGrant) 
     true
 }
 
+/// Accepts the Hub's request and waits for its answer, so a refusal reaches the person who accepted.
+/// The pairing loop asks the Hub, because it would announce this computer again while it joins.
+pub async fn accept(state: &DaemonState, peer: &PeerIdentity) -> Response {
+    let mut answer = state.subscribe_pair_answer();
+    let accepted = state.handle_request(peer, Request::AcceptPairingChallenge);
+    if matches!(accepted, Response::Ok { .. })
+        && let Ok(Ok(())) = tokio::time::timeout(ACCEPT_ANSWER_TIMEOUT, answer.changed()).await
+        && let Some(why) = answer.borrow_and_update().clone()
+    {
+        return Response::err(ErrorCode::Conflict, why);
+    }
+    accepted
+}
+
+async fn accept_on_hub(state: &DaemonState, hub_url: &str, nonce: &str, code: Option<String>) -> Result<(), String> {
+    let code = code.ok_or("The code ran out. Claim this computer on the Hub again.")?;
+    let body = PairLocalDecisionBody { device_id: state.sync.device_id.clone(), nonce: nonce.to_string(), code: Some(code.clone()) };
+    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let headers = [("Content-Type", "application/json".to_string())];
+    let url = format!("{hub_url}/api/pair/local-accept");
+    let (status, reply, _) = vesper_common::http_client::curl_request_raw("POST", &url, 5, &headers, None, None, None, Some(&body))
+        .await
+        .map_err(|e| format!("The Hub did not answer: {e}"))?;
+    if status != 200 {
+        let reply: Value = serde_json::from_slice(&reply).unwrap_or_default();
+        return Err(format!("The Hub says: {}", sanitize_label(reply["error"].as_str().unwrap_or(""), "not now", 160)));
+    }
+    let sealed = serde_json::from_slice::<PairPollResponse>(&reply).ok().and_then(|r| r.grant);
+    if sealed.is_some_and(|sealed| join_hub(state, nonce, &code, &sealed)) {
+        Ok(())
+    } else {
+        Err("The Hub's answer could not be used. Claim this computer on the Hub again.".to_string())
+    }
+}
+
 /// Background task running on an unclaimed machine that discovers Hubs on Home Wi-Fi (LAN)
 /// and Tailscale, announces its commitment + candidate accounts, and polls until approved.
 pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
@@ -557,29 +595,14 @@ pub fn spawn_unclaimed_pairing_loop(state: Arc<DaemonState>) {
             if let Some((decision, hub_url, nonce, maybe_code)) = state.take_local_pair_decision() {
                 match decision {
                     LocalPairDecision::Accept => {
-                        if let Some(code_digits) = maybe_code {
-                            let body = PairLocalDecisionBody {
-                                device_id: state.sync.device_id.clone(),
-                                nonce: nonce.clone(),
-                                code: Some(code_digits.clone()),
-                            };
-                            match vesper_common::http_client::http_post_json::<_, PairPollResponse>(
-                                &format!("{hub_url}/api/pair/local-accept"),
-                                5,
-                                None,
-                                None,
-                                &body,
-                            )
-                            .await
-                            {
-                                Ok(resp) if resp.status == "approved" => {
-                                    if resp.grant.is_some_and(|sealed| join_hub(&state, &nonce, &code_digits, &sealed)) {
-                                        continue;
-                                    }
-                                }
-                                Ok(resp) => warn!("local accept returned status={}", resp.status),
-                                Err(e) => warn!("local accept request to {hub_url} failed: {e}"),
-                            }
+                        let joined = accept_on_hub(&state, &hub_url, &nonce, maybe_code).await;
+                        if let Err(why) = &joined {
+                            warn!("pairing with {hub_url} was accepted here but did not happen: {why}");
+                        }
+                        let done = joined.is_ok();
+                        state.answer_pair_accept(joined.err());
+                        if done {
+                            continue;
                         }
                     }
                     LocalPairDecision::Reject => {

@@ -325,6 +325,8 @@ pub struct DaemonState {
     receiving: Mutex<Option<HubMove>>,
     local_pair: Mutex<LocalPairSession>,
     pair_wakeup: watch::Sender<u64>,
+    /// Why the last accepted pairing did not happen, or `None` when it did.
+    pair_answer: watch::Sender<Option<String>>,
     spoke_sync_wakeup: watch::Sender<u64>,
     release_cache: Mutex<Option<CachedRelease>>,
     release_wakeup: watch::Sender<u64>,
@@ -401,6 +403,7 @@ impl DaemonState {
         let initial_theme = load_active_omarchy_theme(None);
         let (tcp_web_reload, _) = watch::channel(web_binding_of(&store));
         let (pair_wakeup, _) = watch::channel(0u64);
+        let (pair_answer, _) = watch::channel(None);
         let (spoke_sync_wakeup, _) = watch::channel(0u64);
         let (release_wakeup, _) = watch::channel(0u64);
         Self {
@@ -467,6 +470,7 @@ impl DaemonState {
             receiving: Mutex::default(),
             local_pair: Mutex::new(LocalPairSession::fresh()),
             pair_wakeup,
+            pair_answer,
             spoke_sync_wakeup,
             release_cache: Mutex::new(None),
             release_wakeup,
@@ -491,6 +495,8 @@ impl DaemonState {
     pub fn subscribe_tcp_web_reload(&self) -> watch::Receiver<(bool, u16)> { self.tcp_web_reload.subscribe() }
     pub fn tcp_web_binding(&self) -> (bool, u16) { *self.tcp_web_reload.borrow() }
     pub fn subscribe_pair_wakeup(&self) -> watch::Receiver<u64> { self.pair_wakeup.subscribe() }
+    pub fn subscribe_pair_answer(&self) -> watch::Receiver<Option<String>> { self.pair_answer.subscribe() }
+    pub fn answer_pair_accept(&self, refusal: Option<String>) { self.pair_answer.send_replace(refusal); }
     pub fn subscribe_spoke_sync_wakeup(&self) -> watch::Receiver<u64> { self.spoke_sync_wakeup.subscribe() }
     pub fn subscribe_release_wakeup(&self) -> watch::Receiver<u64> { self.release_wakeup.subscribe() }
     fn wake_pair_loop(&self) { self.pair_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
@@ -1082,6 +1088,10 @@ impl DaemonState {
 
     pub fn activate_incoming_pair_challenge(&self, hub_name: &str, hub_url: &str) -> (String, String, u64) {
         let mut g = self.local_pair.lock().expect("local pair lock");
+        if g.pending_decision == Some(LocalPairDecision::Accept) {
+            // That was for the claim before this one.
+            self.answer_pair_accept(Some("The Hub sent a new code. Accept again.".to_string()));
+        }
         let digits = g.activate_challenge(hub_name.to_string(), hub_url.to_string());
         let display = format_pair_code(&digits);
         let rem = g.remaining_secs();

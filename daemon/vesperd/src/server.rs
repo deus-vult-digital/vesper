@@ -112,6 +112,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let is_subscribe = matches!(req, Request::SubscribeEvents);
     let resp = match req {
         Request::ReceiveHub { hub_url, hub_key, proof } => crate::hub_receive::start(&state, &peer, &hub_url, hub_key, proof),
+        Request::AcceptPairingChallenge => crate::pair::accept(&state, &peer).await,
         req => state.handle_request(&peer, req),
     };
     if write_json_line(&mut write_half, &resp).await.is_err() {

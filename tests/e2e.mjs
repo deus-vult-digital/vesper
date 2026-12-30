@@ -281,6 +281,11 @@ test("a kid's new laptop shows up on the Hub, and can decline a claim", async ()
 
 test('parent claims the laptop and approves on it; the kid is enrolled on both machines', async () => {
   const dev = await until('kid-pc to appear', waiting);
+  if (!process.env.VESPER_HUB_BIN && !process.env.VESPER_KID_BIN) {
+    await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: [], kids_chosen: true, prefer_lan: true });
+    await until("the Hub's reason on the laptop", () => /The Hub says: Choose your child's account/.test(kid.run('sam', ['vesperctl', 'setup', 'pair-accept']).err));
+    assert.equal(kid.json('sam', ['sync', 'status']).role, 'standalone');
+  }
   await web('POST', '/api/pair/challenge', { device_id: dev.device_id, device_name: "Alex's Laptop", kids: ['alex'], prefer_lan: true });
   await until('laptop to accept', () => kid.run('sam', ['vesperctl', 'setup', 'pair-accept']).code === 0);
   await until('laptop to become a Spoke', () => kid.json('sam', ['sync', 'status']).role === 'spoke');
