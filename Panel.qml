@@ -776,7 +776,9 @@ Ui.Panel {
             delegate: TapRow {
               required property var modelData
               readonly property string statusText: root.appLimitStatusText(modelData)
-              canTap: !root.requestBlocked && Model.appLimitTargetKey(modelData) !== ""
+              // A website is asked for by its address.
+              readonly property string target: modelData.matchType === "category" && modelData.matchValue.indexOf(".") > 0 ? modelData.matchValue : Model.appLimitTargetKey(modelData)
+              canTap: !root.requestBlocked && target !== ""
               label: modelData.label
               labelOpacity: 0.78
               detail: modelData.members || ""
@@ -785,7 +787,7 @@ Ui.Panel {
                 ? (modelData.action === "limit" ? root.panelUrgent : root.panelAccent)
                 : (modelData.remainingSecs >= 0 && modelData.remainingSecs <= 300 ? root.panelWarning : root.panelForeground)
               valueBold: true
-              onTapped: root.openAppRequest(Model.appLimitTargetKey(modelData), modelData.label, modelData.reason)
+              onTapped: root.openAppRequest(target, modelData.label, modelData.reason)
             }
           }
 

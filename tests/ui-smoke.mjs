@@ -798,6 +798,9 @@ async function main() {
     const alexRules = () => { const k = overview.children[0]; return { apps: k.app_rules, web: k.web_rules }; };
     const alexBefore = structuredClone(alexRules());
     await cdp.waitFor(() => document.getElementById('sec-rules-apps').textContent.includes('All Games'));
+    await cdp.eval(`Array.from(document.querySelectorAll('#sec-rules-apps .limit-row')).find((r) => r.textContent.includes('youtube.com')).querySelector('button').click()`);
+    await cdp.waitFor(() => document.getElementById('toast').textContent.includes('Unlocked youtube.com (+30m) for Alex'));
+    assert.deepEqual([recordedGrants.at(-1).kind, recordedGrants.at(-1).target], ['app_unlock', 'youtube.com'], 'a limited website is given time by its address');
     assert.match(await searchLimits('stardew'), /Stardew Valley.*Game on alex-laptop.*Follows All Games: 1h a day/);
     assert.match(await searchLimits('https://www.chess.com/play'), /chess\.com.*Website/, 'a pasted address must be offered as a website');
     assert.match(await searchLimits('nosuchgame'), /Nothing called “nosuchgame”/);

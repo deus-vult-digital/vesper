@@ -5,7 +5,7 @@ use crate::protocol::{
     AccessDecision, ALL_DAYS_MASK, AppAction, AppDecision, AppMatchType, AppRule, ApprovedRequestCooldown,
     ChildRecord, DaySchedule, FUN_TIME, FocusWindow, FunTime, Grant, GrantKind, LockReason, RequestBlockReason,
     RequestEligibility, RequestKind, TimeRequest, TimeWindow, WarningLevel, WEEKDAY_MASK,
-    WEEKEND_MASK,
+    WEEKEND_MASK, WebRule,
 };
 
 /// Default schedules assigned when a child is enrolled:
@@ -272,6 +272,11 @@ pub fn fun_time_rule() -> AppRule {
         id: String::new(), child_uid: 0, label: "Fun time".to_string(), match_type: AppMatchType::Category,
         match_value: FUN_TIME.to_string(), action: AppAction::Limit, daily_limit_mins: None, allowed_day_mask: None, allowed_window: None,
     }
+}
+
+/// A website's own daily limit as a rule, so that approved time and the child's list of rules treat it like an app's.
+pub fn website_limit_rule(site: &WebRule) -> AppRule {
+    AppRule { label: site.domain.clone(), match_value: site.domain.clone(), daily_limit_mins: site.daily_limit_mins, ..fun_time_rule() }
 }
 
 /// Returns true if a grant target (e.g. `"category:games"`, `"games"`, `"steam:413150"`,

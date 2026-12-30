@@ -102,7 +102,8 @@ Item {
             remainingSecs: -1,
             usedSecs: 0,
             dailyLimitSecs: 0
-          }
+          },
+          { label: "youtube.com", matchType: "category", matchValue: "youtube.com", action: "limit", allowedNow: false, remainingSecs: 0, usedSecsToday: 1200, dailyLimitSecs: 1200 }
         ],
         requestableGames: [
           {
@@ -119,6 +120,7 @@ Item {
       compare(panel.isKidView, true)
       compare(panel.showGamePicker, true)
       compare(panel.showLocalAiSection, false)
+      compare(itemsWhere(panel, item => item.target !== undefined && item.canTap === true).map(item => item.target), ["category:games", "youtube.com"])
 
       // Exercise kid Local AI launcher section + Pi|OMP switcher when both harnesses exist.
       svc.hasPiHarness = true

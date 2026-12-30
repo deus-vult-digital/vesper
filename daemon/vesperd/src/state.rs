@@ -18,7 +18,7 @@ use vesper_common::db::{DbError, NewAppRule, NewGrant, SETTING_DEVICE_ID, Store}
 use vesper_common::policy::{
     active_focus_window, clamp_tick_delta, effective_window_remaining_secs,
     evaluate_access_with_holiday, evaluate_app_rule_at, evaluate_request_eligibility,
-    fun_time_rule, grant_target_matches_app, schedule_for_weekday, window_end_utc,
+    fun_time_rule, grant_target_matches_app, schedule_for_weekday, website_limit_rule, window_end_utc,
 };
 use vesper_common::protocol::{
     HubAnswer, HubMove, SignedHubTerm,
@@ -1755,7 +1755,7 @@ impl DaemonState {
     }
 
     /// The website policy of each child on this computer, and a fingerprint that changes when one does.
-    fn current_web_policies(&self) -> (Vec<(u32, WebFilterPolicy)>, String) {
+    pub(crate) fn current_web_policies(&self) -> (Vec<(u32, WebFilterPolicy)>, String) {
         let now_local = Local::now();
         let now_utc = now_local.to_utc();
         let today = now_local.date_naive();
@@ -1771,20 +1771,18 @@ impl DaemonState {
             let mut pol = store.get_web_policy(child.uid).unwrap_or_default();
             let rules = store.list_web_rules(child.uid).unwrap_or_default();
             let holiday = store.get_child_holiday_date(child.uid).ok().flatten().as_deref() == Some(today_s.as_str());
-            let fun_time_left = {
-                let (rule, grants) = (fun_time_rule(), store.active_grants(child.uid, now_utc).unwrap_or_default());
-                let used = store.fun_time_used_secs(child, today, &self.sync.device_id);
-                evaluate_app_rule_at(&rule, FUN_TIME_KEY, used, &grants, now_local, holiday, store.get_fun_time(child.uid)).allowed
-            };
+            let (grants, fun_time) = (store.active_grants(child.uid, now_utc).unwrap_or_default(), store.get_fun_time(child.uid));
+            let time_left = |rule: &AppRule, key: &str, used| evaluate_app_rule_at(rule, key, used, &grants, now_local, holiday, fun_time).allowed;
+            let fun_time_left = time_left(&fun_time_rule(), FUN_TIME_KEY, store.fun_time_used_secs(child, today, &self.sync.device_id));
             for r in &rules {
                 let should_block = match r.action {
                     WebRuleAction::Block => true,
                     WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
                     WebRuleAction::Limit if r.in_fun_time() => !fun_time_left,
-                    WebRuleAction::Limit => r.daily_limit_mins.is_some_and(|m| {
+                    WebRuleAction::Limit => {
                         let used = store.pooled_web_usage_today_for_domain(child, today, &r.domain, &self.sync.device_id);
-                        used >= u64::from(m) * 60
-                    }),
+                        !time_left(&website_limit_rule(r), &r.domain, used)
+                    }
                 };
                 if should_block && !pol.blocked_domains.iter().any(|d| d.eq_ignore_ascii_case(&r.domain)) {
                     pol.blocked_domains.push(r.domain.clone());
@@ -2557,7 +2555,8 @@ impl DaemonState {
             .iter()
             .filter(|r| match r.action {
                 WebRuleAction::Block => true,
-                WebRuleAction::Limit => !r.in_fun_time(),
+                // Listed with the limits on apps.
+                WebRuleAction::Limit => false,
                 WebRuleAction::Pause => r.paused_until.is_none_or(|t| t > now_utc),
             })
             .count();
@@ -2720,12 +2719,16 @@ impl DaemonState {
         let day = if holiday_today { chrono::Weekday::Sat } else { today.weekday() };
         let (shared, mut rules): (Vec<_>, Vec<_>) = store.list_app_rules(child.uid).unwrap_or_default().into_iter().partition(AppRule::in_fun_time);
         let mut members: Vec<String> = shared.into_iter().map(|r| r.label).collect();
-        members.extend(store.list_web_rules(child.uid).unwrap_or_default().into_iter().filter(WebRule::in_fun_time).map(|r| r.domain));
+        let (shared_sites, mut sites): (Vec<_>, Vec<_>) = store.list_web_rules(child.uid).unwrap_or_default().into_iter().partition(WebRule::in_fun_time);
+        members.extend(shared_sites.into_iter().map(|r| r.domain));
         if !members.is_empty() {
             rules.push(fun_time_rule());
         }
+        sites.retain(|r| r.action == WebRuleAction::Limit);
+        let first_site = rules.len();
+        rules.extend(sites.iter().map(website_limit_rule));
         let mut out = Vec::new();
-        for rule in &rules {
+        for (i, rule) in rules.iter().enumerate() {
             if rule.action == AppAction::Allow
                 && rule.allowed_day_mask.is_none()
                 && rule.allowed_window.is_none()
@@ -2733,7 +2736,11 @@ impl DaemonState {
                 continue;
             }
             let app_key = canonical_rule_app_key(rule);
-            let mut used_secs_today = store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id);
+            let mut used_secs_today = if i >= first_site {
+                store.pooled_web_usage_today_for_domain(child, today, &rule.match_value, &self.sync.device_id)
+            } else {
+                store.app_rule_used_secs(child, today, Some(rule), &app_key, &self.sync.device_id)
+            };
             if rule.match_type == AppMatchType::Binary
                 && let Some(desk_key) = self
                     .cached_local_installed_catalog()

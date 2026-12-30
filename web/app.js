@@ -976,7 +976,8 @@
     const mt = String(rule?.match_type || "").toLowerCase();
     const mv = String(rule?.match_value || "").trim();
     const prefix = APP_KEY_PREFIXES.find(([type]) => type === mt)?.[1];
-    if (!mv || !prefix) return mv;
+    // A website is given time by its address.
+    if (!mv || !prefix || (mt === "category" && mv.includes("."))) return rule?.domain || mv;
     const id = mt === "category" || mt === "binary" ? mv.toLowerCase() : mv;
     if ((mt === "category" ? id : mv).startsWith(prefix)) return id;
     return prefix + (mt === "desktop_id" ? id.replace(/\.desktop$/i, "") : id);
@@ -1596,7 +1597,7 @@
       if (blockedNames.length === 1) unlimitedRuleParts.unshift(`${blockedNames[0]} blocked`);
       else if (blockedNames.length === 2) unlimitedRuleParts.unshift(`${blockedNames[0]} & ${blockedNames[1]} blocked`);
       else if (blockedNames.length > 2) unlimitedRuleParts.unshift(`${blockedNames[0]}, ${blockedNames[1]} +${blockedNames.length - 2} blocked`);
-      const webRuleCount = st.active_web_rules_count || (item.web_rules || []).length;
+      const webRuleCount = st.active_web_rules_count ?? (item.web_rules || []).length;
       if (webRuleCount > 0) unlimitedRuleParts.push(`${webRuleCount} site${webRuleCount === 1 ? "" : "s"}`);
       const unlimitedSummaryText = unlimitedRuleParts.length > 0
         ? unlimitedRuleParts.join(" · ")
@@ -2096,7 +2097,7 @@
   function renderLimitRow(kids, thing) {
     const editing = state.editingLimit === thing.key;
     const rule = limitRules(kids[0], thing.key)[0];
-    const canGrant = kids.length === 1 && !rule.domain && (rule.action !== "allow" || rule.allowed_day_mask || rule.allowed_window);
+    const canGrant = kids.length === 1 && (rule.domain ? rule.daily_limit_mins : rule.action !== "allow" || rule.allowed_day_mask || rule.allowed_window);
     return el("div", { class: "list-row limit-row" },
       el("div", null, el("div", { class: "row-title" }, thing.label), el("div", { class: "kid-sub" }, currentLimit(kids, thing))),
       el("div", { class: "btn-row gap-6" },

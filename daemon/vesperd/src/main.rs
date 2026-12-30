@@ -3735,6 +3735,73 @@ mod tests {
     }
 
     #[test]
+    fn approved_time_opens_only_that_website_and_only_while_it_lasts() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let alex = PeerIdentity::synthetic(1001, "alex", false);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        let all_day = |daily_limit_mins| {
+            assert!(matches!(state.handle_request(&admin, Request::SetSchedule {
+                username: "alex".into(), schedules: vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins, allowed_windows: vec![] }],
+            }), Response::Ok { .. }));
+        };
+        all_day(None);
+        let today = Local::now().date_naive();
+        for domain in ["youtube.com", "twitch.tv"] {
+            let site = Request::UpsertWebRule { username: "alex".into(), domain: domain.into(), action: WebRuleAction::Limit, daily_limit_mins: Some(20), pause_mins: None };
+            assert!(matches!(state.handle_request(&admin, site), Response::Ok { .. }));
+            state.lock_store().add_web_domain_secs(1001, today, domain, 5 * 60).unwrap();
+        }
+        let blocked = || state.current_web_policies().0.into_iter().flat_map(|(_, p)| p.blocked_domains).collect::<Vec<_>>();
+        // What the child's tray lists, and whether the child may use the computer.
+        let status = || {
+            let Response::Ok { data: ResponseData::Status { mut children, .. } } = state.handle_request(&alex, Request::GetStatus { username: None }) else { panic!() };
+            let st = children.remove(0);
+            let mut sites: Vec<_> = st.active_app_limits.into_iter().map(|l| (l.label, l.allowed_now, l.remaining_secs.unwrap().div_ceil(60))).collect();
+            sites.sort();
+            (sites, st.access.allowed)
+        };
+        let site = |domain: &str, open, mins| (domain.to_string(), open, mins);
+        assert!(blocked().is_empty());
+        assert_eq!(status(), (vec![site("twitch.tv", true, 15), site("youtube.com", true, 15)], true));
+        for domain in ["youtube.com", "twitch.tv"] {
+            state.lock_store().add_web_domain_secs(1001, today, domain, 15 * 60).unwrap();
+        }
+        assert_eq!(blocked(), ["twitch.tv", "youtube.com"]);
+
+        let ask = Request::SubmitRequest { kind: RequestKind::UnlockApp, target: Some("youtube.com".into()), requested_mins: 30, note: None };
+        let Response::Ok { data: ResponseData::Request(asked) } = state.handle_request(&alex, ask) else { panic!() };
+        assert_eq!(blocked(), ["twitch.tv", "youtube.com"], "asking opens nothing");
+        assert!(matches!(state.handle_request(&admin, Request::ResolveRequest { request_id: asked.id, approve: true, override_mins: None }), Response::Ok { .. }));
+        assert_eq!(blocked(), ["twitch.tv"]);
+        assert_eq!(status().0, [site("twitch.tv", false, 0), site("youtube.com", true, 30)]);
+
+        // It gives no time on the computer: Lock, the daily limit and bedtime still hold.
+        assert!(matches!(state.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: None }), Response::Ok { .. }));
+        assert!(!status().1);
+        assert!(matches!(state.handle_request(&admin, Request::UnlockChild { username: "alex".into() }), Response::Ok { .. }));
+        assert!(status().1);
+        all_day(Some(10));
+        state.lock_store().record_usage(1001, today, 600, 0).unwrap();
+        assert!(!status().1);
+        let now = Local::now().time();
+        let bedtime = vesper_common::protocol::TimeWindow { start: now + chrono::Duration::hours(2), end: now + chrono::Duration::hours(3) };
+        assert!(matches!(state.handle_request(&admin, Request::SetSchedule {
+            username: "alex".into(), schedules: vec![DaySchedule { day_mask: ALL_DAYS_MASK, daily_limit_mins: None, allowed_windows: vec![bedtime] }],
+        }), Response::Ok { .. }));
+        assert!(!status().1);
+
+        // Time a parent gives without a request ends by itself.
+        state.lock_store().add_grant(NewGrant {
+            child_uid: 1001, kind: GrantKind::AppUnlock, target: Some("twitch.tv".into()), delta_mins: 1,
+            expires_at: Utc::now() + chrono::Duration::milliseconds(1500), granted_by: "parent", reason: None,
+        }).unwrap();
+        assert!(blocked().is_empty());
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(blocked(), ["twitch.tv"]);
+    }
+
+    #[test]
     fn website_time_counts_while_the_page_is_open_and_stops_at_the_limit() {
         let state = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
         let admin = PeerIdentity::synthetic(5000, "parent", true);
