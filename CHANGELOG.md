@@ -4,6 +4,30 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.34] — 2026-12-30
+
+**App blocks and time limits now apply more reliably, including to Firefox, Google Chrome and Brave Origin.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. The new limits work once your child's laptop has this version. If you haven't restarted an Omarchy laptop since you updated it to 0.18.33, **restart it once.** Older Hubs, laptops and tablets keep syncing in the meantime.
+
+If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it. Vesper then knows whether it has only digits, and tells your laptops.
+
+**On Omarchy, the lock screen covers only the monitor with the PIN box.** With a second monitor connected, your child can keep using that one at bedtime, when the daily time is up or when you click **Lock**.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone.** If you use the PIN box, type the PIN only while you see the PIN field. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there. If you typed it there, change your PIN.
+
+**On systems other than Omarchy, your child can unlock the screen with their own password.** The daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+### Fixed
+- **App blocks and time limits apply more reliably**, including to Firefox, Google Chrome and Brave Origin. Time your child already used today still counts, except in Brave Origin.
+- **Minecraft from any launcher counts as Minecraft.** A limit you set on Minecraft now covers the Java game too.
+
+### Changed
+- **LibreOffice is offered as one app**, because its apps share one program. To limit all of them, set the limit on LibreOffice.
+- **Web apps are limited through their website.** The parent page offers the website instead of the app, and says so beside a limit you saved on a web app.
+
 ## [0.18.33] — 2026-12-30
 
 **Your child is told to save before a limit closes a game or app, and you can give more time for a website with its own limit.**
