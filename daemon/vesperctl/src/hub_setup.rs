@@ -142,6 +142,11 @@ async fn choose_pin(socket: &Path) -> Result<bool, String> {
         if pin.is_empty() {
             return Ok(false);
         }
+        // Nothing on the screen shows a typo.
+        if terminal && read_secret_from_stdin("Type it again: ", true)? != pin {
+            eprintln!("The two PINs are different. Try again.");
+            continue;
+        }
         match send_request_local(socket, &Request::SetParentPin { pin, current_pin: None }).await? {
             Response::Ok { .. } => return Ok(true),
             Response::Error { message, .. } if terminal => eprintln!("{message}"),

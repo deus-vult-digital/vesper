@@ -1591,8 +1591,11 @@ test('a new Hub asks only for a PIN, prints the address to open, and is set up o
 
   await start('tailscale-hub');
   fs.writeFileSync(path.join(fresh.dir, 'bin/tailscale'), FAKE_TAILSCALE, { mode: 0o755 });
-  const tailscale = setup(`${PIN}\n`);
-  assert.equal(tailscale.code, 0, tailscale.err);
+  // In a terminal the PIN is typed twice, and again after a typo.
+  const tailscale = fresh.run('root', ['script', '-qefc', 'vesperctl setup hub', '/dev/null'], { input: `135790\n135791\n${PIN}\n${PIN}\n`, env: { SUDO_USER: 'pat' } });
+  assert.equal(tailscale.code, 0, tailscale.out);
+  assert.match(tailscale.out, /two PINs are different/);
+  assert.equal((await request('POST', 'http://127.0.0.1:8480/api/auth/login', { body: { pin: PIN } })).status, 200);
   assert.match(tailscale.out, /https:\/\/new-hub\.example\.ts\.net:8443/);
   assert.equal(state().lan, false, 'Home Wi-Fi stays closed when Tailscale works');
   const whenOpened = JSON.parse(fs.readFileSync(path.join(fresh.dir, 'lib/serve-on'), 'utf8')).data.payload;
