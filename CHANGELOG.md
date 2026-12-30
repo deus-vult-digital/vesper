@@ -4,6 +4,34 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-31
+
+**This is Vesper 1.0, for families whose children use Omarchy laptops.** It holds the features and fixes up to 0.18.35, and the parent guide now has advice on Firefox.
+
+With this version you can:
+- set a bedtime, a daily limit and a shared **Fun time**, and limit games, apps and websites
+- let your child ask for more time from their own screen, and approve it on your phone
+- run the Hub on your own computer, on a home server or in Docker
+
+Children's computers with another Linux system get the daily limit, bedtime and **Lock**.
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. If you haven't restarted an Omarchy laptop since you updated it to 0.18.33, **restart it once.** Older Hubs, laptops and tablets keep syncing in the meantime.
+
+If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it. Vesper then knows whether it has only digits, and tells your laptops.
+
+**On Omarchy, the lock screen covers only the monitor with the PIN box.** With a second monitor connected, your child can keep using that one at bedtime, when the daily time is up or when you click **Lock**.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone.** If you use the PIN box, type the PIN only while you see the PIN field. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there. If you typed it there, change your PIN.
+
+**On systems other than Omarchy, your child can unlock the screen with their own password.** The daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
+
+**A determined child can still find a way around the lock screen or a limit.** The full tests ran on virtual machines, not yet on a real laptop.
+
+**Leave tablets on the version they have.** This release has no tablet app. A tablet left alone keeps working with an updated Hub.
+
+### Changed
+- **The parent guide suggests blocking Firefox, and every other browser except Chromium,** if you rely on website limits. A Firefox that is already open follows a website limit only after it is opened again.
+
 ## [0.18.35] — 2026-12-30
 
 **Several wrong PINs on the parent page of a child's laptop now alert you.**
