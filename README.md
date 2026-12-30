@@ -38,7 +38,7 @@ The [parent guide](docs/GUIDE.md) has every step, including using it from your p
 | --- | --- | --- |
 | **Omarchy** | Everything | Everything |
 | **Other Linux with systemd** | The parent page and commands | The daily limit, bedtime and Lock, tested on Ubuntu 24.04, Debian 13 and Fedora 45 with GNOME, and on CachyOS with KDE Plasma. Asking for time, warnings and typing the PIN on the child's screen need Omarchy |
-| **Android tablet** | The parent page in the browser | Current releases don't have the tablet app yet. Leave a tablet that already has it on its version |
+| **Android tablet** | The parent page in the browser | Current releases don't have the tablet app. Leave a tablet that already has it on its version |
 | **Phone** | The parent page in the browser | Not available |
 
 ## More

@@ -281,7 +281,7 @@ Spokes continue enforcing their last synced policy even if the Hub goes offline.
 
 ### Android Tablet Spokes (Device Owner DPC)
 
-Pair kids' Android 10+ tablets into the same pooled screen-time budgets and app/web rules using the direct-install `vesper-android-vX.Y.Z.apk` from GitHub Releases (no Play Store or root required). Provision via ADB (`adb shell dpm set-device-owner dev.deusvult.vesper/.dpc.VesperAdminReceiver`) or factory-reset QR, pair over Home Wi-Fi or with **Make Tablet Pairing Text** under **Setup → 01 · Kid's Computers → Manual 1-Line Command (Advanced)**, and block **Web Browsers** in **Rules**, and use **Private DNS** to filter the rest while approved internet apps like Mattermost stay online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for the complete Android setup, provisioning, and decommissioning guide.
+**Current releases don't have the tablet app**, so you can't set up a new tablet. If a tablet already has the app, leave it on the version it has. It keeps working with the same shared time limits and app and website rules. Block **Web Browsers** in **Rules** for it, and use **Private DNS** to filter the rest while approved internet apps like Mattermost stay online. See [docs/ANDROID_SPOKE.md](ANDROID_SPOKE.md) for how the app works and how to remove it.
 
 ## 8. Dedicated Headless Server Hub, Parent Desktop Access & Hub Migration
 

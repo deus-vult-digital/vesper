@@ -1,6 +1,6 @@
 # Vesper Android Tablet Spoke (Device Owner DPC)
 
-**Current releases don't have the tablet app yet**, so the download steps below don't work for now. If a tablet already has the app, leave it on the version it has. It keeps working.
+**Current releases don't have the tablet app**, so the download steps below don't work for now. If a tablet already has the app, leave it on the version it has. It keeps working.
 
 The Vesper Android app (`dev.deusvult.vesper`) turns a kid's Android tablet (Android 10 / API 29+) into a hardened Vesper Spoke directly outside the Google Play Store.
 
