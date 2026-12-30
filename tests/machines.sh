@@ -60,6 +60,8 @@ prepare() {
   if [[ "$1" == omarchy ]]; then omarchy >/root/omarchy.log 2>&1 || { tail -40 /root/omarchy.log >&2; exit 1; }; fi
   # Updates of the system itself would look like something Vesper left behind.
   systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+  # Debian's turns itself off at the next full hour.
+  systemctl disable --now apt-listchanges.timer 2>/dev/null || true
   if [[ -e /etc/debian_version ]]; then apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ufw nftables curl >/dev/null; fi
   if command -v dnf >/dev/null; then dnf install -y -q nftables >/dev/null; fi
   [[ -e /root/key ]] || ssh-keygen -q -t ed25519 -N '' -f /root/key
