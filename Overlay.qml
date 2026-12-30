@@ -187,12 +187,15 @@ Item {
   // The mouse may be over a program already, so Hyprland looks again after raising the one that is on top anyway.
   readonly property string hidePrograms: `local top for _, window in ipairs(hl.get_windows()) do hl.dispatch(hl.dsp.window.set_prop({ prop = "no_focus", value = "1", window = window })) top = window end if top then hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = top })) end`
   readonly property string showPrograms: `for _, window in ipairs(hl.get_windows()) do hl.dispatch(hl.dsp.window.set_prop({ prop = "no_focus", value = "unset", window = window })) end`
+  // After a lock, its last window makes Hyprland look for a program to give the keyboard to. A shell that starts has no
+  // such window. This moves neither the keyboard nor the mouse of someone who is using them.
+  readonly property string lookAgain: `local top = hl.get_active_window() if not top then for _, window in ipairs(hl.get_windows()) do top = window end end if top then hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = top })) end`
   readonly property string endFullscreen: `for _, window in ipairs(hl.get_windows()) do if window.fullscreen > 0 then hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = window })) end end`
   readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled() and vesper_away and vesper_away:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) vesper_away = hl.window_rule({ name = "vesper-away", match = { class = ".*" }, no_focus = true }) vesper_away:set_enabled(true) vesper_leaving = vesper_leaving or hl.on("layer.opened", function(opened) if opened.namespace == "dev-deusvult-vesper-leaving" and vesper_away then vesper_away:set_enabled(false) ${showPrograms} end end) vesper_plugged = vesper_plugged or hl.on("monitor.added", function() if vesper_away and vesper_away:is_enabled() then ${endFullscreen} end end) vesper_opened = vesper_opened or hl.on("window.open", function() if vesper_away and vesper_away:is_enabled() then ${hidePrograms} end end) ${hidePrograms} return "new" end`
   Process {
     id: dropRule
     objectName: "dropRule"
-    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `vesper_over = ${root.lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end if vesper_away then vesper_away:set_enabled(false) end ${root.showPrograms}`]
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `vesper_over = ${root.lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end if vesper_away then vesper_away:set_enabled(false) end ${root.showPrograms}${root.lockNumber ? "" : " " + root.lookAgain}`]
     onExited: function(exitCode) { if (exitCode === 0 && dropAgain.tries > 0) dropAgain.stop() }
   }
   // Once more, because a reload in between makes Hyprland forget that number, and the last answer comes within 15

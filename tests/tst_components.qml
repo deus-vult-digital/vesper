@@ -1815,7 +1815,9 @@ Item {
       var overlay = create("Overlay.qml")
       var drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
       compare([drop.running, again.running], [true, true])
-      verify(drop.command.join(" ").includes('set_prop({ prop = "no_focus", value = "unset"'))
+      // Then a program gets the keyboard back without a mouse move. After a lock, the leaving window does that.
+      var command = () => drop.command.join(" "), raises = 'alter_zorder({ mode = "top"'
+      verify(command().includes('set_prop({ prop = "no_focus", value = "unset"') && command().indexOf(raises) > command().indexOf("no_focus"))
 
       // Hyprland may be too busy to answer.
       drop.running = false
@@ -1827,6 +1829,7 @@ Item {
       overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false }) } }) })
       overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
       compare([overlay.held, drop.running, again.running], [true, false, false])
+      verify(!command().includes(raises))
       overlay.destroy()
     }
 
