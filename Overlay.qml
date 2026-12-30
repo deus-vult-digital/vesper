@@ -414,8 +414,10 @@ Item {
     }
     // Hyprland gets no keys while vesperd reads them, so to the desktop nobody seems to be there.
     function onPinKeyPressed() {
-      if (!pinKeyTimer.running) Quickshell.execDetached(["omarchy-brightness-display", "on"])
       pinKeyTimer.restart()
+      if (wakeTimer.running) return
+      Quickshell.execDetached(["omarchy-brightness-display", "on"])
+      wakeTimer.start()
     }
     function onPinUnlockFinished(ok, msg) {
       root.feedbackOk = ok
@@ -429,6 +431,8 @@ Item {
 
   // To Omarchy this is someone at the computer: its screensaver ends, and its lock waits.
   Timer { id: pinKeyTimer; objectName: "pinKeyTimer"; interval: 5000 }
+  // The screen can go dark between any two keys, but one command a second is enough.
+  Timer { id: wakeTimer; interval: 1000 }
   IdleInhibitor {
     objectName: "idleInhibitor"
     window: overlayWindow

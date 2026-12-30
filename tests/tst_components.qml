@@ -1479,11 +1479,16 @@ Item {
       reads(0)
       compare([awake.enabled, lit()], [true, 1], "a key that is no digit")
       for (var digits = 1; digits <= 6; digits++) reads(digits)
-      compare([awake.enabled, lit()], [true, 1], "one command for a whole PIN")
+      compare([awake.enabled, lit()], [true, 1], "one command for keys at once")
+
+      // The screen can go dark while someone types, so the command comes again, but at most once a second.
+      Quickshell.detached = []
+      var start = Date.now()
+      for (var i = 0; i < 12; i++) { wait(500); reads(i % 7) }
+      verify(lit() > 1 && lit() <= (Date.now() - start) / 1000, lit() + " commands")
+      compare(awake.enabled, true)
       findChild(overlay, "pinKeyTimer").interval = 50
       tryCompare(awake, "enabled", false)
-      reads(7)
-      compare([awake.enabled, lit()], [true, 2])
       overlay.destroy()
       svc.destroy()
     }
@@ -1780,7 +1785,7 @@ Item {
       verify(shown("Time is up — lock.grace"))
       lock({ graceSecs: 2, logsOut: true })
       verify(shown("Time is up — lock.graceLogout"))
-      var countdown = Array.from(overlay.resources).find(item => item.interval === 1000)
+      var countdown = Array.from(overlay.resources).find(item => item.interval === 1000 && item.repeat)
       verify(countdown.running)
       countdown.triggered()
       compare(overlay.graceRemaining, 1)
