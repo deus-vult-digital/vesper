@@ -32,10 +32,16 @@ Run the install commands from an administrator's account, in a terminal. Never r
 
 Choose the computer, and run one command on it.
 
-**Your own computer:**
+**Your own Omarchy, Arch or CachyOS computer:**
 
 ```bash
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
+```
+
+**Your own computer with another Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 ```
 
 Then open **Vesper** from the app menu. Type your name and click **Claim Ownership**. Under **Parent Unlock PIN**, choose a PIN of at least 6 characters and click **Save PIN**.
