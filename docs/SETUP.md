@@ -151,6 +151,8 @@ While the PIN box is open, Vesper reads the PIN from the keyboard itself. It nee
 
 Type the PIN only while you see the PIN field. If it is gone, wait until it is back. If a button says **Enter the PIN**, press Enter first.
 
+The lock screen covers only the monitor with the PIN box, so a child can keep using a second one. With a second monitor connected, always approve from your phone.
+
 A PIN of 6 or more digits works on every lock screen. If yours has letters, type a letter and the box takes the whole PIN from the start, for one try. Once Vesper has seen that your PIN has only digits, letters do nothing there. It sees that when you set the PIN, sign in to the parent page with it or use it on that computer.
 
 Vesper goes by where the keys are, so it can't read a PIN typed on a layout that moves the digits themselves, such as Programmer Dvorak. Use your phone there, or a keyboard with a number pad.

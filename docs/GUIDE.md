@@ -197,7 +197,9 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 
 A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends. With **Open Daytime**, extra time moves bedtime later. To allow one game or app now, use **App Time…**.
 
-On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now.
+On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now. If you use the PIN, type it only while you see the PIN field.
+
+**With a second monitor, the lock screen covers only the one with the PIN box.** At bedtime, when the daily time is up or when you click **Lock**, your child can keep using the other monitor. Unplug it if that matters to you. With a second monitor connected, always approve from your phone.
 
 **Forgot the PIN?** Run `vesperctl pin set` on the Hub, signed in as an administrator.
 
