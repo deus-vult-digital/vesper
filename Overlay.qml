@@ -77,8 +77,10 @@ Item {
   signal redraw()
 
   onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; silence = 0; missing = ""; wanted = false; sorting = false; asking = false; if (held) lockNumber = Date.now(); deskWatch.running = held; dropRule.running = !held; dropAgain.tries = 0; dropAgain.running = !held; leaving = !held }
-  // A shell that ended during a lock left its rules, and its marks on the windows, which a reload doesn't remove.
-  Component.onCompleted: if (!held) { dropRule.running = true; dropAgain.running = true }
+  // A shell that ended during a lock left its rules, and its marks on the windows, which a reload doesn't remove. The
+  // next one needs them until its own lock is there, so it removes them only once vesperd says that no block is on.
+  readonly property bool leftoversGo: !lockNumber && !!famService && famService.accountKnown === true && !(famState.managed && !famState.allowed)
+  onLeftoversGoChanged: { dropRule.running = leftoversGo; dropAgain.running = leftoversGo }
   onFormScreenChanged: if (held && deskActive) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay

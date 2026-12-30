@@ -1814,7 +1814,19 @@ Item {
     function test_a_shell_that_starts_without_a_lock_removes_the_rules_of_the_last_one() {
       var overlay = create("Overlay.qml")
       var drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
-      compare([drop.running, again.running], [true, true])
+      var says = (known, state) => overlay.shell = ({ services: ({ "dev.deusvult.vesper": { accountKnown: known, familyState: Object.assign({}, Model.defaultState(), state) } }) })
+      // A block may still be on. Then the rules and marks keep every program away until this shell's own lock does.
+      compare([drop.running, again.running], [false, false], "no service yet")
+      says(false, {})
+      compare([drop.running, again.running], [false, false], "vesperd didn't answer yet")
+      says(true, { managed: true, allowed: false })
+      compare([drop.running, again.running], [false, false], "a block is on")
+      says(true, { managed: false })
+      compare([drop.running, again.running], [true, true], "not a child")
+      says(true, { managed: true, allowed: false })
+      compare([drop.running, again.running], [false, false], "a block began")
+      says(true, { managed: true, allowed: true })
+      compare([drop.running, again.running], [true, true], "a child without a block")
       // Then a program gets the keyboard back without a mouse move. After a lock, the leaving window does that.
       var command = () => drop.command.join(" "), raises = 'alter_zorder({ mode = "top"'
       verify(command().includes('set_prop({ prop = "no_focus", value = "unset"') && command().indexOf(raises) > command().indexOf("no_focus"))
@@ -1826,9 +1838,12 @@ Item {
       compare([drop.running, again.running], [true, true])
 
       // A lock ends it.
-      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false }) } }) })
+      says(true, { managed: true, allowed: false })
       overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
       compare([overlay.held, drop.running, again.running], [true, false, false])
+      verify(!command().includes(raises))
+      says(true, { managed: true, allowed: true })
+      compare([overlay.held, drop.running, again.running], [false, true, true])
       verify(!command().includes(raises))
       overlay.destroy()
     }
