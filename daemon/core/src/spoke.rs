@@ -1868,6 +1868,7 @@ mod tests {
                 })
                 .collect(),
                 other_devices_app_usage: vec![],
+                other_devices_web_usage: vec![],
                 fun_time: Default::default(),
                 bedtime_logout: false,
                 bedtime_no_login: false,
@@ -2104,6 +2105,7 @@ mod tests {
                 time_bank_mins: 45,
                 web_rules: vec![],
                 other_devices_app_usage: vec![],
+                other_devices_web_usage: vec![],
                 fun_time: Default::default(),
                 bedtime_logout: false,
                 bedtime_no_login: false,

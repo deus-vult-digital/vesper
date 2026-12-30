@@ -164,8 +164,6 @@ Search for **All Games**, **Web Browsers** or **Video sites** to limit a whole g
 
 A website counts while it is the open page. [How website time is counted](SETUP.md#4-web-filtering-website-rules--browser-activity).
 
-If your child uses more than one computer, **a website's own limit counts on each computer separately.** To share one limit across them, click **Fun time** for the website instead.
-
 **In Firefox, a website limit or your approval takes effect the next time Firefox is opened.** Until then, a Firefox that is already open can still open pages of that website. If you rely on website limits, search for **Firefox** here and click **Block**, do the same for any other browser your child has except Chromium, and have your child use Chromium. In Chromium, reload the page after an approval.
 
 In any browser, a page that was open before the limit can still be read and scrolled. In Chromium, a YouTube ad can keep playing after YouTube's time is up. If your child has to stop now, ask them to close the browser, or click **Lock**.

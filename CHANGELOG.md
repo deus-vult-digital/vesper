@@ -12,6 +12,7 @@ All notable changes to **Vesper** are documented in this file.
 
 ### Changed
 - **`vesperctl setup hub` asks for a new Parent PIN twice**, so that a typo can't lock you out of the parent page.
+- **A website's own daily limit** now counts across all of your child's computers, like a game's. Before, each computer gave the full time again. The Hub and the laptops need this version.
 
 ## [1.0.0] — 2026-12-31
 

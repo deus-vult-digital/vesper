@@ -8,7 +8,7 @@ Screen time for families who use Linux. Vesper sets bedtimes and limits games, a
 
 - **Free during the day, closed at night.** Leave the computer open until bedtime, or set a daily amount of time.
 - **Fun time.** Put games, apps and websites in one shared daily limit, with a longer one at weekends.
-- **Limits that add up.** Your child's daily time, games, apps and Fun time count across all of their computers. A website's own limit counts on each computer separately.
+- **Limits that add up.** Time counts across all of a child's computers.
 - **Asking for more.** Your child asks from their own screen, and you approve it on your phone.
 - **Not easy to get around.** Children can't turn it off from a normal account, and limits stay on without internet. A determined child can still find a way around the lock screen or a limit.
 

@@ -697,6 +697,9 @@ pub struct ChildPolicyBundle {
     /// enabling household-wide enforcement of per-app and category daily limits.
     #[serde(default)]
     pub other_devices_app_usage: Vec<AppUsageDay>,
+    /// Today's time on all *other* devices for each website with its own limit, without page names.
+    #[serde(default)]
+    pub other_devices_web_usage: Vec<WebDomainUsageDay>,
     /// Whether this child currently has an unresolved pending request on the Hub.
     #[serde(default)]
     pub has_pending_request: bool,

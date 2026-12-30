@@ -3,7 +3,7 @@ use vesper_common::protocol::{
     AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
     ChildWebSyncVisit, DeviceMaintStatus, DevicePlatform, Event, Grant, GrantKind, HubAnswer, HubMovedTo, MaintJobStatus, RequestStatus,
     SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
-    SyncedRequestResolution, is_newer_semver, plain_version,
+    SyncedRequestResolution, WebDomainUsageDay, WebRuleAction, is_newer_semver, plain_version,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
 use std::collections::{HashMap, HashSet};
@@ -595,7 +595,7 @@ pub fn handle_hub_heartbeat(
         let mut other_devices_app_usage = store
             .pooled_app_usage_on_date(&child, today, req.device_id.trim())
             .unwrap_or_default();
-        // One Fun time total for the other devices, with their websites, which are not sent on their own.
+        // One Fun time total for the other devices, with its websites. Only websites with their own limit are sent on their own.
         other_devices_app_usage.retain(|u| u.app_key != FUN_TIME_KEY);
         let fun_secs = store.fun_time_used_secs(&child, today, req.device_id.trim());
         if fun_secs > 0 {
@@ -609,6 +609,16 @@ pub fn handle_hub_heartbeat(
         let focus_windows = store.list_focus_windows(child.uid).unwrap_or_default();
         let time_bank_mins = store.get_time_bank_mins(child.uid).unwrap_or(0);
         let web_rules = store.list_web_rules(child.uid).unwrap_or_default();
+        let other_devices_web_usage = web_rules
+            .iter()
+            .filter(|r| r.action == WebRuleAction::Limit && !r.in_fun_time())
+            .map(|r| WebDomainUsageDay {
+                date: today.format("%Y-%m-%d").to_string(), domain: r.domain.clone(), visits: 0,
+                active_secs: store.pooled_web_usage_today_for_domain(&child, today, &r.domain, req.device_id.trim()),
+                last_url: String::new(), last_title: String::new(), last_visited_at: None,
+            })
+            .filter(|u| u.active_secs > 0)
+            .collect();
         let has_pending_request = store.pending_request_count(child.uid).unwrap_or(0) > 0;
         let request_cooldown = state.active_request_cooldown_for_sync(&store, &child, now_local);
         let holiday_date = store.get_child_holiday_date(child.uid).ok().flatten();
@@ -632,6 +642,7 @@ pub fn handle_hub_heartbeat(
             time_bank_mins,
             web_rules,
             other_devices_app_usage,
+            other_devices_web_usage,
             has_pending_request,
             request_cooldown,
             local_ai: store.get_child_local_ai(child.uid).unwrap_or_default(),
@@ -1207,7 +1218,7 @@ mod tests {
     use super::*;
     use vesper_common::auth::PeerIdentity;
     use vesper_common::db::{NewAppRule, Store};
-    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, FunTime, LocalAiKeyHolder, Request, Response, ResponseData, WebRuleAction};
+    use vesper_common::protocol::{ALL_DAYS_MASK, AppAction, AppMatchType, DaySchedule, FunTime, LocalAiKeyHolder, Request, Response, ResponseData};
 
     /// A Hub on a real port, behind a relay that records every byte a laptop sends to it.
     async fn hub_on_recorded_wifi(token: &str) -> (Arc<DaemonState>, String, Arc<std::sync::Mutex<Vec<u8>>>) {
@@ -2244,6 +2255,78 @@ mod tests {
         let store = old.lock_store();
         assert_eq!(store.list_app_rules(2001).unwrap()[0].daily_limit_mins, Some(45));
         assert_eq!(store.list_web_rules(2001).unwrap().iter().map(|r| r.daily_limit_mins).collect::<Vec<_>>(), [Some(10), Some(45)]);
+    }
+
+    #[test]
+    fn a_websites_own_limit_is_shared_by_a_childs_laptops_and_an_older_one_limits_alone() {
+        let mut hub = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+        hub.sync.role = SyncRole::Hub;
+        hub.sync.device_id = "hub".into();
+        let laptop = |id: &str| {
+            let mut s = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
+            s.sync = SyncConfig { role: SyncRole::Spoke, device_id: id.into(), ..s.sync };
+            s.lock_store().add_child(2001, "alex", "Alex").unwrap();
+            s
+        };
+        let (a, b, old) = (laptop("a"), laptop("b"), laptop("old"));
+        hub.lock_store().add_child(1001, "alex", "Alex").unwrap();
+        hub.lock_store().add_child(1002, "sam", "Sam").unwrap();
+        hub.lock_store().set_fun_time(1001, FunTime { weekday_mins: 45, weekend_mins: 45 }).unwrap();
+        for (domain, mins) in [("chess.com", Some(5)), ("youtube.com", None)] {
+            hub.lock_store().upsert_web_rule(1001, domain, WebRuleAction::Limit, mins, None).unwrap();
+        }
+        let today = Local::now().date_naive();
+        let visit = |s: &DaemonState, uid: u32, domain: &str, secs: u64| {
+            let u = serde_json::json!({ "date": today.to_string(), "domain": domain, "visits": 1, "active_secs": secs, "last_url": "https://chess.com/play", "last_title": "Chess" });
+            s.lock_store().upsert_web_domain_usage(uid, &serde_json::from_value(u).unwrap()).unwrap();
+        };
+        let sync = |spoke: &DaemonState| {
+            let resp = handle_hub_heartbeat(&hub, build_spoke_heartbeat(spoke), None).unwrap();
+            apply_spoke_bundle(spoke, resp).unwrap();
+        };
+        let site = |s: &DaemonState| {
+            let status = s.handle_request(&PeerIdentity::synthetic(0, "parent", true), Request::GetStatus { username: Some("alex".into()) });
+            let Response::Ok { data: ResponseData::Status { children, .. } } = status else { panic!("{status:?}") };
+            let limit = children[0].active_app_limits.iter().find(|l| l.match_value == "chess.com").unwrap();
+            (limit.used_secs_today, limit.allowed_now)
+        };
+        [&a, &b, &old].into_iter().for_each(&sync);
+        visit(&a, 2001, "chess.com", 120);
+        visit(&a, 2001, "youtube.com", 60);
+        visit(&b, 2001, "chess.com", 90);
+        visit(&hub, 1001, "chess.com", 30);
+        visit(&hub, 1002, "chess.com", 1000);
+        for _ in 0..3 {
+            [&a, &b].into_iter().for_each(&sync);
+        }
+        assert_eq!([&a, &b, &hub].map(site), [(240, true); 3], "each device's time counts once, and a sister's not at all");
+
+        // An older laptop doesn't know the time from the others. Its own still counts.
+        let mut reply = serde_json::to_value(handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old), None).unwrap()).unwrap();
+        let sent = reply["children"].as_array_mut().unwrap().iter_mut().find(|c| c["username"] == "alex").unwrap().as_object_mut().unwrap();
+        assert_eq!(sent.remove("other_devices_web_usage").unwrap(), serde_json::json!([
+            { "date": today.to_string(), "domain": "chess.com", "visits": 0, "active_secs": 240, "last_url": "", "last_title": "", "last_visited_at": null }
+        ]), "only the time, and only for a website with its own limit");
+        apply_spoke_bundle(&old, serde_json::from_value(reply).unwrap()).unwrap();
+        visit(&old, 2001, "chess.com", 60);
+        assert_eq!(site(&old), (60, true));
+
+        // Its minute is the last one of the five: the others stop too, and the older laptop goes on until its own five are used.
+        let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old), None).unwrap();
+        [&a, &b].into_iter().for_each(&sync);
+        assert_eq!([&a, &b, &hub].map(site), [(300, false); 3]);
+        visit(&old, 2001, "chess.com", 300);
+        assert_eq!(site(&old), (300, false));
+
+        // Moved to Fun time, its time from the other devices counts there once.
+        let _ = handle_hub_heartbeat(&hub, build_spoke_heartbeat(&old), None).unwrap();
+        hub.lock_store().upsert_web_rule(1001, "chess.com", WebRuleAction::Limit, None, None).unwrap();
+        [&a, &b, &a].into_iter().for_each(&sync);
+        for s in [&a, &b, &hub] {
+            let store = s.lock_store();
+            let child = store.list_children().unwrap().remove(0);
+            assert_eq!(store.fun_time_used_secs(&child, today, &s.sync.device_id), 120 + 60 + 90 + 30 + 300, "{}", s.sync.device_id);
+        }
     }
 
     #[test]

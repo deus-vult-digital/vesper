@@ -1158,6 +1158,16 @@ impl Store {
         Ok(())
     }
 
+    fn replace_remote_web_usage_for_device(&self, username: &str, device_id: &str, date: &str, entries: &[WebDomainUsageDay]) -> DbResult<()> {
+        self.atomically(|| {
+            self.conn.execute(
+                "DELETE FROM sync_remote_web_usage WHERE username = ?1 AND device_id = ?2 AND date = ?3",
+                params![username, device_id, date],
+            )?;
+            entries.iter().filter(|u| u.date == date).try_for_each(|u| self.upsert_remote_web_usage(username, device_id, u))
+        })
+    }
+
     pub fn upsert_remote_web_usage(&self, username: &str, device_id: &str, u: &WebDomainUsageDay) -> DbResult<()> {
         self.conn.execute(
             "INSERT INTO sync_remote_web_usage (username, device_id, date, domain, visits, active_secs, last_url, last_title, last_visited_at)
@@ -1777,6 +1787,7 @@ impl Store {
         let _ = self.set_child_request_sync_state(child_uid, b.has_pending_request, b.request_cooldown.as_ref());
         let _ = self.upsert_remote_usage(&b.username, "hub-pool", today, b.other_devices_active_secs, 0);
         let _ = self.replace_remote_app_usage_for_device(&b.username, "hub-pool", today, &b.other_devices_app_usage);
+        let _ = self.replace_remote_web_usage_for_device(&b.username, "hub-pool", today, &b.other_devices_web_usage);
     }
 
     pub fn apply_synced_child_fields(&self, child_uid: u32, display_name: &str, enabled: bool, manual_lock_until: Option<DateTime<Utc>>, app_rules: &[AppRule], active_grants: &[Grant]) -> DbResult<()> {
