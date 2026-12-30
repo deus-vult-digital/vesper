@@ -32,6 +32,8 @@ const PAUSE: Duration = Duration::from_secs(3);
 /// How long keys at a dark screen only wake it, once for each box. After that they count, in case it stays dark, only
 /// seems to be, or a program keeps turning it off.
 const WAKING: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
+/// After a digit that only woke the screen, a wait this long before a key means that someone types the PIN anew.
+const ANEW: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(1) };
 /// How long to wait until no key is down.
 const ALL_UP: Duration = Duration::from_secs(3);
 const MAX_DIGITS: usize = 32;
@@ -317,6 +319,8 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
     let started = Instant::now();
     let (mut last_key, mut looked) = (started, started);
     let mut woken: Option<Instant> = None;
+    let mut pressed = started;
+    let mut partial = false; // digits were lost at a dark screen, and more of the same PIN may come
     say(entry(PinEntryState::Reading, 0));
     loop {
         if wishes.stop.load(Ordering::Relaxed) {
@@ -338,6 +342,10 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
         for key_event in &mut keys {
             let (code, value) = std::mem::take(key_event);
             last_key = Instant::now();
+            if value != 0 {
+                partial &= pressed.elapsed() < ANEW;
+                pressed = last_key;
+            }
             if [CTRL, ALT, SUPER].iter().any(|m| m.contains(&code)) {
                 if value == 0 { modifiers.remove(&code) } else { modifiers.insert(code) };
                 if value == 1 { say(entry(PinEntryState::Reading, pin.0.len())) }
@@ -349,8 +357,14 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
             let wakes = value != 0 && dark(places) && woken.get_or_insert_with(Instant::now).elapsed() < WAKING;
             match key {
                 // Without this key, the digits so far are no whole PIN.
-                _ if wakes && !matches!(key, Key::Console(_)) => pin.wipe(),
-                Key::Back if value != 0 && modifiers.is_empty() => { pin.0.pop(); }
+                _ if wakes && !matches!(key, Key::Console(_)) => {
+                    partial = !matches!(key, Key::Enter) && (partial || before > 0 || matches!(key, Key::Digit(_)));
+                    pin.wipe();
+                }
+                Key::Back if value != 0 && modifiers.is_empty() => {
+                    pin.0.pop();
+                    partial &= !pin.0.is_empty();
+                }
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
                 Key::Escape => return Some(PinEntryState::Escape),
@@ -362,6 +376,11 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
                         tracing::warn!("could not switch to console {number}: {e}");
                     }
                     return Some(PinEntryState::Unavailable);
+                }
+                // The rest of a PIN is wrong for sure, so it doesn't count as a wrong try.
+                Key::Enter if partial => {
+                    partial = false;
+                    pin.wipe();
                 }
                 Key::Enter if before > 0 => {
                     let answer = check(std::str::from_utf8(&pin.0).unwrap_or_default(), wishes.minutes.load(Ordering::Relaxed));
@@ -718,9 +737,42 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_of_a_pin_is_no_wrong_try_after_a_dark_screen() {
+        const SHIFT: u16 = 42;
+        const PIN: [u16; 8] = [5, 9, 3, 10, 2, 6, 11, 28];
+        let after = |n: usize| (n, ANEW + Duration::from_millis(200));
+        let right = vec![("4829150".to_string(), 30)];
+        // The keys, how many of them were pressed when the screen went dark, a wait before one of them, and the PINs tried.
+        // The first key at the dark screen lights it. A second PIN shows that the box still works.
+        for (what, keys, dark, wait, tries) in [
+            ("a digit is lost, and Enter comes with the rest", [&PIN[..], &PIN].concat(), 3, None, right.clone()),
+            ("the first digit is lost", [&PIN[..], &PIN].concat(), 0, None, right.clone()),
+            ("Shift wipes the first digits", [&PIN[..2], &[SHIFT], &PIN[2..], &PIN].concat(), 2, None, right.clone()),
+            ("a digit wakes it, then a wait", [&[5], &PIN[..]].concat(), 0, Some(after(1)), right.clone()),
+            ("a digit wakes it, no wait", [&[5], &PIN[..], &PIN].concat(), 0, None, right.clone()),
+            ("Enter wakes it, no wait", [&PIN[..], &PIN].concat(), 7, None, right.clone()),
+            ("Shift wakes it, no wait", [&[SHIFT], &PIN[..]].concat(), 0, None, right.clone()),
+            ("the rest is deleted, no wait", [&[5, 9, 14], &PIN[..]].concat(), 0, None, right.clone()),
+            ("the screen stays lit", [&[5, 28], &PIN[..]].concat(), 99, None, vec![("4".to_string(), 30), right[0].clone()]),
+        ] {
+            let desktop = desktop();
+            screen(&desktop, "card1-DP-1", "connected", "On");
+            let (ended, counts, tried) = entered(&desktop, &FakeKernel::default(), &wishes(), |n| {
+                let pressed = n - 1;
+                screen(&desktop, "card1-DP-1", "connected", if pressed == dark { "Off" } else { "On" });
+                if let Some((_, long)) = wait.filter(|w| w.0 == pressed) { std::thread::sleep(long); }
+                if let Some(key) = keys.get(pressed) { tap(&desktop, "event0", &[*key]); }
+            });
+            assert_eq!((ended, tried), (None, tries), "{what}");
+            if dark == 3 { assert_eq!(counts[..10], [0, 1, 2, 3, 0, 1, 2, 3, 0, 1], "{what}"); }
+        }
+    }
+
+    #[test]
     fn a_key_at_a_dark_screen_is_no_part_of_the_pin() {
         // A socket without a monitor and the graphics card itself don't count.
-        for (second, lit, wakes, digits) in [("On", true, true, "482915"), ("Off", false, true, "2915"), ("Off", false, false, "2915")] {
+        // The rest of the PIN is tried only after a wait, when it could be a new one.
+        for (second, lit, wakes, digits) in [("On", true, true, Some("482915")), ("Off", false, true, None), ("Off", false, false, Some("2915"))] {
             let desktop = desktop();
             screen(&desktop, "card1-HDMI-A-1", "disconnected", "On");
             fs::create_dir_all(desktop.places.screens.join("card1")).unwrap();
@@ -735,7 +787,7 @@ mod tests {
                 }
                 _ => {}
             });
-            assert_eq!((ended, tried), (Some(PinEntryState::Waited), vec![(digits.to_string(), 30)]));
+            assert_eq!((ended, tried), (Some(PinEntryState::Waited), digits.map(|d| (d.to_string(), 30)).into_iter().collect()));
             assert_eq!(counts[..5], if lit { [0, 1, 2, 3, 4] } else { [0; 5] }, "the tray hears of each key");
         }
         assert!(!dark(&desktop().places), "a computer that doesn't tell");

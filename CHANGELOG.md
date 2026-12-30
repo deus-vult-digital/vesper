@@ -15,6 +15,7 @@ Update your Hub first, then your children's computers. **Lock** arrives at once 
 - **A child's computer that loses its connection shows as offline sooner:** usually within 40 seconds, or about 10 seconds after you click **Lock**. Before, it took two minutes or more.
 - **The lock screen covers and checks every monitor (Omarchy)**, and stays in front of notifications, menus and panels there too. Before, it did that only on computers with one screen.
 - **Programs stay away from the keyboard and mouse while the lock screen is up (Omarchy)**, also on a monitor that is plugged in meanwhile. After the unlock, the program that had the keyboard gets it back. A fullscreen program leaves fullscreen when a monitor is plugged in during a lock.
+- **PIN box (Omarchy)**: when the first digits only wake a dark screen, the rest of that PIN no longer counts as a wrong try. Enter then clears the box. Wait a second or press Enter before you type the PIN again.
 
 ## [1.0.1] — 2026-12-31
 
