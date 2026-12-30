@@ -6,6 +6,8 @@ All notable changes to **Vesper** are documented in this file.
 
 Update your Hub first, then your children's computers. **Lock** arrives at once only when both have this version.
 
+**After this update, restart each child's Omarchy laptop once.** Until then, the lock screen still covers only one monitor.
+
 ### Added
 - **Activity says why a lock screen could not be confirmed (Omarchy)** when a child is logged out for it.
 

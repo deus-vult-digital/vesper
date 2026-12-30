@@ -153,7 +153,7 @@ While the PIN box is open, Vesper reads the PIN from the keyboard itself. It nee
 
 Type the PIN only while you see the PIN field. If it is gone, wait until it is back. If a button says **Enter the PIN**, press Enter first. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there.
 
-The lock screen covers only the monitor with the PIN box, so a child can keep using a second one. With a second monitor connected, always approve from your phone.
+The lock screen covers every monitor. The PIN box is on one of them, and you can type the PIN wherever the mouse is. If the first digits only woke a dark screen, press Enter or wait a second before you type the PIN again.
 
 A PIN of 6 or more digits works on every lock screen. If yours has letters, type a letter and the box takes the whole PIN from the start, for one try. Once Vesper has seen that your PIN has only digits, letters do nothing there. It sees that when you set the PIN, sign in to the parent page with it or use it on that computer.
 
