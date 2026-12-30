@@ -1001,6 +1001,8 @@ struct OverviewChild {
     hub_admin: bool,
     /// Whether that account can become root in another way. `None` without an account here.
     hub_root_access: Option<vesper_common::protocol::RootAccess>,
+    /// Whether that account is in the group `input`.
+    hub_input_group: bool,
 }
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -1524,7 +1526,8 @@ fn build_overview_json(state: &DaemonState, admin: &PeerIdentity, actor: &str, a
             };
             let hub_admin = is_hub && vesper_common::auth::username_is_admin(u) == Some(true);
             let hub_root_access = if is_hub && !hub_admin { crate::root_access::check(u) } else { None };
-            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows, hub_admin, hub_root_access }
+            let hub_input_group = is_hub && (state.in_input_group)(u);
+            OverviewChild { status: st, schedules, app_rules, web_policy, web_rules, focus_windows, hub_admin, hub_root_access, hub_input_group }
         })
         .collect();
 

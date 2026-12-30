@@ -1360,6 +1360,24 @@ async function main() {
     await refresh();
     await cdp.waitFor(() => document.querySelector('.device-admin') === null);
 
+    // A child in the group input gets a card of its own, for the Hub and for each computer.
+    den.input_children = ['maya', 'robin'];
+    overview.children.find((k) => k.status.child.username === 'alex').hub_input_group = true;
+    await refresh();
+    await cdp.waitFor(() => document.querySelectorAll('.input-group').length === 2);
+    const inputCards = await cdp.eval(`Array.from(document.querySelectorAll('.input-group')).map((c) => c.innerText)`);
+    assert.match(inputCards[0], /Alex can read every key typed on the Hub computer[\s\S]*sudo gpasswd -d alex input/);
+    assert.match(inputCards[1], /Maya can read every key typed on alex-laptop[\s\S]*sudo gpasswd -d maya input/);
+    if (process.env.VESPER_SHOT_INPUT) {
+      await cdp.eval(`document.querySelector('.input-group').scrollIntoView({ block: 'start' })`);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(process.env.VESPER_SHOT_INPUT, Buffer.from(data, 'base64'));
+    }
+    delete den.input_children;
+    for (const k of overview.children) delete k.hub_input_group;
+    await refresh();
+    await cdp.waitFor(() => document.querySelector('.input-group') === null);
+
     // A child who can still become root on the Hub, or whose account couldn't be checked, gets a card. The others don't.
     const [first, second, third] = overview.children;
     first.hub_root_access = { result: 'found', ways: ['the group docker', 'the sudo rule (ALL) NOPASSWD: ALL'] };
@@ -1787,7 +1805,7 @@ async function main() {
     await found('');
 
     // Claiming a new computer: ask it for a code, then send the code with the children to manage.
-    const newPc = { device_id: 'pc-9', hostname: 'attic-pc', transport: 'lan', version: '0.11.1', distro: 'Arch', address: '192.168.1.70', code_ready: true, candidate_users: [{ username: 'max', display_name: 'Max' }, { username: 'eva', display_name: 'Eva' }, { username: 'jo', display_name: 'Jo', admin: true }] };
+    const newPc = { device_id: 'pc-9', hostname: 'attic-pc', transport: 'lan', version: '0.11.1', distro: 'Arch', address: '192.168.1.70', code_ready: true, candidate_users: [{ username: 'max', display_name: 'Max' }, { username: 'eva', display_name: 'Eva', input_group: true }, { username: 'jo', display_name: 'Jo', admin: true }] };
     overview.sync.unclaimed = [newPc];
     await open('settings/computers', '#sec-settings-computers');
     await refresh();
@@ -1801,8 +1819,9 @@ async function main() {
       assert.deepEqual(sent.slice(from), [pair('challenge', { device_name: 'attic-pc', kids, kids_chosen: true, prefer_lan: true, keep_code: true })]);
     };
     assert.match(await cdp.eval(`document.querySelector('.claim-admins').innerText`), /never ticks one for you[\s\S]*attic-pc/);
+    assert.match(await cdp.eval(`Array.from(document.querySelectorAll('.claim-input')).map((c) => c.innerText).join()`), /^The account eva is in the group input on attic-pc.*gpasswd -d eva input[^,]*,[^,]*$/);
     if (process.env.VESPER_SHOT_CLAIM) {
-      await cdp.eval(`document.querySelector('.claim-admins').scrollIntoView({ block: 'end' })`);
+      await cdp.eval(`document.querySelector('.claim-input').scrollIntoView({ block: 'end' })`);
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
       fs.writeFileSync(process.env.VESPER_SHOT_CLAIM, Buffer.from(data, 'base64'));
     }

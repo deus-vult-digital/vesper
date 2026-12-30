@@ -405,6 +405,7 @@ impl SpokeEngine {
                 admin: false,
                 password_locked: false,
                 account_expired: false,
+                input_group: false,
             });
         }
         let body = PairAnnounceBody {
@@ -568,6 +569,7 @@ impl SpokeEngine {
                     admin: false,
                     password_locked: false,
                     account_expired: false,
+                    input_group: false,
                 });
             }
             let recent_events = store
@@ -688,7 +690,7 @@ impl SpokeEngine {
             pin_unlocks,
             local_ai_check: None, remote_views: vec![],
             hub_term: None,
-            login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();

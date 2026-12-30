@@ -1,4 +1,4 @@
-use vesper_common::auth::username_is_admin;
+use vesper_common::auth::{groups_among, username_is_admin};
 use vesper_common::{has_login_gate, login_gate_files};
 use vesper_common::protocol::{CandidateAccount, PamStatus, TailscaleInfo};
 use serde_json::Value;
@@ -139,7 +139,13 @@ pub fn discover_candidate_accounts(enrolled_usernames: &HashSet<String>) -> Vec<
 /// administrators, as on a new Omarchy laptop, they come first instead, marked as such.
 pub fn discover_spoke_accounts() -> (Vec<CandidateAccount>, Vec<CandidateAccount>) {
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    spoke_accounts(&passwd, |user| username_is_admin(user).unwrap_or(false))
+    let (mut first, mut admins) = spoke_accounts(&passwd, |user| username_is_admin(user).unwrap_or(false));
+    first.iter_mut().chain(&mut admins).for_each(|c| c.input_group = in_input_group(&c.username));
+    (first, admins)
+}
+
+pub fn in_input_group(username: &str) -> bool {
+    groups_among(username, &["input"]).is_some_and(|groups| !groups.is_empty())
 }
 
 fn spoke_accounts(passwd: &str, is_admin: impl Fn(&str) -> bool) -> (Vec<CandidateAccount>, Vec<CandidateAccount>) {
@@ -272,6 +278,7 @@ where
             admin: false,
             password_locked: false,
             account_expired: false,
+            input_group: false,
         });
     }
     out.sort_by(|a, b| a.username.cmp(&b.username));

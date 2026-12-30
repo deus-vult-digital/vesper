@@ -13,6 +13,7 @@ All notable changes to **Vesper** are documented in this file.
 - **Claim shows which accounts on a child's computer are administrators and never ticks one for you.** To connect one, tick it yourself, or pass `--kid` to `vesperctl sync approve`. A parent's account is never connected as a child.
 - **Accept & Connect on the child's computer connects the accounts you ticked last**, also when you change the ticks after clicking **Claim**.
 - **Overview shows an Administrator Account card** when a child has an administrator account on their own computer. Children who already have limits keep them.
+- **Claim and Overview tell you when a child's account is in the group `input`**, and how to take it out.
 
 ## [0.18.31] — 2026-12-30
 

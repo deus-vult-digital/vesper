@@ -1006,7 +1006,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1185,7 +1185,7 @@ mod tests {
         let announce_idle = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false, input_group: false }],
             admin_users: vec![],
             nonce: nonce.clone(), commitment: String::new(),
         }).unwrap();
@@ -1205,7 +1205,7 @@ mod tests {
         let announce_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "alex-laptop-id".into(), hostname: "alex-laptop".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.42".into()),
-            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false }],
+            candidate_users: vec![CandidateAccount { username: "alex".into(), uid: 1001, display_name: "Alex".into(), admin: false, password_locked: false, account_expired: false, input_group: false }],
             admin_users: vec![],
             nonce: nonce.clone(), commitment: compute_commitment(&nonce, &code_digits),
         }).unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
         let ann2 = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false, input_group: false }],
             admin_users: vec![],
             nonce: nonce2.clone(), commitment: String::new(),
         }).unwrap();
@@ -1262,7 +1262,7 @@ mod tests {
         let ann2_commit = serde_json::to_string(&PairAnnounceBody {
             device_id: "sam-pc-id".into(), hostname: "sam-pc".into(), version: "0.9.0".into(),
             distro: "Arch Linux".into(), is_omarchy: true, platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.43".into()),
-            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }],
+            candidate_users: vec![CandidateAccount { username: "sam".into(), uid: 1002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false, input_group: false }],
             admin_users: vec![],
             nonce: nonce2.clone(), commitment: compute_commitment(&nonce2, &code2),
         }).unwrap();
@@ -1396,7 +1396,7 @@ mod tests {
         for name in enrolled {
             assert!(matches!(hub.handle_request(&admin, Request::AddChild { username: name.to_string(), uid: Some(2001), display_name: None }), Response::Ok { .. }));
         }
-        let account = |name: &&str| CandidateAccount { username: name.to_string(), uid: 1000, display_name: String::new(), admin: false, password_locked: false, account_expired: false };
+        let account = |name: &&str| CandidateAccount { username: name.to_string(), uid: 1000, display_name: String::new(), admin: false, password_locked: false, account_expired: false, input_group: false };
         let computer = PairAnnounceBody {
             device_id: "attic-pc".into(), hostname: "attic-pc".into(), version: "0.18.31".into(), distro: "Arch".into(), is_omarchy: false,
             platform: Default::default(), transport: "lan".into(), address: Some("192.168.1.70".into()),
@@ -1503,6 +1503,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_childs_computer_reports_its_administrators_and_the_input_group_apart() {
+        let mut laptop = make_state(15);
+        laptop.is_admin_here = |name| name == "max";
+        laptop.in_input_group = |name| name == "alex";
+        for (uid, name) in [(2001, "alex"), (2002, "max"), (2003, "eva")] {
+            laptop.lock_store().add_child(uid, name, name).unwrap();
+        }
+        let beat = crate::sync::build_spoke_heartbeat(&laptop);
+        let hub = make_state(15);
+        handle_hub_heartbeat(&hub, beat.clone(), None).unwrap();
+        let device = |hub: &DaemonState| hub.lock_store().list_sync_devices(Utc::now()).unwrap().remove(0);
+        assert_eq!(device(&hub).admin_children, ["max"]);
+        assert_eq!(device(&hub).input_children, ["alex"]);
+
+        // An older laptop sends neither, and the warnings go.
+        let mut old = serde_json::to_value(&beat).unwrap();
+        for field in ["admin_children", "input_children"] { old.as_object_mut().unwrap().remove(field).unwrap(); }
+        handle_hub_heartbeat(&hub, serde_json::from_value(old).unwrap(), None).unwrap();
+        assert_eq!((device(&hub).admin_children.len(), device(&hub).input_children.len()), (0, 0));
+    }
+
+    #[tokio::test]
     async fn accepting_on_the_childs_computer_connects_the_last_choice() {
         let (hub, admin, _) = claimed_computer(&["max", "eva"], &["alex"], &[]);
         assert!(matches!(hub.handle_request(&admin, claim(&[], true)), Response::Ok { .. }));
@@ -1555,6 +1577,7 @@ mod tests {
                 admin: false,
                 password_locked: false,
                 account_expired: false,
+                input_group: false,
             }],
             admin_users: vec![],
             nonce: nonce.clone(),
@@ -1592,6 +1615,7 @@ mod tests {
                 admin: false,
                 password_locked: false,
                 account_expired: false,
+                input_group: false,
             }],
             admin_users: vec![],
             nonce: nonce.clone(),
@@ -1634,9 +1658,9 @@ mod tests {
             lan_ip: Some("192.168.1.77".into()),
             active_users: vec!["kid_remote_test".into()],
             local_users: vec![
-                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false, password_locked: false, account_expired: false },
-                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false, password_locked: false, account_expired: false },
-                CandidateAccount { username: "robin".into(), uid: 1002, display_name: "Robin".into(), admin: false, password_locked: false, account_expired: false },
+                CandidateAccount { username: "kid_remote_test".into(), uid: 1000, display_name: "Kid Remote".into(), admin: false, password_locked: false, account_expired: false, input_group: false },
+                CandidateAccount { username: "sibling_remote_test".into(), uid: 1001, display_name: "Sibling".into(), admin: false, password_locked: false, account_expired: false, input_group: false },
+                CandidateAccount { username: "robin".into(), uid: 1002, display_name: "Robin".into(), admin: false, password_locked: false, account_expired: false, input_group: false },
             ],
             gliff_ready: false, remote_needs: None, remote_host_key: None,
             installed_apps: vec![],
@@ -1647,7 +1671,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1695,7 +1719,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1737,7 +1761,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -3458,7 +3482,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -3934,7 +3958,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
@@ -5508,7 +5532,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -5608,7 +5632,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -5634,7 +5658,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
         }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

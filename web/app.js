@@ -1088,6 +1088,8 @@
     );
   }
 
+  const inputGroupFix = (username, computer) => ["run ", el("code", { class: "mono" }, `sudo gpasswd -d ${username} input`), ` on ${computer} from a parent's account, then restart that computer.`];
+
   function renderUnclaimedRow(u, rerender) {
     const expanded = state.connectingDeviceId === u.device_id;
     const cands = u.candidate_users || [];
@@ -1133,6 +1135,9 @@
           admins.length === 1 ? el("code", { class: "mono" }, admins[0].username) : "one of these accounts",
           `, first make sure that a parent has an administrator account on ${u.hostname}. Then take your child's account there out of the groups wheel, sudo and vesper-admin.`
         ) : null,
+        ...cands.filter((c) => c.input_group).map((c) => el("div", { class: "kid-sub mt-8 claim-input" },
+          "The account ", el("code", { class: "mono" }, c.username), ` is in the group input on ${u.hostname}, so it can read every key typed there. If your child uses it, `, ...inputGroupFix(c.username, u.hostname)
+        )),
         kidBoxes.length === 0 && !isMobileHost(u) ? el("div", { class: "kid-sub mt-8" },
           `Vesper found no account for a child on ${u.hostname}. It leaves out parents and administrators of this Hub. Create an account for your child there first.`
         ) : null,
@@ -1363,6 +1368,19 @@
           el("div", { class: "kid-sub mt-8" }, "To fix it, first make sure that a parent has an administrator account on that computer. Then take your child's account there out of the groups wheel, sudo and vesper-admin. Vesper won't change accounts itself.")
         ));
       }
+    }
+
+    const inputGroups = [
+      ...kids.filter((k) => k.hub_input_group).map((k) => [k.status.child, "the Hub computer"]),
+      ...(state.overview.sync?.devices || []).flatMap((d) => kids.map((k) => k.status.child).filter((c) => d.input_children?.includes(c.username)).map((c) => [c, d.device_name])),
+    ];
+    for (const [{ username, display_name }, computer] of inputGroups) {
+      out.push(el("div", { class: "card hotp input-group" },
+        makeEyebrow("Keyboard Access", "Needs fixing"),
+        el("div", { class: "row-title" }, `${display_name} can read every key typed on ${computer}`),
+        el("div", { class: "kid-sub" }, "The account ", el("code", { class: "mono" }, username), " there is in the group ", el("code", { class: "mono" }, "input"), "."),
+        el("div", { class: "kid-sub mt-8" }, "To fix it, ", ...inputGroupFix(username, computer), " Vesper won't change accounts itself.")
+      ));
     }
 
     for (const { hub_root_access: access, status: { child: { username, display_name } } } of kids) {

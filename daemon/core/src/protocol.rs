@@ -399,6 +399,9 @@ pub struct DeviceRecord {
     /// The children whose account there is an administrator.
     #[serde(default)]
     pub admin_children: Vec<String>,
+    /// The children whose account there is in the group `input`.
+    #[serde(default)]
+    pub input_children: Vec<String>,
 }
 
 /// Whether this computer refuses a child's sign-in at bedtime.
@@ -796,6 +799,8 @@ pub struct SyncHeartbeatRequest {
     pub sessions_unreadable: bool,
     #[serde(default)]
     pub admin_children: Vec<String>,
+    #[serde(default)]
+    pub input_children: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1614,6 +1619,9 @@ pub struct CandidateAccount {
     pub password_locked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_expired: bool,
+    /// Is in the group `input`, which makes nobody an administrator.
+    #[serde(default)]
+    pub input_group: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

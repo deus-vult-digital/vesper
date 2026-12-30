@@ -282,6 +282,8 @@ pub struct DaemonState {
     pub session_active: fn(&str, u32) -> bool,
     /// Whether this name has an administrator account on this computer.
     pub is_admin_here: fn(&str) -> bool,
+    /// Whether this account is in the group `input` on this computer. Only for a warning to parents.
+    pub in_input_group: fn(&str) -> bool,
     /// The version each child's tray last said it runs. Shown to parents and never used for limits.
     trays_running: Mutex<HashMap<u32, (Instant, String)>>,
     /// How the last sync with the Hub went.
@@ -437,6 +439,7 @@ impl DaemonState {
             pin_turns: Arc::default(),
             session_active,
             is_admin_here: |name| username_is_admin(name) == Some(true),
+            in_input_group: crate::setup::in_input_group,
             trays_running: Mutex::default(),
             hub_answer: Mutex::new(HubAnswer::Waiting),
             on_tailscale: AtomicBool::new(false),

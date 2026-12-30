@@ -155,6 +155,7 @@ pub fn handle_hub_heartbeat(
     let _ = store.set_sync_device_login_gate(req.device_id.trim(), req.login_gate);
     let _ = store.set_sync_device_sessions_unreadable(req.device_id.trim(), req.sessions_unreadable);
     let _ = store.set_sync_device_admin_children(req.device_id.trim(), &req.admin_children);
+    let _ = store.set_sync_device_input_children(req.device_id.trim(), &req.input_children);
     let apps_opt = if req.installed_apps.is_empty() {
         None
     } else {
@@ -886,6 +887,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
     let mut web_usage_today = Vec::new();
     let mut recent_web_visits = Vec::new();
     let admin_children = children.iter().map(|c| c.username.clone()).filter(|c| (state.is_admin_here)(c)).collect();
+    let input_children = children.iter().map(|c| c.username.clone()).filter(|c| (state.in_input_group)(c)).collect();
     for child in children {
         let (active_secs, idle_secs) = store.daily_usage_on_date(child.uid, today).unwrap_or((0, 0));
         usage_today.push(ChildSyncUsage {
@@ -991,6 +993,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         login_gate: Some(login_gate::status()),
         sessions_unreadable: state.sessions_error().is_some(),
         admin_children,
+        input_children,
     }
 }
 
@@ -1819,7 +1822,7 @@ mod tests {
         let key = hub.lock_store().active_device_key("laptop-a").unwrap().unwrap();
         assert!(hub.lock_store().confirm_device_key(&key.id, "laptop-a", Utc::now()).unwrap());
         let mut beat = build_spoke_heartbeat(&spoke);
-        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false }];
+        beat.local_users = vec![vesper_common::protocol::CandidateAccount { username: "sam".into(), uid: 2002, display_name: "Sam".into(), admin: false, password_locked: false, account_expired: false, input_group: false }];
         handle_hub_heartbeat(&hub, beat.clone(), Some(&key.children)).unwrap();
         let waiting = || {
             let devices = hub.lock_store().list_sync_devices(Utc::now()).unwrap();
