@@ -24,6 +24,8 @@ The daily limit, bedtime and Lock were tested on Ubuntu 24.04, Debian 13 and Fed
 
 **On systems other than Omarchy, Vesper uses the system's own lock screen.** Your child can unlock it with their own password, so the daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
 
+**A determined child can still find a way around the lock screen or a limit.** Vesper helps you keep the rules you agreed on, and it doesn't replace looking in on your child. Its full tests ran on virtual machines, not yet on a real laptop.
+
 Run the install commands from an administrator's account, in a terminal. Never run them from your child's account.
 
 ## 1. Set up the Hub
@@ -170,7 +172,7 @@ A website counts while it is the open page. [How website time is counted](SETUP.
 
 **In Firefox, a website limit or your approval takes effect the next time Firefox is opened.** Until then, a Firefox that is already open can still open pages of that website. In Chromium, reload the page after an approval.
 
-In any browser, a page that was open before the limit can stay usable. If your child has to stop now, ask them to close the browser, or click **Lock**.
+In any browser, a page that was open before the limit can still be read and scrolled. In Chromium, a YouTube ad can keep playing after YouTube's time is up. If your child has to stop now, ask them to close the browser, or click **Lock**.
 
 ## 5. Use Vesper on your phone or another computer
 
