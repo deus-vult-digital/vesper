@@ -4,10 +4,27 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.32] — 2026-12-30
+
+**Claim shows which accounts on a child's computer are administrators, and the PIN box on Omarchy comes back by itself.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, also if you did after an earlier update: the PIN box changes only after that. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**Look at Overview after the update.** It now shows a card when a child has an administrator account on their own computer, or an account in the group `input`, and says how to fix it. Children who already have limits keep them.
+
+If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it. Vesper then knows whether it has only digits, and tells your laptops.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone:** the PIN box is made for one screen so far.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
+**Not tested yet:** the PIN box on a real laptop. It was tested in virtual machines.
+
 ### Fixed
 - **Hours you haven't saved stay as you typed them** when you change something else under **Rules**, such as clicking **Fun time**. They used to go back to the saved ones.
 - **`vesperctl hub export` asks for a new passphrase twice.** If the two differ, it makes no backup. A typo used to leave a backup that nobody could open. Scripts that pass the passphrase in work as before.
 - **A child's computer you removed can be set up again by installing Vesper on it.** It used to keep its old pairing and never appeared in the list. This happens only when your Hub confirms that you removed it. If it can't, for example because it's off, nothing changes and the installer says what to run.
+- **PIN box (Omarchy)**: a key wakes a dark screen and ends the screensaver while the box is open. A key that only wakes the screen doesn't count as part of the PIN and clears what was typed, so type the whole PIN again.
 
 ### Changed
 - **Claim shows which accounts on a child's computer are administrators and never ticks one for you.** To connect one, tick it yourself, or pass `--kid` to `vesperctl sync approve`. A parent's account is never connected as a child.
@@ -16,6 +33,7 @@ All notable changes to **Vesper** are documented in this file.
 - **Claim and Overview tell you when a child's account is in the group `input`**, and how to take it out.
 - **A co-guardian's account can't be added as a child**, like the owner's.
 - **Accept & Connect tells you why the Hub refused.** Before, the child's computer said it was connecting, for example when no child was ticked on the Hub.
+- **The PIN box comes back by itself (Omarchy)** on the lock screen, a few seconds after Vesper gives the keyboard back. Type the PIN only while you see the PIN field.
 
 ## [0.18.31] — 2026-12-30
 
