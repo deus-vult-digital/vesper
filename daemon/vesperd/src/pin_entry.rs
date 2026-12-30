@@ -348,7 +348,8 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
             let key = key(code, consoles);
             let wakes = value != 0 && dark(places) && woken.get_or_insert_with(Instant::now).elapsed() < WAKING;
             match key {
-                _ if wakes && !matches!(key, Key::Console(_)) => {}
+                // Without this key, the digits so far are no whole PIN.
+                _ if wakes && !matches!(key, Key::Console(_)) => pin.wipe(),
                 Key::Back if value != 0 && modifiers.is_empty() => { pin.0.pop(); }
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
@@ -700,6 +701,20 @@ mod tests {
         });
         assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
         assert_eq!(counts, [0, 0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Nothing is left of a PIN whose Enter only woke the screen, so the next one is right.
+        let (ended, counts, tried) = entered(&desktop, &FakeKernel::default(), &wishes(), |n| {
+            screen(&desktop, "card1-DP-1", "connected", if n == 3 { "Off" } else { "On" });
+            match n {
+                1 => tap(&desktop, "event0", &[5]),
+                2 => tap(&desktop, "event0", &[9]),
+                3 => tap(&desktop, "event0", &[28]),
+                4 => tap(&desktop, "event0", &PIN),
+                _ => {}
+            }
+        });
+        assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
+        assert_eq!(counts[..5], [0, 1, 2, 0, 1]);
     }
 
     #[test]
