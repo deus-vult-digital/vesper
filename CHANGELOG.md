@@ -4,6 +4,15 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **One install command for every computer.** The command under **Connect a Kid's Computer** now also works on Debian, Ubuntu, Fedora and other Linux systems with systemd. Before, it worked only on Omarchy, Arch and CachyOS.
+- **The code of a child's computer without Omarchy** now appears in the terminal where you installed Vesper, after you choose **A child's computer** and click **Claim**. The parent page says where to find it. Before, it said that the code was on the screen, but nothing showed it.
+- **Removing Vesper when `vesperctl` is missing or broken** now also takes its lines out of the system's sign-in files. They refused nobody, but stayed behind.
+- **Installing again on Arch** works when the first try stopped before Vesper's signing key was trusted.
+
+### Changed
+- **`vesperctl setup hub` asks for a new Parent PIN twice**, so that a typo can't lock you out of the parent page.
+
 ## [1.0.0] — 2026-12-31
 
 **This is Vesper 1.0, for families whose children use Omarchy laptops.** It holds the features and fixes up to 0.18.35, and the parent guide now has advice on Firefox.
