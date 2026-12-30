@@ -1674,6 +1674,48 @@ Item {
       svc.destroy()
     }
 
+    // Hyprland throws the rules away with every reload. Someone who reloads all the time must not have the lock's claim
+    // on the keyboard dropped as often.
+    function test_a_reload_of_hyprlands_settings_sets_the_rules_again_at_once() {
+      var overlay = lockedOverlay(["one"]), rearm = findChild(overlay, "rearm")
+      var event = name => Hyprland.rawEvent({ name: name, data: "" })
+      event("openlayer")
+      compare(rearm.running, false)
+      event("configreloaded")
+      compare(rearm.running, true)
+      verify(rearm.command.join(" ").includes(overlay.frontRule))
+
+      // A second reload may have come after the rules were set.
+      event("configreloaded")
+      rearm.running = false
+      rearm.exited(0, 0)
+      compare(rearm.running, true)
+      rearm.running = false
+      rearm.exited(0, 0)
+      compare(rearm.running, false, "once more is enough")
+
+      rearm.stdout.read("ok")
+      compare([overlay.wanted, overlay.helping, overlay.lockOnScreen], [false, false, true], "the lock is still in front")
+      rearm.stdout.read("new")
+      compare([overlay.wanted, overlay.helping, overlay.lockOnScreen], [true, false, true], "something opened in front of it")
+      overlay.wanted = false
+      overlay.prove()
+      overlay.helping = false
+      rearm.stdout.read("new")
+      compare([overlay.wanted, overlay.helping], [false, true], "not checked yet")
+
+      // Without a lock there are no rules.
+      event("configreloaded")
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: true }) } }) })
+      event("configreloaded")
+      rearm.stdout.read("new")
+      rearm.running = false
+      rearm.exited(0, 0)
+      event("configreloaded")
+      compare([rearm.running, overlay.helping], [false, false])
+      overlay.destroy()
+    }
+
     function test_a_lock_that_is_announced_again_keeps_what_was_typed() {
       var overlay = lockedOverlay(["one"])
       var field = placeholder => itemsWhere(overlay, item => item.placeholderText === placeholder)[0]
@@ -1699,11 +1741,42 @@ Item {
       // Hyprland ignores the rule for a fullscreen program.
       verify(new RegExp('hl\\.on\\("monitor\\.added", function\\(\\) if ' + rule[2] + ' and ' + rule[2] + ':is_enabled\\(\\) then for .*hl\\.get_windows\\(\\).*fullscreen_state\\(\\{ internal = 0,').test(findChild(overlay, "deskWatch").command[2]))
 
+      // Hyprland forgets the rule when its settings are reloaded, but not what is set on each window.
+      var hides = 'set_prop({ prop = "no_focus", value = "1"', shows = 'set_prop({ prop = "no_focus", value = "unset"', sets = findChild(overlay, "deskWatch").command[2]
+      compare(sets.split(hides).length, 3, "at once, and when a program opens")
+      verify(/hl\.on\("window\.open", function\(\) if vesper_away and vesper_away:is_enabled\(\) then /.test(sets))
+      verify(sets.slice(sets.indexOf("dev-deusvult-vesper-leaving"), sets.indexOf("monitor.added")).includes(shows))
+      verify(drop.command.join(" ").includes(shows))
+      // Its handlers are gone then too, so the shell does the same, but never for a lock that is over.
+      // A program that opens window after window starts only one hyprctl at a time.
+      var event = name => Hyprland.rawEvent({ name: name, data: "" })
+      var ends = process => { process.running = false; process.exited(0, 0) }
+      var answers = [["openwindow", findChild(overlay, "hideNew"), hides], ["monitoradded", findChild(overlay, "shrinkNew"), "fullscreen_state({ internal = 0,"]]
+      event("activewindow")
+      for (const [name, answer, does] of answers) {
+        compare(answer.running, false)
+        event(name)
+        compare([answer.running, answer.again], [true, false])
+        verify(answer.command.join(" ").includes("if vesper_over ~= " + overlay.lockNumber + " then ") && answer.command.join(" ").includes(does))
+        for (var i = 0; i < 20; i++) event(name)
+        ends(answer)
+        compare(answer.running, true, "once more, for what came meanwhile")
+        ends(answer)
+        compare(answer.running, false, "and no more than that")
+        event(name)
+        event(name)
+      }
+
       // Hyprland looks for a program to give the keyboard to when a window like the lock closes, and by then the rule
       // must be off. So one more window opens and closes, whatever hyprctl does.
       compare([leaving.shown, timer.running], [false, false])
       overlay.shell = family(true)
       compare([overlay.opened && overlay.held, leaving.shown, leaving.shownKeyboardFocus], [false, true, WlrKeyboardFocus.Exclusive])
+      for (const [name, answer] of answers) {
+        ends(answer)
+        event(name)
+        compare(answer.running, false, "not after the lock")
+      }
       verify(timer.running && timer.interval <= 10000)
       timer.triggered()
       compare([leaving.shown, timer.running], [false, false], "even if it is never drawn")
@@ -1740,7 +1813,20 @@ Item {
     // A shell that ended during a lock, and doesn't open it again, must not leave the programs without a keyboard.
     function test_a_shell_that_starts_without_a_lock_removes_the_rules_of_the_last_one() {
       var overlay = create("Overlay.qml")
-      compare(findChild(overlay, "dropRule").running, true)
+      var drop = findChild(overlay, "dropRule"), again = findChild(overlay, "dropAgain")
+      compare([drop.running, again.running], [true, true])
+      verify(drop.command.join(" ").includes('set_prop({ prop = "no_focus", value = "unset"'))
+
+      // Hyprland may be too busy to answer.
+      drop.running = false
+      drop.exited(124, 0)
+      again.triggered()
+      compare([drop.running, again.running], [true, true])
+
+      // A lock ends it.
+      overlay.shell = ({ services: ({ "dev.deusvult.vesper": { familyState: Object.assign({}, Model.defaultState(), { managed: true, allowed: false }) } }) })
+      overlay.open(JSON.stringify({ mode: "lock", reason: "daily_limit_reached", enforced: true }))
+      compare([overlay.held, drop.running, again.running], [true, false, false])
       overlay.destroy()
     }
 

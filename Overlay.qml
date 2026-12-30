@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
@@ -76,7 +77,8 @@ Item {
   signal redraw()
 
   onHeldChanged: { desk = null; deskKnown = false; proven = false; helping = false; answerLate = false; readsWithoutInputs = 0; silence = 0; missing = ""; wanted = false; sorting = false; asking = false; if (held) lockNumber = Date.now(); deskWatch.running = held; dropRule.running = !held; dropAgain.tries = 0; dropAgain.running = !held; leaving = !held }
-  Component.onCompleted: if (!held) dropRule.running = true   // a shell that ended during a lock left its rules
+  // A shell that ended during a lock left its rules, and its marks on the windows, which a reload doesn't remove.
+  Component.onCompleted: if (!held) { dropRule.running = true; dropAgain.running = true }
   onFormScreenChanged: if (held && deskActive) prove()
 
   // Around a console switch the desktop is briefly called active while its input devices are gone. If they stay
@@ -178,12 +180,19 @@ Item {
   // hyprctl would come too late, so a last window opens for a moment, and Hyprland ends that rule when it sees it.
   // The watch turns it on again if that happens during a lock, as when a lock opens while the last one is closing.
   // Hyprland doesn't look at that rule for a fullscreen program, so a new monitor ends fullscreen before it is used.
+  //
+  // A reload throws the rules away. What is set on a window itself stays, so each program is also hidden that way, and
+  // one that opens during the lock as soon as it has.
   property double lockNumber: 0
-  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled() and vesper_away and vesper_away:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) vesper_away = hl.window_rule({ name = "vesper-away", match = { class = ".*" }, no_focus = true }) vesper_away:set_enabled(true) vesper_leaving = vesper_leaving or hl.on("layer.opened", function(opened) if opened.namespace == "dev-deusvult-vesper-leaving" and vesper_away then vesper_away:set_enabled(false) end end) vesper_plugged = vesper_plugged or hl.on("monitor.added", function() if vesper_away and vesper_away:is_enabled() then for _, window in ipairs(hl.get_windows()) do if window.fullscreen > 0 then hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = window })) end end end end) return "new" end`
+  // The mouse may be over a program already, so Hyprland looks again after raising the one that is on top anyway.
+  readonly property string hidePrograms: `local top for _, window in ipairs(hl.get_windows()) do hl.dispatch(hl.dsp.window.set_prop({ prop = "no_focus", value = "1", window = window })) top = window end if top then hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = top })) end`
+  readonly property string showPrograms: `for _, window in ipairs(hl.get_windows()) do hl.dispatch(hl.dsp.window.set_prop({ prop = "no_focus", value = "unset", window = window })) end`
+  readonly property string endFullscreen: `for _, window in ipairs(hl.get_windows()) do if window.fullscreen > 0 then hl.dispatch(hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = window })) end end`
+  readonly property string frontRule: `if vesper_over ~= ${lockNumber} and not (vesper_front and vesper_front:is_enabled() and vesper_away and vesper_away:is_enabled()) then vesper_front = hl.layer_rule({ name = "vesper-front", match = { namespace = "dev-deusvult-vesper(-cover)?" }, order = -1000 }) vesper_helper = hl.layer_rule({ name = "vesper-helper", match = { namespace = "dev-deusvult-vesper-helper" }, order = -1001 }) vesper_away = hl.window_rule({ name = "vesper-away", match = { class = ".*" }, no_focus = true }) vesper_away:set_enabled(true) vesper_leaving = vesper_leaving or hl.on("layer.opened", function(opened) if opened.namespace == "dev-deusvult-vesper-leaving" and vesper_away then vesper_away:set_enabled(false) ${showPrograms} end end) vesper_plugged = vesper_plugged or hl.on("monitor.added", function() if vesper_away and vesper_away:is_enabled() then ${endFullscreen} end end) vesper_opened = vesper_opened or hl.on("window.open", function() if vesper_away and vesper_away:is_enabled() then ${hidePrograms} end end) ${hidePrograms} return "new" end`
   Process {
     id: dropRule
     objectName: "dropRule"
-    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `vesper_over = ${root.lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end if vesper_away then vesper_away:set_enabled(false) end`]
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `vesper_over = ${root.lockNumber} if vesper_front then vesper_front:set_enabled(false) end if vesper_helper then vesper_helper:set_enabled(false) end if vesper_away then vesper_away:set_enabled(false) end ${root.showPrograms}`]
     onExited: function(exitCode) { if (exitCode === 0 && dropAgain.tries > 0) dropAgain.stop() }
   }
   // Once more, because a reload in between makes Hyprland forget that number, and the last answer comes within 15
@@ -261,6 +270,52 @@ Item {
       root.silence += 1
       if (root.silence % 3 === 0) { deskWatch.running = false; deskWatch.running = true }
     }
+  }
+
+  // A reload of Hyprland's settings throws the rules away, and the watch may need a second or more to notice. So they
+  // are set again as soon as Hyprland says so. The windows keep their places meanwhile, and only one that opened in
+  // between can be in front of the lock. Without one the claim stays as it is: someone who reloads again and again
+  // would otherwise have it dropped as often.
+  //
+  // Hyprland's own answers to a new program and a new monitor are lost with the rules, so the shell gives them too.
+  // However fast the events come, each hyprctl runs once at a time, and once more for what it may have missed.
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!root.held) return
+      var answer = ({ openwindow: hideNew, monitoradded: shrinkNew, configreloaded: rearm })[event.name]
+      if (!answer) return
+      answer.again = answer.running
+      answer.running = true
+    }
+  }
+  function answered(process) { process.running = process.again && held; process.again = false }
+  Process {
+    id: hideNew
+    objectName: "hideNew"
+    property bool again: false
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `if vesper_over ~= ${root.lockNumber} then ${root.hidePrograms} end`]
+    onExited: root.answered(hideNew)
+  }
+  Process {
+    id: shrinkNew
+    objectName: "shrinkNew"
+    property bool again: false
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "eval", `if vesper_over ~= ${root.lockNumber} then ${root.endFullscreen} end`]
+    onExited: root.answered(shrinkNew)
+  }
+  Process {
+    id: rearm
+    objectName: "rearm"
+    property bool again: false
+    command: ["/usr/bin/timeout", "15", "/usr/bin/hyprctl", "repl", `if (function() ${root.frontRule} end)() then local place, last = "", 0 for _, layer in ipairs(hl.get_layers()) do local here = layer.monitor.name .. " " .. layer.layer local rank = layer.namespace == "dev-deusvult-vesper-helper" and 2 or (layer.namespace == "dev-deusvult-vesper" or layer.namespace == "dev-deusvult-vesper-cover") and 1 or 0 if here == place and rank < last then return "new" end place, last = here, rank end end`]
+    stdout: SplitParser { onRead: function(line) { if (/^new/.test(line) && root.held && root.deskActive) root.sortWindows() } }
+    onExited: root.answered(rearm)
+  }
+
+  function sortWindows() {
+    if (proven) { sorting = true; ask() }
+    else prove()
   }
 
   // Full paths, so nothing else in the child's PATH can answer.
