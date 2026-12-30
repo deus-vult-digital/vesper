@@ -31,6 +31,7 @@ On Omarchy laptops, approving from your phone is still the best choice for now. 
 
 ### Changed
 - **The parent guide suggests blocking Firefox, and every other browser except Chromium,** if you rely on website limits. A Firefox that is already open follows a website limit only after it is opened again.
+- **The README and the parent guide now say that a website's own limit counts on each computer separately.** To share one limit across your child's computers, put the website in **Fun time**.
 
 ## [0.18.35] — 2026-12-30
 
