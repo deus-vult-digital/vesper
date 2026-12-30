@@ -5868,6 +5868,8 @@ impl DaemonState {
             grouped.entry((app.uid, app.app_key.clone())).or_default().push(app);
         }
 
+        // The open app that each limit stops first: its time left, and the warning it may bring.
+        let mut ends_first: HashMap<(u32, String), ((bool, u64), Event)> = HashMap::new();
         for ((uid, app_key), instances) in grouped {
             let Some(child) = child_by_uid.get(&uid) else { continue };
             let rep = instances
@@ -5985,23 +5987,19 @@ impl DaemonState {
 
             let session_visible = sessions_by_uid.get(&uid).is_some_and(|s| s.active && !s.locked);
             if decision.allowed {
-                if matches!(decision.warning_level, WarningLevel::FiveMin | WarningLevel::OneMin) {
-                    // One warning for Fun time, not one for each thing in it.
-                    let warn_target = if in_fun_time { FUN_TIME_KEY.to_string() } else { matched_rule.map(|r| r.id.clone()).unwrap_or_else(|| app_key.clone()) };
-                    let warn_label = if in_fun_time { "Fun time" } else { display_label };
-                    let key = (uid, warn_target);
-                    let mut warn_map = self.last_app_warnings.lock().expect("app warn lock");
-                    if decision.warning_level != warn_map.get(&key).copied().unwrap_or(WarningLevel::None) {
-                        warn_map.insert(key, decision.warning_level);
-                        if session_visible {
-                            let rem = decision.remaining_secs.unwrap_or(0);
-                            self.emit(Event::AppWarning {
-                                child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
-                                app_label: warn_label.to_string(), level: decision.warning_level,
-                                remaining_secs: rem, message: format!("{} minute(s) left for {warn_label}.", rem.div_ceil(60)),
-                            });
-                        }
-                    }
+                // One warning for Fun time, not one for each thing in it.
+                let warn_target = if in_fun_time { FUN_TIME_KEY.to_string() } else { matched_rule.map(|r| r.id.clone()).unwrap_or_else(|| app_key.clone()) };
+                let warn_label = if in_fun_time { "Fun time" } else { display_label };
+                let rem = decision.remaining_secs.unwrap_or(u64::MAX);
+                // A game shares its time with the launcher that started it, and the warning names the game.
+                let order = (is_game_launcher(rep), rem);
+                let limit = (uid, warn_target);
+                if session_visible && steam_game_unlock_until.is_none() && ends_first.get(&limit).is_none_or(|(o, _)| order < *o) {
+                    ends_first.insert(limit, (order, Event::AppWarning {
+                        child_uid: uid, username: child.username.clone(), app_key: app_key.clone(),
+                        app_label: warn_label.to_string(), level: decision.warning_level,
+                        remaining_secs: rem, message: format!("{} minute(s) left for {warn_label}.", rem.div_ceil(60)),
+                    }));
                 }
                 continue;
             }
@@ -6078,6 +6076,15 @@ impl DaemonState {
                         });
                     }
                 }
+            }
+        }
+
+        let mut last = self.last_app_warnings.lock().expect("app warn lock");
+        for (limit, (_, warning)) in ends_first {
+            let Event::AppWarning { level, .. } = warning else { continue };
+            // More time, or a new day, sets the level back, so the warning comes again when that runs down.
+            if last.insert(limit, level) != Some(level) && matches!(level, WarningLevel::FiveMin | WarningLevel::OneMin) {
+                self.emit(warning);
             }
         }
     }

@@ -556,13 +556,16 @@ Item {
     }
     const isParent = Model.isParentView(root.familyState)
     if (evt.event === "warning") {
-      // Keep kid toasts calm: only a single 5-minute pre-lock heads-up (normal, auto-expiring).
-      // 15m/1m and all app countdowns live silently in the bar and popout.
+      // Keep kid toasts calm: only a single 5-minute heads-up before a lock or an app's limit (normal, auto-expiring).
+      // 15m/1m countdowns live silently in the bar and popout.
       if (!isParent && isForCurrentChild(evt) && evt.level === "five_min") {
         sendNotification("Vesper", evt.message, "normal", "countdown")
       }
       refresh()
     } else if (evt.event === "app_warning") {
+      if (!isParent && isForCurrentChild(evt) && evt.level === "five_min") {
+        sendNotification(Math.ceil(evt.remainingSecs / 60) + " minutes left for " + evt.appLabel, "Save now. It closes when the time is up.", "normal", "countdown")
+      }
       if (isParent || isForCurrentChild(evt)) refresh()
     } else if (evt.event === "app_blocked") {
       if (!isParent && isForCurrentChild(evt)) {

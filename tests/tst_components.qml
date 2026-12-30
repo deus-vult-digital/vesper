@@ -363,7 +363,8 @@ Item {
       var silentEvents = [
         JSON.stringify({ event: "warning", child_uid: 1001, username: "alex", level: "fifteen_min", remaining_secs: 900, message: "15 minute(s) of screen time remaining." }),
         JSON.stringify({ event: "warning", child_uid: 1001, username: "alex", level: "one_min", remaining_secs: 60, message: "1 minute(s) of screen time remaining." }),
-        JSON.stringify({ event: "app_warning", child_uid: 1001, username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", level: "five_min", remaining_secs: 300, message: "5 minute(s) left for Stardew Valley." }),
+        JSON.stringify({ event: "app_warning", child_uid: 1001, username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", level: "one_min", remaining_secs: 60, message: "1 minute(s) left for Stardew Valley." }),
+        JSON.stringify({ event: "app_warning", child_uid: 1002, username: "maya", app_key: "steam:413150", app_label: "Stardew Valley", level: "five_min", remaining_secs: 300, message: "5 minute(s) left for Stardew Valley." }),
         JSON.stringify({ event: "app_blocked", child_uid: 1001, username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", reason: "All Games is blocked.", message: "All Games is blocked." }),
         JSON.stringify({ event: "lock_overlay", child_uid: 1001, username: "alex", reason: "daily_limit_reached", grace_secs: 15, message: "Daily screen time limit reached." }),
         JSON.stringify({ event: "remote_session_changed", child_uid: 1001, username: "alex", active: true, guardian_name: "Dad" }),
@@ -1670,6 +1671,25 @@ Item {
       compare(timer.running, false)
       overlay.destroy()
       svc.destroy()
+    }
+
+    function test_a_child_is_told_to_save_before_a_limit_closes_an_app() {
+      var svc = create("Service.qml"), notifyProc = findChild(svc, "notifyProc")
+      var fiveLeft = JSON.stringify({ event: "app_warning", username: "alex", app_key: "steam:413150", app_label: "Stardew Valley", level: "five_min", remaining_secs: 299 })
+      svc.familyState = Object.assign({}, svc.familyState, { daemonReachable: true, managed: true, callerIsChild: true, username: "alex", allowed: true })
+      svc.handleWatchLine(fiveLeft)
+      compare(notifyProc.running, true)
+      compare(notifyProc.command.slice(-2), ["5 minutes left for Stardew Valley", "Save now. It closes when the time is up."])
+      // It goes away by itself, and is seen over a fullscreen game.
+      compare(notifyProc.command[notifyProc.command.indexOf("-t") + 1], "6000")
+      compare(notifyProc.command[notifyProc.command.indexOf("-a") + 1], "omarchy-action")
+      svc.destroy()
+
+      var parent = create("Service.qml")
+      parent.familyState = Object.assign({}, parent.familyState, { daemonReachable: true, managed: false, isAdmin: true, callerIsChild: false, allowed: true })
+      parent.handleWatchLine(fiveLeft)
+      compare(findChild(parent, "notifyProc").running, false)
+      parent.destroy()
     }
 
     function test_the_lock_screen_cannot_be_replaced_by_one_that_closes() {

@@ -4135,6 +4135,54 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_warns_once_and_again_only_after_more_time() {
+        let state = make_state(15);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 24 * 60);
+        assert!(matches!(
+            state.handle_request(&admin, Request::AddAppRule {
+                username: "alex".into(), label: "All Games".into(), match_type: AppMatchType::Category, match_value: "games".into(),
+                action: AppAction::Limit, daily_limit_mins: Some(20), allowed_day_mask: None, allowed_window: None,
+            }),
+            Response::Ok { .. }
+        ));
+        let app = |pid, name: &str, steam: Option<&str>| RunningApp::from_metadata(pid, 1001, name.into(), name.into(), None, steam.map(Into::into), None);
+        let sess = FakeProvider::new(vec![active_session("s1", 1001, "alex")]);
+        // Plays for some checks of 30 seconds, beside Steam itself. Returns the apps named in five-minute warnings.
+        let play = |games: &[&str], checks, now: DateTime<Local>| {
+            let mut rx = state.subscribe();
+            let mut open = vec![app(6000, "steam", None)];
+            open.extend((6001..).zip(games).map(|(pid, id)| app(pid, "game", Some(id))));
+            let procs = FakeProcessProvider::new(open);
+            for _ in 0..checks {
+                state.tick(&sess, &procs, Duration::from_secs(30), now);
+            }
+            let mut warned = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let Event::AppWarning { app_key, level: vesper_common::protocol::WarningLevel::FiveMin, .. } = evt { warned.push(app_key); }
+            }
+            warned
+        };
+
+        // Steam and the game each use the limit, so 16 checks leave 4 of its 20 minutes.
+        let monday = Local.with_ymd_and_hms(2026, 12, 21, 15, 0, 0).unwrap();
+        assert_eq!(play(&["413150"], 16, monday), ["steam:413150"]);
+        assert!(play(&["413150"], 1, monday).is_empty());
+        let tuesday = monday + chrono::Duration::days(1);
+        assert_eq!(play(&["413150"], 16, tuesday), ["steam:413150"], "a new day warns again");
+
+        // More time for one game brings no warning for the other, and one of its own when that time runs down.
+        state.lock_store().add_grant(NewGrant {
+            child_uid: 1001, kind: GrantKind::AppUnlock, target: Some("steam:413150".into()), delta_mins: 30,
+            expires_at: tuesday.to_utc() + chrono::Duration::minutes(30), granted_by: "parent", reason: None,
+        }).unwrap();
+        assert!(play(&["413150", "105600"], 1, tuesday).is_empty());
+        assert!(play(&["413150"], 1, tuesday).is_empty());
+        assert_eq!(play(&["413150"], 3, tuesday + chrono::Duration::minutes(26)), ["steam:413150"]);
+    }
+
+    #[test]
     fn app_blocked_cooldown_and_locked_session_suppression() {
         let mut state = make_state(15);
         state.app_kill_grace_secs = 0;
