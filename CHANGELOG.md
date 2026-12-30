@@ -4,6 +4,13 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **A child is told to save before a limit closes a game or app.** One notice, about five minutes before, names the game or app and goes away by itself. It shows over a fullscreen game on Omarchy. It comes again only after a parent gives more time and that runs down.
+
+### Fixed
+- **The "is paused" box closes by itself** once a parent gives that game or app more time.
+- **A website with its own limit can get more time.** The child sees it in the tray with the time left and can ask, and a parent can approve or click **+30m**. Before, an approved request opened nothing.
+
 ## [0.18.32] — 2026-12-30
 
 **Claim shows which accounts on a child's computer are administrators, and the PIN box on Omarchy comes back by itself.**
