@@ -67,9 +67,10 @@ if ! $SUDO pacman-key --list-keys "$KEY_FPR" >/dev/null 2>&1; then
   got_fpr="$(gpg --show-keys --with-colons "$tmp_key" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
   [[ "$got_fpr" == "$KEY_FPR" ]] || fail "Signing key fingerprint mismatch! Expected $KEY_FPR, got ${got_fpr:-none}"
   $SUDO pacman-key --add "$tmp_key"
-  $SUDO pacman-key --lsign-key "$KEY_FPR"
   rm -f "$tmp_key"
 fi
+# Every time, because an earlier run may have added the key and then failed here.
+$SUDO pacman-key --lsign-key "$KEY_FPR"
 
 # 2. Add [deusvult] repo & install Vesper
 if ! grep -Eq "^[[:space:]]*\[${REPO_NAME}\][[:space:]]*$" /etc/pacman.conf; then
