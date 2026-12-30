@@ -14,7 +14,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 use vesper_common::auth::uid_for_username;
 
-use crate::local_ai::check_local_ai_if_due;
+use crate::local_ai::{check_local_ai_if_due, sanitize_label};
 use crate::login_gate;
 use crate::maint::{describe_job_action, probe_local_maint_status};
 use crate::remote::probe_remote_environment;
@@ -380,21 +380,21 @@ pub fn handle_hub_heartbeat(
     for ev in req.recent_events.iter().take(25) {
         let is_new = store.import_synced_audit_event(ev, &req.device_name).unwrap_or(false);
         // A Hub restored from a backup sees old events again, so only the last day can alert.
-        if is_new
-            && ev.action == "pin_unlock_failed"
-            && ev.severity == AuditSeverity::Severe
-            && now - ev.timestamp < chrono::Duration::days(1)
-            && confirmed(&ev.actor)
-            && let Ok(Some(child)) = store.get_child_by_username(&ev.actor)
-            && state.may_alert_wrong_pins(child.uid)
-        {
-            // The Hub words the alert. The console's activity list says which computer it was.
-            status_events.push(Event::SecurityAlert {
-                child_uid: Some(child.uid),
-                severity: ev.severity,
-                action: ev.action.clone(),
-                message: format!("Several wrong PIN tries on a computer {} uses", child.display_name),
-            });
+        if !is_new || ev.severity != AuditSeverity::Severe || now - ev.timestamp >= chrono::Duration::days(1) {
+            continue;
+        }
+        // The Hub words the alert, so a device can put only its name in it.
+        let device = sanitize_label(&req.device_name, "a child's device", 64);
+        let child = store.get_child_by_username(&ev.actor).ok().flatten().filter(|c| confirmed(&c.username));
+        let (child_uid, message) = match (ev.action.as_str(), child) {
+            ("pin_unlock_failed", Some(child)) => (Some(child.uid), format!("Several wrong PIN tries on a computer {} uses", child.display_name)),
+            // A tablet whose child isn't chosen yet, and every tablet up to version 0.18.7.
+            ("pin_unlock_failed", None) if matches!(ev.actor.as_str(), "tablet" | "parent-pin") => (None, format!("Several wrong PIN tries on the tablet {device}")),
+            ("web_pin_failed", _) => (None, format!("Several wrong PIN tries on the parent page of {device}")),
+            _ => continue,
+        };
+        if state.may_alert_wrong_pins(child_uid.map_or_else(|| format!("device {}", req.device_id.trim()), |uid| format!("child {uid}"))) {
+            status_events.push(Event::SecurityAlert { child_uid, severity: ev.severity, action: ev.action.clone(), message });
         }
     }
 
@@ -2143,6 +2143,12 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("Alex"), "{}", sent[0]);
         assert!(alerts().is_empty(), "the next sync must not repeat it");
+        // The laptop's own parent page names no child.
+        for _ in 0..3 {
+            assert!(spoke.verify_web_pin_login("000000", None).is_err());
+        }
+        assert_eq!(alerts(), ["Several wrong PIN tries on the parent page of Den PC"]);
+        assert!(alerts().is_empty(), "the next sync must not repeat it");
     }
 
     #[test]
@@ -2153,6 +2159,7 @@ mod tests {
         hub.lock_store().add_child(1002, "sam", "Sam").unwrap();
         let mut events = hub.subscribe();
         let mut sync = |device: &str, name: &str, actor: &str, bound: Option<&[String]>| {
+            let action = if actor == "web-login" { "web_pin_failed" } else { "pin_unlock_failed" };
             let mut spoke = DaemonState::new(Store::open_in_memory().unwrap(), 0, 60);
             spoke.sync = SyncConfig { role: SyncRole::Spoke, device_id: device.into(), device_name: name.into(), ..spoke.sync };
             let mut hb = build_spoke_heartbeat(&spoke);
@@ -2161,7 +2168,7 @@ mod tests {
                 timestamp: Utc::now(),
                 severity: AuditSeverity::Severe,
                 actor: actor.into(),
-                action: "pin_unlock_failed".into(),
+                action: action.into(),
                 details: "the laptop's own details".into(),
             }).collect();
             handle_hub_heartbeat(&hub, hb, bound).unwrap();
@@ -2175,6 +2182,11 @@ mod tests {
         assert_eq!(sync("a", "Den PC", "alex", Some(&alex)), ["Several wrong PIN tries on a computer Alex uses"]);
         assert_eq!(sync("b", "Den PC", "alex", None), [""; 0], "one alert per child in ten minutes, from any laptop");
         assert_eq!(sync("b", "Loft PC", "sam", None), ["Several wrong PIN tries on a computer Sam uses"]);
+        // Without a child in the entry, the alert names the device, once in ten minutes for each.
+        assert_eq!(sync("a", "Den PC", "web-login", Some(&alex)), ["Several wrong PIN tries on the parent page of Den PC"]);
+        assert_eq!(sync("a", "Den PC", "tablet", None), [""; 0]);
+        assert_eq!(sync("t", "Tab\n one", "tablet", None), ["Several wrong PIN tries on the tablet Tab one"]);
+        assert_eq!(sync("old", &"x".repeat(200), "parent-pin", None), [format!("Several wrong PIN tries on the tablet {}", "x".repeat(64))], "as tablets up to 0.18.7 name it");
     }
 
     #[test]

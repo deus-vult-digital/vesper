@@ -1318,7 +1318,8 @@ impl SpokeEngine {
     pub fn verify_parent_pin_only(&self, pin: &str) -> Result<bool, String> {
         let now = Utc::now();
         let store = self.store.lock().expect("spoke store lock");
-        let rate_uid = resolve_bound_child(&store).map(|c| c.uid).unwrap_or(0);
+        let child = resolve_bound_child(&store);
+        let rate_uid = child.as_ref().map(|c| c.uid).unwrap_or(0);
         if let Ok(rem) = store.pin_cooldown_remaining_secs(rate_uid, now)
             && rem > 0
         {
@@ -1340,7 +1341,8 @@ impl SpokeEngine {
             };
             let _ = store.append_audit(
                 sev,
-                "parent-pin",
+                // The Hub alerts parents by this name.
+                child.as_ref().map_or("tablet", |c| c.username.as_str()),
                 "pin_unlock_failed",
                 &format!(
                     "Failed parent PIN attempt on tablet ({} recent failures)",
@@ -1933,6 +1935,17 @@ mod tests {
             parsed_hb.installed_apps[0].match_type,
             AppMatchType::AndroidPackage
         );
+    }
+
+    #[test]
+    fn a_wrong_pin_names_the_tablets_child_for_the_hubs_alert() {
+        let engine = SpokeEngine::open_in_memory("tablet-6", "Kids Tablet 6", DevicePlatform::Android, "0.18.1").unwrap();
+        engine.store.lock().unwrap().set_setting(SETTING_PARENT_PIN_HASH, &hash_pin("246824").unwrap()).unwrap();
+        assert!(!engine.verify_parent_pin_only("000000").unwrap());
+        engine.store.lock().unwrap().add_child(2001, "alex", "Alex").unwrap();
+        assert!(!engine.verify_parent_pin_only("000000").unwrap());
+        let sent = engine.store.lock().unwrap().recent_spoke_activity_events("tablet-6", 20).unwrap();
+        assert_eq!(sent.iter().map(|e| (e.action.as_str(), e.actor.as_str())).collect::<Vec<_>>(), [("pin_unlock_failed", "alex"), ("pin_unlock_failed", "tablet")]);
     }
 
     #[test]

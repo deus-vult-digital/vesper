@@ -1919,13 +1919,13 @@ impl Store {
         self.query_vec(
             "SELECT id, timestamp, severity, actor, action, details FROM (
                 SELECT id, timestamp, severity, actor, action, details FROM audit_log
-                WHERE action = 'pin_unlock_failed' AND severity = '\"severe\"'
+                WHERE action IN ('pin_unlock_failed', 'web_pin_failed') AND severity = '\"severe\"'
                 ORDER BY id DESC LIMIT ?1
              )
              UNION
              SELECT id, timestamp, severity, actor, action, details FROM (
                 SELECT id, timestamp, severity, actor, action, details FROM audit_log
-                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'pin_unlock_granted', 'website_time_incomplete',
+                WHERE action IN ('app_blocked', 'login_denied', 'pin_unlock_failed', 'web_pin_failed', 'pin_unlock_granted', 'website_time_incomplete',
                                  'bedtime_logged_out', 'logged_out_no_lock_screen', 'lingering_stopped')
                 ORDER BY id DESC LIMIT ?2
              )
@@ -2963,6 +2963,7 @@ mod tests {
                 "Failed parent PIN attempt for alex (3 recent failures)",
             )
             .unwrap();
+        store.append_audit(AuditSeverity::Severe, "web-login", "web_pin_failed", "failed Guardian Console PIN attempt").unwrap();
         for i in 0..25 {
             store
                 .append_audit(
@@ -2978,6 +2979,7 @@ mod tests {
             events.iter().any(|e| e.action == "pin_unlock_failed" && e.severity == AuditSeverity::Severe),
             "severe wrong-PIN alert must not be evicted by normal app_blocked entries"
         );
+        assert!(events.iter().any(|e| e.action == "web_pin_failed"), "{events:?}");
     }
 
     #[test]

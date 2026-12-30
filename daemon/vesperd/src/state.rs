@@ -337,8 +337,8 @@ pub struct DaemonState {
     local_ai_checks: Mutex<HashMap<String, (Vec<String>, LocalAiCheck)>>,
     /// Spoke: this laptop's own last Local AI check, and the host revision it was made with.
     pub local_ai_check: Mutex<Option<(u64, LocalAiCheck)>>,
-    /// When a laptop last caused an alert about wrong PINs, by child.
-    wrong_pin_alerts: Mutex<HashMap<u32, Instant>>,
+    /// When a synced device last caused an alert about wrong PINs, by child or device.
+    wrong_pin_alerts: Mutex<HashMap<String, Instant>>,
     #[cfg(test)]
     pub local_pkg_manager_override: Option<String>,
 }
@@ -1601,12 +1601,14 @@ impl DaemonState {
 
     pub fn get_owner(&self) -> Option<OwnerRecord> { self.get_json_setting(SETTING_OWNER_RECORD) }
     pub fn get_co_guardians(&self) -> Vec<String> { self.get_json_setting(SETTING_CO_GUARDIANS).unwrap_or_default() }
-    /// Allows one alert about a child's wrong PINs in ten minutes, whichever laptops they were on.
-    pub fn may_alert_wrong_pins(&self, child_uid: u32) -> bool {
+    /// Allows one alert about wrong PINs in ten minutes for each child, whichever laptops they were on, and for
+    /// each device where Vesper can't tell who typed them.
+    pub fn may_alert_wrong_pins(&self, about: String) -> bool {
         let mut last = self.wrong_pin_alerts.lock().expect("wrong pin alerts lock");
-        let quiet = last.get(&child_uid).is_none_or(|at| at.elapsed() >= Duration::from_secs(600));
+        last.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+        let quiet = !last.contains_key(&about);
         if quiet {
-            last.insert(child_uid, Instant::now());
+            last.insert(about, Instant::now());
         }
         quiet
     }
