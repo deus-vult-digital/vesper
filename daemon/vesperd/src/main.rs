@@ -3776,6 +3776,19 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_on_minecraft_covers_the_java_game_and_no_other_java_program() {
+        let (_tmp, state, admin) = packaged_family();
+        assert!(matches!(state.handle_request(&admin, Request::AddAppRule {
+            username: "alex".into(), label: "Minecraft".into(), match_type: AppMatchType::Flatpak, match_value: "com.mojang.Minecraft".into(),
+            action: AppAction::Limit, daily_limit_mins: Some(1), allowed_day_mask: None, allowed_window: None,
+        }), Response::Ok { .. }));
+        state.lock_store().record_app_usage(1001, Local::now().date_naive(), "bin:minecraft", "Minecraft", Some("games"), 55).unwrap();
+        assert!(crate::apps::parse_proc_process(2, 1001, "java".into(), "java".into(), b"java\0-jar\0/home/alex/homework/Calc.jar", b"").is_none());
+        let game = started(1, "java", &["java", "-cp", "client.jar", "net.minecraft.client.main.Main"], None);
+        assert_eq!(closed(&state, vec![game], 5), [1], "with the time counted under its earlier name");
+    }
+
+    #[test]
     fn approved_time_for_chrome_does_not_open_chrome_beta() {
         let (_tmp, state, admin) = packaged_family();
         entry_rule(&state, &admin, "google-chrome", AppAction::Block, None);

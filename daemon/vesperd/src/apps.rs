@@ -656,9 +656,10 @@ pub fn parse_proc_process(
     }
 
     // 7. Native Java Minecraft processes (launched via PrismLauncher, Modrinth, ATLauncher,
-    //    official Minecraft Launcher, etc., even after the launcher closes).
+    //    official Minecraft Launcher, etc., even after the launcher closes). The parent page offers Minecraft
+    //    by its Flatpak's name, so they get that one.
     if matches!(lower_bin.as_str(), "java" | "javaw") {
-        return is_minecraft_java_cmdline(&args).then(|| app("minecraft".to_string(), None, None, None));
+        return is_minecraft_java_cmdline(&args).then(|| app("minecraft".to_string(), Some("com.mojang.Minecraft".to_string()), None, None));
     }
 
     // 8. Known user-facing Python apps on Linux/Arch (Lutris, Bottles, Anki, Calibre, Ren'Py, etc.).
@@ -1266,6 +1267,10 @@ impl InstalledAppIndex {
     /// Every key that time in the app `key` can be counted under: its entry, and its program's names, which older
     /// versions used. LibreOffice as a whole includes each of its apps.
     pub fn keys_of(&self, key: &str) -> BTreeSet<String> {
+        const MINECRAFT: [&str; 2] = ["flatpak:com.mojang.Minecraft", "bin:minecraft"];
+        if MINECRAFT.contains(&key) {
+            return MINECRAFT.map(str::to_string).into();
+        }
         let mut keys = BTreeSet::from([key.to_string()]);
         let entry = match key.split_once(':') {
             Some(("desktop", _)) => key.to_string(),
@@ -2976,7 +2981,7 @@ mod tests {
             b"",
         )
         .expect("Java Minecraft must be tracked");
-        assert_eq!(mc.app_key, "bin:minecraft");
+        assert_eq!(mc.app_key, "flatpak:com.mojang.Minecraft", "what the parent page limits as Minecraft");
         assert_eq!(mc.app_label, "Minecraft");
         assert_eq!(mc.category.as_deref(), Some("games"));
 
