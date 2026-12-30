@@ -1692,6 +1692,63 @@ Item {
       parent.destroy()
     }
 
+    function test_the_paused_box_closes_once_its_own_app_is_allowed_again() {
+      var svc = create("Service.qml"), overlay = create("Overlay.qml")
+      svc.shell = overlay.shell = ({
+        services: ({ "dev.deusvult.vesper": svc }),
+        summon: function(id, json) { overlay.open(json) },
+        hide: function(id) { overlay.close() }
+      })
+      // The next status: the limits that allow their app right now, and whether the child may use the computer.
+      var status = function(openApps, allowed) {
+        svc.familyState = Object.assign({}, svc.familyState, {
+          daemonReachable: true, managed: true, callerIsChild: true, username: "alex", allowed: allowed,
+          activeAppLimits: ["Krita", "Fun time"].map(label => ({ label: label, allowedNow: openApps.indexOf(label) >= 0 })),
+          requestableGames: [{ appKey: "steam:1", label: "Game", allowedNow: openApps.indexOf("Game") >= 0 }]
+        })
+        svc.statusUpdated(svc.familyState)
+      }
+      status(["Krita", "Fun time", "Game"], true)
+      ;[["bin:krita", "Krita"], ["category:fun-time", "Fun time"], ["steam:1", "Game"]].forEach(function(app) {
+        svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: app[0], app_label: app[1] }))
+        status(["Krita", "Fun time", "Game"], true)
+        verify(overlay.opened, "a status from before the limit keeps the box")
+        status(["Krita", "Fun time", "Game"].filter(label => label !== app[1]), true)
+        verify(overlay.opened, "time for another app keeps the box")
+        status([app[1]], true)
+        verify(!overlay.opened, app[1])
+      })
+
+      // So does the box of a request from the tray.
+      status(["Krita"], true)
+      svc.summonOverlay({ mode: "request", appKey: "steam:1", appLabel: "Game" })
+      status(["Krita"], true)
+      verify(overlay.opened)
+      status(["Krita", "Game"], true)
+      verify(!overlay.opened)
+
+      // A request for time on the computer has nothing to do with an app.
+      status([], true)
+      svc.summonOverlay({ mode: "request" })
+      status([], true)
+      status(["Krita", "Fun time", "Game"], true)
+      verify(overlay.opened)
+      overlay.close()
+
+      // The lock screen stays, whatever is allowed, also when a status from before the lock arrives after it.
+      svc.handleWatchLine(JSON.stringify({ event: "app_blocked", username: "alex", app_key: "steam:1", app_label: "Game" }))
+      status([], true)
+      svc.familyState = Object.assign({}, svc.familyState, { allowed: false, lockReason: "daily_limit_reached" })
+      svc.handleWatchLine(JSON.stringify({ event: "lock_overlay", username: "alex", reason: "daily_limit_reached", grace_secs: 0 }))
+      status(["Game"], true)
+      verify(overlay.opened, "a late status keeps the lock screen")
+      status(["Game"], false)
+      compare(overlay.mode, "lock")
+      verify(overlay.opened)
+      overlay.destroy()
+      svc.destroy()
+    }
+
     function test_the_lock_screen_cannot_be_replaced_by_one_that_closes() {
       var svc = create("Service.qml")
       var overlay = create("Overlay.qml")

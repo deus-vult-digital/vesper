@@ -242,6 +242,9 @@ Item {
 
   function summonOverlay(payloadObj) {
     if (!root.shell || typeof root.shell.summon !== "function") return false
+    const about = payloadObj || ({})
+    // Anything else shown in its place, above all the lock screen, must not close because an app is allowed.
+    root.pausedApp = about.appKey && (about.mode === "app_blocked" || about.mode === "request") ? { key: about.appKey, label: about.appLabel, seen: false } : null
     root.shell.summon(root.pluginId, JSON.stringify(payloadObj || ({ mode: "status" })))
     return true
   }
@@ -276,6 +279,20 @@ Item {
     if (versionReportProc.running) { versionReportProc.signal(9); return }
     versionReportProc.command = ctlArgs(["tray-running", root.loadedPluginVersion])
     versionReportProc.running = true
+  }
+
+  // The game, app or website that the box on the screen is about: "is paused", or a request from the tray. Once a status
+  // has shown it paused, the first one that allows it again closes the box.
+  property var pausedApp: null
+  onStatusUpdated: function(state) {
+    const paused = root.pausedApp
+    if (!paused) return
+    const open = state.activeAppLimits.concat(state.requestableGames).some(a => a.allowedNow && (a.label === paused.label || a.appKey === paused.key))
+    if (!open) paused.seen = true
+    else if (paused.seen && state.allowed) {
+      root.pausedApp = null
+      hideOverlay()
+    }
   }
 
   function hideOverlay() {
