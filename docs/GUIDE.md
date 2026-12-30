@@ -200,12 +200,14 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 | Give more time | On your child's card, click an amount such as **+15m** |
 | Give more time for one game or app | **More → App Time…** on their card |
 | Call everyone to dinner | **Dinner (1h)** or **Pause All**, then **Resume All** |
-| Lock one child's screen now | **Lock** on their card, then **Unlock** |
+| Lock one child's screen | **Lock** on their card, then **Unlock** |
 | Use weekend rules on a day off | **No School Today** |
 | Block games during homework | **Focus** on their card |
 | See what they used | **Activity** |
 
 A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends. With **Open Daytime**, extra time moves bedtime later. To allow one game or app now, use **App Time…**.
+
+**Lock**, **Dinner** and **Pause All** take up to about a minute. They reach a computer only while it is connected to your Hub. A computer that is offline locks soon after it reconnects, even if Vesper already shows it as locked. The daily limit and bedtime also work offline.
 
 On Omarchy you can also type the PIN on your child's screen to give time. This works without internet. Approving from your phone is still the best choice for now. If you use the PIN, type it only while you see the PIN field. If the lock screen shows the request form, click **Use the PIN here instead** first. Never type the PIN in the note field, because everyone can read it there.
 
