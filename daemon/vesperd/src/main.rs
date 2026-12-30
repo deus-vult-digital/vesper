@@ -1459,6 +1459,11 @@ mod tests {
         assert_eq!(accept(&hub).unwrap(), ["alex"]);
         assert_eq!(enrolled(&hub), ["alex"]);
 
+        // Nor does typing the name of the owner or a co-guardian.
+        for name in ["parent", "robin"] {
+            assert!(matches!(hub.handle_request(&admin, Request::AddChild { username: name.into(), uid: Some(2002), display_name: None }), Response::Error { .. }));
+        }
+
         // A child who already has limits keeps them, also as an administrator of the Hub.
         let (hub, _, _) = claimed_computer(&["dana"], &[], &["dana"]);
         assert_eq!(accept(&hub).unwrap(), ["dana"]);

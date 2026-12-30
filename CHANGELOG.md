@@ -14,6 +14,7 @@ All notable changes to **Vesper** are documented in this file.
 - **Accept & Connect on the child's computer connects the accounts you ticked last**, also when you change the ticks after clicking **Claim**.
 - **Overview shows an Administrator Account card** when a child has an administrator account on their own computer. Children who already have limits keep them.
 - **Claim and Overview tell you when a child's account is in the group `input`**, and how to take it out.
+- **A co-guardian's account can't be added as a child**, like the owner's.
 
 ## [0.18.31] — 2026-12-30
 

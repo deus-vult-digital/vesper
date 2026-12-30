@@ -1283,8 +1283,13 @@ impl DaemonState {
         if self.lock_store().get_child_by_username(name).ok().flatten().is_some() {
             return false;
         }
+        self.is_guardian(name) || (self.is_admin_here)(name)
+    }
+
+    /// Whether this name is the owner's or a co-guardian's.
+    fn is_guardian(&self, name: &str) -> bool {
         let co_guardian = |login: &String| login.eq_ignore_ascii_case(name) || login.split('@').next().is_some_and(|user| user.eq_ignore_ascii_case(name));
-        self.get_owner().is_some_and(|o| o.username.eq_ignore_ascii_case(name)) || self.get_co_guardians().iter().any(co_guardian) || (self.is_admin_here)(name)
+        self.get_owner().is_some_and(|o| o.username.eq_ignore_ascii_case(name)) || self.get_co_guardians().iter().any(co_guardian)
     }
 
     /// The children a claim connects, never a parent. Without a choice these are the accounts that are no
@@ -3252,8 +3257,8 @@ impl DaemonState {
         if username.is_empty() || username.len() > 64 || username == "root" {
             return Response::err(ErrorCode::BadRequest, "invalid child username");
         }
-        if self.get_owner().is_some_and(|o| o.username.eq_ignore_ascii_case(username)) {
-            return Response::err(ErrorCode::BadRequest, format!("cannot enroll the household owner '{username}' as a child account"));
+        if self.is_guardian(username) {
+            return Response::err(ErrorCode::BadRequest, format!("cannot enroll '{username}' as a child: that is a parent's account"));
         }
         let is_hub = self.effective_sync_role() == SyncRole::Hub;
         let local_uid = explicit_uid.or_else(|| uid_for_username(username)).filter(|&u| u > 0);
