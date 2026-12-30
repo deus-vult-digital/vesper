@@ -149,7 +149,10 @@ async fn main() {
         let mut last_tick = Instant::now();
         let mut interval = tokio::time::interval(tick_interval);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = tracker_state.tick_wakeup.notified() => {}
+            }
             let (elapsed, next_from) = tick_elapsed(last_tick, Instant::now(), max_tick_secs);
             last_tick = next_from;
             tracker_state.tick(&provider, &proc_provider, elapsed, Local::now());
@@ -1006,7 +1009,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
 
         match hub.handle_request(&admin, Request::GetStatus { username: Some("alex".into()) }) {
@@ -1676,7 +1679,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None)
         .expect("heartbeat");
         assert!(hb_resp.children.iter().any(|c| c.username == "kid_remote_test"));
@@ -1724,7 +1727,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec!["alex".into()], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0.
@@ -1766,7 +1769,7 @@ mod tests {
             usage_today: vec![], pending_requests: vec![], maint_status: None, maint_job_updates: vec![],
             ssh_host: None, lan_ip: Some("192.168.1.50".into()),
             active_users: vec![], local_users: vec![], gliff_ready: false, remote_needs: None, remote_host_key: None,
-            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            installed_apps: vec![], bank_redemptions: vec![], app_usage_today: vec![], recent_events: vec![], web_usage_today: vec![], recent_web_visits: vec![], pin_unlocks: vec![], local_ai_check: None, remote_views: vec![], hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
         let jobs = hub.maybe_trigger_auto_update();
         assert_eq!(jobs.len(), 2);
@@ -3487,7 +3490,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         };
         let hb_json = serde_json::to_string(&hb).unwrap();
         assert!(hb_json.len() > 260 * 1024, "test payload should exceed 256 KB (got {})", hb_json.len());
@@ -4183,7 +4186,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         };
         let _ = crate::sync::handle_hub_heartbeat(&hub, hb, None).unwrap();
         let store = hub.lock_store();
@@ -4593,6 +4596,61 @@ mod tests {
         sess.sessions.lock().unwrap().push(active_session("d2", 1001, "alex"));
         tick(0);
         assert_eq!(overlays(), 1, "signing in again gives a fresh warning");
+    }
+
+    /// A parent reads "Locked" from this, so it must not come before the child's screen is really covered.
+    #[test]
+    fn a_parents_lock_counts_as_on_only_once_the_child_cant_use_the_screen() {
+        const TRAY: i32 = 4242;
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+        let procs = FakeProcessProvider::new(vec![]);
+        let locked_by_parent = |sessions: Vec<SessionInfo>| {
+            let mut state = make_state(15);
+            state.started_by_shell = |pid, _| pid == Some(TRAY);
+            enroll(&state, &admin, "alex", 1001, "Alex");
+            assert!(matches!(state.handle_request(&admin, Request::LockChild { username: "alex".into(), minutes: None }), Response::Ok { .. }));
+            (state, FakeProvider::new(sessions))
+        };
+        let after = |state: &DaemonState, sess: &FakeProvider, secs: u64| {
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            state.tick(sess, &procs, Duration::from_secs(secs), Local::now());
+            state.locks_on().contains_key("alex")
+        };
+
+        let (state, sess) = locked_by_parent(vec![]);
+        assert!(after(&state, &sess, 0), "nobody signed in");
+        state.handle_request(&admin, Request::UnlockChild { username: "alex".into() });
+        assert!(!after(&state, &sess, 0), "after an unlock");
+
+        // The fake session shows as locked as soon as Vesper locks it.
+        let (state, sess) = locked_by_parent(vec![active_session("d", 1001, "alex")]);
+        assert!(!after(&state, &sess, 0) && !after(&state, &sess, 14), "during the warning");
+        after(&state, &sess, 1);
+        assert!(after(&state, &sess, 5), "locked");
+        sess.sessions.lock().unwrap()[0].locked = false;
+        assert!(!after(&state, &sess, 5), "the child unlocked it");
+
+        // GNOME reports its lock, which Vesper can't check. It counts only after Vesper locked it.
+        let gnome = |on: bool| SessionInfo { reports_lock: on, ..active_session("d", 1001, "alex") };
+        let (state, sess) = locked_by_parent(vec![gnome(true)]);
+        assert!(!after(&state, &sess, 0) && !after(&state, &sess, 5), "locked before the lock arrived");
+        after(&state, &sess, 10);
+        *sess.sessions.lock().unwrap() = vec![gnome(true)];
+        assert!(after(&state, &sess, 5));
+
+        // Omarchy: only the tray's own report counts, for as long as it keeps coming.
+        let desktop = || vec![active_session("d", 1001, "alex")];
+        let (state, sess) = locked_by_parent(desktop());
+        let shown = || assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        shown();
+        assert!(!after(&state, &sess, 0), "a report from an earlier lock");
+        after(&state, &sess, 15);
+        *sess.sessions.lock().unwrap() = desktop();
+        assert!(!after(&state, &sess, 5), "no lock screen yet");
+        shown();
+        assert!(after(&state, &sess, 5));
+        assert!(!after(&state, &sess, 60), "the tray went quiet");
     }
 
     /// On Omarchy, only time in use without Vesper's lock screen counts toward a log-out: two minutes on the tray's
@@ -5805,7 +5863,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
 
         // Synced Android apps surface in DiscoverApps and SyncStatus preserves platform=android.
@@ -5905,7 +5963,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
 
         // Spoke B is behind on 0.15.0 and online (updatable).
@@ -5931,7 +5989,7 @@ mod tests {
             recent_web_visits: vec![],
             pin_unlocks: vec![],
             local_ai_check: None, remote_views: vec![],
-            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            hub_term: None, login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         }, None).unwrap();
 
         // Upstream publishes v99.0.0 (newer than Hub's version, equal to Study Laptop).

@@ -690,7 +690,7 @@ impl SpokeEngine {
             pin_unlocks,
             local_ai_check: None, remote_views: vec![],
             hub_term: None,
-            login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+            login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
         };
         let body_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         let trusted = self.trusted_hub();
@@ -1887,6 +1887,7 @@ mod tests {
             hub_pin: None,
             device_sync_key: None,
             hub_term: None,
+            changes: None,
             local_ai_host: None,
         };
 
@@ -2124,6 +2125,7 @@ mod tests {
             hub_pin: None,
             device_sync_key: None,
             hub_term: None,
+            changes: None,
             local_ai_host: None,
         };
         let res = engine

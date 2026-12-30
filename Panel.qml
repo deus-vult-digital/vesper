@@ -88,7 +88,7 @@ Ui.Panel {
     if (!kid) return ""
     if (!kid.allowed) {
       if (kid.lockReason === "outside_allowed_hours") return strings.t("parent.statusDowntime")
-      if (kid.lockReason === "manual_lock") return strings.t("parent.statusPaused")
+      if (kid.lockReason === "manual_lock") return strings.t(kid.lockPending ? "parent.statusPausing" : "parent.statusPaused")
       if (kid.lockReason === "disabled") return strings.t("parent.statusDisabled")
       return strings.t("parent.statusTimeUp")
     }

@@ -3430,7 +3430,7 @@ mod tests {
                             unconfirmed_children: vec![],
                             refused_at: None,
                             refused_reason: None,
-                            login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![],
+                            login_gate: None, sessions_unreadable: false, admin_children: vec![], input_children: vec![], locks_on: None,
                         }],
                         redirect_hub_url: None,
                     });

@@ -2,7 +2,7 @@ use chrono::{DateTime, Datelike, Local, Utc};
 use vesper_common::protocol::{
     AppMatchType, AppUsageDay, AuditSeverity, FUN_TIME, FUN_TIME_KEY, ChildAppSyncUsage, ChildPolicyBundle, ChildSyncUsage, ChildWebSyncUsage,
     ChildWebSyncVisit, DeviceMaintStatus, DevicePlatform, Event, Grant, GrantKind, HubAnswer, HubMovedTo, MaintJobStatus, RequestStatus,
-    SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, TrustedHub,
+    SpokePinUnlock, SyncHeartbeatRequest, SyncHeartbeatResponse, SyncRole, SyncWaitReply, TrustedHub,
     SyncedRequestResolution, WebDomainUsageDay, WebRuleAction, is_newer_semver, plain_version,
 };
 use vesper_common::{MAX_GRANT_MINUTES, MAX_TEXT_LEN};
@@ -142,6 +142,7 @@ pub fn handle_hub_heartbeat(
 
     let store = state.lock_store();
 
+    let mut news = store.mark_sync_device_back(req.device_id.trim()).unwrap_or(false);
     store
         .upsert_sync_device(
             req.device_id.trim(),
@@ -156,6 +157,7 @@ pub fn handle_hub_heartbeat(
     let _ = store.set_sync_device_sessions_unreadable(req.device_id.trim(), req.sessions_unreadable);
     let _ = store.set_sync_device_admin_children(req.device_id.trim(), &req.admin_children);
     let _ = store.set_sync_device_input_children(req.device_id.trim(), &req.input_children);
+    news |= store.set_sync_device_locks_on(req.device_id.trim(), req.locks_on.as_ref()).unwrap_or(false);
     let apps_opt = if req.installed_apps.is_empty() {
         None
     } else {
@@ -573,7 +575,7 @@ pub fn handle_hub_heartbeat(
         if !full && !reported.contains(&child.username) {
             continue;
         }
-        if status_changed_uids.contains(&child.uid)
+        if (status_changed_uids.contains(&child.uid) || news && reported.contains(&child.username))
             && let Some(ev) = state.build_child_status_event(&store, &child)
         {
             status_events.push(ev);
@@ -723,6 +725,7 @@ pub fn handle_hub_heartbeat(
         hub_pin: state.hub_pin(),
         device_sync_key: None,
         hub_term: state.signed_hub_term(),
+        changes: None,
     })
 }
 
@@ -1005,6 +1008,7 @@ pub fn build_spoke_heartbeat(state: &DaemonState) -> SyncHeartbeatRequest {
         sessions_unreadable: state.sessions_error().is_some(),
         admin_children,
         input_children,
+        locks_on: Some(state.locks_on()),
     }
 }
 
@@ -1015,6 +1019,8 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
     tokio::spawn(async move {
         let mut wakeup = state.subscribe_spoke_sync_wakeup();
         let mut announced = false;
+        // The Hub has something new, which then also counts here at once.
+        let mut told = false;
         loop {
             if state.effective_sync_role() != SyncRole::Spoke {
                 if wakeup.changed().await.is_err() {
@@ -1037,6 +1043,7 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             let trusted = state.trusted_hub(&hub_url);
             let key = state.get_spoke_device_key();
             let synced = sync_with_hub(&state, &hub_url, trusted.as_ref(), &payload).await;
+            let changes = synced.as_ref().ok().and_then(|r| r.changes);
             match synced {
                 Ok(mut resp) => {
                     note_hub_answer(&state, key.as_deref(), HubAnswer::Accepted);
@@ -1058,6 +1065,9 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                         warn!("failed to apply hub sync bundle: {e}");
                     } else {
                         debug!("applied hub sync bundle");
+                        if std::mem::take(&mut told) {
+                            state.tick_wakeup.notify_one();
+                        }
                     }
                     if let Some(hub) = offered {
                         encrypt_hub_connection(&state, &hub).await;
@@ -1083,7 +1093,7 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
                 }
             }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                news = wait_for_hub(&state, &hub_url, changes, interval_secs) => told |= news,
                 res = wakeup.changed() => {
                     if res.is_err() {
                         return;
@@ -1092,6 +1102,34 @@ pub fn spawn_spoke_sync_loop(state: Arc<DaemonState>) {
             }
         }
     });
+}
+
+/// Waits until it is time to sync again: after `secs`, or as soon as the Hub has something new. Returns whether it has, or may have.
+/// Only over a connection that proves which Hub answers. Otherwise, and with an older Hub, it just waits.
+async fn wait_for_hub(state: &DaemonState, hub_url: &str, since: Option<u64>, secs: u64) -> bool {
+    let started = tokio::time::Instant::now();
+    let trusted = state.trusted_hub(hub_url);
+    let base = trusted.as_ref().map_or_else(|| hub_url.trim_end_matches('/').to_string(), TrustedHub::https_url);
+    if let (Some(since), Some(key), true) = (since, state.get_spoke_device_key().or_else(|| state.effective_sync_token()), base.starts_with("https://")) {
+        let url = format!("{base}/api/sync/wait?since={since}&secs={secs}");
+        let pin = trusted.as_ref().map(|t| t.pin.as_str());
+        match vesper_common::http_client::curl_request_ext("GET", &url, secs + 10, &[], Some(&key), None, pin, None).await {
+            Ok(body) => match serde_json::from_slice::<SyncWaitReply>(&body) {
+                Ok(reply) => return reply.changes != since,
+                Err(e) => debug!("the Hub's answer to an open request makes no sense: {e}"),
+            },
+            Err(e) => {
+                debug!("the Hub ended an open request: {e}");
+                // It was open for a while, so the Hub is probably restarting. One that refuses it at once is asked at the usual time.
+                if started.elapsed() > Duration::from_secs(1) {
+                    tokio::time::sleep_until((started + Duration::from_secs(secs)).min(tokio::time::Instant::now() + Duration::from_secs(5))).await;
+                    return true;
+                }
+            }
+        }
+    }
+    tokio::time::sleep_until(started + Duration::from_secs(secs)).await;
+    false
 }
 
 /// Ignored when this laptop was unpaired or paired again meanwhile, because the answer was about its old key.

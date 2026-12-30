@@ -1197,6 +1197,22 @@
     }
   }
 
+  /** What a parent's Lock or Unlock has done so far: the pill, or null, and a line for each computer still to come. */
+  function lockProgress(st) {
+    const all = st.lock_devices || [], name = st.child.display_name;
+    const locking = st.access.lock_reason === "manual_lock";
+    const waiting = all.filter((d) => !d.done), reachable = waiting.filter((d) => d.online);
+    const notes = waiting.map(({ device_name: pc, online, reports }) => {
+      if (!online) return locking ? `${pc} is offline. It locks when it connects.` : `${pc} is offline and still locked. It unlocks when it connects.`;
+      if (!reports) return `${pc} locks within a minute. Its version of Vesper can't tell you when.`;
+      return locking ? `${pc} is locking. ${name} gets 15 seconds' warning first.` : `${pc} is unlocking.`;
+    });
+    if (!locking) return { pill: reachable.length ? ["warn", "Unlocking…"] : null, notes };
+    if (reachable.some((d) => d.reports)) return { pill: ["warn", "Locking…"], notes };
+    if (waiting.length === 0 || all.some((d) => d.done) && reachable.length === 0) return { pill: ["danger", "Locked"], notes };
+    return { pill: ["warn", reachable.length ? "Lock Sent" : "Lock Waiting"], notes };
+  }
+
   const grantApp = (child, label, target, minutes) => act("POST", `/api/kids/${enc(child.username)}/grant`, {
     kind: "app_unlock", target, minutes, reason: `Unlocked ${label}`,
   }, `Unlocked ${label} (+${minutes}m) for ${child.display_name}`);
@@ -1517,7 +1533,7 @@
     const anyLocked = kids.some((k) => k.status?.access?.lock_reason === "manual_lock");
     const allHoliday = kids.every((k) => k.status?.holiday_today);
     const doPause = (minutes, reason) => act("POST", "/api/family/pause", { minutes, reason },
-      reason ? `Paused all kids (${reason})` : minutes ? `Paused all kids for ${minutes}m` : "Paused all kids");
+      reason ? `Pausing all kids (${reason})` : minutes ? `Pausing all kids for ${minutes}m` : "Pausing all kids");
 
     out.push(el("div", { class: "section-head" },
       makeEyebrow("Household", `${kids.length} enrolled`),
@@ -1527,7 +1543,7 @@
           { title: "Use weekend schedule for today only without editing saved weekday rules" }),
         btn("Dinner (1h)", "sm", () => doPause(60, "Dinner")),
         anyLocked
-          ? btn("Resume All", "hot sm", () => act("POST", "/api/family/resume", {}, "Resumed all paused kids"))
+          ? btn("Resume All", "hot sm", () => act("POST", "/api/family/resume", {}, "Resuming all kids"))
           : btn("Pause All", "danger sm", () => doPause(null, "Family Time"))
       )
     ));
@@ -1558,11 +1574,13 @@
       let pillKind = "", pillText = "Offline";
       if (!access.allowed) {
         pillKind = "danger";
-        pillText = access.lock_reason === "outside_allowed_hours" ? "Downtime" : access.lock_reason === "manual_lock" ? "Locked" : "Time's Up";
+        pillText = access.lock_reason === "outside_allowed_hours" ? "Downtime" : "Time's Up";
       } else if (st.online) {
         pillKind = access.warning_level !== "none" ? "warn" : "ok";
         pillText = st.session_locked ? "Screen Locked" : st.idle ? "Idle" : "Active";
       }
+      const lock = lockProgress(st);
+      if (lock.pill) [pillKind, pillText] = lock.pill;
 
       const isUnlimitedDaytime = access.daily_limit_secs === null || access.daily_limit_secs === undefined;
       const isBedtimeGrant = (!access.allowed && access.lock_reason === "outside_allowed_hours") || (isUnlimitedDaytime && access.limited_by_window);
@@ -1659,6 +1677,7 @@
             makePill(pillKind, pillText)
           )
         ),
+        ...lock.notes.map((note) => el("div", { class: "kid-sub mb-10" }, note)),
         el("div", { class: "stats-row" },
           el("div", { class: "stat clickable", onClick: () => navigate(`activity/${uEnc}`), title: `View ${child.display_name}'s 7-day screen time` }, el("div", { class: "stat-label" }, "Used"), el("div", { class: "stat-value" }, fmtSecs(access.active_secs_today))),
           el("div", { class: "stat clickable", onClick: () => navigate(`rules/${uEnc}/schedule`), title: schedStatTitle }, el("div", { class: "stat-label" }, schedStatLabel), el("div", { class: "stat-value", style: schedStatColor }, fmtSecs(access.remaining_secs))),
@@ -1703,7 +1722,7 @@
           }, { title: focusMode ? "End Homework / Focus Mode" : "Start Homework / Focus Mode (blocks games & chat)" }),
           btn(access.lock_reason === "manual_lock" ? "Unlock" : "Lock", access.lock_reason === "manual_lock" ? "hot sm" : "danger sm", () => {
             const ep = access.lock_reason === "manual_lock" ? "unlock" : "lock";
-            act("POST", `/api/kids/${uEnc}/${ep}`, {}, ep === "lock" ? `Locked ${child.display_name}` : `Unlocked ${child.display_name}`);
+            act("POST", `/api/kids/${uEnc}/${ep}`, {}, `${ep === "lock" ? "Locking" : "Unlocking"} ${child.display_name}`);
           }),
           btn(state.kidMoreMenu === child.username ? "Less ▴" : "More ▾", state.kidMoreMenu === child.username ? "chip selected sm" : "sm", () => togglePanel("kidMoreMenu", child.username), { title: "App Time, Rewards, Time Bank, No School & Remote Assist" }),
           btn("Rules →", "sm ml-auto", () => navigate(`rules/${uEnc}`))

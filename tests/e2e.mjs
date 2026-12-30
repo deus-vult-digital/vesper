@@ -356,6 +356,36 @@ test('Pause All and Resume cover every child', async () => {
   assert.equal((await overviewKid('leo')).status.access.allowed, true);
 });
 
+test('at the usual sync interval, a lock arrives at once, and shows as on only when the laptop says so', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions sync every 30 seconds' }, async () => {
+  const args = kid.daemonArgs;
+  kid.daemonArgs = args.filter((a) => !['--sync-interval-secs', '1'].includes(a));
+  // Nobody is signed in on this laptop, so a lock is on as soon as the laptop knows about it.
+  const loginctl = path.join(kid.dir, 'bin/loginctl');
+  fs.writeFileSync(loginctl, '#!/bin/sh\n', { mode: 0o755 });
+  const waiting = () => until('an open request', () => spawnSync('pgrep', ['-f', 'api/sync/wai[t]']).status === 0);
+  await sleep(1500); // Past the sync that Resume started. One that stops in the middle of it shows as offline after two minutes.
+  await waiting();
+  await kid.stop();
+  const devices = async () => (await overviewKid('alex')).status.lock_devices;
+  await web('POST', '/api/kids/alex/lock', { minutes: 60 });
+  assert.deepEqual((await devices()).map((d) => [d.device_name, d.done]), [['kid-pc', false]], 'a stopped laptop has locked nothing');
+  // Its last request ended with it, so the Hub soon counts it as offline.
+  await until('the laptop to show as offline', async () => (await devices()).every((d) => !d.online), 60_000);
+  await kid.start();
+  await until('the lock to be confirmed', async () => (await devices()).every((d) => d.online && d.done));
+  await waiting();
+  for (const [route, allowed] of [['/api/kids/alex/unlock', true], ['/api/family/pause', false], ['/api/family/resume', true]]) {
+    await web('POST', route, {});
+    await until(`${route} on the laptop`, () => kidStatus().access.allowed === allowed, 6000);
+    await until(`${route} confirmed`, async () => (await devices()).every((d) => d.done), 6000);
+    await sleep(1500);
+  }
+  fs.rmSync(loginctl);
+  kid.daemonArgs = args;
+  await kid.stop();
+  await kid.start();
+});
+
 test('extra time, Time Bank and No School Today', async () => {
   const before = kidStatus().access.remaining_secs;
   hub.ctl('pat', ['grant', 'alex', '30', '--reason', 'Chores']);

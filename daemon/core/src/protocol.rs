@@ -402,6 +402,9 @@ pub struct DeviceRecord {
     /// The children whose account there is in the group `input`.
     #[serde(default)]
     pub input_children: Vec<String>,
+    /// See `SyncHeartbeatRequest::locks_on`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locks_on: Option<BTreeMap<String, DateTime<Utc>>>,
 }
 
 /// Whether this computer refuses a child's sign-in at bedtime.
@@ -804,6 +807,10 @@ pub struct SyncHeartbeatRequest {
     pub admin_children: Vec<String>,
     #[serde(default)]
     pub input_children: Vec<String>,
+    /// The parent locks that hold on this laptop now, by child, with when each ends. `None` from a device that
+    /// can't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locks_on: Option<BTreeMap<String, DateTime<Utc>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,6 +863,16 @@ pub struct SyncHeartbeatResponse {
     /// Which Hub is in charge. `None` until a Hub first moves or is restored from a backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_term: Option<SignedHubTerm>,
+    /// Changes whenever a parent changes something. A laptop sends it to `/api/sync/wait`, which answers at the
+    /// next change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<u64>,
+}
+
+/// The answer to `/api/sync/wait`. See `SyncHeartbeatResponse::changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWaitReply {
+    pub changes: u64,
 }
 
 /// A Hub's term, signed with its own key. All three fields are base64.
@@ -1537,6 +1554,23 @@ pub enum PinEntryState {
     Unavailable,
 }
 
+impl DeviceRecord {
+    pub fn has_account(&self, username: &str) -> bool {
+        self.local_users.iter().any(|u| u.username == username) || self.active_users.iter().chain(&self.admin_children).any(|u| u == username)
+    }
+}
+
+/// A computer that a parent's lock or unlock is for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockDevice {
+    pub device_name: String,
+    pub online: bool,
+    /// It reported that the lock is on or, after an unlock, off.
+    pub done: bool,
+    /// Its version can report that.
+    pub reports: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildStatus {
     pub child: ChildRecord,
@@ -1574,6 +1608,9 @@ pub struct ChildStatus {
     pub bedtime_logout: bool,
     #[serde(default)]
     pub bedtime_no_login: bool,
+    /// The child's computers, while a parent's lock is set or one of them is still locked after an unlock.
+    #[serde(default)]
+    pub lock_devices: Vec<LockDevice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

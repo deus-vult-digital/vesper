@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use vesper_common::auth::PeerIdentity;
 use vesper_common::protocol::{
     ChildLocalAiPolicy, ConfigBackup, DaySchedule, DeviceKeyRecord, DevicePlatform, ErrorCode, FocusWindow, GrantKind, HubMovedTo,
-    LocalAiHarness, Request, Response, ResponseData, SignInProof, SignedHubTerm, SyncHeartbeatRequest, SyncRole, TimeWindow,
+    LocalAiHarness, Request, Response, ResponseData, SignInProof, SignedHubTerm, SyncHeartbeatRequest, SyncRole, SyncWaitReply, TimeWindow,
     WebFilterPolicy,
 };
 
@@ -318,6 +318,35 @@ async fn handle_http_connection<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let (status, payload) = handle_sync_http(&req, &state, &caller, encrypted);
         let _ = write_json(&mut write_half, status, &payload, None).await;
+        return;
+    }
+
+    // A laptop waiting for the next change. It syncs when this ends, so its request carries no news of its own.
+    if head.method == "GET" && head.path == "/api/sync/wait" {
+        let device_id = match authorize_sync_headers(&head.headers, &state) {
+            Ok(SyncCaller::DeviceKey(DeviceKeyRecord { device_id: Some(id), .. })) => id,
+            Ok(_) => {
+                let _ = write_json(&mut write_half, 403, &json!({ "error": "only a device with its own sync key can wait" }), None).await;
+                return;
+            }
+            Err((status, payload)) => {
+                let _ = write_json(&mut write_half, status, &payload, None).await;
+                return;
+            }
+        };
+        let number = |name: &str| head.query.get(name).and_then(|v| v.parse::<u64>().ok());
+        let since = number("since").unwrap_or(0);
+        let wait = std::time::Duration::from_secs(number("secs").unwrap_or(30).clamp(1, 300));
+        let mut changes = state.subscribe_changes();
+        let opened = chrono::Utc::now();
+        tokio::select! {
+            _ = tokio::time::timeout(wait, async { let _ = changes.wait_for(|now| *now != since).await; }) => {
+                let _ = write_json(&mut write_half, 200, &json!(SyncWaitReply { changes: state.changes() }), None).await;
+            }
+            // The laptop sends nothing more, so this ends only when it hangs up.
+            _ = reader.read_u8() => {}
+        }
+        state.expect_sync_from(device_id, opened);
         return;
     }
 
@@ -1823,8 +1852,11 @@ fn handle_sync_http(req: &HttpRequest, state: &DaemonState, caller: &SyncCaller,
         SyncCaller::DeviceKey(key) => Some(key.children.as_slice()),
         SyncCaller::SharedKey => None,
     };
+    // Read first, so a change made meanwhile only makes the laptop sync once more.
+    let changes = state.changes();
     match handle_hub_heartbeat(state, hb, bound) {
         Ok(mut resp) => {
+            resp.changes = matches!(caller, SyncCaller::DeviceKey(_)).then_some(changes);
             if let Some(children) = own_key_children {
                 resp.device_sync_key = state.issue_device_key(Some(&device_id), &device_name, &children, None).ok();
             }

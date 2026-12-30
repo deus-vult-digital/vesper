@@ -111,7 +111,9 @@ async fn run_curl(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
+    // A caller that stops waiting ends the request too.
     let mut child = cmd
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("failed to launch curl: {e}"))?;
     if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {

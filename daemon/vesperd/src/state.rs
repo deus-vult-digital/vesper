@@ -2,14 +2,14 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, TimeZone, Ut
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tracing::{info, warn};
 use vesper_common::auth::{
     PeerIdentity, authorize, hash_pin, home_dir_for_uid, uid_for_username, username_for_uid, username_is_admin, verify_pin,
@@ -26,7 +26,7 @@ use vesper_common::protocol::{
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, CandidateAccount, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
     DeviceMaintStatus, DevicePlatform, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
-    InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockReason, LoginDecision, MaintAction,
+    InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockDevice, LockReason, LoginDecision, MaintAction,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteComputer, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame, PinEntryState,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
@@ -106,6 +106,10 @@ const LOCK_RETRY_INTERVAL_SECS: u64 = 30;
 /// child's session ends. The tray confirms every 15 seconds, so a few missed ones don't end it. vesperd's clock
 /// doesn't run while the computer sleeps, and after vesperd starts the whole time applies again.
 const LOCK_SCREEN_MISSING_SECS: u64 = 120;
+/// How long one of those confirmations counts when Vesper tells the Hub that a lock is on.
+const LOCK_REPORT_LASTS_SECS: u64 = 45;
+/// How soon a laptop whose open request ended syncs, unless the Hub can't be reached from it any more.
+const SYNC_EXPECTED_WITHIN_SECS: u64 = 10;
 /// How long to wait before trying again to stop a child's programs running on after sign-out.
 const LINGER_RETRY_SECS: u64 = 300;
 /// How long an update may wait for a blocked child to sign out, from when it was queued.
@@ -328,6 +332,12 @@ pub struct DaemonState {
     /// Why the last accepted pairing did not happen, or `None` when it did.
     pair_answer: watch::Sender<Option<String>>,
     spoke_sync_wakeup: watch::Sender<u64>,
+    /// See `SyncHeartbeatResponse::changes`.
+    changes: watch::Sender<u64>,
+    /// Makes the next check of limits and locks come at once.
+    pub tick_wakeup: Notify,
+    /// See `SyncHeartbeatRequest::locks_on`.
+    locks_on: Mutex<BTreeMap<String, DateTime<Utc>>>,
     release_cache: Mutex<Option<CachedRelease>>,
     release_wakeup: watch::Sender<u64>,
     last_web_scan: Mutex<Option<Instant>>,
@@ -406,6 +416,8 @@ impl DaemonState {
         let (pair_answer, _) = watch::channel(None);
         let (spoke_sync_wakeup, _) = watch::channel(0u64);
         let (release_wakeup, _) = watch::channel(0u64);
+        // Starts elsewhere after each restart, so a laptop that waited meanwhile asks again.
+        let (changes, _) = watch::channel(u64::try_from(Utc::now().timestamp_micros()).unwrap_or(0));
         Self {
             store: Mutex::new(store),
             started_at: Instant::now(),
@@ -472,6 +484,9 @@ impl DaemonState {
             pair_wakeup,
             pair_answer,
             spoke_sync_wakeup,
+            changes,
+            tick_wakeup: Notify::new(),
+            locks_on: Mutex::new(BTreeMap::new()),
             release_cache: Mutex::new(None),
             release_wakeup,
             last_web_scan: Mutex::new(None),
@@ -501,6 +516,13 @@ impl DaemonState {
     pub fn subscribe_release_wakeup(&self) -> watch::Receiver<u64> { self.release_wakeup.subscribe() }
     fn wake_pair_loop(&self) { self.pair_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
     pub(crate) fn wake_spoke_sync(&self) { self.spoke_sync_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> { self.changes.subscribe() }
+    pub fn changes(&self) -> u64 { *self.changes.borrow() }
+    fn note_change(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        self.tick_wakeup.notify_one();
+    }
+    pub fn locks_on(&self) -> BTreeMap<String, DateTime<Utc>> { self.locks_on.lock().expect("locks lock").clone() }
     pub fn wake_release_check(&self) { self.release_wakeup.send_modify(|v| *v = v.wrapping_add(1)); }
 
     fn get_setting_str(&self, key: &str) -> Option<String> {
@@ -2078,6 +2100,15 @@ impl DaemonState {
             return Response::err(ErrorCode::Conflict, why.message());
         }
 
+        let changes = peer.is_admin && !crate::term::only_reads(&req);
+        let response = self.answer(peer, req);
+        if changes && matches!(response, Response::Ok { .. }) {
+            self.note_change();
+        }
+        response
+    }
+
+    fn answer(&self, peer: &PeerIdentity, req: Request) -> Response {
         match req {
             Request::Ping => Response::ok(ResponseData::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2570,12 +2601,13 @@ impl DaemonState {
         let local_ai_policy = store.get_child_local_ai(child.uid).unwrap_or_default();
         let local_ai = build_child_summary(local_ai_host.as_ref(), &local_ai_policy);
 
+        let devices = store.list_sync_devices(now_utc).unwrap_or_default();
+        let lock_devices = self.lock_devices(child, &devices, now_utc);
         let (mut online, mut active_device_name, mut active_ssh_host) = (snap.online, None, None);
         if snap.online && !snap.locked {
             active_device_name = Some(self.sync.device_name.clone());
             active_ssh_host = self.local_ssh_host.lock().expect("ssh host lock").clone();
-        } else if let Ok(devices) = store.list_sync_devices(now_utc)
-            && let Some(dev) = devices.into_iter().find(|d| d.online && d.active_users.iter().any(|u| u == &child.username))
+        } else if let Some(dev) = devices.into_iter().find(|d| d.online && d.active_users.iter().any(|u| u == &child.username))
         {
             online = true;
             active_device_name = Some(dev.device_name);
@@ -2606,7 +2638,73 @@ impl DaemonState {
             fun_time: store.get_fun_time(child.uid),
             bedtime_logout: store.get_bedtime_logout(child.uid),
             bedtime_no_login: store.get_bedtime_no_login(child.uid),
+            lock_devices,
         })
+    }
+
+    /// Where the child's lock from a parent is on, and where it still has to come on or go off.
+    fn lock_devices(&self, child: &ChildRecord, devices: &[DeviceRecord], now: DateTime<Utc>) -> Vec<LockDevice> {
+        let wanted = child.manual_lock_until.filter(|t| *t > now);
+        let device = |device_name: String, online, reports, on: Option<DateTime<Utc>>| {
+            LockDevice { device_name, online, reports, done: on.filter(|t| *t > now) == wanted }
+        };
+        let mut all = Vec::new();
+        if child.uid < REMOTE_UID_BASE {
+            all.push(device(self.sync.device_name.clone(), true, true, self.locks_on.lock().expect("locks lock").get(&child.username).copied()));
+        }
+        all.extend(devices.iter().filter(|d| d.has_account(&child.username)).map(|d| {
+            let on = d.locks_on.as_ref().and_then(|l| l.get(&child.username)).copied();
+            device(d.device_name.clone(), d.online, d.locks_on.is_some(), on)
+        }));
+        // An older version never says that it is still locked, so only a set lock lists it.
+        if wanted.is_none() && all.iter().all(|d| d.done) { Vec::new() } else { all }
+    }
+
+    /// Whether the child can't use this session, because a lock screen that Vesper asked for or can confirm covers it,
+    /// or because it isn't the one on the screen.
+    fn lock_holds(&self, child_uid: u32, session: Option<&SessionInfo>) -> bool {
+        let Some(s) = session.filter(|s| s.active && !s.locked) else { return true };
+        let now = Instant::now();
+        let deadlines = self.grace_deadlines.lock().expect("grace lock");
+        let Some(gs) = deadlines.get(&child_uid).filter(|gs| now >= gs.deadline) else { return false };
+        let tray_shows_it = !s.text_console
+            && self.lock_screen_seen.lock().expect("lock screen lock").get(&child_uid)
+                .is_some_and(|(t, _)| *t >= gs.deadline && now.saturating_duration_since(*t) < Duration::from_secs(LOCK_REPORT_LASTS_SECS));
+        tray_shows_it || s.reports_lock && gs.lock_attempted_at.is_some() && !gs.unlocked_since_lock
+    }
+
+    /// Notes which of the parents' locks are on, and tells the Hub or the parent page about a change.
+    fn note_locks_on(&self, children: &[ChildRecord], sessions: &HashMap<u32, SessionInfo>, sessions_known: bool, now: DateTime<Utc>) {
+        let on: BTreeMap<String, DateTime<Utc>> = children.iter()
+            .filter(|c| sessions_known && c.uid < REMOTE_UID_BASE && self.lock_holds(c.uid, sessions.get(&c.uid)))
+            .filter_map(|c| Some((c.username.clone(), c.manual_lock_until.filter(|t| *t > now)?)))
+            .collect();
+        let before = std::mem::replace(&mut *self.locks_on.lock().expect("locks lock"), on.clone());
+        if before == on {
+            return;
+        }
+        self.wake_spoke_sync();
+        let store = self.lock_store();
+        for c in children.iter().filter(|c| before.get(&c.username) != on.get(&c.username)) {
+            self.emit_child_status(&store, c);
+        }
+    }
+
+    /// Called when a laptop's open request, begun at `opened`, ends. The laptop syncs right after, so one that hasn't
+    /// synced since then is out of reach.
+    pub fn expect_sync_from(self: &Arc<Self>, device_id: String, opened: DateTime<Utc>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(SYNC_EXPECTED_WITHIN_SECS)).await;
+            let store = state.lock_store();
+            if !store.mark_sync_device_gone(&device_id, opened).unwrap_or(false) {
+                return;
+            }
+            let device = store.list_sync_devices(Utc::now()).unwrap_or_default().into_iter().find(|d| d.device_id == device_id);
+            for c in store.list_children().unwrap_or_default().iter().filter(|c| device.as_ref().is_some_and(|d| d.has_account(&c.username))) {
+                state.emit_child_status(&store, c);
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5527,6 +5625,7 @@ impl DaemonState {
         };
         // A Hub without children of its own, such as one in Docker, has no sign-ins to miss.
         let sessions_error = sessions_error.filter(|_| children.iter().any(|c| c.uid < REMOTE_UID_BASE));
+        let sessions_known = sessions_error.is_none();
         let before = std::mem::replace(&mut *self.sessions_error.lock().expect("sessions error lock"), sessions_error.clone());
         if let Some(e) = sessions_error.filter(|_| before.is_none()) {
             warn!("can't tell who is signed in, so time limits, bedtime and locks may not work: {e}");
@@ -5733,6 +5832,7 @@ impl DaemonState {
             }
         }
 
+        self.note_locks_on(&children, &by_uid, sessions_known, now_utc);
         self.idle_locks.lock().expect("idle locks").retain(|uid, _| asked_desktops.contains(uid));
         login_gate::write_list(&self.web_socket_path.with_file_name("no-login"), &no_login);
         if !self.dry_run {

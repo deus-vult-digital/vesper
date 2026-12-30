@@ -265,11 +265,16 @@ TestCase {
             allowed: false,
             active_secs_today: 0,
             lock_reason: "manual_lock"
-          }
+          },
+          lock_devices: [{ device_name: "maya-pc", online: true, done: false, reports: true }]
         }
       ]
     })
     var parsed = Model.parseStatusResponse(raw)
+    verify(parsed.children[1].lockPending)
+    verify(!parsed.children[0].lockPending)
+    verify(!Model.isLockPending([{ online: true, done: true }, { online: false, done: false }]))
+    verify(Model.isLockPending([{ online: true, done: false }, { online: false, done: true }]))
     verify(parsed.focusActive)
     verify(parsed.focusPauseBudget)
     compare(parsed.focusReason, "bHomework/b")

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -399,6 +400,8 @@ impl Store {
             ("sync_devices", "sessions_unreadable", "INTEGER NOT NULL DEFAULT 0"),
             ("sync_devices", "admin_children_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("sync_devices", "input_children_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("sync_devices", "locks_on_json", "TEXT"),
+            ("sync_devices", "gone", "INTEGER NOT NULL DEFAULT 0"),
             ("app_rules", "allowed_day_mask", "INTEGER"),
             ("app_rules", "allowed_window", "TEXT"),
             ("bank_redemptions", "grants_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1481,10 +1484,27 @@ impl Store {
         Ok(())
     }
 
+    /// Returns whether it differs from what the device reported before.
+    pub fn set_sync_device_locks_on(&self, device_id: &str, locks: Option<&BTreeMap<String, DateTime<Utc>>>) -> DbResult<bool> {
+        let json = locks.map(serde_json::to_string).transpose()?;
+        Ok(self.conn.execute("UPDATE sync_devices SET locks_on_json = ?2 WHERE device_id = ?1 AND locks_on_json IS NOT ?2", params![device_id, json])? > 0)
+    }
+
+    /// Counts the device as offline until it syncs again, unless it has since `since`. Returns whether that changed anything.
+    pub fn mark_sync_device_gone(&self, device_id: &str, since: DateTime<Utc>) -> DbResult<bool> {
+        Ok(self.conn.execute("UPDATE sync_devices SET gone = 1 WHERE device_id = ?1 AND gone = 0 AND last_seen < ?2", params![device_id, since.to_rfc3339()])? > 0)
+    }
+
+    /// The opposite of `mark_sync_device_gone`, for a device that syncs again.
+    pub fn mark_sync_device_back(&self, device_id: &str) -> DbResult<bool> {
+        Ok(self.conn.execute("UPDATE sync_devices SET gone = 0 WHERE device_id = ?1 AND gone = 1", params![device_id])? > 0)
+    }
+
     pub fn list_sync_devices(&self, now: DateTime<Utc>) -> DbResult<Vec<DeviceRecord>> {
         let mut devices = self.query_vec(
             "SELECT device_id, device_name, role, version, last_seen, platform, ssh_host, lan_ip, active_users_json, local_users_json, gliff_ready,
-                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key, sessions_unreadable, admin_children_json, input_children_json
+                    refused_at, refused_reason, login_gate, remote_needs_json, remote_host_key, sessions_unreadable, admin_children_json, input_children_json,
+                    locks_on_json, gone
              FROM sync_devices ORDER BY device_name ASC",
             [],
             |r| {
@@ -1496,7 +1516,7 @@ impl Store {
                     role: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(SyncRole::Spoke),
                     version: r.get(3)?,
                     last_seen,
-                    online: (now - last_seen).num_seconds() <= 120,
+                    online: (now - last_seen).num_seconds() <= 120 && !r.get::<_, bool>(20)?,
                     platform: DevicePlatform::parse_str(&platform_raw),
                     ssh_host: r.get::<_, Option<String>>(6)?.filter(|h| is_plain_host(h)),
                     lan_ip: r.get::<_, Option<String>>(7)?.filter(|h| is_plain_host(h)),
@@ -1514,6 +1534,7 @@ impl Store {
                     sessions_unreadable: r.get(16)?,
                     admin_children: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
                     input_children: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
+                    locks_on: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
                 })
             },
         )?;

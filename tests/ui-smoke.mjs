@@ -1784,6 +1784,26 @@ async function main() {
     await refresh();
     await sends('#tab-overview .section-head', 'Resume All', ['POST /api/family/resume', {}]);
     await sends(card('leo'), 'Unlock', ['POST /api/kids/leo/unlock', {}]);
+    // "Locked" only once a computer has said so. Dinner and Pause All use the same card.
+    const pc = (device_name, more) => ({ device_name, online: true, done: false, reports: true, ...more });
+    const leoCard = () => cdp.eval(`Array.from(document.querySelectorAll('#tab-overview .grid .card')).find((c) => c.innerText.includes('@leo')).querySelector('.card-head').parentElement.innerText`);
+    const shows = async (devices, pill, ...lines) => {
+      leo.lock_devices = devices;
+      await refresh();
+      const text = await leoCard();
+      assert.match(text, new RegExp(`^${pill}$`, 'mi'), text);
+      for (const line of lines) assert.ok(text.includes(line), `${line}\n---\n${text}`);
+    };
+    await shows([pc('leo-pc')], 'Locking…', 'leo-pc is locking.');
+    await shows([pc('leo-pc', { done: true })], 'Locked');
+    await shows([pc('leo-pc', { online: false })], 'Lock Waiting', 'leo-pc is offline. It locks when it connects.');
+    await shows([pc('leo-pc', { done: true }), pc('old-pc', { online: false })], 'Locked', 'old-pc is offline.');
+    await shows([pc('leo-pc', { done: true }), pc('den-pc')], 'Locking…', 'den-pc is locking.');
+    await shows([pc('leo-pc', { reports: false })], 'Lock Sent', "can't tell you when");
+    leo.access.lock_reason = null;
+    await shows([pc('leo-pc')], 'Unlocking…', 'leo-pc is unlocking.');
+    leo.lock_devices = [];
+    await refresh();
     await sends(card('zoe'), 'No School ✓', ['POST /api/kids/zoe/holiday', { enabled: false }]);
 
     // Requests: approve as asked, approve another amount, or deny.

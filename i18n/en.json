@@ -126,6 +126,7 @@
   "parent.statusTimeUp": "Time's up",
   "parent.statusDowntime": "Downtime",
   "parent.statusPaused": "Paused",
+  "parent.statusPausing": "Pause sent, not on yet",
   "parent.statusDisabled": "Disabled",
   "parent.statusFocus": "Focus",
   "parent.statusUntilBedtime": "%1 · Bedtime %2",
