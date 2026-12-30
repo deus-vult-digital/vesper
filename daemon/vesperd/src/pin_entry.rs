@@ -29,7 +29,8 @@ const IDLE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Dura
 const LONGEST: Duration = if cfg!(test) { Duration::from_millis(4000) } else { Duration::from_secs(120) };
 /// How long the desktop has the keyboard before it can be taken again.
 const PAUSE: Duration = Duration::from_secs(3);
-/// How long keys at a dark screen only wake it. After that they count, in case it stays dark or only seems to be.
+/// How long keys at a dark screen only wake it, once for each box. After that they count, in case it stays dark, only
+/// seems to be, or a program keeps turning it off.
 const WAKING: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
 /// How long to wait until no key is down.
 const ALL_UP: Duration = Duration::from_secs(3);
@@ -345,11 +346,9 @@ fn read_pin(kernel: &dyn Keyboards, places: &Places, only_digits: bool, wishes: 
             let consoles = CTRL.iter().any(|c| modifiers.contains(c)) && ALT.iter().any(|c| modifiers.contains(c));
             let before = pin.0.len();
             let key = key(code, consoles);
-            if value != 0 {
-                woken = dark(places).then(|| woken.unwrap_or_else(Instant::now));
-            }
+            let wakes = value != 0 && dark(places) && woken.get_or_insert_with(Instant::now).elapsed() < WAKING;
             match key {
-                _ if value != 0 && !matches!(key, Key::Console(_)) && woken.is_some_and(|at| at.elapsed() < WAKING) => {}
+                _ if wakes && !matches!(key, Key::Console(_)) => {}
                 Key::Back if value != 0 && modifiers.is_empty() => { pin.0.pop(); }
                 _ if value != 1 => {}
                 Key::Digit(digit) if pin.0.len() < MAX_DIGITS => pin.0.push(digit),
@@ -676,15 +675,35 @@ mod tests {
         assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
     }
 
+    fn screen(desktop: &fake::Desktop, name: &str, status: &str, dpms: &str) {
+        let screen = desktop.places.screens.join(name);
+        fs::create_dir_all(&screen).unwrap();
+        for (what, says) in [("status", status), ("dpms", dpms)] {
+            fs::write(screen.join(what), format!("{says}\n")).unwrap();
+        }
+    }
+
+    /// A child's program could do that to keep the PIN out.
+    #[test]
+    fn a_screen_that_keeps_going_dark_takes_digits_only_once() {
+        let desktop = desktop();
+        screen(&desktop, "card1-DP-1", "connected", "Off");
+        const PIN: [u16; 8] = [5, 9, 3, 10, 2, 6, 11, 28];
+        let (ended, counts, tried) = entered(&desktop, &FakeKernel::default(), &wishes(), |n| {
+            match n {
+                1 => return tap(&desktop, "event0", &[5]), // Only wakes the screen.
+                2 => std::thread::sleep(WAKING),
+                _ => {}
+            }
+            screen(&desktop, "card1-DP-1", "connected", if n % 2 == 0 { "On" } else { "Off" });
+            if let Some(key) = PIN.get(n - 2) { tap(&desktop, "event0", &[*key]); }
+        });
+        assert_eq!((ended, tried), (None, vec![("4829150".to_string(), 30)]));
+        assert_eq!(counts, [0, 0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
     #[test]
     fn a_key_at_a_dark_screen_is_no_part_of_the_pin() {
-        let screen = |desktop: &fake::Desktop, name: &str, status: &str, dpms: &str| {
-            let screen = desktop.places.screens.join(name);
-            fs::create_dir_all(&screen).unwrap();
-            for (what, says) in [("status", status), ("dpms", dpms)] {
-                fs::write(screen.join(what), format!("{says}\n")).unwrap();
-            }
-        };
         // A socket without a monitor and the graphics card itself don't count.
         for (second, lit, wakes, digits) in [("On", true, true, "482915"), ("Off", false, true, "2915"), ("Off", false, false, "2915")] {
             let desktop = desktop();
