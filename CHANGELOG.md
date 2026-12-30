@@ -4,6 +4,13 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+Update your Hub first, then your children's computers. **Lock** arrives at once only when both have this version.
+
+### Fixed
+- **Lock, Dinner, Pause All, extra time and rule changes reach a connected computer within seconds.** Before, they could take 30 seconds. Your child still gets 15 seconds' warning before the screen locks.
+- **The parent page says Locked only once the computer has confirmed it.** Until then it says **Locking…**. If the computer is off or offline, the page says that it locks when it connects. Before, the page said **Locked** as soon as you clicked.
+- **A child's computer that loses its connection shows as offline sooner:** usually within 40 seconds, or about 10 seconds after you click **Lock**. Before, it took two minutes or more.
+
 ## [1.0.1] — 2026-12-31
 
 **Setting up a child's computer with Debian, Ubuntu or Fedora is easier, and a website's daily limit now counts across all of your child's computers.**

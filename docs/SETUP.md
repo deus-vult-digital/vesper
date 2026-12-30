@@ -278,7 +278,7 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
 
 Computers and tablets that sync with their own key keep working after `rotate-token`, so remove a lost or stolen one with `vesperctl sync remove <device-id>` or **Remove** in **Setup → 01 · Kid's Computers**.
 
-Spokes continue enforcing their last synced policy even if the Hub goes offline.
+Spokes continue enforcing their last synced policy even if the Hub goes offline. A laptop syncs every 30 seconds, and keeps one request open in between, which the Hub answers as soon as a parent changes something.
 
 ### Android Tablet Spokes (Device Owner DPC)
 
@@ -312,7 +312,7 @@ From a source or release tarball, pass `--headless` to `sudo ./packaging/install
 
 ### Parent Access on a Separate Desktop (Omarchy Bar, `vesper-console`, `vesperctl`)
 
-Parent management is completely separate from machine-level Spoke sync. A kid's Spoke `sync_token` can **only** call `/api/sync/heartbeat` and is rejected (`401`) on all guardian endpoints, so a child on a Spoke can never gain parent access.
+Parent management is completely separate from machine-level Spoke sync. A kid's Spoke `sync_token` can **only** call `/api/sync/heartbeat` and `/api/sync/wait` and is rejected (`401`) on all guardian endpoints, so a child on a Spoke can never gain parent access.
 
 1. On your **parent Omarchy desktop**, install Vesper in `--parent` mode. It installs the Omarchy bar plugin, `vesperctl` and `vesper-console`, and leaves the local `vesperd.service` off so this computer isn't offered as a kid's computer:
    ```bash

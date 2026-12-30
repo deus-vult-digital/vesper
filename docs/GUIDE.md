@@ -197,6 +197,8 @@ It shows a code. Open Vesper where you are already signed in, and click **Allow*
 | Block games during homework | **Focus** on their card |
 | See what they used | **Activity** |
 
+**Lock**, **Dinner** and **Pause All** reach a connected computer within seconds, and your child gets 15 seconds to save their work. The card says **Locking…** until the computer confirms, then **Locked**. If the computer is off or offline, the card says so, and the lock comes on when it connects.
+
 A child can have one request open at a time. After you approve it, they can ask again 10 minutes before that time ends. With **Open Daytime**, extra time moves bedtime later. To allow one game or app now, use **App Time…**.
 
 **Lock**, **Dinner** and **Pause All** take up to about a minute. They reach a computer only while it is connected to your Hub. A computer that is offline locks soon after it reconnects, even if Vesper already shows it as locked. The daily limit and bedtime also work offline.
