@@ -1493,7 +1493,7 @@
           el("div", null,
             makeEyebrow("Kid's Computers", "1-Click Claim"),
             el("div", { class: "kid-name" }, "Connect a Kid's Computer"),
-            el("div", { class: "kid-sub" }, "Run this on your kid's PC (no flags needed) — it will appear right here automatically.")
+            el("div", { class: "kid-sub" }, "Run this in a terminal on your kid's computer, from a parent's account. It works on every Linux that Vesper supports. The computer then appears right here.")
           ),
           btn("Scan", "sm", scanForKidComputers)
         ),
@@ -3545,7 +3545,7 @@
       ]),
       sync.role !== "spoke" && showPairDrawer ? el("div", { class: devices.length > 0 ? "divider" : "" },
         el("div", { class: "row-title", style: "margin-bottom:4px;" }, "Add a Kid's Computer"),
-        el("div", { class: "kid-sub mb-8" }, "Install Vesper on the kid's PC (no flags) — click Claim here, then enter the code OR click Accept on the kid's PC."),
+        el("div", { class: "kid-sub mb-8" }, "Run this in a terminal on your kid's computer, from a parent's account. It works on every Linux that Vesper supports. Then click Claim here and type the code that the computer shows."),
         codeLine(INSTALL_CMD, "Install command copied", "Copy", "mb-10"),
         el("div", { class: "btn-row gap-6 mb-10" },
           makePill(ts.serve_active ? "ok" : "", ts.serve_active ? "Tailscale Discovery: ON" : "Tailscale Discovery: OFF"),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that vesper-self-update and install-linux.sh install only what the Deus Vult key signed, with the
-# signature tool each distro really has. Runs both scripts as families do, in containers, against a made-up site.
+# signature tool each distro really has. Also that vesper.sh, the command parents copy, hands over to install-linux.sh there. Runs both scripts as families do, in containers, against a made-up site.
 #
 #   tests/signatures.sh        Needs docker and gpg.
 set -euo pipefail
@@ -33,6 +33,15 @@ if [[ "${1:-}" == in-container ]]; then
 
   cp -r /t/site /site
   try "a signed release" 0 0 "updated from 1.0.0 to 2.0.0" "installed and running"
+  rm -f /installed
+  out="$(bash 2>&1 < /t/install-omarchy.sh)" || true
+  [[ -e /installed && "$out" == *"installed and running"* ]] || fail "vesper.sh didn't install it: $out"
+  out="$(bash -s -- --nonsense 2>&1 < /t/install-omarchy.sh)" && fail "vesper.sh took an unknown option"
+  rm -f /installed
+  out="$(bash -s -- --parent 2>&1 < /t/install-omarchy.sh)" && fail "vesper.sh took --parent"
+  [[ ! -e /installed && "$out" == *"without --parent"* ]] || fail "vesper.sh --parent said $out"
+  echo "  ok: the command that parents copy"
+  rm -rf /site; cp -r /t/site /site
   sed -i 's/^./x/' $release/SHA256SUMS
   try "a changed list" 1 1 "not signed with the Deus Vult key" "not signed with the Deus Vult key"
   cp "/t/evil/$tarball" $github/
@@ -93,6 +102,7 @@ printf '%%FILENAME%%\nvesper-2.0.0-1-x86_64.pkg.tar.zst\n\n%%VERSION%%\n2.0.0-1\
 tar -czf "$t/site/pkg.deusvult.dev/x86_64/deusvult.db.tar.gz" -C "$t/db" vesper-2.0.0-1
 cp "$t"/new/SHA256SUMS* "$t/site/pkg.deusvult.dev/releases/v2.0.0/"
 cp "$t"/new/*.tar.gz "$t/site/github.com/deus-vult-digital/vesper/releases/download/v2.0.0/"
+raw="$t/site/raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging"; mkdir -p "$raw"; cp "$t/install-linux.sh" "$raw/"; cp "$root/packaging/install-omarchy.sh" "$t/"
 cp "$0" "$t/signatures.sh"; rm -rf "$GNUPGHOME"; chmod -R a+rX "$t"
 
 for image in debian:13 ubuntu:24.04 fedora:45; do

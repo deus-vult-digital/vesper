@@ -2981,7 +2981,7 @@ fn print_hub_pairing(hub_url: Option<&str>, lan_hub_url: Option<&str>, sync_toke
     } else if prefer_lan && lan_hub_url.is_none() {
         println!("Note: --lan was requested, but Home Wi-Fi (LAN) is disabled; falling back to Tailscale Hub URL. Run `vesperctl setup lan --enable` to use LAN.");
     }
-    println!("\nRun this single command on the kid's Omarchy/Arch machine:\n  {}", format_pair_spoke_command(hub_url, lan_hub_url, sync_token, name, kids, prefer_lan));
+    println!("\nRun this single command on the kid's computer:\n  {}", format_pair_spoke_command(hub_url, lan_hub_url, sync_token, name, kids, prefer_lan));
     if kids.is_empty() { println!("\nTip: pass --kid <username> (repeatable) to auto-enroll child accounts on the kid's PC."); }
 }
 

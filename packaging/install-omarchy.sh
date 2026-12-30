@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single-command Omarchy / Arch installer for Vesper (Deus Vult Digital).
+# Single-command installer for Vesper (Deus Vult Digital). On systems without pacman it runs install-linux.sh.
 # Standard:       curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
 # Parent Desktop: curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --parent
 # Kid Spoke:      curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
@@ -11,6 +11,8 @@ REPO_URL="https://pkg.deusvult.dev"
 KEY_FPR="3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F"
 PLUGIN_ID="dev.deusvult.vesper"
 PLUGIN_SRC="/usr/share/vesper/omarchy-plugin"
+LINUX_INSTALLER="https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh"
+ARGS=("$@")
 
 SPOKE_MODE=0; PARENT_MODE=0; PARENT_TAILSCALE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; KIDS=()
 log() { printf '==> %s\n' "$*"; }
@@ -49,7 +51,12 @@ if (( SPOKE_MODE == 1 )); then
   for k in "${KIDS[@]}"; do [[ "$k" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || fail "Invalid --kid Linux username: $k"; done
 fi
 
-command -v pacman >/dev/null 2>&1 || fail "pacman not found. Use packaging/install-linux.sh on non-Arch distros."
+# Parents copy one command for every computer, whatever Linux it runs.
+if ! command -v pacman >/dev/null 2>&1; then
+  (( PARENT_MODE == 0 )) || fail "--parent needs Omarchy, Arch or CachyOS. Run the command again without --parent and its options. If it asks what this computer is, choose \"A parent's computer\". Otherwise run: vesperctl setup parent"
+  INSTALLER="$(curl -fsSL "$LINUX_INSTALLER")" || fail "Could not download the installer. Check the internet connection and try again."
+  exec bash -c "$INSTALLER" install-linux.sh "${ARGS[@]}"
+fi
 SUDO=""; if [[ "$(id -u)" -ne 0 ]]; then command -v sudo >/dev/null 2>&1 || fail "sudo is required"; SUDO="sudo"; $SUDO true; fi
 
 # 1. Import & verify pinned [deusvult] GPG signing key

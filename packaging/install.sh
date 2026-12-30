@@ -161,5 +161,5 @@ if (( HEADLESS == 1 )); then
   echo "Set up this Hub with: sudo vesperctl setup hub"
 else
   echo "Vesper installed to $PREFIX and vesperd.service started."
-  echo "Next: run 'vesperctl setup claim-owner --enable-tailscale' from your guardian account."
+  echo "If this computer becomes your Hub, next run 'vesperctl setup claim-owner' from your own account."
 fi
