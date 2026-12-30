@@ -4,12 +4,33 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.33] — 2026-12-30
+
+**Your child is told to save before a limit closes a game or app, and you can give more time for a website with its own limit.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. Then **restart each Omarchy laptop once**, also if you did after an earlier update: the save notice and the other changes on your child's screen start only after that. Older Hubs, laptops and tablets keep syncing in the meantime. Extra time for a website works only once your child's laptop has this version too.
+
+If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it. Vesper then knows whether it has only digits, and tells your laptops.
+
+**On Omarchy, the lock screen covers only the monitor with the PIN box.** With a second monitor connected, your child can keep using that one at bedtime, when the daily time is up or when you click **Lock**.
+
+On Omarchy laptops, approving from your phone is still the best choice for now. **With a second monitor connected, always approve from your phone.** If you use the PIN box, type the PIN only while you see the PIN field.
+
+**On systems other than Omarchy, your child can unlock the screen with their own password.** The daily limit, bedtime and **Lock** work there as a reminder, not a barrier.
+
+**Leave tablets on the version they have.** This release has no tablet app, because the permanent key that signs it is not set up for releases yet. A tablet left alone keeps working with an updated Hub.
+
 ### Added
-- **A child is told to save before a limit closes a game or app.** One notice, about five minutes before, names the game or app and goes away by itself. It shows over a fullscreen game on Omarchy. It comes again only after a parent gives more time and that runs down.
+- **A child is told to save before a limit closes a game or app (Omarchy).** One notice, about five minutes before, names the game or app and goes away by itself. It comes again only after a parent gives more time and that runs down.
 
 ### Fixed
-- **The "is paused" box closes by itself** once a parent gives that game or app more time.
-- **A website with its own limit can get more time.** The child sees it in the tray with the time left and can ask, and a parent can approve or click **+30m**. Before, an approved request opened nothing.
+- **The "is paused" box closes by itself (Omarchy)** once a parent gives that game or app more time.
+- **A website with its own limit can get more time.** A parent can approve a request for it or click **+30m**. On Omarchy, the child sees the website and its time left in the tray and can ask there. Before, an approved request opened nothing.
+- **The Keyboard Access card stays until the child's computer has restarted.** Programs that were running keep the group `input` until then.
+- **Warnings on the lock screen (Omarchy)** are readable in every theme. "Wait, the keyboard is busy" and a wrong PIN's message were too faint in themes such as Miasma and Solitude.
+
+### Changed
+- **The parent guide says what the lock screen covers** when a second monitor is connected, and that a child can unlock the screen with their own password on systems other than Omarchy.
 
 ## [0.18.32] — 2026-12-30
 
