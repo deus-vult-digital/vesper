@@ -451,6 +451,7 @@ pub fn only_reads(req: &Request) -> bool {
             | Request::CheckLogin { .. }
             | Request::VerifyPinUnlock { .. }
             | Request::LockScreenShown
+            | Request::LockScreenWaiting { .. }
             | Request::ListChildren
             | Request::GetSchedule { .. }
             | Request::ListRequests { .. }

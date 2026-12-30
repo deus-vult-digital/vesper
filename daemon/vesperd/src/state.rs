@@ -26,7 +26,7 @@ use vesper_common::protocol::{
     ApprovedRequestCooldown, AuditSeverity, AutoUpdatePolicy, BankRedemption, CandidateAccount, ChildBackupEntry,
     ChildLocalAiPolicy, ChildLocalAiStatus, ChildRecord, ChildStatus, ConfigBackup,
     DeviceMaintStatus, DevicePlatform, DeviceRecord, ErrorCode, Event, FUN_TIME, FUN_TIME_KEY, FocusModeState, FunTime, Grant, GrantKind,
-    InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockDevice, LockReason, LoginDecision, MaintAction,
+    InstalledApp, LocalAiAdminStatus, LocalAiCheck, LocalAiHostReport, LocalAiLaptop, LocalAiModelInfo, LockDevice, LockReason, LoginDecision, MaintAction, LockScreenProblem,
     MaintJob, MaintJobStatus, MaintOverview, OmarchyTheme, OwnerRecord, PackageSource,
     RemoteChildAccess, RemoteComputer, RemoteStatus, Request, RequestEligibility, RequestKind, RequestableGame, PinEntryState,
     PendingSignIn, Response, ResponseData, RewardPreset, SetupStatus, SignInPoll, SignInProof, SignInStart, SignInStarted, SpokePairCodeInfo, SpokePinUnlock, SyncRole,
@@ -280,6 +280,8 @@ pub struct DaemonState {
     /// Blocked children on Omarchy, whose own lock may cover Vesper's.
     idle_locks: Mutex<HashMap<u32, IdleLock>>,
     pub idle_lock_places: Places,
+    /// Why each child's tray can't confirm the lock screen in this block. Shown to parents and never used for limits.
+    lock_screen_problems: Mutex<HashMap<u32, LockScreenProblem>>,
     pub keyboards: Arc<dyn Keyboards>,
     pub pin_turns: Arc<Turns>,
     /// Whether this user's session is the one on the screen.
@@ -450,6 +452,7 @@ impl DaemonState {
             lock_screen_seen: Mutex::new(HashMap::new()),
             idle_locks: Mutex::default(),
             idle_lock_places: Places::default(),
+            lock_screen_problems: Mutex::default(),
             keyboards: Arc::new(Kernel),
             pin_turns: Arc::default(),
             session_active,
@@ -2348,6 +2351,7 @@ impl DaemonState {
             }
             Request::GetMyLocalAiGrant => self.handle_get_my_local_ai_grant(peer),
             Request::LockScreenShown => self.handle_lock_screen_shown(peer),
+            Request::LockScreenWaiting { reason } => self.handle_lock_screen_waiting(peer, reason),
             Request::TrayRunning { version } => self.handle_tray_running(peer, &version),
         }
     }
@@ -2388,9 +2392,19 @@ impl DaemonState {
         };
         let session = (self.tray_session)(peer.pid, peer.uid);
         self.lock_screen_seen.lock().expect("lock screen lock").insert(child.uid, (Instant::now(), session));
+        self.lock_screen_problems.lock().expect("lock problems lock").remove(&child.uid);
         if let Err(e) = self.lock_store().note_tray_confirms_lock(child.uid) {
             return db_err(e);
         }
+        Response::ok(ResponseData::LockScreenNoted)
+    }
+
+    fn handle_lock_screen_waiting(&self, peer: &PeerIdentity, reason: LockScreenProblem) -> Response {
+        let child = match self.child_of_tray(peer) {
+            Ok(child) => child,
+            Err(refusal) => return *refusal,
+        };
+        self.lock_screen_problems.lock().expect("lock problems lock").insert(child.uid, reason);
         Response::ok(ResponseData::LockScreenNoted)
     }
 
@@ -5682,6 +5696,9 @@ impl DaemonState {
             let logs_out = bedtime_logout
                 && decision.lock_reason == Some(LockReason::OutsideAllowedHours)
                 && !self.logged_out.lock().expect("logged out lock").contains(&child.uid);
+            if decision.allowed || maybe_session.is_none() {
+                self.lock_screen_problems.lock().expect("lock problems lock").remove(&child.uid);
+            }
             if decision.allowed {
                 self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
                 self.logged_out.lock().expect("logged out lock").remove(&child.uid);
@@ -5796,9 +5813,17 @@ impl DaemonState {
                 {
                     match provider.log_out(child.uid) {
                         Ok(()) => {
+                            let why = match self.lock_screen_problems.lock().expect("lock problems lock").remove(&child.uid) {
+                                Some(LockScreenProblem::Away) => " (the tray reported another screen or account in use)",
+                                Some(LockScreenProblem::NotDrawn) => " (the tray reported that it wasn't drawn on every monitor)",
+                                Some(LockScreenProblem::NoKeyboard) => " (the tray reported that it didn't have the keyboard)",
+                                Some(LockScreenProblem::NoPointer) => " (the tray reported that it didn't have the pointer)",
+                                Some(LockScreenProblem::NoAnswer) => " (the tray reported no answer from the desktop)",
+                                None => "",
+                            };
                             // Signing in again starts a fresh grace period.
                             self.grace_deadlines.lock().expect("grace lock").remove(&child.uid);
-                            let _ = self.lock_store().append_audit(AuditSeverity::Warn, "vesperd", "logged_out_no_lock_screen", &format!("logged out {}: Vesper's lock screen wasn't showing", child.username));
+                            let _ = self.lock_store().append_audit(AuditSeverity::Warn, "vesperd", "logged_out_no_lock_screen", &format!("logged out {}: Vesper's lock screen wasn't showing{why}", child.username));
                             continue;
                         }
                         Err(e) => warn!("failed to log out {}: {e}", child.username),

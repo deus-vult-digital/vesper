@@ -18,7 +18,7 @@ use vesper_common::http_client::{curl_request_raw, spawn_sse_stream};
 use vesper_common::policy::format_wait_duration_compact;
 use vesper_common::protocol::{
     ALL_DAYS_MASK, AppAction, AppMatchType, ChildLocalAiPolicy, DaySchedule, ErrorCode, GrantKind, HubMovedTo, LanProblem,
-    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility, RootAccess,
+    LocalAiAdminStatus, LocalAiHarness, LocalAiHostReport, MaintAction, PackageSource, REMOTE_SSH_PORT, RemoteChildAccess, RemoteKey, Request, RequestBlockReason, RequestEligibility, LockScreenProblem, RootAccess,
     RequestKind, Response, ResponseData, SyncRole, TimeWindow, TrustedHub, VesperReleaseInfo, WEEKDAY_MASK,
     WEEKEND_MASK, WebFilterPolicy, build_outdated_devices, is_docker_pkg_manager, is_newer_semver, DOCKER_UPDATE_COMMAND,
 };
@@ -78,6 +78,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum LockScreenAction {
     Shown,
+    Waiting { #[arg(value_enum)] reason: CliLockScreenProblem },
 }
 
 #[derive(Debug, Subcommand)]
@@ -88,7 +89,7 @@ enum Commands {
     Status { #[arg(long)] user: Option<String> },
     /// Stream real-time events as newline-delimited JSON.
     Watch,
-    /// Used by Vesper's tray: reports that its lock screen is showing.
+    /// Used by Vesper's tray: reports that its lock screen is showing, or why it can't confirm that.
     #[command(hide = true)]
     LockScreen { #[command(subcommand)] action: LockScreenAction },
     /// Used by Vesper's tray: reports the version of it that is running.
@@ -496,6 +497,14 @@ enum CliGrantKind { ScreenTime, DowntimeBypass, AppTime, AppUnlock }
 impl From<CliGrantKind> for GrantKind {
     fn from(v: CliGrantKind) -> Self {
         match v { CliGrantKind::ScreenTime => Self::ScreenTime, CliGrantKind::DowntimeBypass => Self::DowntimeBypass, CliGrantKind::AppTime => Self::AppTime, CliGrantKind::AppUnlock => Self::AppUnlock }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLockScreenProblem { Away, NotDrawn, NoKeyboard, NoPointer, NoAnswer }
+impl From<CliLockScreenProblem> for LockScreenProblem {
+    fn from(v: CliLockScreenProblem) -> Self {
+        match v { CliLockScreenProblem::Away => Self::Away, CliLockScreenProblem::NotDrawn => Self::NotDrawn, CliLockScreenProblem::NoKeyboard => Self::NoKeyboard, CliLockScreenProblem::NoPointer => Self::NoPointer, CliLockScreenProblem::NoAnswer => Self::NoAnswer }
     }
 }
 
@@ -995,6 +1004,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             MaintCliAction::Log { job_id } => Request::GetMaintJobLog { job_id },
         },
         Commands::LockScreen { action: LockScreenAction::Shown } => Request::LockScreenShown,
+        Commands::LockScreen { action: LockScreenAction::Waiting { reason } } => Request::LockScreenWaiting { reason: reason.into() },
         Commands::TrayRunning { version } => Request::TrayRunning { version },
         Commands::Doctor
         | Commands::Watch
@@ -3233,7 +3243,7 @@ mod tests {
             Transport::Local(_)
         ));
 
-        for report in [["vesperctl", "lock-screen", "shown"], ["vesperctl", "tray-running", "0.18.15"]] {
+        for report in [&["vesperctl", "lock-screen", "shown"][..], &["vesperctl", "lock-screen", "waiting", "no-pointer"], &["vesperctl", "tray-running", "0.18.15"]] {
             let env_hub = Some("https://other.ts.net:8443".to_string());
             assert!(matches!(resolve_transport_with(&Cli::try_parse_from(report).unwrap(), Some(loaded.clone()), env_hub, None), Transport::Local(_)), "the tray's report never leaves this computer");
         }

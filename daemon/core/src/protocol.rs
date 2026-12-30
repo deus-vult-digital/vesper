@@ -2321,8 +2321,21 @@ pub enum Request {
     GetMyLocalAiGrant,
     /// The tray says Vesper's lock screen is showing for the calling child now.
     LockScreenShown,
+    /// The tray says why it can't confirm that its lock screen is showing. Shown to parents and never used for limits.
+    LockScreenWaiting { reason: LockScreenProblem },
     /// The tray says which version of it is running, which an update doesn't change until the desktop shell restarts.
     TrayRunning { version: String },
+}
+
+/// Why a tray can't confirm that its lock screen is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockScreenProblem {
+    Away,
+    NotDrawn,
+    NoKeyboard,
+    NoPointer,
+    NoAnswer,
 }
 
 /// Daemon -> Client response enum.

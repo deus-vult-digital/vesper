@@ -4986,6 +4986,66 @@ mod tests {
         }
     }
 
+    /// A tray's reason for not confirming the lock screen tells parents why a child was logged out, and changes
+    /// nothing else.
+    #[test]
+    fn a_log_out_says_why_the_lock_screen_was_not_confirmed() {
+        use vesper_common::protocol::LockScreenProblem::{self, NoKeyboard, NoPointer};
+        const TRAY: i32 = 4242;
+        let mut state = make_state(15);
+        state.is_omarchy = true;
+        state.started_by_shell = |pid, _| pid == Some(TRAY);
+        let admin = PeerIdentity::synthetic(1000, "parent", true);
+        enroll(&state, &admin, "alex", 1001, "Alex");
+        set_daily_limit(&state, &admin, "alex", 60);
+        state.lock_store().record_usage(1001, Local::now().date_naive(), 60 * 60, 0).unwrap();
+        let sess = FakeProvider::new(vec![]);
+        let procs = FakeProcessProvider::new(vec![]);
+        let signed_in = |secs: u64| {
+            state.backdate_lock_attempt(1001, Duration::from_secs(secs));
+            sess.sessions.lock().unwrap().iter_mut().for_each(|s| s.locked = false);
+            state.tick(&sess, &procs, Duration::from_secs(secs), Local::now());
+            !sess.sessions.lock().unwrap().is_empty()
+        };
+        let sign_in = || sess.sessions.lock().unwrap().push(active_session("d", 1001, "alex"));
+        let tray = PeerIdentity { pid: Some(TRAY), ..PeerIdentity::synthetic(1001, "alex", false) };
+        let says = |peer: &PeerIdentity, reason: LockScreenProblem| matches!(state.handle_request(peer, Request::LockScreenWaiting { reason }), Response::Ok { .. });
+        let shown = || assert!(matches!(state.handle_request(&tray, Request::LockScreenShown), Response::Ok { .. }));
+        let entries = || state.lock_store().recent_audit(500).unwrap().into_iter().filter(|e| e.action == "logged_out_no_lock_screen").map(|e| e.details).collect::<Vec<_>>();
+        let plain = "logged out alex: Vesper's lock screen wasn't showing";
+
+        // A reason alone never marks a tray as one that confirms, so its child isn't logged out.
+        sign_in();
+        assert!(signed_in(0) && says(&tray, NoPointer));
+        assert!(signed_in(16 + 600) && !state.lock_store().tray_confirms_lock(1001));
+
+        // Reasons that keep coming don't keep the session, and the last one is named.
+        shown();
+        assert!(says(&tray, NoKeyboard) && signed_in(30) && says(&tray, NoKeyboard) && signed_in(30) && says(&tray, NoPointer) && signed_in(30) && signed_in(29));
+        assert!(!says(&PeerIdentity { pid: Some(7), ..tray.clone() }, NoKeyboard) && !says(&PeerIdentity { pid: Some(TRAY), ..admin.clone() }, NoKeyboard), "only the child's own tray");
+        assert!(says(&tray, NoPointer) && !signed_in(1));
+        assert_eq!(entries(), [format!("{plain} (the tray reported that it didn't have the pointer)")]);
+
+        // A reason ends with its log-out, with the lock screen showing again, and with the block.
+        let logged_out_without_a_reason = || {
+            assert!(signed_in(0) && signed_in(16) && signed_in(30) && signed_in(30) && signed_in(30) && signed_in(28) && !signed_in(1));
+            assert_eq!(entries()[0], plain);
+        };
+        sign_in();
+        logged_out_without_a_reason();
+        sign_in();
+        assert!(signed_in(0) && says(&tray, NoPointer));
+        shown();
+        logged_out_without_a_reason();
+        sign_in();
+        assert!(signed_in(0) && says(&tray, NoPointer));
+        set_daily_limit(&state, &admin, "alex", 600);
+        assert!(signed_in(0));
+        set_daily_limit(&state, &admin, "alex", 60);
+        logged_out_without_a_reason();
+        assert_eq!(entries().len(), 4);
+    }
+
     #[test]
     fn the_hub_shows_which_tray_a_laptop_really_runs() {
         const TRAY: i32 = 4242;
