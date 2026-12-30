@@ -1834,6 +1834,8 @@ async function main() {
       await idle();
       assert.deepEqual(sent.slice(from), [pair('challenge', { device_name: 'attic-pc', kids, kids_chosen: true, prefer_lan: true, keep_code: true })]);
     };
+    // Without Omarchy, nothing on that computer's screen shows the code by itself.
+    assert.match(await cdp.eval(`document.querySelector('#sec-settings-computers form.sub-box').innerText`), /from the terminal where you installed Vesper on attic-pc[\s\S]*vesperctl setup pair-code/);
     assert.match(await cdp.eval(`document.querySelector('.claim-admins').innerText`), /never ticks one for you[\s\S]*attic-pc/);
     assert.match(await cdp.eval(`Array.from(document.querySelectorAll('.claim-input')).map((c) => c.innerText).join()`), /^The account eva is in the group input on attic-pc.*gpasswd -d eva input[^,]*,[^,]*$/);
     if (process.env.VESPER_SHOT_CLAIM) {

@@ -133,9 +133,9 @@ Then restart once more and check that the boot menu no longer offers the old one
 ## 3. Add your child's computer
 
 1. In Vesper, open **Setup → 01 · Kid's Computers**. If it shows **Turn On Home Wi-Fi**, click it. You don't need this if both computers use Tailscale.
-2. On your child's computer, run the same command as in step 1 for a parent's own computer, from your administrator account. If it asks what the computer is, choose **A child's computer**.
+2. On your child's computer, run the same command as in step 1 for your own computer, from your administrator account. Leave the terminal open. If it asks what the computer is, choose **A child's computer**.
 3. The computer soon appears in Vesper. Click **Claim**. Leave only your child's account ticked, never your own.
-4. A 6-digit code appears on your child's screen. Type it in Vesper and click **Confirm & Pair**, or click **Accept & Connect** on your child's screen. The code appears by itself only on Omarchy. On other systems, run `sudo vesperctl setup pair-code` there to see it.
+4. A 6-digit code appears on your child's screen. Type it in Vesper and click **Confirm & Pair**, or click **Accept & Connect** on your child's screen. On systems other than Omarchy, the code appears in the terminal where you installed Vesper. If it isn't there, run `sudo vesperctl setup pair-code` on that computer.
 
 **Limits start right away:** 2 hours on weekdays until 8 pm, and 4 hours at weekends until 9 pm. Change them in step 4.
 

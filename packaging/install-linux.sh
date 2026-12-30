@@ -164,7 +164,7 @@ else
     # Older install lines go on with `&& vesperctl setup claim-owner`, which must not ask someone who just answered.
     if (( code != 3 )); then
       [[ "$TERMINAL" != /dev/null ]] || exit 0
-      (( code != 0 )) || log "The installer stops here on purpose."
+      (( code != 0 )) || log "Vesper is installed."
       exit 1
     fi
   fi
@@ -174,6 +174,6 @@ else
   fi
   printf '\nSetting up as your main Parent Hub?\n  1. Claim ownership:        vesperctl setup claim-owner\n  2. Open Guardian Console:  vesper-console\n  3. Optional bedtime PAM:   sudo vesperctl setup pam --enable\n  4. Optional phone access:  vesperctl setup lan --enable  (or vesperctl setup tailscale)\n'
   if [[ "$PAIR_ELIGIBLE" == "1" ]]; then
-    printf '\nSetting up as a Kid'\''s Computer? (No flags or tokens needed!)\n  This PC is now discoverable by your parent Hub over Tailscale or Home Wi-Fi.\n  Open Vesper on your parent PC -> click Claim, then enter the 6-digit code shown here or run: vesperctl setup pair-accept\n'
+    printf '\nSetting up as a Kid'\''s Computer? (No flags or tokens needed!)\n  This PC is now discoverable by your parent Hub over Tailscale or Home Wi-Fi.\n  Open Vesper on your parent PC -> click Claim. Then run this here, and type its 6-digit code into Vesper: sudo vesperctl setup pair-code\n'
   fi
 fi

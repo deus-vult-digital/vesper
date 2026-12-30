@@ -2438,7 +2438,7 @@ fn print_human(data: &ResponseData) {
                 } else {
                     println!("Announcing to Hub(s): {}", info.discovered_hubs.join(", "));
                 }
-                println!("Open Vesper on your parent PC or phone -> Setup -> Multi-Machine Sync -> Connect.");
+                println!("Open Vesper on your parent PC or phone -> Setup -> 01 · Kid's Computers. If you already clicked Claim there, type this code. Otherwise click Claim, then run this again, because the code changes.");
             } else {
                 println!("{}", info.reason.as_deref().unwrap_or("Pair code expired — run `vesperctl setup pair-code --refresh`."));
             }

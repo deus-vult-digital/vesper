@@ -260,7 +260,7 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
    The unclaimed PC continuously discovers your Hub over **Home Wi-Fi (LAN)** (UFW-safe outbound TCP `:8480` + UDP `:8481`) or **Tailscale**.
 2. On your **parent Hub** (desktop or phone Guardian Console), check **Overview** or **Setup → 01 · Kid's Computers**:
    - The kid's computer appears automatically with its detected user accounts.
-   - Click **Claim**; the kid's PC generates a fresh **6-digit Pair Code** on demand and shows an Omarchy Overlay with **Accept & Connect** / **Decline** (also available via `vesperctl setup pair-code` / `pair-accept`).
+   - Click **Claim**; the kid's PC generates a fresh **6-digit Pair Code** on demand and shows an Omarchy Overlay with **Accept & Connect** / **Decline**. On other systems, the code appears in the terminal where you installed Vesper and chose **A child's computer**. `vesperctl setup pair-code` / `pair-accept` work on both.
    - Finish pairing either by clicking **Accept & Connect** directly on the kid's PC or by entering the 6-digit code on your Hub.
    - *(CLI equivalent: `vesperctl sync unclaimed` → `vesperctl sync approve <device-id> 482-917 --kid alex`.)*
 3. **Automatic Child Creation**: On approval, Vesper creates the child account on **both** the Hub (remote-only child accounts do not need to exist in the Hub's `/etc/passwd`) and the kid's Spoke, and begins syncing policies immediately. Any additional unenrolled users on a paired Spoke appear with a 1-click **+ Enroll** button.

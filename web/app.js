@@ -902,7 +902,7 @@
       el("div", { class: "setup-steps" },
         choice("A parent's computer", "Run this in a terminal here. A parent then allows this computer on the Hub.",
           codeLine("vesperctl setup parent", "Command copied", "Copy", "mt-10")),
-        choice("A child's computer", "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes."),
+        choice("A child's computer", "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then type the 6-digit code that this computer shows."),
         choice("Something else", "To move your Hub to this computer, run this in a terminal here. A family doesn't need a second Hub.",
           codeLine("sudo vesperctl setup hub", "Command copied", "Copy", "mt-10"),
           el("div", { class: "btn-row mt-10" }, btn("Set Up a Second Hub", "sm", () => { state.secondHub = true; renderCurrentTab(); })))
@@ -1098,6 +1098,8 @@
     const challenge = (deviceName, extra) => api("POST", "/api/pair/challenge", { device_id: u.device_id, device_name: deviceName, kids: state.connectingKids, kids_chosen: cands.length > 0, prefer_lan: u.transport === "lan", ...extra });
     let form = null;
     if (expanded) {
+      // Only Omarchy's tray and the tablet app show the code by themselves.
+      const inTerminal = !u.is_omarchy && !isMobileHost(u);
       const codeIn = el("input", { type: "text", class: "mono", placeholder: "482-917", inputmode: "numeric", maxlength: "9" });
       const nameIn = el("input", { type: "text", value: u.hostname || "kids-pc", placeholder: "e.g. alex-laptop" });
       const kidBoxes = cands.map(({ username, display_name, admin }) => {
@@ -1114,7 +1116,7 @@
         onSubmit: (e) => {
           e.preventDefault();
           const code = codeIn.value.trim();
-          if (!code) { showToast("Enter the 6-digit code shown on the kid's computer (or click Accept on it)"); return; }
+          if (!code) { showToast("Enter the 6-digit code from the kid's computer"); return; }
           if (cands.length > 0 && state.connectingKids.length === 0) { showToast("Tick your child's account first"); return; }
           const dName = nameIn.value.trim() || u.hostname;
           act("POST", "/api/pair/approve", {
@@ -1123,9 +1125,11 @@
           }, `Connected ${dName}!`, { onSuccess: () => { state.connectingDeviceId = ""; setTimeout(() => refreshOverview(true), 2500); } });
         },
       },
-        el("div", { class: "kid-sub mb-8" }, u.code_ready
-          ? `A 6-digit code is now showing on ${u.hostname}'s screen — enter it below OR click "Accept & Connect" directly on ${u.hostname} (${u.attempts_remaining || 5} tries left):`
-          : `Requesting a fresh 6-digit code on ${u.hostname}'s screen (takes ~2s)… Once it appears, enter it below or click Accept directly on ${u.hostname}.`),
+        el("div", { class: "kid-sub mb-8" }, ...[u.code_ready
+          ? inTerminal
+            ? ["Type the 6-digit code from the terminal where you installed Vesper on ", u.hostname, ". If no code is there, run ", el("code", { class: "mono" }, "sudo vesperctl setup pair-code"), ` on that computer (${u.attempts_remaining || 5} tries left):`]
+            : `A 6-digit code is now showing on ${u.hostname}'s screen — enter it below OR click "Accept & Connect" directly on ${u.hostname} (${u.attempts_remaining || 5} tries left):`
+          : `Requesting a fresh 6-digit code from ${u.hostname} (takes a few seconds)…`].flat()),
         el("div", { class: "form-grid two" }, field("6-digit Pair Code", codeIn), field("Friendly machine name", nameIn)),
         kidBoxes.length > 0 ? el("div", { class: "mt-10" },
           el("div", { class: "kid-sub", style: "margin-bottom:6px;font-weight:500;" }, "Will auto-create child account(s) on this Hub and start managing immediately:"),
@@ -1167,7 +1171,7 @@
             rerender();
             try {
               await challenge(u.hostname);
-              showToast(`Requested code on ${u.hostname} — enter it here or click Accept on ${u.hostname}`);
+              showToast(`Requested a code from ${u.hostname}`);
             } catch (e) { showToast(e.message); }
           })
         )

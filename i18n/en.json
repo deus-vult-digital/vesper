@@ -73,7 +73,7 @@
   "admin.isParent": "A Parent's Computer",
   "admin.isChild": "A Child's Computer",
   "admin.isOther": "Something Else",
-  "admin.childHint": "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes.",
+  "admin.childHint": "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then type the 6-digit code that this computer shows.",
   "admin.otherHint": "A family needs only one Hub. To move yours to this computer, run this in a terminal: sudo vesperctl setup hub",
   "admin.secondHub": "Set Up a Second Hub",
   "admin.back": "Back",

@@ -9,7 +9,7 @@ use vesper_common::auth::uid_for_username;
 use vesper_common::protocol::{HubAnswer, Request, Response, ResponseData, SetupStatus};
 
 const SOMETHING_ELSE: &str = "To move your Hub to this computer, run: sudo vesperctl setup hub\nTo restore it from a backup, run: sudo vesperctl hub import <file>\nTo set up a second Hub, which a family doesn't need, run: vesperctl setup claim-owner";
-const CHILD: &str = "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then compare the codes.";
+const CHILD: &str = "Open Vesper on your phone or on a parent's computer. This computer is listed there. Click Claim, then type the 6-digit code that this computer shows.";
 
 /// Returns `false` when there is nothing to ask: no Hub was found, or this computer is already set up.
 pub async fn start(socket: &Path) -> Result<bool, String> {
@@ -28,11 +28,35 @@ pub async fn start(socket: &Path) -> Result<bool, String> {
     println!("\nWhat is this computer?\n  1. A parent's computer\n  2. A child's computer\n  3. Something else");
     match choose(3, "decide later")? {
         Some(1) => parent(socket, if let [(url, _)] = hubs.as_slice() { Some(url) } else { None }).await?,
-        Some(2) => println!("\n{CHILD}"),
+        Some(2) => child(socket).await,
         Some(_) => println!("\n{SOMETHING_ELSE}"),
         None => println!("\nNothing was changed. To choose later, run: vesperctl setup start"),
     }
     Ok(true)
+}
+
+/// Shows the code of each claim until the Hub has this computer. Without Omarchy, nothing else on the screen does.
+async fn child(socket: &Path) {
+    println!("\n{CHILD}\n\nWaiting for you to click Claim. The code appears here. If you close this window, run this to see it: sudo vesperctl setup pair-code");
+    let mut shown = None;
+    while let Ok(Response::Ok { data: ResponseData::PairCode(info) }) = send_request_local(socket, &Request::GetPairCode { refresh: false }).await {
+        if !info.eligible {
+            if setup_status(socket).await.is_some_and(|s| s.hub_answer.is_some()) {
+                println!("\nThis computer is connected to your Hub. You can choose its limits there.");
+            }
+            return;
+        }
+        let code = info.code.filter(|_| info.challenge_hub_name.is_some());
+        if code != shown {
+            match &code {
+                Some(code) => println!("\nType this code in Vesper: {code}"),
+                None => println!("\nThat code no longer works. Click Claim again to get a new one."),
+            }
+            shown = code;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    println!("\nVesper on this computer stopped answering. To see the code, run: sudo vesperctl setup pair-code");
 }
 
 /// Installing Vesper again on a computer that a parent removed frees it, so that it can be claimed again. Unless the

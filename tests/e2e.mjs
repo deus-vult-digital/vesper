@@ -920,7 +920,7 @@ test("a parent's own computer signs in without a token once a parent allows the 
 });
 
 test('a new computer in a home with a Hub asks what it is, and makes a second Hub only when told to', { skip: (process.env.VESPER_HUB_BIN || process.env.VESPER_KID_BIN) && 'older versions do not ask' }, async () => {
-  const pc = new Machine('new-pc', [['sam', 3000, true]], defaultBin, ['--no-local-web'], '192.168.77.9');
+  const pc = new Machine('new-pc', [['sam', 3000, true], ['alex', 3001]], defaultBin, ['--no-local-web'], '192.168.77.9');
   movers.push(pc);
   fs.writeFileSync(path.join(pc.dir, 'bin/sudo'), '#!/bin/sh\necho "$@" >> /tmp/sudo.log\n', { mode: 0o755 });
   await pc.start();
@@ -953,7 +953,7 @@ test('a new computer in a home with a Hub asks what it is, and makes a second Hu
   assert.equal(unattended.code, 0);
   assert.match(unattended.out, /already has a Vesper Hub: hub\.[\s\S]*vesperctl setup parent/);
   await answers('setup start', '\n', /Nothing was changed/);
-  await answers('setup start', '9\n2\n', /isn't a number from 1 to 3[\s\S]*Click Claim/);
+  await answers('setup start', '9\n3\n', /isn't a number from 1 to 3[\s\S]*sudo vesperctl setup hub/);
   await answers('setup start', '3\n', /sudo vesperctl setup hub[\s\S]*hub import/);
   await answers('setup claim-owner', '\n', /already has a Vesper Hub: hub\.[\s\S]*Nothing was changed/);
   pc.refused('root', ['setup', 'parent', HUB_URL], /without sudo/, { env: { SUDO_USER: 'root' } });
@@ -987,6 +987,21 @@ test('a new computer in a home with a Hub asks what it is, and makes a second Hu
   const refused = await parent(false);
   assert.notEqual(refused.code, 0);
   assert.ok(!fs.existsSync(log), 'a refused computer keeps its service');
+
+  // A child's computer shows the code of the latest claim in the terminal, until the Hub has it.
+  const child = type('sam', 'setup start', '2\n');
+  const dev = await until('new-pc to appear', async () => (await web('GET', '/api/pair/unclaimed')).devices.find((d) => d.hostname === 'new-pc'));
+  const claim = async (n) => {
+    await web('POST', '/api/pair/challenge', { device_id: dev.device_id, kids: ['alex'], prefer_lan: true });
+    return until(`code ${n}`, () => [...child.out.matchAll(/Type this code in Vesper: (\d{3}-\d{3})/g)][n - 1]?.[1]);
+  };
+  await claim(1);
+  const code = await claim(2);
+  await until('approval', () => hub.run('pat', ['vesperctl', 'sync', 'approve', dev.device_id, code, '--kid', 'alex', '--lan']).code === 0);
+  assert.equal(await child.exited, 0, child.out);
+  assert.match(child.out, /connected to your Hub/);
+  pc.ctl('sam', ['setup', 'unpair']);
+  hub.ctl('pat', ['sync', 'remove', dev.device_id]);
 
   await answers('setup claim-owner', '1\n', /second Hub anyway/);
   assert.equal(setup().owner.username, 'sam');

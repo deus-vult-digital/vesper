@@ -210,7 +210,7 @@ else
     # Older install lines go on with `&& vesperctl setup claim-owner`, which must not ask someone who just answered.
     if (( code != 3 )); then
       [[ "$TERMINAL" != /dev/null ]] || exit 0
-      (( code != 0 )) || log "The installer stops here on purpose."
+      (( code != 0 )) || log "Vesper is installed."
       exit 1
     fi
   fi
@@ -225,6 +225,6 @@ else
     printf '  This PC is now automatically discoverable over Tailscale or Home Wi-Fi.\n'
     printf '  Open Vesper on your parent PC or phone -> click Claim, then either:\n'
     printf '    1. Click "Accept & Connect" when the prompt pops up on this PC, OR\n'
-    printf '    2. Enter the 6-digit code shown on this PC into your parent Hub.\n'
+    printf '    2. Run "sudo vesperctl setup pair-code" here, and type its 6-digit code into Vesper.\n'
   fi
 fi
