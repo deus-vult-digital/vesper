@@ -146,9 +146,11 @@ impl Player {
     /// part of the page's title.
     fn site<'a>(&self, sites: &'a OpenSites) -> Option<&'a str> {
         let address = normalize_url(&self.url);
+        let words = |title: &str| title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let playing = words(&self.title);
         sites.known.iter().find(|(domain, title)| match &address {
             Some((d, _)) => d == domain,
-            None => !self.title.is_empty() && title.contains(&self.title),
+            None => !playing.is_empty() && words(title).contains(&playing),
         }).map(|(domain, _)| domain.as_str())
     }
 
@@ -411,12 +413,16 @@ mod tests {
 
     #[test]
     fn a_playing_video_is_matched_to_its_website() {
-        let sites = OpenSites { current: Vec::new(), known: known(&[("youtube.com", "(3) Trains - YouTube"), ("school.example.com", "Trains"), ("vimeo.com", "Boats")]) };
+        let sites = OpenSites { current: Vec::new(), known: known(&[("youtube.com", "(3) Trains - YouTube"), ("school.example.com", "Trains"), ("vimeo.com", "Boats"), ("cartoons.example.com", "Snow| Winter TV - Cartoons")]) };
         let read = |status: &str, about: Value| player("p", 1, format!("{}\n{}\n", serde_json::json!({ "data": status }), serde_json::json!({ "data": about })).as_bytes());
         let text = |s: &str| serde_json::json!({ "type": "s", "data": s });
         let on = |about| read("Playing", about).unwrap().site(&sites).map(str::to_string);
         assert_eq!(on(serde_json::json!({ "xesam:title": text("Boats") })).as_deref(), Some("vimeo.com"));
         assert_eq!(on(serde_json::json!({ "xesam:title": text("Trains") })).as_deref(), Some("youtube.com"));
+        // Chromium shortens repeated spaces in a page's title, but not in its player's.
+        assert_eq!(on(serde_json::json!({ "xesam:title": text("Snow|  Winter TV") })).as_deref(), Some("cartoons.example.com"));
+        assert_eq!(on(serde_json::json!({ "xesam:title": text("SnowWinter") })), None);
+        assert_eq!(on(serde_json::json!({ "xesam:title": text("  ") })), None);
         assert_eq!(on(serde_json::json!({ "xesam:title": text("Trains"), "xesam:url": text("https://school.example.com/film") })).as_deref(), Some("school.example.com"));
         // A private window's page is not among them, so it is never recorded.
         assert_eq!(on(serde_json::json!({ "xesam:title": text(""), "xesam:url": text("https://hidden.example.com/") })), None);
