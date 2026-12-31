@@ -4,9 +4,15 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
-Update your Hub first, then your children's computers. **Lock** arrives at once only when both have this version.
+## [1.0.2] — 2026-12-31
 
-**After this update, restart each child's Omarchy laptop once.** Until then, the lock screen still covers only one monitor.
+**Lock now reaches a connected computer within seconds, and on Omarchy the lock screen covers every monitor.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. **Lock** arrives at once only when the Hub and the laptop both have this version. Older Hubs, laptops and tablets keep syncing in the meantime.
+
+**After this update, restart each child's Omarchy laptop once.** Until then, the lock screen still covers only one monitor. If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it.
+
+**Leave tablets on the version they have.** This release has no tablet app.
 
 ### Added
 - **Activity says why a lock screen could not be confirmed (Omarchy)** when a child is logged out for it.
