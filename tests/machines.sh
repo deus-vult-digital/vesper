@@ -187,14 +187,7 @@ update() {
 }
 
 remove() {
-  if is_arch; then
-    pacman -R --noconfirm vesper >/root/remove.log 2>&1 || { cat /root/remove.log >&2; fail "remove"; }
-  else
-    # The guide's command, from the download that matches what is installed.
-    local name="vesper-$1-x86_64-unknown-linux-gnu"
-    curl -fsSL "https://github.com/deus-vult-digital/vesper/releases/download/$1/$name.tar.gz" | tar -xz -C /root
-    "/root/$name/packaging/install.sh" --uninstall >/root/remove.log 2>&1 || { cat /root/remove.log >&2; fail "remove"; }
-  fi
+  as sam "curl -fsSL $PKG/vesper.sh | bash -s -- --uninstall" >/root/remove.log 2>&1 </dev/null || { cat /root/remove.log >&2; fail "remove"; }
   sleep 5
   for user in sam alex maya; do check "$user can sign in" sign_in $user; done
   check "no program of Vesper's is left" refused bash -c 'command -v vesperd vesperctl vesper-console || pgrep vesperd'
@@ -253,7 +246,7 @@ run() { machine "bash /root/machines.sh in-machine $*"; }
 
 run prepare "$os"
 echo "#### $os: a family on $older updates to $version, then removes it"
-run install "$older"; run family; run update "$version"; run limits; run remove "$version"
+run install "$older"; run family; run update "$version"; run limits; run remove
 echo "#### $os: a new install of $version, then removed"
-run install "$version"; run family; run remove "$version"
+run install "$version"; run family; run remove
 echo "#### $os: all passed after $((SECONDS / 60)) minutes"
