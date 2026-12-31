@@ -40,6 +40,11 @@ if [[ "${1:-}" == in-container ]]; then
   rm -f /installed
   out="$(bash -s -- --parent 2>&1 < /t/install-omarchy.sh)" && fail "vesper.sh took --parent"
   [[ ! -e /installed && "$out" == *"without --parent"* ]] || fail "vesper.sh --parent said $out"
+  out="$(bash -s -- --uninstall 2>&1 < /t/install-omarchy.sh)" || fail "vesper.sh --uninstall said $out"
+  [[ -e /removed && ! -e /installed ]] || fail "vesper.sh --uninstall didn't run the signed release's removal: $out"
+  rm /removed; cp "/t/evil/$tarball" $github/
+  out="$(bash -s -- --uninstall 2>&1 < /t/install-omarchy.sh)" && fail "vesper.sh --uninstall took a changed download"
+  [[ ! -e /removed && "$out" == *"not the one that was signed"* ]] || fail "vesper.sh --uninstall said $out"
   echo "  ok: the command that parents copy"
   rm -rf /site; cp -r /t/site /site
   sed -i 's/^./x/' $release/SHA256SUMS
@@ -90,7 +95,7 @@ release() { # <folder> <version> <who signs>
   mkdir -p "$1/$name/bin" "$1/$name/packaging"
   for bin in vesperd vesper-pam-check; do printf '#!/bin/sh\necho "%s %s"\n' "$bin" "$2" > "$1/$name/bin/$bin"; done
   printf '#!/bin/sh\n[ "$1" = --help ]\n' > "$1/$name/bin/vesperctl"
-  printf '#!/bin/sh\ntouch /installed; cp "${0%%/*}"/../bin/* /usr/local/bin/ # %s\n' "$3" > "$1/$name/packaging/install.sh"
+  printf '#!/bin/sh\n[ "$1" != --uninstall ] || { touch /removed; exit; }\ntouch /installed; cp "${0%%/*}"/../bin/* /usr/local/bin/ # %s\n' "$3" > "$1/$name/packaging/install.sh"
   chmod +x "$1/$name"/*/*
   tar -czf "$1/$name.tar.gz" -C "$1" "$name"
   (cd "$1" && sha256sum "$name.tar.gz" | sed 'p; s/x86_64/aarch64/' > SHA256SUMS && gpg --batch --quiet --local-user "$3" --detach-sign SHA256SUMS)
@@ -102,7 +107,7 @@ printf '%%FILENAME%%\nvesper-2.0.0-1-x86_64.pkg.tar.zst\n\n%%VERSION%%\n2.0.0-1\
 tar -czf "$t/site/pkg.deusvult.dev/x86_64/deusvult.db.tar.gz" -C "$t/db" vesper-2.0.0-1
 cp "$t"/new/SHA256SUMS* "$t/site/pkg.deusvult.dev/releases/v2.0.0/"
 cp "$t"/new/*.tar.gz "$t/site/github.com/deus-vult-digital/vesper/releases/download/v2.0.0/"
-raw="$t/site/raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging"; mkdir -p "$raw"; cp "$t/install-linux.sh" "$raw/"; cp "$root/packaging/install-omarchy.sh" "$t/"
+raw="$t/site/raw.githubusercontent.com/deus-vult-digital/vesper/v$(sed -n 's/.*"version": "\(.*\)".*/\1/p' "$root/manifest.json")/packaging"; mkdir -p "$raw"; cp "$t/install-linux.sh" "$raw/"; cp "$root/packaging/install-omarchy.sh" "$t/"
 cp "$0" "$t/signatures.sh"; rm -rf "$GNUPGHOME"; chmod -R a+rX "$t"
 
 for image in debian:13 ubuntu:24.04 fedora:45; do

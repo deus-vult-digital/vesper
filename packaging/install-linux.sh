@@ -5,13 +5,14 @@ set -euo pipefail
 # Works on Fedora, Ubuntu, Debian, Bazzite, Arch, and any systemd Linux distro (x86_64 / aarch64).
 # Standard:     curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 # Headless Hub: ... | bash -s -- --hub   (options: --owner <tailscale-login>, --tailscale, --https-port 8443, --name vesper-hub)
+# Remove:       ... | bash -s -- --uninstall
 # Spoke:        ... | bash -s -- --spoke --hub <url> --token <tok> [--name <name>] [--kid <user>]...
 
 REPO="deus-vult-digital/vesper"
 PKG_URL="https://pkg.deusvult.dev"
 # The key that signs Vesper: 3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F. Also in vesper-self-update.
 KEY_B64="mDMEau1iTxYJKwYBBAHaRw8BAQdAlv8Ty7kDoTo1DLy0I5eq+67rrq1w6QL8Xn2ticn5gce0KkRldXMgVnVsdCBQYWNrYWdlcyA8cGFja2FnZXNAZGV1c3Z1bHQuZGV2PoiQBBMWCgA4FiEEPMmub275JZg9jr2S5u9ts+KxRA8FAmrtYk8CGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQ5u9ts+KxRA9xKQD/QwXyTUFFH+Xnv1F8K5wNW35uyEpR7EF0ywlO+emVy38BAPERv8ronXkAdcrkT97imLQ7T7T5bfLTl3BNKjw7HqQF"
-VERSION=""; HUB_MODE=0; HEADLESS=0; SPOKE_MODE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; OWNER_LOGIN=""; ENABLE_TS=0; HTTPS_PORT=8443; KIDS=()
+VERSION=""; HUB_MODE=0; HEADLESS=0; UNINSTALL=0; SPOKE_MODE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; OWNER_LOGIN=""; ENABLE_TS=0; HTTPS_PORT=8443; KIDS=()
 log() { printf '==> %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
@@ -19,6 +20,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="${2:-}"; shift 2 ;;
     --headless) HEADLESS=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
     --spoke) SPOKE_MODE=1; shift ;;
     --hub)
       if (( SPOKE_MODE == 1 )) || [[ "${2:-}" =~ ^https?:// ]]; then
@@ -33,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     --https-port) HTTPS_PORT="${2:-}"; shift 2 ;;
     --kid) KIDS+=("${2:-}"); shift 2 ;;
     -h|--help)
-      printf 'Usage:\n  install-linux.sh [--version vX.Y.Z]\n  install-linux.sh --hub [--owner <tailscale-login>] [--tailscale] [--https-port 8443] [--name <hub-name>]\n  install-linux.sh --spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...\n'
+      printf 'Usage:\n  install-linux.sh [--version vX.Y.Z] [--uninstall]\n  install-linux.sh --hub [--owner <tailscale-login>] [--tailscale] [--https-port 8443] [--name <hub-name>]\n  install-linux.sh --spoke --hub <url> --token <token> [--name <machine>] [--kid <user>]...\n'
       exit 0 ;;
     *) fail "Unknown option: $1" ;;
   esac
@@ -84,7 +86,7 @@ TMP_DIR="$(mktemp -d)"; trap 'rm -rf "$TMP_DIR"' EXIT
 log "Checking the signature of Vesper ${VERSION}..."
 SUMS="${TMP_DIR}/SHA256SUMS"
 for ext in "" .sig; do
-  curl -fsSL "${PKG_URL}/releases/${VERSION}/SHA256SUMS${ext}" -o "${SUMS}${ext}" || fail "Could not download the signature of Vesper ${VERSION}, so nothing was installed."
+  curl -fsSL "${PKG_URL}/releases/${VERSION}/SHA256SUMS${ext}" -o "${SUMS}${ext}" || fail "Could not download the signature of Vesper ${VERSION}, so nothing was changed."
 done
 base64 -d <<<"$KEY_B64" >"${TMP_DIR}/key"; mkdir "${TMP_DIR}/home"
 # Each accepts only a key in the keyring, which holds just ours.
@@ -92,16 +94,21 @@ if command -v gpgv >/dev/null 2>&1; then
   gpgv --homedir "${TMP_DIR}/home" --keyring "${TMP_DIR}/key" "${SUMS}.sig" "$SUMS" >/dev/null 2>&1
 else
   sqv --keyring "${TMP_DIR}/key" --signature-file "${SUMS}.sig" "$SUMS" >/dev/null 2>&1
-fi || fail "Vesper ${VERSION} is not signed with the Deus Vult key, so nothing was installed."
+fi || fail "Vesper ${VERSION} is not signed with the Deus Vult key, so nothing was changed."
 
 log "Downloading ${ARCHIVE}..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-(cd "$TMP_DIR" && awk -v file="$ARCHIVE" '$2 == file' SHA256SUMS | sha256sum -c -) || fail "This download of Vesper ${VERSION} is not the one that was signed, so nothing was installed."
+(cd "$TMP_DIR" && awk -v file="$ARCHIVE" '$2 == file' SHA256SUMS | sha256sum -c -) || fail "This download of Vesper ${VERSION} is not the one that was signed, so nothing was changed."
 
-log "Extracting and installing Vesper ${VERSION}..."
+log "Extracting Vesper ${VERSION}..."
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 EXTRACT_DIR="${TMP_DIR}/vesper-${VERSION}-${TARGET}"
 [[ -x "${EXTRACT_DIR}/packaging/install.sh" ]] || fail "Extracted archive is missing packaging/install.sh"
+if (( UNINSTALL == 1 )); then
+  $SUDO "${EXTRACT_DIR}/packaging/install.sh" --uninstall
+  exit
+fi
+log "Installing Vesper ${VERSION}..."
 INSTALL_ARGS=()
 (( HEADLESS == 1 )) && INSTALL_ARGS+=(--headless)
 $SUDO "${EXTRACT_DIR}/packaging/install.sh" "${INSTALL_ARGS[@]}"

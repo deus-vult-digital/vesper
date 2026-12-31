@@ -233,27 +233,17 @@ It asks for a new passphrase, and then for the same one again. Without the passp
 
 Removing Vesper takes away its limits, browser settings, firewall rules and sign-in checks. Restart open browsers afterwards.
 
-**On Omarchy, Arch and CachyOS:**
+Run this on the computer, whatever Linux it has:
 
 ```bash
-sudo pacman -R vesper
+curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --uninstall
 ```
 
-To also remove the place Vesper's updates come from:
+To also remove the place Vesper's updates come from, on Omarchy, Arch and CachyOS:
 
 ```bash
 sudo sed -i '/^\[deusvult\]$/,/^Server/d' /etc/pacman.conf
 sudo pacman-key --delete 3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F
-```
-
-**On other Linux systems**, this downloads the newest version and runs its removal script:
-
-```bash
-v="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/deus-vult-digital/vesper/releases/latest)"
-v="${v##*/}"; name="vesper-$v-$(uname -m)-unknown-linux-gnu"
-cd "$(mktemp -d)"
-curl -fsSL "https://github.com/deus-vult-digital/vesper/releases/download/$v/$name.tar.gz" | tar -xz
-sudo "./$name/packaging/install.sh" --uninstall
 ```
 
 **Your rules and history stay on the computer**, so that you can install Vesper again without losing them. To delete them too, which can't be undone:

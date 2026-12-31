@@ -4,6 +4,10 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **One command removes Vesper on every Linux system:** `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --uninstall`. Before, Debian, Ubuntu and Fedora needed five lines, which didn't check that the download was signed. This command does.
+- **The install command takes its second script from the same release** instead of the newest code on GitHub.
+
 ## [1.0.2] — 2026-12-31
 
 **Lock now reaches a connected computer within seconds, and on Omarchy the lock screen covers every monitor.**
