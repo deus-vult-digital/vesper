@@ -17,11 +17,7 @@ Screen time for families who use Linux. Vesper sets bedtimes and limits games, a
 **1. Install Vesper on your own computer.** It becomes the family's Hub, which keeps the rules.
 
 ```bash
-# Omarchy, Arch or CachyOS
 curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-
-# Debian, Ubuntu, Fedora and other Linux systems with systemd
-curl -fsSL https://raw.githubusercontent.com/deus-vult-digital/vesper/main/packaging/install-linux.sh | bash
 ```
 
 **2. Open Vesper** from the app menu, click **Claim Ownership** and choose a parent PIN.

@@ -15,6 +15,8 @@ vesperctl ping
 
 ### Option B: Universal Linux One-Liner (Fedora, Ubuntu, Debian, Bazzite, any systemd Linux)
 
+The command from Option A runs this installer by itself on a system without `pacman`.
+
 Downloads the matching `x86_64` or `aarch64` GitHub Release tarball, installs it only if the Deus Vult key (`3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F`) signed its checksum, and sets up `vesperd`, `vesperctl`, `vesper-pam-check`, `vesper-console`, `vesper-remote-gliff`, and `vesper-maint-runner`, and starts `vesperd.service` (no Rust toolchain needed):
 
 ```bash
@@ -254,7 +256,6 @@ Pool daily screen time and per-app/category limits, sync schedules, app rules, W
 1. On the **kid's computer**, run the standard 1-liner with **no flags**:
    ```bash
    curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash
-   # (or packaging/install-linux.sh on Fedora/Ubuntu/Debian/Bazzite)
    ```
    The unclaimed PC continuously discovers your Hub over **Home Wi-Fi (LAN)** (UFW-safe outbound TCP `:8480` + UDP `:8481`) or **Tailscale**.
 2. On your **parent Hub** (desktop or phone Guardian Console), check **Overview** or **Setup → 01 · Kid's Computers**:
