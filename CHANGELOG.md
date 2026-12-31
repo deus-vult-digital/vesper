@@ -4,8 +4,18 @@ All notable changes to **Vesper** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.3] — 2026-12-31
+
+**A website limit or your approval now takes effect in a Firefox that is already open, and one command removes Vesper on every Linux system.**
+
+Update your Hub first, then children's laptops while no child is signed in, then parents' computers. After the update, **close Firefox once on each child's computer and open it again.** Older Hubs, laptops and tablets keep syncing in the meantime.
+
+If you haven't restarted a child's Omarchy laptop since you updated it to 1.0.2, **restart it once.** Until then, the lock screen still covers only one monitor. If your Hub ran a version before 0.18.30, **sign in to the parent page once with your PIN** after updating it.
+
+**Leave tablets on the version they have.** This release has no tablet app.
+
 ### Fixed
-- **A website limit or your approval now takes effect in a Firefox that is already open**, from the next page. Before, your child had to close Firefox and open it again. This needs Firefox 150 or newer and no add-on. After this update, close Firefox once and open it again. A Firefox that already has its own AutoConfig file still follows limits only when it is opened again.
+- **A website limit or your approval now takes effect in a Firefox that is already open**, from the next page. Before, your child had to close Firefox and open it again. This needs Firefox 150 or newer and no add-on. A Firefox that already has its own AutoConfig file still follows limits only when it is opened again.
 
 ### Changed
 - **One command removes Vesper on every Linux system:** `curl -fsSL https://pkg.deusvult.dev/vesper.sh | bash -s -- --uninstall`. Before, Debian, Ubuntu and Fedora needed five lines, which didn't check that the download was signed. This command does.

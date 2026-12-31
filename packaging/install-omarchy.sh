@@ -13,7 +13,7 @@ KEY_FPR="3CC9AE6F6EF925983D8EBD92E6EF6DB3E2B1440F"
 PLUGIN_ID="dev.deusvult.vesper"
 PLUGIN_SRC="/usr/share/vesper/omarchy-plugin"
 # From the same release as this script.
-LINUX_INSTALLER="https://raw.githubusercontent.com/deus-vult-digital/vesper/v1.0.2/packaging/install-linux.sh"
+LINUX_INSTALLER="https://raw.githubusercontent.com/deus-vult-digital/vesper/v1.0.3/packaging/install-linux.sh"
 ARGS=("$@")
 
 SPOKE_MODE=0; PARENT_MODE=0; UNINSTALL=0; PARENT_TAILSCALE=0; HUB_URL=""; SYNC_TOKEN=""; DEVICE_NAME=""; KIDS=()
